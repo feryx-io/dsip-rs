@@ -7,6 +7,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+- **A changed profile card reaches those already granted** (§19.4 "A changed card", spec-gap 192).
+  `Phone::send_card(identity, card)` follows each live grant issued to `identity` with one that carries the card
+  sealed to it, with the same scope, lifetime and audience, and revokes nothing: the grantee's watch of our presence
+  goes on (a revocation would end it, which a grantee takes for the share ending and drops the card). It returns the
+  grants for the host to deposit at the grantee's mailbox. `Phone::granted()` lists the identities holding a live
+  grant. Beneath: `LocalEvent::RegrantCard` (the trace event `regrant_card`), `Core::regrant_card`,
+  `Agent::regrant_card`.
 - **Fix:** a dial that is never answered ends. The steps before `hello` (the TCP connection, TLS, the WebSocket
   upgrade) had no bound, so a dial whose far end went away unheard, as when the machine slept in the middle of it,
   waited for ever: the agent's redial task (§13.2) made no further attempt and the device stayed off its relay,
