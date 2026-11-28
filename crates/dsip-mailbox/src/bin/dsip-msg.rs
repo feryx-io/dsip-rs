@@ -743,6 +743,7 @@ impl Console {
                 println!("DUP-CALL session={} from {}", s(session), from_device.as_deref().unwrap_or(""))
             }
             Ui::CallEvent { session, peer, outcome, direction, .. } => println!("CALL {} {} {} session={}", s(outcome), s(direction), s(peer), s(session)),
+            Ui::Card { by, card, from_archive } => println!("CARD from {by} name={} picture={} archive={from_archive}", s(&card["display_name"]), card.get("picture").is_some()),
             Ui::CallRecord { from, session, outcome, .. } => println!("CALL-RECORD from {from} session={} outcome={}", s(session), s(outcome)),
             Ui::Receipt { group, from, kind, targets, through } => {
                 let what = if kind == "read" { through } else { targets };

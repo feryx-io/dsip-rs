@@ -39,7 +39,7 @@ pub const MESSAGE_SCHEMAS: &[&str] =
     &["deposit", "accepted", "sync", "items", "key-packages", "key-package-fetch", "blob-put", "mailbox-config"];
 /// Content object types with schemas.
 pub const OBJECT_SCHEMAS: &[&str] =
-    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record"];
+    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card"];
 
 /// Registry `dsip-deposit-class` (M§17).
 pub const DEPOSIT_CLASSES: &[&str] = &["handshake", "application", "welcome", "group-info", "ephemeral", "archive", "introduction", "grant"];
@@ -193,7 +193,7 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
     if !schema_ok(name, o) {
         return reject("schema-invalid", None);
     }
-    if matches!(name, "content" | "receipt" | "activity") {
+    if matches!(name, "content" | "receipt" | "activity" | "profile-card") {
         if o["sender"] != ctx["leaf_identity"] {
             return reject("sender-mismatch", None);
         }
@@ -204,7 +204,7 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
             return reject("conversation-mismatch", None);
         }
     }
-    if matches!(name, "content" | "receipt") {
+    if matches!(name, "content" | "receipt" | "profile-card") {
         let ts = Ulid::parse(o["id"].as_str().unwrap_or("")).map(|u| u.timestamp_s()).unwrap_or(i64::MIN / 2);
         if (ts - int(o, "sent_at")).abs() > ULID_TOLERANCE_S {
             return reject("ulid-sent-at-mismatch", None);
@@ -215,6 +215,7 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
     }
     match name {
         "call-record" => check_call_record(o, ctx),
+        "profile-card" => check_profile_card(o, ctx),
         "content" => check_content(o, ctx),
         "receipt" => {
             let kind = o["kind"].as_str().unwrap_or("");
@@ -237,6 +238,23 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
             accept_effective(json!({"activity": if ACTIVITIES.contains(&a) { a } else { "active" }}))
         }
         _ => accept(),
+    }
+}
+
+/// The sender's profile card as it is now, sent in the direct conversation with it: refused in any other conversation;
+/// taken (`store: profile-card`, with the card's known members) only when the receiver holds a live grant from the
+/// sender (`context.grant_from_sender`) and the card is one §19.4 does not ignore; otherwise ignored. Never rendered.
+///
+/// Spec: M§8.6 (spec-gap 193); core §19.4 "Receiving".
+fn check_profile_card(o: &Value, ctx: &Value) -> Value {
+    if ctx["conversation_kind"].as_str() != Some("direct") {
+        return reject("direct-conversation-only", None);
+    }
+    // kept as the card of the grant held from the sender: without one there is nothing to keep it with
+    let card = (ctx["grant_from_sender"] == true).then(|| dsip_core::profile_card::take_card(&o["profile"])).flatten();
+    match card {
+        Some(card) => accept_effective(json!({"render": "ignore", "store": "profile-card", "card": card})),
+        None => accept_effective(json!({"render": "ignore"})),
     }
 }
 

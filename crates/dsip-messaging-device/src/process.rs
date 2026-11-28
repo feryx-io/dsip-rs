@@ -160,6 +160,11 @@ pub fn process<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup
             if verdict["effective"]["store"] == "call-record" {
                 return Ok(Outcome::Object { sender, sender_device, object: obj }); // C§9: kept, never rendered
             }
+            if obj["object"] == "profile-card" {
+                // M§8.6: never rendered; whether its card is taken depends on the grant held from the sender, which
+                // the messenger knows
+                return Ok(Outcome::Object { sender, sender_device, object: obj });
+            }
             if verdict["effective"]["render"] == "ignore" {
                 return Ok(Outcome::Nothing); // M§8.1: unknown objects and receipt kinds are ignored
             }
