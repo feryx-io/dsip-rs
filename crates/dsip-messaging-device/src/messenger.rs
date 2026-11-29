@@ -830,6 +830,40 @@ impl<S: Store> Messenger<S> {
         Ok(CallRecorded { record, frames })
     }
 
+    /// This identity's profile card as it is now, sent to `peer` in the direct conversation with it: the frame to
+    /// send, or `None` when this device shares no direct conversation with `peer` (the caller then sends the card on
+    /// a grant that follows the grant, §19.4 "A changed card"). The caller sends it only to an identity that holds a
+    /// live grant from this one, and only by its user's standing choice (§19.4 "Consent"): the messenger knows
+    /// neither. A card §19.4 would have the receiver ignore is not sent.
+    ///
+    /// Spec: M§8.6 (spec-gap 193).
+    pub fn send_card(&mut self, peer: &str, card: &Value, now: f64) -> Result<Option<String>, Error> {
+        let Some(card) = dsip_core::profile_card::take_card(card) else {
+            return Err(Error::from("not a profile card (§19.4)"));
+        };
+        let Some(gid) = self.convs.iter().find(|(_, c)| c.kind == "direct" && c.peer.as_deref() == Some(peer)).map(|(g, _)| g.clone()) else {
+            return Ok(None);
+        };
+        let (gid, now) = (self.live(&gid), now as i64);
+        let conversation = self.convs.get(&gid).map(|c| c.conversation.clone()).ok_or_else(|| Error::from("not a member of that group"))?;
+        let obj = json!({"object": "profile-card", "id": self.fresh_id(now), "conversation": conversation, "sender": self.keys.identity,
+            "sent_at": now, "profile": card});
+        self.send_object(&gid, &obj, now).map(Some)
+    }
+
+    /// The card of a `profile-card` object from `sender` as this device takes it: only while it holds a grant from
+    /// `sender` that has not expired, and only a card §19.4 does not ignore.
+    ///
+    /// Spec: M§8.6 "Receiving" (spec-gap 193).
+    fn card_taken(&self, sender: &str, object: &Value, now: i64) -> Option<Value> {
+        let live = self.grants_held.get(sender).is_some_and(|g| {
+            let payload = g.split('.').nth(1).and_then(dsip_core::b64::decode);
+            let payload: Option<Value> = payload.and_then(|b| serde_json::from_slice(&b).ok());
+            payload.is_some_and(|p| p["valid_until"].as_i64().is_some_and(|until| until > now))
+        });
+        live.then(|| dsip_core::profile_card::take_card(&object["profile"])).flatten()
+    }
+
     /// The held call records, sent to the direct conversation with `keeper` when there is one (C§9: the record-keeper
     /// opens it, spec-gap 123); frames to send, `[]` while there is none.
     pub fn flush_records(&mut self, keeper: &str, now: f64) -> Result<Vec<String>, Error> {
@@ -2390,6 +2424,17 @@ impl<S: Store> Messenger<S> {
                 self.recording_accepted.entry(conv.clone()).or_default().extend(devices.iter().cloned());
                 out.push(Ui::RecordingAccepted { conversation: conv, recorders: devices, from_device: sender_device.to_string() }.into());
             }
+            Some("profile-card") => {
+                // M§8.6: state, archived and applied once by id; taken only from an identity whose live grant is held
+                let key = history::object_key(&object);
+                let epoch = self.convs.get(gid).map(|c| c.group.epoch().as_u64()).unwrap_or(0);
+                let decisions = self.history.mls(gid, seq, epoch, &key, &object);
+                let fresh = !decisions.iter().any(|d| matches!(d, Decision::Duplicate(_)));
+                out.extend(self.archive_requests(gid, &decisions, &object, sender, sender_device, seq, now));
+                if let Some(card) = fresh.then(|| self.card_taken(sender, &object, now)).flatten() {
+                    out.push(Ui::Card { by: sender.to_string(), card, from_archive: false }.into());
+                }
+            }
             Some("call-record") if self.recorder => {
                 // C§9: a record-keeper keeps one record per session leg (the sending device's)
                 let fresh = !self.records.iter().any(|r| r["record"]["session"] == object["session"] && r["device"] == sender_device);
@@ -2980,6 +3025,11 @@ impl<S: Store> Messenger<S> {
                 if self.calls.record(&obj) {
                     out.push(Ui::CallEvent { session: obj["session"].clone(), peer: obj["peer"].clone(), outcome: obj["outcome"].clone(),
                         direction: obj["direction"].clone(), from_device: None, collapsed: None, from_archive: Some(true) }.into());
+                }
+            } else if obj["object"] == "profile-card" {
+                // M§8.6: a restored card is applied in its place among the others, so the last one stands
+                if let Some(card) = self.card_taken(&sender, &obj, now) {
+                    out.push(Ui::Card { by: sender, card, from_archive: true }.into());
                 }
             } else {
                 self.restored.push(seq, &obj);

@@ -270,6 +270,18 @@ fn first_contact_and_any_object_sent() {
     let item = sent["item"].as_str().unwrap().to_string();
     let ev = hub.drive(&mut m, json!([{"send": sent["send"]}]));
     assert_eq!(ui(&ev, "sent")[0]["item"], json!(item));
+
+    // M§8.6 (spec-gap 193): a changed card goes in the direct conversation, as an application message like any other
+    let frame = m.send_card(&bob.did(), &card, NOW as f64 + 2.0).unwrap().expect("there is a direct conversation with bob");
+    let deposit = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
+    assert_eq!((deposit["class"].as_str(), deposit["group"].as_str()), (Some("application"), Some(gid.as_str())));
+    let ev = hub.drive(&mut m, json!([{"send": frame}]));
+    assert_eq!(ui(&ev, "sent").len(), 1, "{ev:?}");
+    assert!(ui(&ev, "message").is_empty() && ui(&ev, "card").is_empty(), "our own card is no message and no card of another: {ev:?}");
+    // with nobody to send it to in a conversation, the caller is told so (it then follows the grant, §19.4)
+    assert_eq!(m.send_card("did:key:z6MkStranger", &card, NOW as f64 + 2.0).unwrap(), None);
+    // and a card a receiver would ignore is not sent
+    assert!(m.send_card(&bob.did(), &json!({"display_name": ""}), NOW as f64 + 2.0).is_err());
 }
 
 #[test]

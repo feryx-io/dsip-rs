@@ -114,20 +114,21 @@ impl History {
     }
 
     /// An object received from MLS: `group`'s item `seq` at `epoch`, keyed `id`. Content is shown and archived; a call
-    /// event is state, archived once (spec-gap 63).
+    /// event is state, archived once (spec-gap 63), and so is a profile card (M§8.6, spec-gap 193).
     pub fn mls(&mut self, group: &str, seq: i64, epoch: u64, id: &str, object: &Value) -> Vec<Decision> {
         let mut e = json!({"group": group, "seq": seq, "epoch": epoch, "id": id});
-        if object["object"] == "call-event" {
-            e["object"] = json!("call-event");
+        if object["object"] == "call-event" || object["object"] == "profile-card" {
+            e["object"] = object["object"].clone();
         }
         decisions(self.0.step(&json!({"mls": e})))
     }
 
     /// This device's own `object`, keyed `id`, accepted at `group`'s `seq`: content is shown and archived (spec-gap
-    /// 51); a read watermark or call event is archived as state (spec-gaps 68, 63). Nothing else it sends is history.
+    /// 51); a read watermark, call event or profile card is archived as state (spec-gaps 68, 63, 193). Nothing else it
+    /// sends is history.
     pub fn sent(&mut self, group: &str, seq: i64, id: &str, object: &Value) -> Vec<Decision> {
         let history = match object["object"].as_str() {
-            Some("content" | "call-event") => true,
+            Some("content" | "call-event" | "profile-card") => true,
             Some("receipt") => object["kind"] == "read",
             _ => false,
         };

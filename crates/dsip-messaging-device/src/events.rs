@@ -325,6 +325,18 @@ pub enum Ui {
         #[cfg_attr(feature = "ts", tsify(optional))]
         from_archive: Option<bool>,
     },
+    /// The profile card `by` sent in the direct conversation with it, as taken: its own unverified claim, kept as the
+    /// card of the grant held from it (M§8.6, spec-gap 193; §19.4 "Keeping it").
+    Card {
+        /// Whose card it is.
+        by: String,
+        /// The card as taken (its known members); one without `picture` removes the picture.
+        #[cfg_attr(feature = "ts", tsify(type = "unknown"))]
+        card: Value,
+        /// Restored from the archive (M§12.3), not received now.
+        #[serde(default)]
+        from_archive: bool,
+    },
     /// As a record-keeper, a call record received (C§9).
     CallRecord {
         /// Who sent it.

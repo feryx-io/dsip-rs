@@ -1239,6 +1239,14 @@ impl Resume {
     }
 }
 
+/// Whether an object of this type is state: archived and applied once by `id`, never a timeline entry. A receipt
+/// (spec-gaps 64, 68), a call event (spec-gap 63) and a profile card sent in a conversation (M§8.6, spec-gap 193).
+///
+/// Spec: M§12.2, M§8.6.
+fn is_state(object: &Value) -> bool {
+    matches!(object.as_str(), Some("receipt" | "call-event" | "profile-card"))
+}
+
 /// One device's conversation history assembled from MLS items and archive records.
 ///
 /// Spec: M§12.2 (archive records, the current archive key), M§12.3 (a new device reads history from archive and MLS
@@ -1295,7 +1303,7 @@ impl History {
     /// An archive record under a held key: content is shown; a receipt (spec-gap 64) or call event (spec-gap 63) is
     /// applied to the receipt state or call log and is not a timeline entry.
     fn open(&mut self, e: &Value) -> Value {
-        if e["object"] == "receipt" || e["object"] == "call-event" {
+        if is_state(&e["object"]) {
             let id = s(&e["id"]);
             if !self.applied.insert(id.clone()) {
                 return json!({"duplicate": id});
@@ -1345,7 +1353,7 @@ impl History {
                 self.step(&json!({"sent": e}))
             }
             "sent" => {
-                if e["object"] == "receipt" || e["object"] == "call-event" {
+                if is_state(&e["object"]) {
                     // spec-gap 68: the read watermark a device sends is archived, so a device added later knows where
                     // its user had read (M§10.3, M§10.5); like any archived receipt it is state, not a timeline entry;
                     // a call event too, sent or received (spec-gap 63)

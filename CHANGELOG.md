@@ -7,6 +7,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+- **A changed profile card goes in the direct conversation** (M§8.6, spec-gap 193): the object `profile-card`.
+  `Messenger::send_card(peer, card, now)` (dsip-messaging-device) sends this identity's card to `peer` in the direct
+  conversation with it, or returns `None` when there is none (the caller then follows the grant, as before). A card
+  received is taken only while a grant from its sender is held and has not expired, and comes out as `Ui::Card { by,
+  card, from_archive }` (a new variant: a host that matches `Ui` exhaustively adds an arm); it is archived as state
+  and restored on a device added later. `dsip-messaging` checks the object (`direct-conversation-only`) and counts
+  it as state in the history machine. A following grant is a first-contact deposit, which a mailbox rate-limits:
+  on devices the sixth changed picture within the hour was refused.
 - **A changed profile card reaches those already granted** (§19.4 "A changed card", spec-gap 192).
   `Phone::send_card(identity, card)` follows each live grant issued to `identity` with one that carries the card
   sealed to it, with the same scope, lifetime and audience, and revokes nothing: the grantee's watch of our presence
