@@ -105,7 +105,9 @@ pub struct Connection {
     ws: Box<dyn Socket>,
     /// Relay identity and capabilities.
     pub relay: RelayInfo,
-    last_activity: std::time::Instant,
+    last_activity: tokio::time::Instant,
+    /// When this side first sent a Ping that nothing has come back after; `None` once anything arrives.
+    unanswered: Option<tokio::time::Instant>,
 }
 
 impl Connection {
@@ -195,7 +197,8 @@ impl Connection {
         Ok(Connection {
             ws,
             relay: RelayInfo { did: inbound.verified.identity.clone(), capabilities: caps },
-            last_activity: std::time::Instant::now(),
+            last_activity: tokio::time::Instant::now(),
+            unanswered: None,
         })
     }
 
@@ -206,7 +209,7 @@ impl Connection {
             return Err(Error::Oversize { len: frame.len(), cap: WS_MAX_ENVELOPE_BYTES });
         }
         self.ws.send(WsMessage::Text(frame.into())).await?;
-        self.last_activity = std::time::Instant::now();
+        self.last_activity = tokio::time::Instant::now();
         Ok(())
     }
 
@@ -215,9 +218,9 @@ impl Connection {
         loop {
             let idle = Duration::from_secs(PING_IDLE_S).saturating_sub(self.last_activity.elapsed());
             tokio::select! {
-                msg = self.ws.next() => match msg {
+                msg = self.ws.next() => { if matches!(msg, Some(Ok(_))) { self.unanswered = None; } match msg {
                     Some(Ok(WsMessage::Text(t))) => {
-                        self.last_activity = std::time::Instant::now();
+                        self.last_activity = tokio::time::Instant::now();
                         if t.len() > WS_MAX_ENVELOPE_BYTES {
                             self.close(CloseCode::Size, "envelope too large").await;
                             return Err(Error::PeerViolation(OVERSIZE_FRAME));
@@ -230,7 +233,7 @@ impl Connection {
                         return Err(Error::PeerViolation("a binary frame"));
                     }
                     Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_))) => {
-                        self.last_activity = std::time::Instant::now();
+                        self.last_activity = tokio::time::Instant::now();
                     }
                     Some(Ok(WsMessage::Close(_))) | None => return Ok(None),
                     Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_))) => {
@@ -238,10 +241,18 @@ impl Connection {
                         return Err(Error::PeerViolation(OVERSIZE_FRAME));
                     }
                     Some(Err(e)) => return Err(e.into()),
-                },
+                } },
                 _ = tokio::time::sleep(idle) => {
+                    // §13.2: 90 s with no traffic and no Pong. Counted from this side's first Ping left unanswered, so
+                    // from 30 s of silence: a far end that vanished without closing (the network gone, the computer
+                    // asleep and awake again) is found out, and the caller dials again.
+                    let dead = Duration::from_secs(crate::DEAD_AFTER_S.saturating_sub(PING_IDLE_S));
+                    if self.unanswered.is_some_and(|since| since.elapsed() >= dead) {
+                        return Err(Error::Silent(crate::DEAD_AFTER_S));
+                    }
                     self.ws.send(WsMessage::Ping(Vec::new().into())).await?;
-                    self.last_activity = std::time::Instant::now();
+                    self.last_activity = tokio::time::Instant::now();
+                    self.unanswered.get_or_insert(self.last_activity);
                 }
             }
         }

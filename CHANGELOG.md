@@ -7,6 +7,16 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+- **Fix:** a connection that went silent is ended (§13.2; DSIP spec-gap 195). Neither the relay nor the mailbox
+  closed a connection whose far end vanished without closing it (a phone that lost its network, a computer put to
+  sleep): on the public servers such connections were still bindings after 17 days. The device behind one was
+  delivered to instead of held for, and never woken (W§5.1: no wake while bound); at a mailbox the dead connection
+  stayed the device's binding, and each later connection handed the binding back to it. The relay and the mailbox
+  now send a Ping of their own after 30 s of silence (a browser cannot send one) and close a connection from which
+  nothing came for 90 s. `Connection::recv` gives up a connection whose Pings went unanswered for 90 s with the new
+  `Error::Silent`, and the agent dials again: a client whose relay vanished used to believe itself connected.
+  New: `dsip_transport::liveness` (`Liveness`, `LivenessConfig`, `Due`), and the public fields
+  `RelayConfig::liveness` and `MailboxConfig::liveness` (a struct literal that names every field must add it).
 - **A changed profile card goes in the direct conversation** (M§8.6, spec-gap 193): the object `profile-card`.
   `Messenger::send_card(peer, card, now)` (dsip-messaging-device) sends this identity's card to `peer` in the direct
   conversation with it, or returns `None` when there is none (the caller then follows the grant, as before). A card

@@ -22,6 +22,7 @@ pub mod conn;
 pub mod error;
 pub mod hints;
 pub mod identity;
+pub mod liveness;
 #[cfg(feature = "cli")]
 pub mod logging;
 pub mod resolver;

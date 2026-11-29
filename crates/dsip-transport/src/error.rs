@@ -25,6 +25,10 @@ pub enum Error {
         /// The WebSocket or TLS failure.
         source: Box<tokio_tungstenite::tungstenite::Error>,
     },
+    /// Nothing came from the far end for this many seconds, not even a Pong to this side's Pings: the connection is
+    /// dead, whatever the socket says (§13.2).
+    #[error("nothing from the far end for {0} s: the connection is dead")]
+    Silent(u64),
     /// Dialing the relay did not finish in time ([`crate::CONNECT_TIMEOUT_S`]): no TCP connection, TLS session or
     /// WebSocket upgrade.
     #[error("connecting to {url}: no connection within {seconds} s")]

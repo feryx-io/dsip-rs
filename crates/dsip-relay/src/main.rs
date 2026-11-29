@@ -218,6 +218,7 @@ async fn main() -> Result<ExitCode> {
         did_web: dsip_transport::resolver::web_documents(!args.no_fetch_did_web, args.did_web_ttl, args.did_web_ca.as_deref())?,
         queue_store: Some(queue_store),
         wake,
+        liveness: Default::default(),
     };
     let relay = RelayServer::new(key, resolver, cfg);
     relay.spawn_clock();

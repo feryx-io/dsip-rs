@@ -46,6 +46,7 @@ use dsip_session::{Emission, Message, Relay};
 use dsip_transport::conn::ws_config;
 use dsip_transport::resolver::{Over, WebDocuments};
 use dsip_transport::verify::{verify_frame_with, Inbound, SeenIds};
+use dsip_transport::liveness::{Due, Liveness};
 use dsip_transport::{now_s, HELLO_TIMEOUT_S};
 
 mod error;
@@ -91,6 +92,8 @@ pub struct RelayConfig {
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): `wake-register` is answered and the
     /// relay advertises `wake` in its `hello`. `None`: neither.
     pub wake: Option<wake::WakeConfig>,
+    /// How long a bound connection may be silent before it is pinged, and before it is closed as dead (§13.2).
+    pub liveness: dsip_transport::liveness::LivenessConfig,
 }
 
 impl Default for RelayConfig {
@@ -107,6 +110,7 @@ impl Default for RelayConfig {
             did_web: None,
             queue_store: None,
             wake: None,
+            liveness: dsip_transport::liveness::LivenessConfig::default(),
         }
     }
 }
@@ -118,6 +122,8 @@ pub struct RelayServer {
     did: String,
     /// The wakes to send, taken by the sender task [`RelayServer::spawn_clock`] starts.
     wake_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<wake::Outgoing>>>>,
+    /// [`RelayConfig::liveness`].
+    liveness: dsip_transport::liveness::LivenessConfig,
 }
 
 impl RelayServer {
@@ -125,6 +131,7 @@ impl RelayServer {
     /// [`RelayConfig::did_web`] fetches (§8.1: without either only `did:key` identities can bind). Its clock does not run until [`RelayServer::spawn_clock`].
     pub fn new(key: KeyPair, resolver: StaticResolver, cfg: RelayConfig) -> RelayServer {
         let did = key.did();
+        let liveness = cfg.liveness;
         let mut authority = Authority::new(now_s(), HashMap::new());
         authority.presence_grace = cfg.presence_grace;
         for d in &cfg.presence_public {
@@ -180,7 +187,7 @@ impl RelayServer {
             revocations: vec![],
             stats: status::Stats::new(now_s()),
         };
-        RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)) }
+        RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)), liveness }
     }
 
     /// The relay's DID: the `from` of its `hello` and the address of what it is the authority for.
@@ -953,9 +960,23 @@ impl RelayServer {
 
         // --- steady state
         let result: Result<()> = async {
+            // §13.2: a connection silent for 30 s is pinged; one from which nothing comes for 90 s, not even a Pong, is
+            // closed, so the binding of a device that vanished without closing ends (and it can be woken, W§5.1)
+            let mut live = Liveness::new(self.liveness);
             loop {
                 tokio::select! {
-                    inbound = ws.next() => match inbound {
+                    _ = tokio::time::sleep(live.wait()) => match live.due() {
+                        Due::Nothing => {}
+                        Due::Ping => {
+                            ws.send(WsMessage::Ping(Vec::new().into())).await?;
+                            live.pinged();
+                        }
+                        Due::Dead => {
+                            tracing::info!("{peer}: silent for {} s: closed (§13.2)", self.liveness.dead_after.as_secs());
+                            break;
+                        }
+                    },
+                    inbound = ws.next() => { if matches!(inbound, Some(Ok(_))) { live.heard(); } match inbound {
                         Some(Ok(WsMessage::Text(t))) => {
                             self.fetch_documents(&t).await;
                             let mut st = state.lock().await;
@@ -1016,7 +1037,7 @@ impl RelayServer {
                             break;
                         }
                         Some(Err(e)) => return Err(e.into()),
-                    },
+                    } },
                     outbound = rx.recv() => match outbound {
                         Some(frame) => ws.send(WsMessage::Text(frame.into())).await?,
                         None => {
