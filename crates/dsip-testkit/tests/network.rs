@@ -255,7 +255,18 @@ async fn a_timer_fires_while_the_relay_is_away() {
 
     // the relay is back: the agent binds again and says so, and calls go through as before
     down.store(false, std::sync::atomic::Ordering::Relaxed);
-    alice.expect("the connection again", |e| matches!(e, AgentEvent::Reconnected { .. }).then_some(())).await;
+    // the next dial is as far off as the backoff has grown while the relay was away (§13.2: up to 8 s by now, and
+    // the wait above may have been 9 s): longer than `Device::expect` waits
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let events = alice.agent.next().await.expect("next");
+            if events.iter().any(|e| matches!(e, AgentEvent::Reconnected { .. })) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the connection again");
     let mut bob = bob;
     let again = alice.call(&bob.identity()).await;
     // (the first call's invite may have reached Bob before the relay went, and rings there too)
