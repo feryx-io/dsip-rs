@@ -1247,6 +1247,15 @@ fn is_state(object: &Value) -> bool {
     matches!(object.as_str(), Some("receipt" | "call-event" | "profile-card"))
 }
 
+/// Whether an event carries an object history has no place for: its `object` is present and is neither `content` nor
+/// state. One the profile handles elsewhere (M§8.1) or one the device does not know is not shown, not archived and
+/// not applied, and is no duplicate of anything later (spec-gap 194).
+///
+/// Spec: M§12.2 ("Nothing else is archived"), M§8.1.
+fn is_other(e: &Value) -> bool {
+    e.get("object").is_some_and(|o| o.as_str() != Some("content") && !is_state(o))
+}
+
 /// One device's conversation history assembled from MLS items and archive records.
 ///
 /// Spec: M§12.2 (archive records, the current archive key), M§12.3 (a new device reads history from archive and MLS
@@ -1302,15 +1311,19 @@ impl History {
 
     /// An archive record under a held key: content is shown; a receipt (spec-gap 64) or call event (spec-gap 63) is
     /// applied to the receipt state or call log and is not a timeline entry.
-    fn open(&mut self, e: &Value) -> Value {
+    fn open(&mut self, e: &Value) -> Option<Value> {
+        if is_other(e) {
+            // M§12.2 (spec-gap 194): an archive record carrying such an object is skipped without error
+            return None;
+        }
         if is_state(&e["object"]) {
             let id = s(&e["id"]);
             if !self.applied.insert(id.clone()) {
-                return json!({"duplicate": id});
+                return Some(json!({"duplicate": id}));
             }
-            return json!({"apply": e["cursor"]});
+            return Some(json!({"apply": e["cursor"]}));
         }
-        self.show(e)
+        Some(self.show(e))
     }
 
     fn show_from_mls(&mut self, e: &Value) -> Vec<Value> {
@@ -1336,14 +1349,14 @@ impl History {
                 self.keys.insert(akid.clone(), e["created_at"].as_i64().unwrap_or(0));
                 let (release, keep): (Vec<Value>, Vec<Value>) = std::mem::take(&mut self.held).into_iter().partition(|h| h["akid"] == json!(akid));
                 self.held = keep;
-                release.iter().map(|h| self.open(h)).collect()
+                release.iter().filter_map(|h| self.open(h)).collect()
             }
             "archive" => {
                 if !self.keys.contains_key(e["akid"].as_str().unwrap_or("")) {
                     self.held.push(e.clone());
                     return vec![json!({"hold": e["cursor"]})];
                 }
-                vec![self.open(e)]
+                self.open(e).into_iter().collect()
             }
             "mls" => {
                 let group = s(&e["group"]);
@@ -1353,6 +1366,10 @@ impl History {
                 self.step(&json!({"sent": e}))
             }
             "sent" => {
+                if is_other(e) {
+                    // M§12.2, M§8.1 (spec-gap 194): neither content nor state history keeps; nothing is done with it
+                    return vec![];
+                }
                 if is_state(&e["object"]) {
                     // spec-gap 68: the read watermark a device sends is archived, so a device added later knows where
                     // its user had read (M§10.3, M§10.5); like any archived receipt it is state, not a timeline entry;
