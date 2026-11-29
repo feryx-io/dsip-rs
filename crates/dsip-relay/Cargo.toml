@@ -39,6 +39,7 @@ base64.workspace = true
 
 [dev-dependencies]
 dsip-endpoint.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 # The .deb (packaging/build.sh): the static binary, the hardened DynamicUser unit, the config as a conffile.
 [package.metadata.deb]

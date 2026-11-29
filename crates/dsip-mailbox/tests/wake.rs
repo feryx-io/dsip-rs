@@ -16,6 +16,7 @@ use dsip_mailbox::{wire, MailboxConfig, MailboxServer};
 use dsip_push::providers::Recorder;
 use dsip_push::{Gateway, GatewayConfig, Limits, Provider};
 use dsip_transport::conn::{ConnectParams, Connection};
+use dsip_transport::liveness::LivenessConfig;
 use dsip_transport::now_s;
 use dsip_transport::verify::SeenIds;
 use dsip_transport::wake::{Answer, WakeClient};
@@ -183,6 +184,56 @@ async fn a_sleeping_device_is_woken_once_a_minute_for_what_is_stored_for_it() {
     assert_eq!(p.len(), 1, "coalesced: {p:?}");
     assert_eq!((p[0]["class"].as_str(), p[0]["token"].as_str()), (Some("message"), Some("fcm-token-bob")));
     assert_eq!(p[0]["data"]["dsip-wake"], json!({"kind": "message", "waker": w.server.did()}), "no session, no hint");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// Found on the public servers: a phone that lost its network without closing its connection stayed bound at its
+/// mailbox for weeks, so nothing stored for it woke it (W§5.1: no wake while bound).
+#[tokio::test]
+async fn a_device_that_vanished_without_closing_is_unbound_as_dead_and_woken() {
+    let w = world("vanished", |c| {
+        c.serve_any = Some(4);
+        c.liveness = LivenessConfig { ping_after: Duration::from_millis(100), dead_after: Duration::from_millis(400) };
+    })
+    .await;
+    let (alice, bob) = (keys(), keys());
+    let mut bob_conn = bind(&w.server, &bob).await;
+    let a = register(&w, &bob, &mut bob_conn, "fcm-token-bob").await;
+    assert_eq!(a["type"], "wake-accepted", "{a}");
+
+    // Bob's connection stays open and says nothing from here on: no frame, no Pong to the mailbox's Pings (§13.2)
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let mut alice_conn = bind(&w.server, &alice).await;
+    introduce(&mut alice_conn, &alice, &bob.identity.did(), w.server.did()).await;
+    let p = pushes(&w.recorder, 1).await;
+    assert_eq!((p[0]["class"].as_str(), p[0]["token"].as_str()), (Some("message"), Some("fcm-token-bob")));
+    drop(bob_conn);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A device that is there answers the mailbox's Pings by reading (§13.2), and stays bound: nothing wakes it.
+#[tokio::test]
+async fn a_quiet_device_that_answers_pings_stays_bound() {
+    let w = world("quiet", |c| {
+        c.serve_any = Some(4);
+        c.liveness = LivenessConfig { ping_after: Duration::from_millis(100), dead_after: Duration::from_millis(400) };
+    })
+    .await;
+    let (alice, bob) = (keys(), keys());
+    let mut bob_conn = bind(&w.server, &bob).await;
+    let a = register(&w, &bob, &mut bob_conn, "fcm-token-bob").await;
+    assert_eq!(a["type"], "wake-accepted", "{a}");
+    // Bob reads, and has nothing to say
+    let reading = tokio::spawn(async move {
+        let _ = bob_conn.recv().await;
+        bob_conn
+    });
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let mut alice_conn = bind(&w.server, &alice).await;
+    introduce(&mut alice_conn, &alice, &bob.identity.did(), w.server.did()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(w.recorder.pushes().is_empty(), "bound: pushed to, not woken: {:?}", w.recorder.pushes());
+    reading.abort();
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 

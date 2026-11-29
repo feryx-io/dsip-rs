@@ -63,6 +63,7 @@ use dsip_messaging::mailbox::Mailbox;
 use dsip_mls::{digest, message_header, HubView};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::resolver::{Over, WebDocuments};
+use dsip_transport::liveness::{Due, Liveness, LivenessConfig};
 use dsip_transport::verify::SeenIds;
 use dsip_transport::waker::{Outgoing, WakeConfig, Wakes};
 use dsip_transport::{now_s, tls};
@@ -197,6 +198,8 @@ struct Service {
     stats: status::Stats,
     /// Wake Profile (draft): registrations and the `message` wakes; `None` without [`MailboxConfig::wake`].
     wakes: Option<Wakes>,
+    /// [`MailboxConfig::liveness`].
+    liveness: LivenessConfig,
 }
 
 /// What goes out on a connection to a peer service.
@@ -1015,6 +1018,8 @@ pub struct MailboxConfig {
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): `wake-register` is answered, the
     /// service advertises `wake` in its `hello`, and an item stored for an identity wakes its devices. `None`: neither.
     pub wake: Option<WakeConfig>,
+    /// How long a bound connection may be silent before it is pinged, and before it is closed as dead (§13.2).
+    pub liveness: LivenessConfig,
 }
 
 impl MailboxConfig {
@@ -1041,6 +1046,7 @@ impl MailboxConfig {
             drop_fanout_to: None,
             blob_endpoint,
             wake: None,
+            liveness: LivenessConfig::default(),
         }
     }
 }
@@ -1198,6 +1204,7 @@ impl MailboxServer {
             mls_retention: cfg.mls_retention,
             stats: status::Stats::new(now_s()),
             wakes: None,
+            liveness: cfg.liveness,
         };
         let wake_rx = cfg.wake.map(|w| {
             let (w, rx) = Wakes::new(w, now_s());
@@ -1569,8 +1576,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     tracing::info!("bound {device} (for {identity})");
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let liveness;
     {
         let mut st = service.lock().await;
+        liveness = st.liveness;
         st.stats.bound();
         // The clocks move on ticks and frames: bring them to now before the hello, or it is stamped up to a tick early
         // and an enrolment can be released as idle before its retention has run (M§4.1). Before the binding is
@@ -1605,8 +1614,23 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     // The binding ends however the connection does (a clean close, a send error, a dropped socket), so the cleanup
     // below always runs.
     let result: Result<()> = async {
+        // §13.2: a connection silent for 30 s is pinged; one from which nothing comes for 90 s, not even a Pong, is
+        // closed. Without it the binding of a device that vanished without closing stays for ever: it is pushed to and
+        // never woken (W§5.1: no wake while bound), and a later connection of the device ends as its standby.
+        let mut live = Liveness::new(liveness);
         loop {
             tokio::select! {
+                _ = tokio::time::sleep(live.wait()) => match live.due() {
+                    Due::Nothing => {}
+                    Due::Ping => {
+                        ws.send(WsMessage::Ping(Vec::new().into())).await?;
+                        live.pinged();
+                    }
+                    Due::Dead => {
+                        tracing::info!("{device}: silent for {} s: closed (§13.2)", liveness.dead_after.as_secs());
+                        return Ok(());
+                    }
+                },
                 outbound = rx.recv() => match outbound {
                     Some(frame) if frame == CLOSE_SENTINEL => {
                         // The device's delegation was revoked: end the binding now (M§12.4, spec-gap 57).
@@ -1616,7 +1640,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                     Some(frame) => ws.send(WsMessage::Text(frame.into())).await?,
                     None => return Ok(()),
                 },
-                inbound = ws.next() => match inbound {
+                inbound = ws.next() => { if matches!(inbound, Some(Ok(_))) { live.heard(); } match inbound {
                     Some(Ok(WsMessage::Text(t))) => {
                         if is_live_sync(&t) {
                             take_binding(&service, &device, &tx).await;
@@ -1629,7 +1653,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                     Some(Ok(WsMessage::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
-                },
+                } },
             }
         }
     }
