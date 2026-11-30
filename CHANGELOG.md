@@ -7,6 +7,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+- **Fix:** a mailbox delivers to an identity enrolled at it whose hint has lapsed (DSIP spec-gap 196). A hint lives
+  an hour and only a device re-signs it, so a phone asleep for longer has none: its own mailbox, as the hub of a
+  conversation, found "no mailbox" for it, stored nothing, and so never woke it (W§5.1). With no document and no
+  verified hint, `dsip-mailbox` now takes an identity it serves (M§4.1) as its own. A document or a live hint that
+  names another mailbox is still followed first. A member whose mailbox is elsewhere is not helped by this: the
+  spec-gap is about that.
+
 ## [2026-11-29] — workspace release
 
 A connection that went silent is ended, at the relay, the mailbox and the client (DSIP spec-gap 195); profile cards

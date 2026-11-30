@@ -23,7 +23,13 @@ use dsip_transport::now_s;
 /// A hints node's HTTP API, reduced to what this test needs: the latest frame per subject. A real node verifies what
 /// it stores; here every reader verifies (§8.3), which is what the test is about.
 async fn hints_node() -> String {
+    hints_node_holding().await.0
+}
+
+/// The node, and what it holds by subject: a test takes a hint away as its expiry would.
+async fn hints_node_holding() -> (String, Arc<Mutex<HashMap<String, String>>>) {
     let held: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let holds = held.clone();
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", tcp.local_addr().unwrap());
     tokio::spawn(async move {
@@ -74,7 +80,7 @@ async fn hints_node() -> String {
             });
         }
     });
-    url
+    (url, holds)
 }
 
 /// A mailbox serving any identity that enrols, on 127.0.0.1 under the shared test certificate, finding other
@@ -204,6 +210,39 @@ async fn did_key_identities_message_through_mailboxes_found_by_their_hints() {
     alice.settle(&mut a_ears).await;
     pump(&mut bob, &mut b_ears, "Bob reads it", |e| !e.texts.is_empty()).await;
     assert_eq!(b_ears.texts[0].1, "found you");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Found on the public mailboxes: a phone asleep for more than an hour has no hint (it lives an hour, and only a
+/// device re-signs it), so its own mailbox, the hub of a conversation, found no mailbox for it and stored nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_delivers_to_an_identity_it_serves_whose_hint_has_lapsed() {
+    let dir = std::env::temp_dir().join(format!("dsip-discovery-lapsed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = dsip_transport::tls::ensure_self_signed(&dir, &["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let tls = dsip_transport::tls::acceptor(&cert, &key).unwrap();
+    let (hints, held) = hints_node_holding().await;
+    // one mailbox for both: the hub of their conversation is Bob's own mailbox
+    let the_box = mailbox(&dir, "mailbox", &tls, &hints).await;
+    let (mut alice, mut a_ears, _alice_did) = device(&dir, "alice", the_box.clone(), &hints).await;
+    let (mut bob, mut b_ears, bob_did) = device(&dir, "bob", the_box.clone(), &hints).await;
+
+    let now = now_s() as f64;
+    let grant = bob.engine_mut().grant(&alice.config().identity.clone(), None, now);
+    alice.engine_mut().set_grants(&BTreeMap::from([(bob_did.clone(), grant)]));
+    let answer = alice.fetch_key_packages(&mut a_ears, &bob_did, None).await.unwrap();
+    alice.engine_mut().key_package_devices(&bob_did, &answer, now).unwrap();
+
+    // Bob's hint lapses before the mailbox ever looked him up
+    assert!(held.lock().unwrap().remove(&bob_did).is_some(), "Bob's hint was on the node");
+
+    let frames = alice.engine_mut().create_direct(&bob_did, &answer, None, now).unwrap();
+    let group = frames.first().and_then(|f| dsip_core::envelope::Envelope::from_frame(f).ok()).and_then(|e| dsip_mailbox::wire::payload_of(&e))
+        .and_then(|p| p["groups"][0]["group"].as_str().map(String::from)).expect("a group");
+    alice.send_frames(&mut a_ears, &frames).await.unwrap();
+    alice.settle(&mut a_ears).await;
+    pump(&mut bob, &mut b_ears, "Bob joins, with no hint of his anywhere", |e| e.joined.contains(&group)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
