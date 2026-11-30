@@ -2261,7 +2261,8 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 
 /// Resolve `identity`'s mailbox to `(mailbox DID, uri)`: the document's entries through the vector-pinned
 /// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select`)
-/// and their `DSIPMailbox` endpoints offered as `hint_entries`. `None` when nothing usable is found.
+/// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
+/// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
 async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String)> {
     // M§4.2: the identity's own document first, fetched when it is a did:web the files do not hold.
     let web = {
@@ -2314,6 +2315,15 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             let ctx = Context::new(now_s(), &resolver);
             let (winner, _) = dsip_dht::record::select(&frames, &ctx);
             let Some(hint) = winner.filter(|h| h.subject == identity) else {
+                // Impl (DSIP spec-gap 196): an identity enrolled here (M§4.1) whose hint has lapsed is delivered to
+                // here. A hint lives an hour and only a device re-signs it, so a sleeping phone has none: without
+                // this nothing is stored for it, and it is never woken (W§5.1). A document or a live hint that names
+                // another mailbox is followed first, above: an identity that moved away is not held back.
+                let st = service.lock().await;
+                if st.serves(identity) {
+                    tracing::info!("no document and no verified hint for {identity}, which is enrolled here: delivered here");
+                    return Some((st.key.did(), String::new()));
+                }
                 tracing::info!("no mailbox for {identity}: no document held and no verified hint on {} node(s)", nodes.len());
                 return None;
             };
