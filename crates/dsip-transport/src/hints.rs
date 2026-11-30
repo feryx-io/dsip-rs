@@ -144,6 +144,33 @@ pub fn endpoints(relay: Option<&str>, mailbox: Option<(&str, &str)>) -> Vec<Endp
     out
 }
 
+/// How far apart scheduled hints are issued: ⅔ of a hint's lifetime, so each is published before the one before it
+/// expires. Spec: Wake Profile W§4.5, DHT Hints Profile §2
+pub const SCHEDULE_STEP_S: i64 = dsip_core::HINT_MAX_VALIDITY_S * 2 / 3;
+
+/// The hints of the time this device will be asleep, for a waker to publish at their times (Wake Profile W§4.5):
+/// `count` hints as [`reachability_listing`] makes them, the first issued [`SCHEDULE_STEP_S`] after `now` and each
+/// that long after the one before, every one living [`dsip_core::HINT_MAX_VALIDITY_S`] with its `issued_at` as its
+/// `seq`. None is issued at or after `until` (the device's delegation's end: a hint past it would not verify).
+#[allow(clippy::too_many_arguments)] // a hint's fields, as `reachability`'s
+pub fn schedule(
+    identity: &str,
+    device: &KeyPair,
+    delegation: &Envelope,
+    endpoints: &[Endpoint],
+    now: i64,
+    count: usize,
+    until: i64,
+    key_agreement: Option<&Envelope>,
+    extensions: &[&str],
+) -> Vec<Envelope> {
+    (1..=count as i64)
+        .map(|k| now + k * SCHEDULE_STEP_S)
+        .take_while(|at| at + dsip_core::HINT_MAX_VALIDITY_S <= until)
+        .map(|at| reachability_listing(identity, device, delegation, endpoints, at, at, dsip_core::HINT_MAX_VALIDITY_S, key_agreement, extensions))
+        .collect()
+}
+
 /// This device's reachability hint for `identity`, advertising `endpoints` ([`endpoints`]), signed by `device` under
 /// `delegation`, `seq` (newer than any it published before), valid `ttl_s` from `now` (at most
 /// [`dsip_core::HINT_MAX_VALIDITY_S`]).

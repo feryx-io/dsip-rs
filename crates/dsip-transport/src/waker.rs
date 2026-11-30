@@ -73,6 +73,9 @@ pub struct Wakes {
     callers: HashMap<String, (String, Option<String>, i64)>,
     gateways: Option<Vec<String>>,
     store: Option<PathBuf>,
+    /// The hint schedules devices left (W§4.5), and the identity each device is of.
+    schedules: dsip_wake::Schedules,
+    schedule_of: HashMap<String, String>,
     /// Sends the wakes (W§2.1).
     pub client: WakeClient,
     tx: mpsc::UnboundedSender<Outgoing>,
@@ -82,7 +85,21 @@ impl Wakes {
     /// The wake state, with what `cfg.store` holds; wakes go out on the returned channel.
     pub fn new(cfg: WakeConfig, now: i64) -> (Wakes, mpsc::UnboundedReceiver<Outgoing>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut w = Wakes { waker: Waker::new(), records: HashMap::new(), callers: HashMap::new(), gateways: cfg.gateways, store: cfg.store, client: cfg.client, tx };
+        let mut w = Wakes { waker: Waker::new(), records: HashMap::new(), callers: HashMap::new(), gateways: cfg.gateways, store: cfg.store,
+                            schedules: dsip_wake::Schedules::new(), schedule_of: HashMap::new(), client: cfg.client, tx };
+        if let Some(path) = w.schedule_store() {
+            match std::fs::read(&path).map(|b| serde_json::from_slice::<Value>(&b)) {
+                Ok(Ok(held)) => {
+                    w.schedules = dsip_wake::Schedules::from_json(&held["schedules"]);
+                    w.schedule_of = serde_json::from_value(held["identities"].clone()).unwrap_or_default();
+                    w.schedules.due(now - dsip_core::HINT_MAX_VALIDITY_S); // what expired while we were away
+                    tracing::info!("wake: hint schedules of {} device(s) restored", w.schedules.counts().len());
+                }
+                Ok(Err(e)) => tracing::warn!("wake: {}: {e}; starting with no hint schedules", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("wake: {}: {e}; starting with no hint schedules", path.display()),
+            }
+        }
         if let Some(path) = &w.store {
             match std::fs::read(path).map(|b| serde_json::from_slice::<HashMap<String, Record>>(&b)) {
                 Ok(Ok(held)) => {
@@ -98,6 +115,60 @@ impl Wakes {
             }
         }
         (w, rx)
+    }
+
+    /// Where the hint schedules are kept: beside the registrations.
+    fn schedule_store(&self) -> Option<PathBuf> {
+        self.store.as_ref().map(|p| p.with_file_name("hint-schedules.json"))
+    }
+
+    fn persist_schedules(&mut self) {
+        let held: std::collections::HashSet<String> = self.schedules.counts().into_iter().map(|(d, _)| d).collect();
+        self.schedule_of.retain(|d, _| held.contains(d));
+        let Some(path) = self.schedule_store() else { return };
+        let tmp = path.with_extension("tmp");
+        let v = serde_json::json!({"schedules": self.schedules.to_json(), "identities": self.schedule_of});
+        let write = serde_json::to_vec(&v).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = write {
+            tracing::warn!("wake: writing {}: {e}", path.display());
+        }
+    }
+
+    /// A verified `hint-schedule` from bound `device` of `identity`: the W§4.5 checks under `ctx` (the documents,
+    /// delegations and revocations this waker verifies with, and its clock), then the hints are kept. Returns how many
+    /// the device now holds; `Err` is the refusal's reason token (`transport.routing-refused` for a schema failure,
+    /// which has none). Spec: W§4.5
+    pub fn schedule(&mut self, payload: &Value, device: &str, identity: &str, ctx: &dsip_core::envelope::Context) -> Result<usize, &'static str> {
+        match dsip_wake::check_schedule(payload, identity, self.schedules.held(device), ctx) {
+            Ok(s) => {
+                let (replace, n) = (s.replace, s.entries.len());
+                self.schedules.keep(device, s);
+                self.schedule_of.insert(device.to_string(), identity.to_string());
+                let held = self.schedules.held(device);
+                tracing::info!("wake: {device} left {n} scheduled hint(s){}: {held} held", if replace { ", replacing its schedule" } else { "" });
+                self.persist_schedules();
+                Ok(held)
+            }
+            Err(r) => Err(r.reason.unwrap_or("transport.routing-refused")),
+        }
+    }
+
+    /// The scheduled hints to publish at `now`, each with its device: the caller publishes them to the hints tier
+    /// (Hints Profile §3, §10). They are held no longer. Spec: W§4.5 ("Publishing")
+    pub fn due_hints(&mut self, now: i64) -> Vec<(String, dsip_wake::ScheduledHint)> {
+        if self.schedules.next_due().is_none_or(|at| at > now) {
+            return vec![];
+        }
+        let due = self.schedules.due(now);
+        self.persist_schedules();
+        due
+    }
+
+    fn drop_schedule(&mut self, device: &str) {
+        if self.schedules.drop_device(device) {
+            tracing::info!("wake: the hint schedule of {device} dropped");
+            self.persist_schedules();
+        }
     }
 
     fn persist(&self) {
@@ -198,12 +269,17 @@ impl Wakes {
 
     /// `device`'s delegation was revoked (§7.4). Spec: W§4.3
     pub fn revoked(&mut self, device: &str, key: &KeyPair, now: i64) {
+        self.drop_schedule(device); // W§4.5
         let emits = self.waker.end_registration(device, "revoked");
         self.act(emits, key, now);
     }
 
     /// The service forgot every device of `identity` (a mailbox's released enrolment, M§4.1, M§4.4). Spec: W§4.3
     pub fn forget_identity(&mut self, identity: &str, key: &KeyPair, now: i64) {
+        let scheduled: Vec<String> = self.schedule_of.iter().filter(|(_, i)| i.as_str() == identity).map(|(d, _)| d.clone()).collect();
+        for d in scheduled {
+            self.drop_schedule(&d); // W§4.5
+        }
         let devices: Vec<String> = self.records.iter().filter(|(_, r)| r.identity == identity).map(|(d, _)| d.clone()).collect();
         for d in devices {
             let emits = self.waker.end_registration(&d, "forgotten");
