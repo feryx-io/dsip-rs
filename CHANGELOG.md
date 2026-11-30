@@ -7,6 +7,22 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+- **The hint schedule** (Wake Profile W§4.5, DSIP spec-gap 196): a sleeping identity stays findable. A hint lives an
+  hour and only a device signs one, so an hour after a phone slept nothing found its mailbox or its relay, nothing
+  was held for it, and it was never woken. A device now leaves the hints of the coming days with its mailbox, which
+  publishes each at its `issued_at`; the mailbox signs nothing.
+  - `dsip-wake`: `check_schedule` (a waker's checks on a `hint-schedule`), `scheduled_hint`, `Schedules` (what is
+    held and what is due), `schedule_message`, `ScheduledHint`, `Schedule`, `W_SCHEDULE_S`, `SCHEDULE_MAX`, the
+    refusals `SCHEDULE_INVALID` and `SCHEDULE_TOO_LONG`; the schema `hint-schedule`. It now depends on `dsip-dht`
+    (without its node).
+  - `dsip-transport`: `hints::schedule` and `hints::SCHEDULE_STEP_S` (the hints a device signs ahead);
+    `waker::Wakes::schedule` and `due_hints`, kept in `hint-schedules.json` beside the registrations, dropped with a
+    revoked or forgotten device.
+  - `dsip-mailbox`: answers `hint-schedule` as an owner operation, advertises `hint_schedule` in its `wake`
+    capability when it has hints nodes, and publishes what is due on them every tick.
+  - `dsip-messenger`: `Messenger::hint_schedule` (as many messages as the frame cap needs, the first with
+    `replace`) and `mailbox_keeps_schedules`.
+  - `spec/` moves to the DSIP commit with W§4.5 and its vectors.
 - **Fix:** a mailbox delivers to an identity enrolled at it whose hint has lapsed (DSIP spec-gap 196). A hint lives
   an hour and only a device re-signs it, so a phone asleep for longer has none: its own mailbox, as the hub of a
   conversation, found "no mailbox" for it, stored nothing, and so never woke it (W§5.1). With no document and no
