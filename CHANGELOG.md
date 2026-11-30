@@ -7,6 +7,53 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-11-29] — workspace release
+
+A connection that went silent is ended, at the relay, the mailbox and the client (DSIP spec-gap 195); profile cards
+(spec-gaps 186, 192, 193); video added to a call under way; an update never answered lapses (spec-gap 191); an agent
+whose relay is away goes on running. DSIP spec: `poc-v1.0.9` (was `poc-v1.0.8`).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.1.1 |
+| `dsip-cli` | 0.3.1 (was 0.3.0) |
+| `dsip-core` | 0.4.0 (was 0.3.0) |
+| `dsip-dht` | 0.3.0 (was 0.2.0) |
+| `dsip-endpoint` | 0.6.0 (was 0.5.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.1.0 |
+| `dsip-kt` | 0.1.0 |
+| `dsip-mailbox` | 0.6.0 (was 0.5.0) |
+| `dsip-media` | 0.3.0 (was 0.2.1) |
+| `dsip-messaging` | 0.8.0 (was 0.7.0) |
+| `dsip-messaging-device` | 0.7.0 (was 0.6.0) |
+| `dsip-messenger` | 0.7.0 (was 0.6.1) |
+| `dsip-mls` | 0.1.0 |
+| `dsip-node` | 0.1.1 |
+| `dsip-number` | 0.1.0 |
+| `dsip-phone` | 0.8.0 (was 0.7.0) |
+| `dsip-push` | 0.1.1 |
+| `dsip-recording` | 0.1.0 |
+| `dsip-relay` | 0.4.0 (was 0.3.1) |
+| `dsip-schema` | 0.4.0 (was 0.3.0) |
+| `dsip-session` | 0.3.0 (was 0.2.0) |
+| `dsip-testkit` | 0.3.0 |
+| `dsip-transport` | 0.12.0 (was 0.11.0) |
+| `dsip-wake` | 0.2.0 |
+| `dsip-wasm` | 0.3.0 (was 0.2.0) |
+| `dsip-webrtc-binding` | 0.1.0 |
+
+**Breaking changes**: `dsip-relay` and `dsip-mailbox`: `RelayConfig` and `MailboxConfig` gain the public field
+`liveness` (#87); a struct literal that names every field must add it. `dsip-messaging-device`: `Ui` gains the
+variant `Card` (#85), and `Ui::Request` and `Ui::Granted` gain fields. `dsip-phone`: `GrantRequest` gains a field, and
+`dsip-messaging`: `first_contact::Request` and `first_contact::Grant` gain fields, for a profile card. `dsip-dht` and `dsip-core`: `Hint` and `DidDocument` have a new field.
+`dsip-endpoint` and `dsip-media`: `CallCommand` and `MediaRequest` have a new variant each. `dsip-session`:
+`LocalEvent::Update` has a new field, `UiEvent` a new variant, `Session` a new public field; `dsip-endpoint`:
+`CallEvent` has a new variant. `dsip-transport`: a send on a connection found dead no longer waits for the new one
+(#82), and `Error` gains `Silent`, `ConnectTimeout` and `Closing`. The spec move brings the profile card's schemas
+and the 16,384-byte introduction cap, so `dsip-schema` takes a minor bump; `dsip-wasm` types the new `update_lapsed`
+event. Each entry below names the rest.
+
 - **Fix:** a connection that went silent is ended (§13.2; DSIP spec-gap 195). Neither the relay nor the mailbox
   closed a connection whose far end vanished without closing it (a phone that lost its network, a computer put to
   sleep): on the public servers such connections were still bindings after 17 days. The device behind one was
