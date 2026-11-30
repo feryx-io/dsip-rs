@@ -7,6 +7,43 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-11-30] — workspace release
+
+A mailbox delivers to an identity enrolled at it whose hint has lapsed (#89; DSIP spec-gap 196, its first part), so
+that a phone asleep for more than an hour is still stored for and woken. DSIP spec: `poc-v1.0.9` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.1.1 |
+| `dsip-cli` | 0.3.1 |
+| `dsip-core` | 0.4.0 |
+| `dsip-dht` | 0.3.0 |
+| `dsip-endpoint` | 0.6.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.1.0 |
+| `dsip-kt` | 0.1.0 |
+| `dsip-mailbox` | 0.6.1 (was 0.6.0) |
+| `dsip-media` | 0.3.0 |
+| `dsip-messaging` | 0.8.0 |
+| `dsip-messaging-device` | 0.7.0 |
+| `dsip-messenger` | 0.7.0 |
+| `dsip-mls` | 0.1.0 |
+| `dsip-node` | 0.1.1 |
+| `dsip-number` | 0.1.0 |
+| `dsip-phone` | 0.8.0 |
+| `dsip-push` | 0.1.1 |
+| `dsip-recording` | 0.1.0 |
+| `dsip-relay` | 0.4.0 |
+| `dsip-schema` | 0.4.0 |
+| `dsip-session` | 0.3.0 |
+| `dsip-testkit` | 0.3.0 |
+| `dsip-transport` | 0.12.0 |
+| `dsip-wake` | 0.2.0 |
+| `dsip-wasm` | 0.3.0 |
+| `dsip-webrtc-binding` | 0.1.0 |
+
+**Breaking changes**: none.
+
 - **Fix:** a mailbox delivers to an identity enrolled at it whose hint has lapsed (DSIP spec-gap 196). A hint lives
   an hour and only a device re-signs it, so a phone asleep for longer has none: its own mailbox, as the hub of a
   conversation, found "no mailbox" for it, stored nothing, and so never woke it (W§5.1). With no document and no
