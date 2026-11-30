@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-mailbox"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-messenger"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dsip-core",
  "dsip-messaging",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-transport"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-wake"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dsip-core",
  "dsip-dht",
