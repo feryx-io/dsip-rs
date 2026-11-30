@@ -921,6 +921,61 @@ impl Service {
     }
 }
 
+impl Service {
+    /// A `hint-schedule` from bound `device` of `identity` (W§4.5): verified by stages 1–11, then as an owner operation
+    /// (M§4.1), then the profile's checks by [`Wakes::schedule`]; answered `wake-accepted` or a signed `error`. Returns
+    /// the frames for this connection.
+    fn hint_schedule(&mut self, frame: &str, device: &str, identity: &str, resolver: &Documents, now: i64) -> Vec<String> {
+        let ctx = ctx_of(resolver, &self.seen, &self.supported, &self.revocations);
+        let verified = match Envelope::from_frame(frame).and_then(|env| envelope::verify(&env, &ctx, Some(frame))) {
+            Ok(v) => v,
+            Err(v) => {
+                let code = v.code.and_then(|c| serde_json::to_value(c).ok()).and_then(|c| c.as_str().map(String::from)).unwrap_or_default();
+                tracing::info!("refused hint-schedule from {device}: {code}");
+                let env = wire::error(&self.key, device, now, None, v.reason.unwrap_or("transport.routing-refused"), Some(&code));
+                return vec![env.frame()];
+            }
+        };
+        let p = &verified.payload;
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        self.seen.insert(&id, now, now);
+        self.stats.frame_in("hint-schedule");
+        if verified.signer_did != device || p["to"] != self.key.did().as_str() {
+            let env = wire::error(&self.key, device, now, Some(&id), "transport.routing-refused", Some("hint-schedule is from the bound device to this mailbox"));
+            return vec![env.frame()];
+        }
+        if self.hints_nodes.is_empty() {
+            // not advertised (W§4.4): there is nowhere to publish a hint
+            let env = wire::error(&self.key, device, now, Some(&id), "transport.routing-refused", Some("this mailbox keeps no hint schedules"));
+            return vec![env.frame()];
+        }
+        if let Some(refused) = self.owner_op(identity, device, &id, None, now) {
+            return refused.into_iter().map(|o| match o { Out::Device(_, e) | Out::Identity(_, e) => e.frame() }).collect();
+        }
+        let did = self.key.did();
+        let Some(w) = self.wakes.as_mut() else { return vec![] };
+        let env = match w.schedule(p, device, identity, &ctx) {
+            Ok(_) => envelope::sign(&dsip_wake::accepted_message(&did, device, &id, None, now), &self.key, &self.key.kid()),
+            Err(reason) => wire::error(&self.key, device, now, Some(&id), reason, None),
+        };
+        vec![env.frame()]
+    }
+}
+
+/// Publish scheduled hints whose time has come on the hints nodes (W§4.5 "Publishing"; Hints Profile §10): each is
+/// the frame its device signed, posted as any publisher posts a hint. A node that does not take it is logged; the
+/// device's next scheduled hint follows within the hint's lifetime.
+async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<(String, dsip_wake::ScheduledHint)>) {
+    let pem = ca.as_deref().and_then(|p| std::fs::read(p).ok());
+    let Ok(client) = dsip_transport::hints::HintsClient::new(nodes, pem.as_deref()) else { return };
+    for (device, hint) in due {
+        let Ok(env) = Envelope::from_frame(&hint.frame) else { continue };
+        for (node, r) in client.publish(&env).await {
+            tracing::info!("scheduled hint seq {} of {device} → {node}: {r:?}", hint.seq);
+        }
+    }
+}
+
 /// Verify a hub-forwarded welcome's `origin`: the adder device's signed `handshake` deposit, with its
 /// delegation (M§14.2). Returns what the mailbox machine checks: identity, group, `issued_at`.
 fn origin_of(compact: &str, ctx: &Context) -> Option<Value> {
@@ -1273,6 +1328,11 @@ impl MailboxServer {
                 st.retry_fanout(&service, restarted);
                 let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut st.replicate_later).into_iter().partition(|(_, _, _, at)| *at <= now);
                 st.replicate_later = waiting;
+                // W§4.5: the scheduled hints whose time has come
+                let hints = st.wakes.as_mut().map(|w| w.due_hints(now)).unwrap_or_default();
+                if !hints.is_empty() {
+                    tokio::spawn(publish_scheduled(st.hints_nodes.clone(), st.ca.clone(), hints));
+                }
                 drop(st);
                 for (owner, entry, attempt, _) in due {
                     let service = service.clone();
@@ -1567,6 +1627,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         if st.wakes.is_some() {
             // W§4.4: the profile and the kinds this mailbox sends
             caps["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": WAKE_KINDS});
+            if !st.hints_nodes.is_empty() {
+                // W§4.4, W§4.5: it keeps hint schedules, having nodes to publish them on
+                caps["wake"]["hint_schedule"] = json!(true);
+            }
         }
         let env = wire::service_hello(&st.key, &id, now_s(), caps);
         st.seen.insert(&id, now_s(), now_s());
@@ -1709,6 +1773,11 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
     let resolver = st.resolver();
     if st.wakes.is_some() && claimed_type(&frame).as_deref() == Some("wake-register") {
         let replies = st.wake_register(&frame, sender, bound_identity, &resolver, now);
+        st.persist();
+        return replies;
+    }
+    if st.wakes.is_some() && claimed_type(&frame).as_deref() == Some("hint-schedule") {
+        let replies = st.hint_schedule(&frame, sender, bound_identity, &resolver, now);
         st.persist();
         return replies;
     }

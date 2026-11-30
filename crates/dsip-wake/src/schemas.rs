@@ -34,6 +34,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     schema!("wake"),
     schema!("wake-registration"),
     schema!("wake-hint"),
+    schema!("hint-schedule"),
 ];
 
 fn compiled() -> &'static HashMap<&'static str, Validator> {

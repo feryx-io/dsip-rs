@@ -86,6 +86,9 @@ async fn mailbox(dir: &std::path::Path, name: &str, tls: &tokio_rustls::TlsAccep
     cfg.serve_any = Some(4);
     cfg.hints_nodes = vec![hints.to_string()];
     cfg.ca = Some(dir.join("cert.pem"));
+    // a waker (W§4.4): it keeps hint schedules (W§4.5); no test here has it wake anything
+    let wake_client = dsip_transport::wake::WakeClient::new(Arc::new(dsip_core::did::StaticResolver::default()));
+    cfg.wake = Some(dsip_transport::waker::WakeConfig { client: wake_client, gateways: None, store: None });
     let server = MailboxServer::open(cfg).unwrap();
     server.spawn_tasks();
     let did = server.did().to_string();
@@ -117,6 +120,12 @@ impl Host<MemoryStore> for Ears {
 
 /// A `did:key` device bound to its mailbox, with KeyPackages uploaded, its hint published, syncing live.
 async fn device(dir: &std::path::Path, name: &str, mailbox: (String, String), hints: &str) -> (Messenger<MemoryStore>, Ears, String) {
+    let (mx, ears, identity, _) = device_and_keys(dir, name, mailbox, hints).await;
+    (mx, ears, identity)
+}
+
+/// [`device`], and the keys it signs its hints with.
+async fn device_and_keys(dir: &std::path::Path, name: &str, mailbox: (String, String), hints: &str) -> (Messenger<MemoryStore>, Ears, String, Identity) {
     let id = Identity::init(&dir.join(name), name, None, None).unwrap();
     let identity = id.meta.identity.clone();
     let now = now_s();
@@ -138,7 +147,7 @@ async fn device(dir: &std::path::Path, name: &str, mailbox: (String, String), hi
     let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, now, 3600);
     let published = HintsClient::new(vec![hints.into()], None).unwrap().publish(&hint).await;
     assert!(matches!(published[0].1, Published::Accepted { .. }), "{published:?}");
-    (mx, ears, identity)
+    (mx, ears, identity, id)
 }
 
 /// Pump `mx` until `done` holds of what it heard.
@@ -195,5 +204,64 @@ async fn did_key_identities_message_through_mailboxes_found_by_their_hints() {
     alice.settle(&mut a_ears).await;
     pump(&mut bob, &mut b_ears, "Bob reads it", |e| !e.texts.is_empty()).await;
     assert_eq!(b_ears.texts[0].1, "found you");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The hint schedule (Wake Profile W§4.5, DSIP spec-gap 196): a device leaves the hints of the time it will sleep with
+/// its mailbox, which publishes each at its time, so another mailbox still finds the identity when the device's own
+/// hint has lapsed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_for_it() {
+    let dir = std::env::temp_dir().join(format!("dsip-discovery-schedule-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = dsip_transport::tls::ensure_self_signed(&dir, &["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let tls = dsip_transport::tls::acceptor(&cert, &key).unwrap();
+    let (hints, held) = hints_node_holding().await;
+    let a_box = mailbox(&dir, "mailbox-a", &tls, &hints).await;
+    let b_box = mailbox(&dir, "mailbox-b", &tls, &hints).await;
+    let (mut alice, mut a_ears, _alice_did) = device(&dir, "alice", a_box, &hints).await;
+    let (mut bob, mut b_ears, bob_did, bob_id) = device_and_keys(&dir, "bob", b_box.clone(), &hints).await;
+    assert!(bob.mailbox_keeps_schedules(), "the mailbox says it keeps hint schedules (W§4.4)");
+
+    let now = now_s();
+    let grant = bob.engine_mut().grant(&alice.config().identity.clone(), None, now as f64);
+    alice.engine_mut().set_grants(&BTreeMap::from([(bob_did.clone(), grant)]));
+    let answer = alice.fetch_key_packages(&mut a_ears, &bob_did, None).await.unwrap();
+    alice.engine_mut().key_package_devices(&bob_did, &answer, now as f64).unwrap();
+
+    // Bob leaves a schedule: a hint due in three seconds, and the next of its series
+    let advertised = dsip_transport::hints::endpoints(None, Some((&b_box.0, &b_box.1)));
+    let scheduled: Vec<_> = [now + 3, now + 3 + dsip_transport::hints::SCHEDULE_STEP_S]
+        .into_iter()
+        .map(|at| dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, at, 3600))
+        .collect();
+    let left = bob.hint_schedule(&mut b_ears, &scheduled).await.unwrap();
+    assert!(matches!(left, dsip_transport::wake::Answer::Accepted { .. }), "{left:?}");
+
+    // a hint of another identity in Bob's schedule is refused whole (W§4.5 check 1)
+    let alices = dsip_transport::hints::reachability(&alice.config().identity, &alice.config().device, &alice.config().delegation, &advertised, now + 9, now + 9, 3600);
+    let refused = bob.hint_schedule(&mut b_ears, &[alices]).await.unwrap();
+    assert!(matches!(&refused, dsip_transport::wake::Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
+
+    // Bob sleeps, and the hint he published himself lapses; that refusal's `replace` dropped nothing, being refused
+    assert!(held.lock().unwrap().remove(&bob_did).is_some(), "Bob's own hint was on the node");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !held.lock().unwrap().contains_key(&bob_did) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("Bob's mailbox published his scheduled hint at its time");
+    let published = held.lock().unwrap().get(&bob_did).cloned().unwrap();
+    assert_eq!(published, scheduled[0].frame(), "the hint Bob signed, byte for byte");
+
+    // Alice's mailbox, the hub, finds Bob's through it
+    let frames = alice.engine_mut().create_direct(&bob_did, &answer, None, now as f64).unwrap();
+    let group = frames.first().and_then(|f| dsip_core::envelope::Envelope::from_frame(f).ok()).and_then(|e| dsip_mailbox::wire::payload_of(&e))
+        .and_then(|p| p["groups"][0]["group"].as_str().map(String::from)).expect("a group");
+    alice.send_frames(&mut a_ears, &frames).await.unwrap();
+    alice.settle(&mut a_ears).await;
+    pump(&mut bob, &mut b_ears, "Bob joins, found through his scheduled hint", |e| e.joined.contains(&group)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

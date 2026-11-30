@@ -94,6 +94,262 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
+/// How far ahead a scheduled hint's `issued_at` may be. Spec: W§7 (W-Schedule)
+pub const W_SCHEDULE_S: i64 = 604_800;
+/// The most scheduled hints a waker holds for one device. Spec: W§4.5
+pub const SCHEDULE_MAX: usize = 256;
+/// The most scheduled hints in one `hint-schedule`. Spec: W§4.5
+pub const SCHEDULE_MESSAGE_MAX: usize = 64;
+/// A scheduled hint does not verify, is not the device's identity's, or is out of order. Spec: W§4.5, W§8.1
+pub const SCHEDULE_INVALID: Refusal =
+    Refusal::token("wake.schedule-invalid", "schedule-invalid");
+/// A scheduled hint is too far ahead, or the device would hold too many. Spec: W§4.5, W§8.1
+pub const SCHEDULE_TOO_LONG: Refusal =
+    Refusal::token("wake.schedule-too-long", "schedule-too-long");
+
+/// One scheduled hint as a waker keeps it: the times it is published by, and the frame it publishes.
+///
+/// Spec: W§4.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledHint {
+    /// The hint's `seq` (§8.3): what a waker holds it by.
+    pub seq: i64,
+    /// When it is published.
+    pub issued_at: i64,
+    /// When it is of no more use.
+    pub expires_at: i64,
+    /// The hint, as it is published (Hints Profile §3: the envelope's text frame).
+    pub frame: String,
+}
+
+impl ScheduledHint {
+    /// `{seq, issued_at, expires_at}`, as the vectors and a waker's store spell an entry.
+    pub fn to_json(&self) -> Value {
+        json!({"seq": self.seq, "issued_at": self.issued_at, "expires_at": self.expires_at})
+    }
+}
+
+/// Verify one scheduled hint: its payload parses as stage 6 parses a payload to an object with an integer
+/// `issued_at`, and the envelope is then accepted as a hint (Hints Profile §4 steps 1–2) with the clock at that
+/// `issued_at`, nothing seen and no existing record. `ctx` gives the documents, delegations and revocations; its clock
+/// is not used. Returns the hint and its subject.
+///
+/// Spec: W§4.5 check 1.
+pub fn scheduled_hint(hint: &Value, ctx: &Context) -> Option<(ScheduledHint, String)> {
+    let env = Envelope::from_value(hint).ok()?;
+    let raw = b64::decode(&env.payload)?;
+    let p = wire::parse_payload(&raw, false).ok()?;
+    let at = p.as_object()?.get("issued_at")?;
+    let at = (at.is_i64() || at.is_u64()).then(|| at.as_i64()).flatten()?;
+    let then = Context {
+        now: at,
+        resolver: ctx.resolver,
+        delegations: ctx.delegations.clone(),
+        seen_ids: Default::default(),
+        supported: ctx.supported.clone(),
+        revocations: ctx.revocations.clone(),
+    };
+    let frame = env.frame();
+    let h = dsip_dht::record::evaluate(&frame, &then, None).hint?;
+    Some((
+        ScheduledHint {
+            seq: h.seq,
+            issued_at: h.issued_at,
+            expires_at: h.expires_at,
+            frame,
+        },
+        h.subject,
+    ))
+}
+
+/// What a `hint-schedule` asks of a waker ([`check_schedule`]).
+///
+/// Spec: W§4.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    /// Drop what the device holds first.
+    pub replace: bool,
+    /// The hints to keep, in the message's order.
+    pub entries: Vec<ScheduledHint>,
+}
+
+/// A waker's checks on a verified `hint-schedule`, in the order W§4.5 gives: every hint verifies at its own
+/// `issued_at` and is `identity`'s (the identity the device is bound for), the hints are in rising `seq` and
+/// `issued_at` order, none is more than [`W_SCHEDULE_S`] after `ctx.now`, and with `held` (what the device holds
+/// already, not counted with `replace`) the device holds at most [`SCHEDULE_MAX`].
+///
+/// Spec: W§4.5.
+pub fn check_schedule(
+    schedule: &Value,
+    identity: &str,
+    held: usize,
+    ctx: &Context,
+) -> Result<Schedule, Refusal> {
+    if !schema_ok("hint-schedule", schedule) {
+        return Err(SCHEDULE_SCHEMA_INVALID);
+    }
+    let mut entries: Vec<ScheduledHint> = vec![];
+    for hint in schedule["hints"].as_array().into_iter().flatten() {
+        // W§4.5 checks 1 and 2, a hint at a time
+        let (h, subject) = scheduled_hint(hint, ctx).ok_or(SCHEDULE_INVALID)?;
+        if subject != identity {
+            return Err(SCHEDULE_INVALID);
+        }
+        if entries
+            .last()
+            .is_some_and(|l| !(h.seq > l.seq && h.issued_at > l.issued_at))
+        {
+            return Err(SCHEDULE_INVALID);
+        }
+        entries.push(h);
+    }
+    let replace = schedule["replace"] == json!(true);
+    // W§4.5 check 3
+    if entries.iter().any(|e| e.issued_at > ctx.now + W_SCHEDULE_S)
+        || entries.len() + if replace { 0 } else { held } > SCHEDULE_MAX
+    {
+        return Err(SCHEDULE_TOO_LONG);
+    }
+    Ok(Schedule { replace, entries })
+}
+
+const SCHEDULE_SCHEMA_INVALID: Refusal = SCHEMA_INVALID;
+
+/// A waker's scheduled hints: held per device by `seq`, each published when its `issued_at` has come.
+///
+/// Spec: W§4.5 ("Publishing", "When a schedule ends").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Schedules {
+    held: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, ScheduledHint>>,
+}
+
+impl Schedules {
+    /// No schedules.
+    pub fn new() -> Schedules {
+        Schedules::default()
+    }
+
+    /// Keep `schedule` for `device`: with `replace` what it holds is dropped first, and a hint with a `seq` it holds
+    /// replaces that one. Spec: W§4.5
+    pub fn keep(&mut self, device: &str, schedule: Schedule) {
+        if schedule.replace {
+            self.held.remove(device);
+        }
+        if schedule.entries.is_empty() {
+            return;
+        }
+        let of = self.held.entry(device.to_string()).or_default();
+        for e in schedule.entries {
+            of.insert(e.seq, e);
+        }
+    }
+
+    /// Drop `device`'s schedule: its delegation was revoked, or the waker forgets it. Spec: W§4.5
+    pub fn drop_device(&mut self, device: &str) -> bool {
+        self.held.remove(device).is_some()
+    }
+
+    /// The hints to publish at `at`, in code point order of their devices: of each device's hints whose `issued_at`
+    /// has come, the one with the highest `seq`, unless it has expired. Every hint whose time has come is dropped,
+    /// published or not. Spec: W§4.5 ("Publishing")
+    pub fn due(&mut self, at: i64) -> Vec<(String, ScheduledHint)> {
+        let mut out = vec![];
+        for (device, of) in self.held.iter_mut() {
+            let due: Vec<i64> = of
+                .values()
+                .filter(|e| e.issued_at <= at)
+                .map(|e| e.seq)
+                .collect();
+            let top = due.iter().max().and_then(|s| of.get(s)).cloned();
+            for s in &due {
+                of.remove(s);
+            }
+            if let Some(top) = top.filter(|t| t.expires_at > at) {
+                out.push((device.clone(), top));
+            }
+        }
+        self.held.retain(|_, of| !of.is_empty());
+        out
+    }
+
+    /// How many hints `device` holds.
+    pub fn held(&self, device: &str) -> usize {
+        self.held.get(device).map_or(0, |of| of.len())
+    }
+
+    /// Each device with hints, and how many, in code point order.
+    pub fn counts(&self) -> Vec<(String, usize)> {
+        self.held.iter().map(|(d, of)| (d.clone(), of.len())).collect()
+    }
+
+    /// When the next hint is due, if any is held.
+    pub fn next_due(&self) -> Option<i64> {
+        self.held
+            .values()
+            .flat_map(|of| of.values().map(|e| e.issued_at))
+            .min()
+    }
+
+    /// The schedules as JSON, for a waker to keep across a restart: `{device: [{seq, issued_at, expires_at, frame}]}`.
+    pub fn to_json(&self) -> Value {
+        Value::Object(
+            self.held
+                .iter()
+                .map(|(d, of)| {
+                    let hints: Vec<Value> = of
+                        .values()
+                        .map(|e| {
+                            let mut v = e.to_json();
+                            v["frame"] = json!(e.frame);
+                            v
+                        })
+                        .collect();
+                    (d.clone(), Value::Array(hints))
+                })
+                .collect(),
+        )
+    }
+
+    /// The schedules [`Schedules::to_json`] wrote; what does not read is left out.
+    pub fn from_json(v: &Value) -> Schedules {
+        let mut s = Schedules::new();
+        for (device, hints) in v.as_object().into_iter().flatten() {
+            for h in hints.as_array().into_iter().flatten() {
+                let (Some(seq), Some(issued_at), Some(expires_at), Some(frame)) = (
+                    h["seq"].as_i64(),
+                    h["issued_at"].as_i64(),
+                    h["expires_at"].as_i64(),
+                    h["frame"].as_str(),
+                ) else {
+                    continue;
+                };
+                s.held.entry(device.clone()).or_default().insert(
+                    seq,
+                    ScheduledHint {
+                        seq,
+                        issued_at,
+                        expires_at,
+                        frame: frame.to_string(),
+                    },
+                );
+            }
+        }
+        s
+    }
+}
+
+/// A `hint-schedule` payload: `hints` (envelope objects) for `waker` to publish at their times, dropping what it holds
+/// for the device first with `replace`. At most [`SCHEDULE_MESSAGE_MAX`] hints, and the §13.2 frame cap, a message.
+///
+/// Spec: W§4.5.
+pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: bool, now: i64) -> Value {
+    let mut fields = json!({"hints": hints});
+    if replace {
+        fields["replace"] = json!(true);
+    }
+    message("hint-schedule", device, waker, now, fields)
+}
+
 /// Verify a registration credential: stages 2–6 of the pipeline with no core-field check, no replay window and no
 /// dedup; its payload valid against `wake-registration`; signed by a key of its `key`. Returns the payload.
 ///
@@ -802,6 +1058,52 @@ pub fn run_vector(v: &Value) -> Value {
                 Some(Err(code)) => json!({"verdict": "reject", "code": code}),
                 None => json!({"error": "bad secret_hex"}),
             }
+        }
+        Some("schedule") => {
+            let resolver = Context::resolver_from_vector(c);
+            let ctx = Context::from_vector(c, &resolver);
+            let held = c["held"].as_u64().unwrap_or(0) as usize;
+            match check_schedule(&i["schedule"], str_of(c, "identity"), held, &ctx) {
+                Ok(s) => json!({"verdict": "accept", "schedule": {"device": i["device"], "replace": s.replace,
+                    "entries": s.entries.iter().map(ScheduledHint::to_json).collect::<Vec<_>>()}}),
+                Err(e) => e.to_json(),
+            }
+        }
+        Some("schedule-trace") => {
+            let mut s = Schedules::new();
+            let steps = i["steps"].as_array().cloned().unwrap_or_default();
+            Value::Array(
+                steps
+                    .iter()
+                    .map(|st| {
+                        let ev = &st["event"];
+                        let at = i64_of(ev, "at");
+                        if let Some(x) = ev.get("schedule") {
+                            let entries = x["entries"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|e| ScheduledHint {
+                                    seq: i64_of(e, "seq"),
+                                    issued_at: i64_of(e, "issued_at"),
+                                    expires_at: i64_of(e, "expires_at"),
+                                    frame: String::new(),
+                                })
+                                .collect();
+                            s.keep(str_of(x, "device"), Schedule { replace: x["replace"] == json!(true), entries });
+                        } else if let Some(d) = ev.get("revoke").or(ev.get("forget")).and_then(Value::as_str) {
+                            s.drop_device(d);
+                        }
+                        let emit: Vec<Value> = s
+                            .due(at)
+                            .into_iter()
+                            .map(|(d, h)| json!({"publish": {"device": d, "seq": h.seq}}))
+                            .collect();
+                        let held: Map<String, Value> = s.counts().into_iter().map(|(d, n)| (d, json!(n))).collect();
+                        json!({"emit": emit, "held": held})
+                    })
+                    .collect(),
+            )
         }
         Some(_) => json!({"error": "unknown check"}),
         None => {

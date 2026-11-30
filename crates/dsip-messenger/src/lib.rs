@@ -691,6 +691,45 @@ impl<S: Store> Messenger<S> {
         self.wake_request(host, msg).await
     }
 
+    /// Whether our mailbox keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then
+    /// [`Messenger::hint_schedule`] may be sent to it.
+    pub fn mailbox_keeps_schedules(&self) -> bool {
+        self.mailbox_wake().is_some_and(|w| w["hint_schedule"] == serde_json::json!(true))
+    }
+
+    /// Leave `hints` with our mailbox, to be published at their times while this device sleeps (W§4.5): scheduled
+    /// hints in the order of their times ([`dsip_transport::hints::schedule`]). They go in as many messages as the
+    /// frame cap needs, the first with `replace`, so what the mailbox held for this device before is dropped. No
+    /// hints ends the schedule. Returns the mailbox's verified answer to the last message, or the first refusal.
+    /// Spec: W§4.5.
+    pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
+        // a message's hints: at most 64, and a frame well inside the §13.2 cap (the envelope's own base64 and header add
+        // to the payload)
+        const BUDGET: usize = 40_000;
+        let values: Vec<Value> = hints.iter().map(|h| serde_json::json!({"protected": h.protected, "payload": h.payload, "signature": h.signature})).collect();
+        let mut batches: Vec<Vec<Value>> = vec![vec![]];
+        let mut size = 0;
+        for v in values {
+            let n = v.to_string().len();
+            let last = batches.last_mut().expect("one batch");
+            if !last.is_empty() && (last.len() >= dsip_wake::SCHEDULE_MESSAGE_MAX || size + n > BUDGET) {
+                batches.push(vec![]);
+                size = 0;
+            }
+            size += n;
+            batches.last_mut().expect("one batch").push(v);
+        }
+        let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
+        for (i, batch) in batches.iter().enumerate() {
+            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, Self::now() as i64);
+            answer = self.wake_request(host, msg).await?;
+            if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
+                break;
+            }
+        }
+        Ok(answer)
+    }
+
     async fn wake_request(&mut self, host: &mut impl Host<S>, msg: Value) -> Result<dsip_transport::wake::Answer> {
         let id = msg["id"].as_str().unwrap_or_default().to_string();
         let frame = dsip_core::envelope::sign(&msg, &self.cfg.device, &self.cfg.device.kid()).frame();
