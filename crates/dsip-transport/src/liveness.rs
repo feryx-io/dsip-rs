@@ -1,17 +1,15 @@
 //! Connection liveness: when to ping an idle connection, and when one that stays silent is dead.
 //!
 //! Spec: §13.2 (idle connections are kept alive with WebSocket Ping/Pong; RECOMMENDED a client Ping after 30 s of
-//! inactivity; either side MAY close after 90 s with no traffic and no Pong).
+//! inactivity; a relay SHOULD send a Ping of its own after 30 s without a frame from a client and SHOULD close a
+//! connection from which nothing arrived for 90 s, its binding ending with it; a client SHOULD treat 90 s of silence
+//! as loss), W§5.1 (a relay or mailbox that wakes MUST ping and close so: W-Ping, W-Silent). DSIP spec-gap 195.
 //!
 //! A connection whose far end vanished without closing it (a phone that lost its network, a computer put to sleep, a
 //! NAT that forgot the flow) stays open for ever unless someone looks: a relay or a mailbox then keeps a binding for a
 //! device that is gone, delivers to nothing, and never wakes it (W§5.1: no wake while bound). [`Liveness`] is the
-//! clock both sides run.
-//!
-//! Impl: a relay and a mailbox send a Ping of their own once a connection has been silent for [`crate::PING_IDLE_S`],
-//! though §13.2 recommends the Ping of the client only: a browser cannot send one (its WebSocket answers a Ping and
-//! offers no way to send it), so a server that closed at 90 s on the client's silence alone would close every idle
-//! browser client.
+//! clock both sides run. The service pings because a browser cannot (its WebSocket answers a Ping and offers no way
+//! to send one): it stays connected by answering.
 
 use std::time::Duration;
 
