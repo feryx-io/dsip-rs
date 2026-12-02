@@ -968,12 +968,7 @@ impl Service {
 async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<(String, dsip_wake::ScheduledHint)>) {
     let pem = ca.as_deref().and_then(|p| std::fs::read(p).ok());
     let Ok(client) = dsip_transport::hints::HintsClient::new(nodes, pem.as_deref()) else { return };
-    for (device, hint) in due {
-        let Ok(env) = Envelope::from_frame(&hint.frame) else { continue };
-        for (node, r) in client.publish(&env).await {
-            tracing::info!("scheduled hint seq {} of {device} → {node}: {r:?}", hint.seq);
-        }
-    }
+    dsip_transport::waker::publish_scheduled(client, due).await;
 }
 
 /// Verify a hub-forwarded welcome's `origin`: the adder device's signed `handshake` deposit, with its

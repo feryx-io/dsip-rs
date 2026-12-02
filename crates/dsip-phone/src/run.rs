@@ -239,6 +239,7 @@ impl Runner {
                         dsip_wake::register_message(&device, &relay, &registration, seal_key.as_ref(), kinds.as_deref(), now)
                     }
                     crate::WakeAsk::Remove => dsip_wake::remove_message(&device, &relay, now),
+                    crate::WakeAsk::Schedule { hints, replace } => dsip_wake::schedule_message(&device, &relay, &hints, replace, now),
                 };
                 // the requests the relay never answered are let go with the next
                 self.requests.retain(|_, r| !r.is_closed());

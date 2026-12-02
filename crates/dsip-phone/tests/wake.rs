@@ -107,3 +107,67 @@ async fn an_enrolment_for_an_app_the_gateway_does_not_push_for_is_refused() {
     let err = enrol(&gw.client, &gw.did, &KeyPair::generate(), "fcm", "another.app", "t", None).await.unwrap_err();
     assert!(matches!(&err, dsip_transport::wake::WakeError::Refused(r) if r == "wake.unsupported-app"), "{err}");
 }
+
+/// A relay that wakes and keeps hint schedules, publishing to a hints node; the node's URL.
+async fn scheduling(gw: &PushGateway) -> (Network, String) {
+    let node = dsip_testkit::hints::hints_node().await;
+    (Network::scheduling(gw, &node), node)
+}
+
+/// W§4.5 at a relay: a phone leaves the hints of the time it will sleep, and the relay publishes each at its time,
+/// byte for byte, so an identity with a relay and no mailbox stays findable. A schedule with another identity's hint
+/// is refused whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleeping_phone_stays_findable_through_the_hints_its_relay_publishes_for_it() {
+    let gw = PushGateway::start().await;
+    let (net, node) = scheduling(&gw).await;
+    let id = net.identity("Bob");
+    let (bob_did, device, delegation) = (id.meta.identity.clone(), id.device.clone(), id.delegation.clone());
+    let bob = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    assert!(bob.relay_keeps_schedules(), "the relay says it keeps hint schedules (W§4.4): {:?}", bob.relay_wake());
+
+    let now = dsip_transport::now_s();
+    let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
+    let scheduled: Vec<_> = [now + 2, now + 2 + dsip_transport::hints::SCHEDULE_STEP_S]
+        .into_iter()
+        .map(|at| dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, at, at, 3600))
+        .collect();
+    assert_eq!(bob.hint_schedule(&scheduled).await.expect("an answer"), Answer::Accepted { handle: None });
+
+    // another identity's hint in Bob's schedule: refused (W§4.5 check 1), and what he left stays
+    let eve = net.identity("Eve");
+    let hers = dsip_transport::hints::reachability(&eve.meta.identity, &eve.device, &eve.delegation, &advertised, now + 9, now + 9, 3600);
+    let refused = bob.hint_schedule(&[hers]).await.expect("an answer");
+    assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
+
+    // Bob sleeps; nothing of his is on the node until the first hint's time
+    bob.close().await.unwrap();
+    let client = dsip_transport::hints::HintsClient::new(vec![node], None).expect("a client");
+    assert!(client.frames(&bob_did).await.is_empty(), "not published before its time");
+    let published = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(f) = client.frames(&bob_did).await.into_iter().next() {
+                return f;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the relay published Bob's scheduled hint at its time");
+    assert_eq!(published, scheduled[0].frame(), "the hint Bob signed, byte for byte");
+}
+
+#[tokio::test]
+async fn a_relay_with_no_hints_node_keeps_no_schedules_and_says_so() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    let id = net.identity("Bob");
+    let (bob_did, device, delegation) = (id.meta.identity.clone(), id.device.clone(), id.delegation.clone());
+    let bob = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    assert!(bob.relay_wake().is_some() && !bob.relay_keeps_schedules(), "it wakes, and keeps no schedules");
+    let now = dsip_transport::now_s();
+    let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
+    let hint = dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, now + 60, now + 60, 3600);
+    let refused = bob.hint_schedule(&[hint]).await.expect("an answer");
+    assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "transport.routing-refused"), "{refused:?}");
+}

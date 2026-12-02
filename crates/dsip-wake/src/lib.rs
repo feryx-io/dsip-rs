@@ -350,6 +350,29 @@ pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: boo
     message("hint-schedule", device, waker, now, fields)
 }
 
+/// `hints` (scheduled hints in the order of their times) as the `hints` of as many `hint-schedule` messages as they
+/// need: at most [`SCHEDULE_MESSAGE_MAX`] a message, and a frame well inside the §13.2 cap (the envelope's own base64
+/// and header add to the payload). No hints is one empty message: with `replace`, it ends the schedule.
+///
+/// Spec: W§4.5.
+pub fn schedule_batches(hints: &[Envelope]) -> Vec<Vec<Value>> {
+    const BUDGET: usize = 40_000;
+    let mut batches: Vec<Vec<Value>> = vec![vec![]];
+    let mut size = 0;
+    for h in hints {
+        let v = json!({"protected": h.protected, "payload": h.payload, "signature": h.signature});
+        let n = v.to_string().len();
+        let last = batches.last_mut().expect("one batch");
+        if !last.is_empty() && (last.len() >= SCHEDULE_MESSAGE_MAX || size + n > BUDGET) {
+            batches.push(vec![]);
+            size = 0;
+        }
+        size += n;
+        batches.last_mut().expect("one batch").push(v);
+    }
+    batches
+}
+
 /// Verify a registration credential: stages 2–6 of the pipeline with no core-field check, no replay window and no
 /// dedup; its payload valid against `wake-registration`; signed by a key of its `key`. Returns the payload.
 ///

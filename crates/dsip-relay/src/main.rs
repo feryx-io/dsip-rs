@@ -127,6 +127,11 @@ struct Args {
     /// A push gateway (its DID) devices may register through (repeatable). None given: any gateway (W§4.2).
     #[arg(long, requires = "wake")]
     wake_gateway: Vec<String>,
+    /// A hints node (`https://host:port`, or `http://` on loopback; repeatable): the relay keeps the hint schedules
+    /// devices leave (`hint-schedule`, W§4.5) and publishes each scheduled hint there at its time, so an identity
+    /// whose devices sleep stays findable. None given: no schedules are kept.
+    #[arg(long, requires = "wake")]
+    hints_node: Vec<String>,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -206,6 +211,16 @@ async fn main() -> Result<ExitCode> {
     } else {
         None
     };
+    let hints = if args.hints_node.is_empty() {
+        None
+    } else {
+        let pem = match &args.did_web_ca {
+            Some(ca) => Some(std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?),
+            None => None,
+        };
+        tracing::info!("keeping hint schedules, published to {} (W§4.5)", args.hints_node.join(", "));
+        Some(dsip_transport::hints::HintsClient::new(args.hints_node.clone(), pem.as_deref())?)
+    };
     let cfg = RelayConfig {
         intro_limit: args.intro_limit,
         intro_window: args.intro_window,
@@ -218,6 +233,7 @@ async fn main() -> Result<ExitCode> {
         did_web: dsip_transport::resolver::web_documents(!args.no_fetch_did_web, args.did_web_ttl, args.did_web_ca.as_deref())?,
         queue_store: Some(queue_store),
         wake,
+        hints,
         liveness: Default::default(),
     };
     let relay = RelayServer::new(key, resolver, cfg);

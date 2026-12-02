@@ -81,6 +81,18 @@ pub struct Wakes {
     tx: mpsc::UnboundedSender<Outgoing>,
 }
 
+/// Publish scheduled hints whose time has come on the hints nodes (W§4.5 "Publishing"; Hints Profile §10): each is
+/// the frame its device signed, posted as any publisher posts a hint. A node that does not take it is logged; the
+/// device's next scheduled hint follows within the hint's lifetime.
+pub async fn publish_scheduled(client: crate::hints::HintsClient, due: Vec<(String, dsip_wake::ScheduledHint)>) {
+    for (device, hint) in due {
+        let Ok(env) = dsip_core::envelope::Envelope::from_frame(&hint.frame) else { continue };
+        for (node, r) in client.publish(&env).await {
+            tracing::info!("scheduled hint seq {} of {device} → {node}: {r:?}", hint.seq);
+        }
+    }
+}
+
 impl Wakes {
     /// The wake state, with what `cfg.store` holds; wakes go out on the returned channel.
     pub fn new(cfg: WakeConfig, now: i64) -> (Wakes, mpsc::UnboundedReceiver<Outgoing>) {

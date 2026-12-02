@@ -34,6 +34,7 @@
 # --- waking sleeping devices (Wake Profile, draft)
 # wake = false                                     # true: answer wake-register, wake devices through their gateways
 # wake_gateway = ["did:web:push.dsip.example"]     # gateways devices may register through; unset: any
+# hints_node = ["http://127.0.0.1:8080"]           # keep devices' hint schedules, published here at their times
 
 # --- the browser client on the same origin
 # www = "/usr/share/dsip-web"                      # static files served on the TLS port

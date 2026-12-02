@@ -703,22 +703,7 @@ impl<S: Store> Messenger<S> {
     /// hints ends the schedule. Returns the mailbox's verified answer to the last message, or the first refusal.
     /// Spec: W§4.5.
     pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
-        // a message's hints: at most 64, and a frame well inside the §13.2 cap (the envelope's own base64 and header add
-        // to the payload)
-        const BUDGET: usize = 40_000;
-        let values: Vec<Value> = hints.iter().map(|h| serde_json::json!({"protected": h.protected, "payload": h.payload, "signature": h.signature})).collect();
-        let mut batches: Vec<Vec<Value>> = vec![vec![]];
-        let mut size = 0;
-        for v in values {
-            let n = v.to_string().len();
-            let last = batches.last_mut().expect("one batch");
-            if !last.is_empty() && (last.len() >= dsip_wake::SCHEDULE_MESSAGE_MAX || size + n > BUDGET) {
-                batches.push(vec![]);
-                size = 0;
-            }
-            size += n;
-            batches.last_mut().expect("one batch").push(v);
-        }
+        let batches = dsip_wake::schedule_batches(hints);
         let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
         for (i, batch) in batches.iter().enumerate() {
             let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, Self::now() as i64);

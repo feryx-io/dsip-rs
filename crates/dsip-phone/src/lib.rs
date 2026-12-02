@@ -192,6 +192,8 @@ enum Cmd {
 enum WakeAsk {
     Register { registration: serde_json::Value, seal_key: Option<[u8; 32]>, kinds: Option<Vec<String>> },
     Remove,
+    /// One `hint-schedule` message: its hints (envelope objects), and whether it replaces the schedule held.
+    Schedule { hints: Vec<serde_json::Value>, replace: bool },
 }
 
 /// How long the relay has to answer a request.
@@ -408,6 +410,27 @@ impl Phone {
     /// End this device's registration at our relay (`remove: true`, W§4.2).
     pub async fn wake_remove(&self) -> Result<dsip_transport::wake::Answer> {
         self.wake(WakeAsk::Remove).await
+    }
+
+    /// Whether our relay keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then
+    /// [`Phone::hint_schedule`] may be sent to it.
+    pub fn relay_keeps_schedules(&self) -> bool {
+        self.relay_wake().is_some_and(|w| w["hint_schedule"] == serde_json::json!(true))
+    }
+
+    /// Leave `hints` with our relay, to be published at their times while this device sleeps (W§4.5): scheduled hints
+    /// in the order of their times ([`dsip_transport::hints::schedule`]). They go in as many messages as the frame cap
+    /// needs, the first with `replace`, so what the relay held for this device before is dropped. No hints ends the
+    /// schedule. Returns the relay's answer to the last message, or the first refusal. Spec: W§4.5.
+    pub async fn hint_schedule(&self, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
+        let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
+        for (i, batch) in dsip_wake::schedule_batches(hints).into_iter().enumerate() {
+            answer = self.wake(WakeAsk::Schedule { hints: batch, replace: i == 0 }).await?;
+            if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
+                break;
+            }
+        }
+        Ok(answer)
     }
 
     async fn wake(&self, ask: WakeAsk) -> Result<dsip_transport::wake::Answer> {
