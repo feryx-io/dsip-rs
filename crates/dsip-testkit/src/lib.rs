@@ -84,6 +84,13 @@ impl Network {
         Network::with(RelayConfig { wake: Some(gateway.waker()), ..RelayConfig::default() })
     }
 
+    /// A relay that wakes its devices through `gateway` and keeps their hint schedules, publishing to the hints node at
+    /// `node` (W§4.5).
+    pub fn scheduling(gateway: &PushGateway, node: &str) -> Network {
+        let hints = dsip_transport::hints::HintsClient::new(vec![node.to_string()], None).expect("a hints client");
+        Network::with(RelayConfig { wake: Some(gateway.waker()), hints: Some(hints), ..RelayConfig::default() })
+    }
+
     /// The relay.
     pub fn relay(&self) -> &RelayServer {
         &self.relay

@@ -15,7 +15,8 @@
 //! and offline recipients treated identically — Impl, spec-gap 14), §13.6
 //! (service scope: open by default, private with [`RelayConfig::served`] — spec-gap 100), Presence Profile P§3 (a served
 //! device's `presence` record goes to this relay's authority, and notify bodies carry the signed record), Wake Profile
-//! W§4–W§6 (draft: with [`RelayConfig::wake`], `wake-register` and the wakes for held invites — [`wake`]).
+//! W§4–W§6 (draft: with [`RelayConfig::wake`], `wake-register` and the wakes for held invites — [`wake`]; with
+//! [`RelayConfig::hints`] too, `hint-schedule`: the hints devices leave are published at their times, W§4.5).
 //!
 //! Envelopes are forwarded as the exact text frames received (§10.2: the
 //! signature covers the bytes; a relay never re-serializes).
@@ -92,6 +93,10 @@ pub struct RelayConfig {
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): `wake-register` is answered and the
     /// relay advertises `wake` in its `hello`. `None`: neither.
     pub wake: Option<wake::WakeConfig>,
+    /// Keep the hint schedules devices leave (`hint-schedule`, W§4.5) and publish each scheduled hint at its time
+    /// through these hints nodes; the relay then says `hint_schedule` in its `wake` capability (W§4.4). Needs
+    /// [`RelayConfig::wake`]. `None`: no schedules are kept.
+    pub hints: Option<dsip_transport::hints::HintsClient>,
     /// How long a bound connection may be silent before it is pinged, and before it is closed as dead (§13.2).
     pub liveness: dsip_transport::liveness::LivenessConfig,
 }
@@ -110,6 +115,7 @@ impl Default for RelayConfig {
             did_web: None,
             queue_store: None,
             wake: None,
+            hints: None,
             liveness: dsip_transport::liveness::LivenessConfig::default(),
         }
     }
@@ -159,6 +165,7 @@ impl RelayServer {
         };
         let state = State {
             wakes,
+            hints: cfg.hints,
             key,
             supported: Supported::all_known(),
             resolver,
@@ -276,6 +283,8 @@ type Tx = mpsc::UnboundedSender<String>;
 struct State {
     /// Wake Profile (draft): registrations and the wakes for held invites; `None` without [`RelayConfig::wake`].
     wakes: Option<wake::Wakes>,
+    /// Where scheduled hints are published (W§4.5); `None`: no schedules are kept.
+    hints: Option<dsip_transport::hints::HintsClient>,
     key: KeyPair,
     supported: Supported,
     resolver: StaticResolver,
@@ -549,6 +558,11 @@ impl State {
         let State { wakes, key, .. } = self;
         if let Some(w) = wakes.as_mut() {
             w.settle(now_s(), key);
+            // W§4.5: the scheduled hints whose time has come are published, off this lock
+            let due = w.due_hints(now_s());
+            if let (false, Some(client)) = (due.is_empty(), &self.hints) {
+                tokio::spawn(dsip_transport::waker::publish_scheduled(client.clone(), due));
+            }
         }
     }
 
@@ -816,6 +830,57 @@ impl State {
     }
 }
 
+impl State {
+    /// A `hint-schedule` from bound `device` of `identity` (W§4.5): verified by stages 1–11 here, the profile's checks
+    /// by [`wake::Wakes::schedule`] under the documents and revocations this relay verifies with, answered
+    /// `wake-accepted` or a signed `error`. A relay with no hints node keeps none and says so (it did not advertise
+    /// `hint_schedule`, W§4.4).
+    fn hint_schedule(&mut self, device: &str, identity: &str, frame: &str) {
+        let now = now_s();
+        let verdict = {
+            let State { resolver, web, seen, revocations, .. } = &mut *self;
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen)
+        };
+        let inb = match verdict {
+            Ok(inb) => inb,
+            Err(v) => {
+                let code = v.to_expect()["code"].as_str().unwrap_or("rejected").to_string();
+                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), None, None, Some(&code));
+                self.deliver(device, &f);
+                return;
+            }
+        };
+        let p = &inb.verified.payload;
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let refused = if inb.verified.signer_did != device || p["to"] != self.key.did() {
+            Some("hint-schedule is from the bound device to this relay")
+        } else if self.hints.is_none() {
+            Some("this relay keeps no hint schedules")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            let f = self.error_frame(device, "transport.routing-refused", Some(&id), None, Some(why));
+            self.deliver(device, &f);
+            return;
+        }
+        let kept = {
+            let State { resolver, web, revocations, wakes, .. } = &mut *self;
+            let Some(w) = wakes.as_mut() else { return };
+            let over = Over(resolver, web.as_deref());
+            let mut ctx = dsip_core::envelope::Context::new(now, &over);
+            ctx.revocations = revocations.clone();
+            w.schedule(p, device, identity, &ctx)
+        };
+        let relay = self.key.did();
+        let f = match kept {
+            Ok(_) => sign(&dsip_wake::accepted_message(&relay, device, &id, None, now), &self.key, &self.key.kid()).frame(),
+            Err(reason) => self.error_frame(device, reason, Some(&id), None, None),
+        };
+        self.deliver(device, &f);
+    }
+}
+
 /// The `type` a frame's payload claims, before it is verified (to choose the verification path).
 fn claimed_type(frame: &str) -> Option<String> {
     let env = Envelope::from_frame(frame).ok()?;
@@ -936,6 +1001,10 @@ impl RelayServer {
             if st.wakes.is_some() {
                 // W§4.4: the profile and the kinds this relay sends
                 hello["capabilities"]["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": wake::KINDS});
+                if st.hints.is_some() {
+                    // W§4.4: this relay keeps hint schedules
+                    hello["capabilities"]["wake"]["hint_schedule"] = json!(true);
+                }
             }
             let env: Envelope = sign(&hello, &st.key, &st.key.kid());
             ws.send(WsMessage::Text(env.frame().into())).await?;
@@ -982,6 +1051,10 @@ impl RelayServer {
                             let mut st = state.lock().await;
                             if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("wake-register") {
                                 st.wake_register(&device, &identity, &t);
+                                continue;
+                            }
+                            if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("hint-schedule") {
+                                st.hint_schedule(&device, &identity, &t);
                                 continue;
                             }
                             let sem = dsip_schema::SemanticContext { supported: st.supported.clone(), ..Default::default() };
