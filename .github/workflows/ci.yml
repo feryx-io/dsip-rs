@@ -1,9 +1,16 @@
 name: ci
 
+# A branch is built as its pull request, and main as each merge: a push to a branch with a pull request open used to
+# run everything twice. A newer push to a pull request ends the run of the one before.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # `shell: bash` makes GitHub run steps with `-eo pipefail`. Without it a step like `bash demos/x.sh | tail -20` takes
 # tail's exit status, and a failing demo passes CI — which is how a broken revocation demo got through PR #38.
@@ -293,7 +300,7 @@ jobs:
       # fails (EXDEV) on the ubuntu-26.04 image, where /tmp is its own filesystem.
       - name: install wasm-pack v0.15.0
         run: |
-          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/wasm-pack-v0.15.0-x86_64-unknown-linux-musl.tar.gz \
+          curl -sSfL --retry 5 --retry-delay 10 --retry-all-errors https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/wasm-pack-v0.15.0-x86_64-unknown-linux-musl.tar.gz \
             | tar xz -C "$RUNNER_TEMP"
           install -m 755 "$RUNNER_TEMP/wasm-pack-v0.15.0-x86_64-unknown-linux-musl/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
           wasm-pack --version
@@ -346,7 +353,7 @@ jobs:
       # the one-host recipe serves the browser client: its tarball, built here as the wasm job builds it
       - name: install wasm-pack v0.15.0
         run: |
-          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/wasm-pack-v0.15.0-x86_64-unknown-linux-musl.tar.gz \
+          curl -sSfL --retry 5 --retry-delay 10 --retry-all-errors https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/wasm-pack-v0.15.0-x86_64-unknown-linux-musl.tar.gz \
             | tar xz -C "$RUNNER_TEMP"
           install -m 755 "$RUNNER_TEMP/wasm-pack-v0.15.0-x86_64-unknown-linux-musl/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
       - name: build — the dsip-web tarball
