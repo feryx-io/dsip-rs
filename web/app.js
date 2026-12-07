@@ -18,7 +18,7 @@
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
 // saved together after each step).
 
-import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
+import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
 import { Engine } from './host/engine.js';
 import { Relay } from './host/relay.js';
@@ -879,16 +879,20 @@ async function discover(did) {
   const nodes = nodesInEffect();
   if (!nodes.length) return null;
   const frames = [];
+  const credentials = [];
   const t0 = performance.now();
   for (const n of nodes) {
     try {
       const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`);
-      const got = r.ok ? (await r.json()).hints || [] : [];
+      const body = r.ok ? await r.json() : {};
+      const got = body.hints || [];
       for (const f of got) if (!frames.includes(f)) frames.push(f);
+      // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
+      for (const c of body.credentials || []) if (!credentials.includes(c)) credentials.push(c);
       log(`hints for ${short(did)}: ${r.ok ? `${got.length} record(s)` : r.status === 404 ? 'none (no overlay at that node)' : r.status} from ${n} in ${Math.round(performance.now() - t0)} ms (hints tier)`, '§8.5 · profile §10');
     } catch (e) { log(`hints for ${short(did)}: ${n} did not answer (${e.message})`, '§8.5'); }
   }
-  const out = hint_select(did, frames, documents, now());
+  const out = hint_select(did, frames, credentials, documents, now());
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
   if (out.hint) log(`hint for ${short(did)}: ${out.hint.uri} seq ${out.hint.seq}, signed by ${out.hint.signer === did ? 'the subject' : 'delegated device ' + short(out.hint.signer)} — HINT-SOURCED, NOT AUTHORITATIVE (§8.1 rule 6)`, '§8.3');
   else if (frames.length) log(`hint for ${short(did)}: none of ${frames.length} verified`, '§8.3');
@@ -996,11 +1000,18 @@ async function publishReachabilityOnce() {
   // entry's fields; only once the mailbox has bound this device (it serves this identity, spec-gap 115)
   const endpoints = [{ uri }];
   const mb = mailboxOf();
-  if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/1.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
+  if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/2.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
   const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, seq, now());
   for (const n of nodesInEffect()) {
     try {
-      const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
+      const post = () => fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
+      let r = await post();
+      if (r.status === 424) {
+        // 2.0 (profile §2.1, §10): the node does not hold the credential bundle the hint names: post it, then the hint
+        const c = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/credentials`, { method: 'POST', body: hint_credentials(JSON.stringify(identity)), headers: { 'content-type': 'text/plain' } });
+        log(`credential bundle posted → ${n}: ${c.status}`, 'profile §2.1');
+        r = await post();
+      }
       const text = r.status === 202 ? `accepted (${(await r.json()).acknowledged ?? '?'} peer(s) acknowledged)` : r.status === 409 ? 'a held record wins (§8.3)' : `${r.status} ${(await r.text()).slice(0, 80)}`;
       log(`hint published → ${n}: ${uri}${endpoints.length > 1 ? ' + mailbox' : ''} seq ${seq} for ${HINT_TTL_S} s: ${text}`, '§8.3 · profile §10');
     } catch (e) { log(`hint not published: ${n} did not answer (${e.message})`, '§8.5'); }
@@ -1781,6 +1792,8 @@ async function startMessagingNow() {
         conn.close(); renderMessages(); return;
       }
       mailboxInfo = r;
+      // M§6.4: with the blob endpoint said, a group too large to inline its ratchet tree can be committed to from here
+      messenger.set_blob_endpoint(blobEndpoint() ?? undefined);
       const caps = /** @type {{ mailbox?: { hub?: boolean, modes?: string[] } } | undefined} */ (r.capabilities);
       log(`← hello        mailbox ${short(r.did)} bound us (in_reply_to matched); ${caps?.mailbox?.hub ? 'a hub' : 'no hub'}, modes ${(caps?.mailbox?.modes || []).join('/')}`, 'M§4.3 · §20.5');
       await driveMailbox(messenger.on_bound(now()));                      // pending items again, then sync live (M§9.3, M§5.4)
@@ -1817,7 +1830,12 @@ async function startMessagingNow() {
  *  events, then save its state (MLS and delivery state together, spec-gap 44). */
 async function driveMailbox(list) {
   const m = messenger;
+  // M§6.4: a ratchet tree goes up before the deposit that names it; a deposit whose tree did not go up is not sent
+  const trees = await uploadTrees();
+  const unsent = (frame) => trees.skip.has(payloadOf(frame).id);
+  list = [...list, ...trees.events];
   for (const e of list) {
+    if (typeof e === 'string' ? unsent(e) : e.send && unsent(e.send)) continue;
     if (typeof e === 'string') { mailboxConn.send(e); log(`→ ${payloadOf(e).type?.padEnd(12)} to mailbox${payloadOf(e).class ? ` (${payloadOf(e).class})` : ''}`, 'M§5'); continue; }
     if (e.send === '') continue;   // M§9.4: queued behind an unreachable hub, or kept for a successor
     if (e.send) { mailboxConn.send(e.send); const p = payloadOf(e.send); log(`→ ${(p.type || '').padEnd(12)} to ${p.to === mailboxOf()?.did ? 'mailbox' : 'hub ' + short(p.to)}${p.class ? ` (${p.class})` : ''}`, 'M§5'); }
@@ -1836,7 +1854,68 @@ async function driveMailbox(list) {
   }
   // a messenger stopped meanwhile (messaging restarted, or the device became a recorder) is not saved over its successor
   if (m && m === messenger) await store.set(key('messenger'), JSON.parse(m.save()));
+  // M§6.4: a welcome or a GroupInfo that named its ratchet tree waits for it
+  if (m && m === messenger) for (const f of m.tree_fetches()) if (!treeFetching.has(f.sha256)) fetchTree(f);
   renderMessages();
+}
+
+/** Upload the ratchet trees the Messenger's last deposits name (M§6.4, M§5.6; 2.0, spec-gap 209): a Welcome or a
+ *  GroupInfo that would pass MAX_MLS_BYTES with its tree inline leaves it out, and the tree goes to our mailbox as a
+ *  blob, not encrypted, before the deposit is sent. Returns the ids of the deposits whose tree did not go up, which
+ *  are not sent, and what the Messenger made of each failure. */
+async function uploadTrees() {
+  const skip = new Set();
+  const events = [];
+  const m = messenger;
+  if (!m) return { skip, events };
+  for (const u of m.tree_uploads()) {
+    try {
+      const auth = m.blob_put(u.sha256, u.size, now());
+      const r = await fetch(u.uri, { method: 'PUT', headers: { Authorization: `DSIP ${auth}`, 'Content-Type': 'application/octet-stream' }, body: b64u.decode(u.tree) });
+      const answer = payloadOf(await r.text());
+      if (!(r.status === 200 || r.status === 201) || answer.type !== 'accepted') throw new Error(`${r.status} ${answer.reason || ''}`);
+      m.tree_uploaded(u.sha256);
+      log(`ratchet tree ${u.sha256.slice(0, 12)}… (${u.size} B) uploaded to ${u.uri}: ${r.status}${answer.duplicate ? ' (already held)' : ''}`, 'M§6.4');
+    } catch (e) {
+      for (const id of u.deposits) skip.add(id);
+      events.push(...m.tree_upload_failed(u.sha256, e.message || String(e), now()));
+      log(`✗ ratchet tree ${u.sha256.slice(0, 12)}… not uploaded (${e.message || e}): its deposit is not sent`, 'M§6.4');
+    }
+  }
+  return { skip, events };
+}
+
+const treeFetching = new Set();                  // SHA-256 of the ratchet trees being fetched
+
+/** Fetch a ratchet tree a welcome or a GroupInfo named (M§6.4): the Messenger checks its SHA-256 and size before MLS
+ *  sees it. A source with nothing to serve is tried again as a content blob's is (M§8.4, spec-gap 106). */
+async function fetchTree(f, attempt = 1) {
+  const m = messenger;
+  treeFetching.add(f.sha256);
+  let tried;
+  try {
+    const r = await fetch(f.uri);
+    if (r.ok) {
+      const bytes = await r.arrayBuffer();
+      treeFetching.delete(f.sha256);
+      if (m !== messenger) return;
+      log(`ratchet tree of ${short(f.group)} fetched from ${f.uri} (${bytes.byteLength} B)`, 'M§6.4');
+      return driveMailbox(m.tree_fetched(f.sha256, b64u.encode(bytes), now()));
+    }
+    tried = m.blob_tried(f.uri, r.status, '');
+    log(`ratchet tree source ${f.uri}: ${r.status}`, 'M§6.4');
+  } catch (e) { tried = m.blob_tried(f.uri, 0, ''); log(`ratchet tree source ${f.uri}: ${e.message}`, 'M§6.4'); }
+  if (m !== messenger) { treeFetching.delete(f.sha256); return; }
+  const d = m.blob_fetch_decision({ blob: { sha256: f.sha256, size: f.size } }, [tried], attempt);
+  if (d.action === 'retry') {
+    const delay = m.blob_retry_delay_s(attempt) * 1000;
+    log(`ratchet tree of ${short(f.group)}: nothing served yet, trying again in ${delay / 1000} s (attempt ${attempt})`, 'spec-gap 106');
+    setTimeout(() => { if (m === messenger) fetchTree(f, attempt + 1); else treeFetching.delete(f.sha256); }, delay);
+  } else {
+    treeFetching.delete(f.sha256);
+    log(`ratchet tree of ${short(f.group)} given up: the welcome that named it cannot be used`, 'M§6.4');
+    return driveMailbox(m.tree_unavailable(f.sha256, 'unavailable', now()));
+  }
 }
 
 function onMessagingUi(e) {
@@ -1844,7 +1923,7 @@ function onMessagingUi(e) {
     key_packages_uploaded: 'M§5.5', archive_key: 'M§12.1', archive_key_created: 'M§12.1', granted: 'M§14.1', request: 'M§14.1', duplicate: 'M§8.5', self: 'spec-gap 47', hold: 'M§6.5', released: 'M§6.5', conflict: 'M§6.5',
     archive: 'M§12.2', archived: 'M§12.2', archive_held: 'M§12.3', history: 'M§12.3', history_receipt: 'M§12.2', history_applied: 'M§12.2', read_private_kept: 'M§10.5',
     call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
-    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138' }[e.ui] || 'M§';
+    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4' }[e.ui] || 'M§';
   const fields = Object.entries(e).filter(([k]) => k !== 'ui' && k !== 'text' && k !== 'object').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v) : JSON.stringify(v)}`).join(' ');
   log(`◇ ${e.ui} ${fields}`, sec);
   if (e.ui === 'message') { if (!activeConv) activeConv = e.group; notify(`Message from ${nameOf(e.from) || short(e.from)}`); }
