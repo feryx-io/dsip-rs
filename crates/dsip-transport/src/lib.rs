@@ -1,7 +1,7 @@
-//! `dsip-transport` — the `ws/1.0` signaling binding and the endpoint agent.
+//! `dsip-transport` — the `ws/2.0` signaling binding and the endpoint agent.
 //!
 //! Spec: sections owned by this crate — §13.1 (binding requirements), §13.2
-//! (`ws/1.0`: wss only, one envelope per text frame, 65,536-byte cap, `hello`
+//! (`ws/2.0`: wss only, one envelope per text frame, 262,144-byte cap, `hello`
 //! binding with `in_reply_to` anti-splicing, keepalive, reconnection), §20.5
 //! (connection binding), §8.1/§7.2 (`did:web` fetching behind the resolver).
 //!
@@ -54,7 +54,7 @@ pub const CONNECT_TIMEOUT_S: u64 = 20;
 /// Reconnect backoff: initial, factor, max (seconds). Spec: §13.2 (1 s, ×2, 60 s, full jitter).
 pub const BACKOFF: (u64, u32, u64) = (1, 2, 60);
 /// The binding identifier.
-pub const BINDING: &str = "ws/1.0";
+pub const BINDING: &str = "ws/2.0";
 
 /// Current Unix time in whole seconds.
 pub fn now_s() -> i64 {

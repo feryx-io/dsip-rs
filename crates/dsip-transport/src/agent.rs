@@ -1,4 +1,4 @@
-//! The native agent: a [`dsip_endpoint::Core`] over a live `ws/1.0` connection with file persistence.
+//! The native agent: a [`dsip_endpoint::Core`] over a live `ws/2.0` connection with file persistence.
 //!
 //! Spec: §13.2 (one connection, many sessions; reconnection with a fresh
 //! `hello`), §19.4 (grants persist across restarts). All protocol logic lives in
@@ -205,7 +205,7 @@ impl Agent {
                 .key_agreement_secrets()
                 .into_iter()
                 .map(|sk| (id.meta.identity.clone(), sk))
-                .chain([(id.device.did(), dsip_core::hpke::x25519_from_ed25519_seed(&id.device.seed()))])
+                .chain([(id.device.did(), id.device.ka_seed())])
                 .collect(),
         };
         let mut core = Core::new(keys, core_cfg, resolver.clone(), now_s());
@@ -258,6 +258,11 @@ impl Agent {
     /// Our identity DID.
     pub fn identity_did(&self) -> &str {
         &self.id.meta.identity
+    }
+
+    /// The key records this device presents (§7.2): its identity's and its own ([`Identity::key_records`]).
+    pub fn key_records(&self) -> Vec<String> {
+        self.id.key_records()
     }
 
     /// Read-only engine access (for printing state).
@@ -373,6 +378,12 @@ impl Agent {
             self.save_contacts()?;
         }
         Ok(held)
+    }
+
+    /// Hold key records (§7.2) as a hint's credential bundle carries them (DHT Hints Profile §5): how many were
+    /// records. Hold them before the bundle's key agreement delegation, which they verify. Spec: §7.2, §7.3.
+    pub fn hold_key_records(&mut self, records: &[String]) -> usize {
+        self.core.hold_key_records(records)
     }
 
     /// Hold another identity's key agreement delegation (as its hint carries it): sealing to that identity uses its

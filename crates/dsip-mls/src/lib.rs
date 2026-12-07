@@ -1,11 +1,11 @@
 //! `dsip-mls` — the DSIP Messaging Profile 1.0 (v0.8 draft, cited `M§n`) on real MLS (RFC 9420)
 //! via OpenMLS.
 //!
-//! Spec: sections owned by this crate — M§6.1 (mandatory ciphersuite
-//! `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`), M§6.2 (the leaf credential is a basic credential
-//! naming the device DID, the leaf signature key *is* the device's DSIP Ed25519 key —
-//! [`DeviceSigner`] — and `dsip_delegation` carries its delegation; leaves are authenticated by
-//! [`authenticate_leaf_node`]), M§6.3 (`dsip_conversation` in the GroupContext, required by
+//! Spec: sections owned by this crate — M§6.1 (the one ciphersuite,
+//! `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`: X-Wing, ChaCha20-Poly1305, SHA-384, ML-DSA-44), M§6.2
+//! (the leaf credential is a basic credential naming the device DID, the leaf signature key is the device's
+//! ML-DSA-44 MLS key, which its delegation names in `mls_key` — [`DeviceSigner`] — and `dsip_delegation` carries
+//! that delegation; leaves are authenticated by [`authenticate_leaf_node`]), M§6.3 (`dsip_conversation` in the GroupContext, required by
 //! `RequiredCapabilities`), M§6.4 (handshake messages as PublicMessage, application messages as
 //! PrivateMessage), M§6.5 (the hub validates commits against the public group state without group
 //! secrets — [`HubView`]), M§11.1 (the activity key is `MLS-Exporter("dsip activity", group_id, 32)`
@@ -36,10 +36,13 @@ use dsip_messaging::mls_wire::{authenticate_leaf, LeafIdentity, EXT_DSIP_CONVERS
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
-/// The mandatory-to-implement ciphersuite.
+/// The one ciphersuite of 2.0: X-Wing (ML-KEM-768 with X25519), ChaCha20-Poly1305, SHA-384, ML-DSA-44.
 ///
-/// Spec: M§6.1.
-pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// Spec: M§6.1 (2.0, spec-gap 203).
+/// Impl: OpenMLS 0.9 offers this suite behind its feature `draft-ietf-mls-pq-ciphersuites` under the value `0x0052`,
+/// not the profile's `0x0020`; that is the value in every MLS message this crate makes
+/// ([`dsip_messaging::MLS_CIPHERSUITE`]). OpenMLS is not patched.
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 /// Exporter label for the per-epoch activity key.
 ///
@@ -70,19 +73,19 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> MlsError + '_ {
 /// has already processed a commit must still decrypt one sent just before it.
 pub const PAST_EPOCHS: usize = 1;
 
-/// A DSIP device key used directly as the MLS leaf signer.
+/// A DSIP device's MLS leaf signer: its ML-DSA-44 key ([`KeyPair::mls_public`]), not its DSIP signing key.
 ///
-/// Spec: M§6.2 — the leaf `signature_key` MUST be the device's Ed25519 key; MLS's labelled signatures
-/// provide the domain separation from DSIP-JOSE signatures by the same key.
+/// Spec: M§6.2 — the leaf `signature_key` MUST be the ML-DSA-44 key the device's delegation names in `mls_key`
+/// (core §7.4), a key the device makes for messaging and uses for nothing else.
 pub struct DeviceSigner<'a>(pub &'a KeyPair);
 
 impl Signer for DeviceSigner<'_> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-        Ok(self.0.sign(payload).to_vec())
+        Ok(self.0.mls_sign(payload))
     }
 
     fn signature_scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
+        SignatureScheme::MLDSA44
     }
 }
 
@@ -134,7 +137,7 @@ impl<P: OpenMlsProvider> Device<P> {
         &self.provider
     }
 
-    /// The MLS signer: the device key itself.
+    /// The MLS signer: the device's ML-DSA-44 leaf key.
     pub fn signer(&self) -> DeviceSigner<'_> {
         DeviceSigner(&self.key)
     }
@@ -142,7 +145,7 @@ impl<P: OpenMlsProvider> Device<P> {
     fn credential_with_key(&self) -> CredentialWithKey {
         CredentialWithKey {
             credential: BasicCredential::new(self.did().into_bytes()).into(),
-            signature_key: self.key.public().to_vec().into(),
+            signature_key: self.key.mls_public().into(),
         }
     }
 

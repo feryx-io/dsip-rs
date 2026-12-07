@@ -10,16 +10,6 @@ listen = ["/ip4/0.0.0.0/tcp/4610"]
 # Add the overlay's bootstrap nodes: /dns4/<name>/tcp/4610/p2p/<PeerId> (or /ip4/…). Alone until then.
 bootstrap = []
 
-[mainline]
-enabled = true
-port = 6881
-server = true
-# Empty: the library's public bootstrap nodes. A list REPLACES them, so list your own other nodes (host:6881) and
-# keep a public one that answers: on the WAN testbed (2026-10-16) router.bittorrent.com did not reply, and a node
-# whose saved routing nodes had dwindled to one stale entry could not rejoin until its peers were listed here.
-# e.g. bootstrap = ["<other-node>:6881", "dht.libtorrent.org:25401", "relay.pkarr.org:6881"]
-bootstrap = []
-
 [http]
 # The hints API, for a TLS reverse proxy on this host. To serve it directly, listen on 0.0.0.0 instead.
 listen = "127.0.0.1:8080"

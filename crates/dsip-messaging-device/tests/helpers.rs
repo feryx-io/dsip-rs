@@ -19,7 +19,7 @@ const NOW: i64 = 1_790_000_000;
 
 fn device(identity: &str, dev: &str, caps: &[&str]) -> (String, String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, caps);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, caps, Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let did = d.did();
     (i.did(), did, Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))

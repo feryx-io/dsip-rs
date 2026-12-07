@@ -123,7 +123,8 @@ fn first_bad_step(expected: &Value, actual: &Value) -> Option<usize> {
 fn run_one(v: &Value) -> Result<(bool, Value, Value)> {
     let kind = v["kind"].as_str().unwrap_or("");
     let actual = match kind {
-        "envelope" | "transport" | "dht" => envelope_like(v),
+        "envelope" | "transport" => envelope_like(v),
+        "dht" => dht(v),
         "payload" => {
             let schema = v["input"]["schema"].as_str().unwrap_or("");
             match dsip_schema::validate_payload_as(schema, &v["input"]["payload"]) {
@@ -144,7 +145,6 @@ fn run_one(v: &Value) -> Result<(bool, Value, Value)> {
         "key-agreement" => dsip_schema::key_agreement::run_vector(v),
         "tn-binding" => dsip_number::run_vector(v),
         "alias-transparency" => dsip_kt::run_vector(v),
-        "pkarr" => dsip_core::pkarr::run_vector(v),
         "presence" => dsip_broadcast::presence::run_vector(v),
         "state" => return state(v),
         other => anyhow::bail!("unknown kind {other}"),
@@ -169,9 +169,6 @@ fn envelope_like(v: &Value) -> Value {
         return Verdict::reject_with(RejectCode::HelloRequired, "transport.hello-required").to_expect();
     }
     let size = frame.map(str::len).unwrap_or_else(|| env.frame().len());
-    if v["kind"] == "dht" {
-        return dht_tail(v, &ver, &ctx);
-    }
     let mut sem_ctx = SemanticContext::from_vector(&v["context"]);
     sem_ctx.encoded_size = Some(size);
     let pv = check_payload(&ver.payload, &sem_ctx);
@@ -185,11 +182,20 @@ fn envelope_like(v: &Value) -> Value {
     out
 }
 
-fn dht_tail(v: &Value, _ver: &envelope::Verified, ctx: &Context) -> Value {
-    // The crate owns the hint semantics; the runner only feeds it the frame and the existing record.
+fn dht(v: &Value) -> Value {
+    // The crate owns the hint pipeline; the runner feeds it the frame, the bundles the node holds and the existing
+    // record.
+    let resolver = Context::resolver_from_vector(&v["context"]);
+    let ctx = Context::from_vector(&v["context"], &resolver);
+    if let Err(verdict) = Envelope::from_value(&v["input"]["envelope"]) {
+        return verdict.to_expect();
+    }
     let frame = env_frame(&v["input"]["envelope"]);
     let existing = v["context"].get("existing").and_then(|e| Envelope::from_value(e).ok());
-    dsip_dht::record::evaluate(&frame, ctx, existing.as_ref()).to_expect()
+    let bundles: Vec<Vec<u8>> =
+        v["context"]["bundles"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(|b| b.as_bytes().to_vec())).collect();
+    let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b) == name).cloned();
+    dsip_dht::record::evaluate_with(&frame, &ctx, existing.as_ref(), &held).to_expect()
 }
 
 fn env_frame(env: &Value) -> String {

@@ -1,7 +1,7 @@
 //! Building the profile's envelopes.
 //!
 //! Spec: M§5 (every profile message is a DSIP-JOSE envelope whose `dsip` block names
-//! `messaging/1.0`, with the device or service key as signer and a lifetime inside M§5.1's bound),
+//! `messaging/2.0`, with the device or service key as signer and a lifetime inside M§5.1's bound),
 //! §10.2 (signature over the payload bytes), §13.2 (`hello`).
 
 use serde_json::{json, Value};
@@ -11,7 +11,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 
 /// Profile identifier (M§1).
-pub const PROFILE: &str = "messaging/1.0";
+pub const PROFILE: &str = "messaging/2.0";
 /// Lifetime of a profile envelope, seconds (M§5.1: ≤ 60).
 pub const TTL_S: i64 = 30;
 /// Lifetime of an `ephemeral` deposit, seconds (M§11.2: ≤ 10).
@@ -19,7 +19,7 @@ pub const EPHEMERAL_TTL_S: i64 = 10;
 
 /// The `dsip` version block of a profile message.
 pub fn version_block() -> Value {
-    json!({"core": "1.0", "min_core": "1.0", "profiles": [PROFILE], "extensions": [], "critical": []})
+    json!({"core": "2.0", "min_core": "2.0", "profiles": [PROFILE], "extensions": [], "critical": []})
 }
 
 /// A fresh ULID for `now` (seconds).
@@ -81,7 +81,7 @@ pub fn error(key: &KeyPair, to: &str, now: i64, in_reply_to: Option<&str>, reaso
 /// The service's `hello` answering a client's (§13.2, M§4.3).
 pub fn service_hello(key: &KeyPair, to_hello_id: &str, now: i64, capabilities: Value) -> Envelope {
     let p = json!({
-        "dsip": {"core": "1.0", "min_core": "1.0", "profiles": [], "extensions": [], "critical": []},
+        "dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
         "type": "hello", "id": new_id(now), "from": key.did(), "in_reply_to": to_hello_id,
         "capabilities": capabilities, "issued_at": now, "expires_at": now + TTL_S});
     sign(&p, key, &key.kid())
@@ -98,7 +98,7 @@ pub fn mailbox_capabilities(hub: bool, blob_endpoint: &str, max_blob_bytes: i64)
             "profiles": [PROFILE],
             "modes": ["sync", "queue"],
             "hub": hub,
-            "ciphersuites": [1],
+            "ciphersuites": [crate::MLS_CIPHERSUITE],
             "max_mls_bytes": crate::checks::MAX_MLS_BYTES,
             "mls_retention_s": 2_592_000,
             "blob_endpoint": blob_endpoint,
@@ -140,14 +140,14 @@ pub fn items(key: &KeyPair, to: &str, now: i64, in_reply_to: Option<&str>, items
     message(key, "items", to, now, TTL_S, fields)
 }
 
-/// The `items` envelope `build` makes of the longest prefix of `items` whose frame fits the `ws/1.0` cap, `next` the
+/// The `items` envelope `build` makes of the longest prefix of `items` whose frame fits the `ws/2.0` cap, `next` the
 /// last cursor it carries when any are left out (`next` as the page had it otherwise). The page the mailbox machine
 /// chose bounds the count (`limit`); this bounds the bytes, which the machine does not see. A device follows `next`
 /// with another sync, as it does for a page `limit` cut short. One item always goes: `MAX_MLS_BYTES` makes any item
 /// fit. Found on a phone whose 54 items (44,756 bytes, about 80 KB as one frame) were sent as one page: it refused the
 /// frame, reconnected and synced from the start again, every second.
 ///
-/// Spec: M§5.4 ("A mailbox MUST paginate so every `items` envelope fits the transport cap"), §13.2 (65,536 bytes).
+/// Spec: M§5.4 ("A mailbox MUST paginate so every `items` envelope fits the transport cap"), §13.2 (262,144 bytes).
 /// Impl: the prefix is found by measuring the signed frame (a binary search over the prefix's length), not estimated
 /// from the items' sizes. The mailbox machine pages by count; this is the paging by bytes the `items-pages` vectors test
 /// (spec-gap 180).

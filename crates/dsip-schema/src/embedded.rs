@@ -8,7 +8,7 @@
 
 macro_rules! schema {
     ($name:literal) => {
-        ($name, include_str!(concat!(env!("DSIP_SPEC"), "/v1.0/dsip-schemas-v1.0/dsip-schemas/schemas/", $name, ".schema.json")))
+        ($name, include_str!(concat!(env!("DSIP_SPEC"), "/v2.0/dsip-schemas-v2.0/dsip-schemas/schemas/", $name, ".schema.json")))
     };
 }
 
@@ -36,6 +36,9 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     schema!("delegation-revocation"),
     schema!("reachability-hint"),
     schema!("key-agreement-delegation"),
+    schema!("credential-bundle"),
+    schema!("device-delegation"),
+    schema!("protected-header"),
     schema!("alias-monitor"),
     schema!("presence"),
     schema!("grant-revocation"),

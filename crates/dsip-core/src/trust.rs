@@ -22,7 +22,7 @@ pub fn verification_basis(identity_did: &str, claims: &[Value]) -> String {
     }
     if let Some(rest) = identity_did.strip_prefix("did:web:") {
         format!("Domain verified (did:web:{rest})")
-    } else if identity_did.starts_with("did:key:") {
+    } else if identity_did.starts_with(crate::did::DID_DSIP) {
         "Self-issued identity".to_string()
     } else {
         "Unrecognized identity method".to_string()
@@ -112,7 +112,7 @@ mod tests {
         let tel = json!({"type": "tel", "number": "+15551234567", "attestation": "A", "verified": true, "verifier": "did:web:gw.example"});
         assert_eq!(verification_basis("did:web:gw.example", &[tel]), "Gateway attested by gw.example · STIR attestation A (verified)");
         assert_eq!(verification_basis("did:web:example.com:users:bob", &[]), "Domain verified (did:web:example.com:users:bob)");
-        assert_eq!(verification_basis("did:key:z6Mk...", &[]), "Self-issued identity");
+        assert_eq!(verification_basis("did:dsip:abc", &[]), "Self-issued identity");
     }
 
     #[test]

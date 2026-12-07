@@ -16,7 +16,7 @@ use crate::schemas::schema_ok;
 /// Maximum decoded size of an `mls`, `welcome`, `group_info`, `sealed` or `archive` value.
 ///
 /// Spec: M§5.1.
-pub const MAX_MLS_BYTES: usize = 24_576;
+pub const MAX_MLS_BYTES: usize = 131_072;
 /// Maximum `expires_at − issued_at` of every profile message.
 ///
 /// Spec: M§5.1 — delivery envelopes, not records.

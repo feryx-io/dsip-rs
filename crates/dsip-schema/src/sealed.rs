@@ -1,14 +1,14 @@
 //! Sealed bodies: stage 12b of the receive pipeline, and sealing for senders.
 //!
 //! Spec: §10.4 (extension `sealed-body/1.0`; spec-gap 97) — a type's sealable fields travel in `sealed`, HPKE-sealed
-//! to the addressee identity's X25519 key agreement key with `info` = `dsip sealed body v1` and AAD
+//! to the addressee identity's X-Wing key agreement key with `info` = `dsip sealed body v1` and AAD
 //! `type ‖ 0x00 ‖ id ‖ 0x00 ‖ from ‖ 0x00 ‖ to`; the plaintext is a §10.3 JSON object padded with spaces to a
 //! multiple of 256 bytes; the payload lists `sealed-body/1.0` in `dsip.extensions` and `dsip.critical`. The addressee
 //! opens it after the version check and before schema validation ([`open`]); a router never does.
 
 use serde_json::{Map, Value};
 
-use dsip_core::hpke::{hpke_open, hpke_seal, x25519_public, ALG};
+use dsip_core::hpke::{hpke_open, hpke_seal, xwing_public, ALG};
 use dsip_core::{b64, wire, RejectCode, Verdict};
 
 /// The extension identifier.
@@ -45,7 +45,7 @@ pub fn aad(p: &Value) -> Vec<u8> {
     [s("type"), s("id"), s("from"), s("to")].join(&0u8)
 }
 
-/// Stage 12b: open `sealed` with the addressee's X25519 secret and merge it into the clear fields.
+/// Stage 12b: open `sealed` with the addressee's X-Wing seed and merge it into the clear fields.
 ///
 /// Returns the merged payload and the opened keys (sorted), or the first failing condition: `sealed-not-critical` →
 /// `sealed-alg-unsupported` → `body-unseal-failed` → `sealed-plaintext-invalid` → `sealed-field-not-sealable` →
@@ -91,22 +91,24 @@ pub fn open(payload: &Value, sk: &[u8; 32]) -> Result<(Value, Vec<String>), Verd
     Ok((Value::Object(merged), keys))
 }
 
-/// Seal every sealable field present in `payload` to the addressee key `pk_r`, as a §10.4 sender.
+/// Seal every sealable field present in `payload` to the addressee's X-Wing key `pk_r`, as a §10.4 sender. `false`,
+/// and the payload unchanged, when `pk_r` is not an X-Wing key.
 ///
 /// Moves the fields into `sealed`, pads the plaintext and lists the extension in `dsip.extensions` and `dsip.critical`.
 /// A payload with nothing sealable is left unchanged. Call it before signing: the signature must cover `sealed`.
 ///
-/// Spec: §10.4 "Construction". Impl: callers pass a fresh random `sk_e`.
-pub fn seal(payload: &mut Value, pk_r: &[u8; 32], sk_e: &[u8; 32]) {
+/// Spec: §10.4 "Construction". Impl: callers pass a fresh random `eseed` (`dsip_core::hpke::fresh_eseed`).
+pub fn seal(payload: &mut Value, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
     let allowed = sealable(payload["type"].as_str().unwrap_or(""));
-    let Some(obj) = payload.as_object_mut() else { return };
+    let Some(src) = payload.as_object() else { return true };
+    let mut obj = src.clone();
     let body: Map<String, Value> = allowed.iter().filter_map(|k| obj.remove(*k).map(|v| (k.to_string(), v))).collect();
     if body.is_empty() {
-        return;
+        return true;
     }
     let mut pt = serde_json::to_vec(&body).expect("json");
     pt.resize(pt.len().div_ceil(PAD) * PAD, b' ');
-    let (enc, ct) = hpke_seal(pk_r, INFO, &aad(&Value::Object(obj.clone())), &pt, sk_e);
+    let Some((enc, ct)) = hpke_seal(pk_r, INFO, &aad(&Value::Object(obj.clone())), &pt, eseed) else { return false };
     obj.insert("sealed".into(), serde_json::json!({"alg": ALG, "enc": b64::encode(&enc), "ct": b64::encode(&ct)}));
     for list in ["extensions", "critical"] {
         if let Some(Value::Array(a)) = obj.get_mut("dsip").and_then(|d| d.get_mut(list)) {
@@ -115,9 +117,11 @@ pub fn seal(payload: &mut Value, pk_r: &[u8; 32], sk_e: &[u8; 32]) {
             }
         }
     }
+    *payload = Value::Object(obj);
+    true
 }
 
-/// The X25519 public key a sender seals to, from the addressee's secret (tests and `did:key` derivation).
-pub fn public_key(sk: &[u8; 32]) -> [u8; 32] {
-    x25519_public(sk)
+/// The X-Wing key a sender seals to, from the addressee's seed (tests).
+pub fn public_key(seed: &[u8; 32]) -> Vec<u8> {
+    xwing_public(seed)
 }

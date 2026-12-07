@@ -9,7 +9,7 @@
 //! Impl: every decision comes from `dsip_messaging::{mailbox::Mailbox, hub::Hub}` and, for commits,
 //! `dsip_mls::HubView`; this module only moves bytes and keeps the payloads the cursors name.
 //! One instance serves the owner identities it is configured with ([`MailboxConfig::owners`]) and, with
-//! [`MailboxConfig::serve_any`] N, up to N more that enrol by binding with a verified `hello` — how a `did:key` identity with no
+//! [`MailboxConfig::serve_any`] N, up to N more that enrol by binding with a verified `hello` — how a `did:dsip` identity with no
 //! document comes to have a mailbox (spec-gap 115); it hubs the groups whose deposits name it. A member whose
 //! identity has no document is reached through its DHT reachability hint's `DSIPMailbox` endpoint (M§4.2), looked
 //! up on the hints nodes in [`MailboxConfig::hints_nodes`]. An owner
@@ -965,7 +965,7 @@ impl Service {
 /// Publish scheduled hints whose time has come on the hints nodes (W§4.5 "Publishing"; Hints Profile §10): each is
 /// the frame its device signed, posted as any publisher posts a hint. A node that does not take it is logged; the
 /// device's next scheduled hint follows within the hint's lifetime.
-async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<(String, dsip_wake::ScheduledHint)>) {
+async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<dsip_transport::waker::DueHint>) {
     let pem = ca.as_deref().and_then(|p| std::fs::read(p).ok());
     let Ok(client) = dsip_transport::hints::HintsClient::new(nodes, pem.as_deref()) else { return };
     dsip_transport::waker::publish_scheduled(client, due).await;
@@ -1033,7 +1033,7 @@ pub struct MailboxConfig {
     /// DID document files, re-read when resolving.
     pub resolver_files: Vec<PathBuf>,
     /// Fetch `did:web` documents over HTTPS (§7.2, §8.1), after [`MailboxConfig::resolver_files`]. `None`: only the
-    /// files (and `did:key`) verify.
+    /// files (and `did:dsip`) verify.
     pub did_web: Option<Arc<WebDocuments>>,
     /// Trust anchor for dialling peer mailboxes.
     pub ca: Option<PathBuf>,
@@ -1188,17 +1188,12 @@ impl MailboxServer {
         }
         std::fs::create_dir_all(&cfg.state)?;
         let key_path = cfg.state.join("service.key");
+        // Impl: the key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`)
         let key = if key_path.exists() {
-            let hex = std::fs::read_to_string(&key_path)?;
-            let mut seed = [0u8; 32];
-            for (i, c) in hex.trim().as_bytes().chunks(2).enumerate().take(32) {
-                seed[i] = std::str::from_utf8(c).ok().and_then(|c| u8::from_str_radix(c, 16).ok())
-                    .ok_or_else(|| bad("service.key", "not hex"))?;
-            }
-            KeyPair::from_seed(seed)
+            KeyPair::from_hex(&std::fs::read_to_string(&key_path)?).ok_or_else(|| bad("service.key", "not a key"))?
         } else {
             let k = KeyPair::generate();
-            std::fs::write(&key_path, k.seed().iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+            std::fs::write(&key_path, k.secret_hex())?;
             k
         };
         std::fs::write(cfg.state.join("service.did"), key.did())?;
@@ -1598,7 +1593,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                 let now = now_s();
                 // Addressed from the rejected hello's own (unverified) fields: it is only ever sent back on this socket.
                 let claimed = Envelope::from_frame(&first).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
-                let mut body = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": [], "extensions": [], "critical": []},
+                let mut body = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
                     "type": "error", "id": wire::new_id(now), "from": st.key.did(), "to": claimed["from"],
                     "reason": "transport.hello-rejected", "detail": r.code, "issued_at": now, "expires_at": now + wire::TTL_S});
                 if let Some(h) = claimed["id"].as_str() {
@@ -2263,7 +2258,7 @@ fn hub_deposit(
 
 /// Deposit into a member identity's mailbox (M§6.5 rule 5), on the connection kept for that identity; the mailbox is
 /// resolved when the connection is dialled: its DID document (M§4.2, authoritative), or for an identity with no
-/// document its reachability hint's `DSIPMailbox` endpoint (M§4.2 `did:key`; §8.1 rule 6: a hint, never authority),
+/// document its reachability hint's `DSIPMailbox` endpoint (M§4.2 `did:dsip`; §8.1 rule 6: a hint, never authority),
 /// looked up on the hints nodes (DHT Hints Profile §10). The deposit is addressed to the resolved mailbox there —
 /// or, when that mailbox is this service, taken in-process. An identity enrolled here (spec-gap 115) whose hint
 /// names another mailbox is reached there: what it advertises decides, not where it once bound.
@@ -2324,7 +2319,7 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 }
 
 /// Resolve `identity`'s mailbox to `(mailbox DID, uri)`: the document's entries through the vector-pinned
-/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select`)
+/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_with`)
 /// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
 /// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
 async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String)> {
@@ -2360,6 +2355,8 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                 b.build().ok()?
             };
             let mut frames: Vec<String> = vec![];
+            // DHT Hints Profile §5, §10: the credential bundles the nodes return, each hint verified with the one it names
+            let mut bundles: Vec<String> = vec![];
             for n in &nodes {
                 let url = format!("{}/dsip/v1/hints/{}", n.trim_end_matches('/'), identity);
                 match http.get(&url).send().await {
@@ -2370,6 +2367,11 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                                 frames.push(f.to_string());
                             }
                         }
+                        for b in v["credentials"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            if !bundles.iter().any(|x| x == b) {
+                                bundles.push(b.to_string());
+                            }
+                        }
                     }
                     Ok(r) => tracing::info!("hints for {identity} at {n}: {}", r.status()),
                     Err(e) => tracing::info!("hints for {identity} at {n}: {e}"),
@@ -2377,7 +2379,9 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             }
             let resolver = StaticResolver::default();
             let ctx = Context::new(now_s(), &resolver);
-            let (winner, _) = dsip_dht::record::select(&frames, &ctx);
+            // a bundle is found by hashing what was received, so a node cannot pass one off as another
+            let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b.as_bytes()) == name).map(|b| b.clone().into_bytes());
+            let (winner, _) = dsip_dht::record::select_with(&frames, &ctx, &held);
             let Some(hint) = winner.filter(|h| h.subject == identity) else {
                 // Impl (DSIP spec-gap 196): an identity enrolled here (M§4.1) whose hint has lapsed is delivered to
                 // here. A hint lives an hour and only a device re-signs it, so a sleeping phone has none: without
@@ -2704,11 +2708,13 @@ mod tests {
         wire::payload_of(env).expect("payload")
     }
 
-    /// The phone's case: 54 items, about 830 bytes each, too many for one frame. Spec: M§5.4, §13.2.
+    /// The phone's case: 54 items, too many for one frame. Under 2.0 an MLS application message is 2.5 KB at the
+    /// least (its ML-DSA-44 signature, M§6.1) and the frame cap 262,144 bytes: about 6,000 bytes each here.
+    /// Spec: M§5.4, §13.2.
     #[test]
     fn a_page_too_big_for_one_frame_is_cut_at_the_cap_and_says_where_to_go_on() {
         let key = KeyPair::generate();
-        let items = items_of(54, 830);
+        let items = items_of(54, 6000);
         assert!(build(&key)(items.clone(), Value::Null).frame().len() > dsip_core::WS_MAX_ENVELOPE_BYTES, "the whole page must not fit");
         let env = wire::fit_items(items.clone(), Value::Null, build(&key));
         let p = page(&env);

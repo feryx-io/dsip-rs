@@ -85,7 +85,7 @@ pub struct RelayConfig {
     /// Maximum seconds an envelope is held for an offline recipient (advertised as `offline_retention_s`).
     pub offline_retention: i64,
     /// Fetch the `did:web` documents of identities binding here over HTTPS (§7.2, §8.1), after the documents given to
-    /// [`RelayServer::new`]. `None`: only those documents (and `did:key`) verify.
+    /// [`RelayServer::new`]. `None`: only those documents (and `did:dsip`) verify.
     pub did_web: Option<Arc<WebDocuments>>,
     /// Keep the store-and-forward queue, and the recipients the relay knows, on disk, so a restarted relay delivers
     /// what it held (§13.3). `None`: in memory only, lost on a restart.
@@ -134,7 +134,7 @@ pub struct RelayServer {
 
 impl RelayServer {
     /// A relay signing as `key`, verifying `did:web` identities against the documents `resolver` holds, then those
-    /// [`RelayConfig::did_web`] fetches (§8.1: without either only `did:key` identities can bind). Its clock does not run until [`RelayServer::spawn_clock`].
+    /// [`RelayConfig::did_web`] fetches (§8.1: without either only `did:dsip` identities can bind). Its clock does not run until [`RelayServer::spawn_clock`].
     pub fn new(key: KeyPair, resolver: StaticResolver, cfg: RelayConfig) -> RelayServer {
         let did = key.did();
         let liveness = cfg.liveness;
@@ -322,7 +322,7 @@ struct State {
     /// Presence record frames by record id, with their `expires_at` (P§3: notify bodies carry the signed record).
     presence_frames: HashMap<String, (String, i64)>,
     /// `delegation-revocation` records handed to this relay (§7.4, v0.8; spec-gap 57): applied to every later
-    /// `hello` and frame. A `did:key` identity has no document, so this is where its revocations reach the relay.
+    /// `hello` and frame. A `did:dsip` identity has no document, so this is where its revocations reach the relay.
     revocations: Vec<Envelope>,
     /// Counters and the sessions followed for the status page (`--status-listen`).
     stats: status::Stats,
@@ -336,7 +336,7 @@ impl State {
                 let to = send["to"].as_str().unwrap_or("").to_string();
                 let now = now_s();
                 let mut p = json!({
-                    "dsip": {"core": "1.0", "min_core": "1.0", "profiles": [dsip_broadcast::PROFILE], "extensions": [], "critical": []},
+                    "dsip": {"core": "2.0", "min_core": "2.0", "profiles": [dsip_broadcast::PROFILE], "extensions": [], "critical": []},
                     "type": send["type"], "id": Ulid::generate().as_str(), "from": self.key.did(), "to": to,
                     "issued_at": now, "expires_at": now + 30,
                 });

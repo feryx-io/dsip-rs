@@ -20,10 +20,10 @@ const RELAY: &str = "did:key:z6MkhzX9qTeXBWkucyMVric1E9JrqUD5LPAkD2BNavakAptf";
 fn core(seed: u8, device_seed: u8, name: &str, sealing: bool) -> Core {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([device_seed; 32]);
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
     let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() };
     let cfg = CoreConfig {
-        unseal_keys: vec![(controller.did(), dsip_core::hpke::x25519_from_ed25519_seed(&controller.seed()))],
+        unseal_keys: vec![(controller.did(), controller.ka_seed())],
         presence: sealing.then(|| PresenceSealing { sealed: BTreeSet::from(["main".to_string()]), t_rotate: None }),
         ..Default::default()
     };
@@ -65,7 +65,7 @@ fn grant(grantor: &mut Core, grantee: &mut Core, intro: &str, grant: &str, now: 
 
 /// A record of `c`'s device for no audience, signed (and sealed when `c` seals `main`).
 fn record(c: &mut Core, state: &str, seq: i64, now: i64) -> String {
-    let p = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": ["presence/0.1"], "extensions": [], "critical": []},
+    let p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["presence/0.1"], "extensions": [], "critical": []},
                    "type": "presence", "to": RELAY, "subject": id(c), "device": c.keys().device.did(), "state": state, "seq": seq});
     c.sign_presence(p, now, 300).unwrap()
 }

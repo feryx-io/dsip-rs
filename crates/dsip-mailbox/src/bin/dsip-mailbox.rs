@@ -34,7 +34,7 @@ struct Args {
     #[arg(long = "owner")]
     owners: Vec<String>,
     /// Serve up to this many further identities that enrol by binding here with a verified `hello` (spec-gap 115):
-    /// an operator's mailbox open to `did:key` identities, as the browser client's are. Unset: only `--owner`.
+    /// an operator's mailbox open to `did:dsip` identities, as the browser client's are. Unset: only `--owner`.
     #[arg(long)]
     serve_any: Option<usize>,
     /// Hints nodes (`https://host:port`, repeatable) asked for the `DSIPMailbox` hint of a member identity that has no
@@ -50,7 +50,7 @@ struct Args {
     /// DID document files (re-read when resolving, so documents may be written after startup).
     #[arg(long = "resolver-file")]
     resolver_files: Vec<PathBuf>,
-    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --resolver-file documents, and `did:key`, verify.
+    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --resolver-file documents, and `did:dsip`, verify.
     #[arg(long)]
     no_fetch_did_web: bool,
     /// Seconds a fetched `did:web` document is reused before it is fetched again.

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
-use dsip_core::envelope::{self, Envelope};
+use dsip_core::envelope::Envelope;
 use dsip_core::keys::KeyPair;
 use dsip_messaging_device::blob::Tried;
 use dsip_messaging_device::messenger::{Error, Messenger as Inner};
@@ -21,7 +21,7 @@ use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorde
                             RecordingAccepted, SealedBlob};
 
 use crate::types::{ByIdentity, Events, Grants, Json, Outages, RelayHello};
-use crate::{js, unhex};
+use crate::js;
 
 // Errors stay the strings this binding has always thrown; only values became objects (dsip-rs B3c).
 
@@ -472,7 +472,7 @@ impl Messenger {
 /// from a file holds only its own key).
 pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<String, JsValue> {
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
-    let controller = KeyPair::from_seed(unhex(id["controller_seed_hex"].as_str().ok_or_else(|| JsValue::from_str("no identity key on this device"))?)?);
+    let controller = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex).ok_or_else(|| JsValue::from_str("no identity key on this device"))?;
     let old = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
     let mut caps = dsip_core::delegation::capabilities(&old);
     for c in ["dsip.messaging"].into_iter().chain(extra) {
@@ -481,12 +481,12 @@ pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<
         }
     }
     let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), id["device"].as_str().unwrap_or(""), now - 60, now + 365 * 86_400, &caps_ref);
-    let kid = if id["identity"].as_str().is_some_and(|i| i.starts_with("did:web:")) {
-        format!("{}#key-1", id["identity"].as_str().unwrap_or(""))
-    } else {
-        controller.kid()
-    };
-    id["delegation"] = json!(envelope::sign(&payload, &controller, &kid).frame());
+    // §7.4: a delegation granting `dsip.messaging` names the device's MLS key; the device's key is in this JSON
+    let device = crate::key_of(&id, "device_seed_hex")?;
+    let identity = id["identity"].as_str().unwrap_or("").to_string();
+    let kid = if identity.starts_with("did:web:") { format!("{identity}#key-1") } else { controller.kid() };
+    let subject = if identity.starts_with("did:web:") { identity } else { controller.did() };
+    let delegation = dsip_core::delegation::issue(&controller, &kid, &subject, &device.did(), &caps_ref, Some(&device.mls_public()), now - 60, now + 365 * 86_400);
+    id["delegation"] = json!(delegation.frame());
     Ok(id.to_string())
 }

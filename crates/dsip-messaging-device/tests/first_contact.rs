@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{encode_payload, sign_bytes, Context};
 use dsip_core::keys::KeyPair;
-use dsip_messaging::first_contact::{seal_introduction, x25519_from_ed25519_seed, x25519_public};
+use dsip_messaging::first_contact::{seal_introduction, xwing_public};
 use dsip_messaging::wire;
 use dsip_messaging_device::first_contact::{received, Received};
 
@@ -28,11 +28,12 @@ fn introductions_checked_then_opened() {
     let (alice, bob) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("bob"));
     let resolver = StaticResolver::default();
     let ctx = Context::new(NOW, &resolver);
-    let seed = bob.seed();
+    let seed = bob.ka_seed();
 
-    // a sealed purpose opens with the identity key (M§6.9, spec-gap 55); a device without it keeps the request unread
+    // a sealed purpose opens with the identity's X-Wing key agreement seed (M§6.9, core §7.2); a device without it
+    // keeps the request unread
     let mut p = introduction(&alice.did(), &bob.did(), "lunch?");
-    seal_introduction(&mut p, "lunch?", &x25519_public(&x25519_from_ed25519_seed(&seed)), &[9; 32]);
+    assert!(seal_introduction(&mut p, "lunch?", bob.ka_public(), &[9; 64]));
     let it = item("introduction", &alice, &p);
     let Received::Request(r) = received(&it, &bob.did(), &ctx, NOW, Some(&seed)) else { panic!("a request") };
     assert_eq!((r.from.as_str(), r.purpose.as_deref(), r.sealed), (alice.did().as_str(), Some("lunch?"), true));
@@ -54,7 +55,7 @@ fn introductions_checked_then_opened() {
 
     // sealed to someone else: does not open
     let mut other = introduction(&alice.did(), &bob.did(), "x");
-    seal_introduction(&mut other, "x", &x25519_public(&x25519_from_ed25519_seed(&alice.seed())), &[9; 32]);
+    assert!(seal_introduction(&mut other, "x", alice.ka_public(), &[9; 64]));
     let got = received(&item("introduction", &alice, &other), &bob.did(), &ctx, NOW, Some(&seed));
     assert!(matches!(got, Received::BadIntroduction { ref code, .. } if code == "sealed-open-failed"), "{got:?}");
 
@@ -85,24 +86,24 @@ fn grants_kept_for_messaging() {
 }
 
 #[test]
-fn a_purpose_sealed_to_a_delegated_key_opens_with_it_and_one_sealed_to_the_derived_key_still_does() {
-    // core §7.3 (spec-gap 179): a device holding the delegated secret first, then the derived one
+fn a_purpose_sealed_to_a_delegated_key_opens_with_it_and_one_sealed_to_the_records_own_key_still_does() {
+    // core §7.3 (spec-gap 179): a device holding the delegated secret first, then the key record's own `#ka`
     use dsip_messaging_device::first_contact::received_with;
     let (alice, bob) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("bob"));
     let resolver = StaticResolver::default();
     let ctx = Context::new(NOW, &resolver);
     let delegated = [7u8; 32];
-    let secrets = [delegated, x25519_from_ed25519_seed(&bob.seed())];
-    let opened = |pk: [u8; 32], secrets: &[[u8; 32]]| {
+    let secrets = [delegated, bob.ka_seed()];
+    let opened = |pk: Vec<u8>, secrets: &[[u8; 32]]| {
         let mut p = introduction(&alice.did(), &bob.did(), "lunch?");
-        seal_introduction(&mut p, "lunch?", &pk, &[9; 32]);
+        assert!(seal_introduction(&mut p, "lunch?", &pk, &[9; 64]));
         match received_with(&item("introduction", &alice, &p), &bob.did(), &ctx, NOW, secrets) {
             Received::Request(r) => r.purpose,
             other => panic!("{other:?}"),
         }
     };
-    assert_eq!(opened(x25519_public(&delegated), &secrets), Some("lunch?".into()), "sealed to the delegated key");
-    assert_eq!(opened(x25519_public(&secrets[1]), &secrets), Some("lunch?".into()), "a sender that has not seen it");
-    // a device holding only the delegated key opens what is sealed to it, and nothing sealed to the derived key
-    assert_eq!(opened(x25519_public(&delegated), &secrets[..1]), Some("lunch?".into()));
+    assert_eq!(opened(xwing_public(&delegated), &secrets), Some("lunch?".into()), "sealed to the delegated key");
+    assert_eq!(opened(xwing_public(&secrets[1]), &secrets), Some("lunch?".into()), "a sender that has not seen it");
+    // a device holding only the delegated key opens what is sealed to it, and nothing sealed to the record's own key
+    assert_eq!(opened(xwing_public(&delegated), &secrets[..1]), Some("lunch?".into()));
 }

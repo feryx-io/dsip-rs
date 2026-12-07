@@ -12,7 +12,7 @@ use crate::verdict::{RejectCode, Verdict};
 /// Spec: §11.2 — "a responder must indicate the selected mutually supported version."
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supported {
-    /// Core version, e.g. `1.0`.
+    /// Core version, e.g. `2.0`.
     pub core: String,
     /// Supported profile identifiers, e.g. `interactive-media/1.0`.
     pub profiles: Vec<String>,
@@ -22,7 +22,7 @@ pub struct Supported {
 
 impl Default for Supported {
     fn default() -> Self {
-        Supported { core: "1.0".into(), profiles: vec!["interactive-media/1.0".into()], extensions: vec![] }
+        Supported { core: "2.0".into(), profiles: vec!["interactive-media/1.0".into()], extensions: vec![] }
     }
 }
 
@@ -35,7 +35,7 @@ impl Supported {
     /// it, spec-gap 142).
     pub fn all_known() -> Supported {
         Supported {
-            core: "1.0".into(),
+            core: "2.0".into(),
             profiles: vec!["interactive-media/1.0".into(), "verified-broadcast/1.0".into(), "presence/0.1".into(), "presence/0.2".into()],
             extensions: vec!["sealed-body/1.0".into()],
         }
@@ -51,7 +51,7 @@ impl Supported {
                 .unwrap_or_default()
         };
         Supported {
-            core: v.get("core").and_then(Value::as_str).unwrap_or("1.0").to_string(),
+            core: v.get("core").and_then(Value::as_str).unwrap_or("2.0").to_string(),
             profiles: strs("profiles"),
             extensions: strs("extensions"),
         }
@@ -79,8 +79,9 @@ pub fn check_version(payload: &Value, supported: &Supported) -> Verdict {
     ) else {
         return Verdict::accept();
     };
-    // §11.2: major versions are incompatible by default; the sender's floor must not exceed ours.
-    if core.0 != mine.0 || min_core > mine {
+    // §11.2: major versions are incompatible by default; the sender's floor must not exceed ours. §11.4 (spec-gap
+    // 206): the floor is of our major version too, so a payload that would accept 1.0 is refused by a 2.0 receiver.
+    if core.0 != mine.0 || min_core.0 != mine.0 || min_core > mine {
         return Verdict::reject_with(RejectCode::VersionUnsupported, "session.unsupported-core-version");
     }
     if let Some(crit) = blk.get("critical").and_then(Value::as_array) {

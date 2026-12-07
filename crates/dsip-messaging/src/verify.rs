@@ -63,11 +63,11 @@ impl Inbound {
 /// own binding: a deposit forwarded by a mailbox, or an `origin` (M§5.1, M§14.2). The delegation must be
 /// for this device and carry `dsip.messaging` (M§6.2).
 pub fn delegated_identity(verified: &Verified, ctx: &Context) -> Option<String> {
-    verified.header.delegations.iter().find_map(|d| {
-        let subject = dsip_core::b64::decode(&d.payload)
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|p| p["subject"].as_str().map(String::from))?;
-        dsip_core::delegation::verify_delegation_for(d, &subject, &verified.signer_did, "dsip.messaging", ctx)
+    // §7.2: the key records the message presents also serve the delegations in its header
+    let carried = verified.header.key_records();
+    verified.header.delegation_envelopes().iter().find_map(|d| {
+        let (subject, _) = dsip_core::delegation::names(d)?;
+        dsip_core::delegation::verify_delegation_at(d, &subject, &verified.signer_did, "dsip.messaging", ctx, &carried, ctx.now)
             .ok()
             .then_some(subject)
     })
@@ -118,7 +118,7 @@ mod tests {
     const NOW: i64 = 1_790_000_000;
 
     fn grant(from: &str) -> serde_json::Value {
-        json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": ["messaging/1.0"], "extensions": [], "critical": []},
+        json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []},
                "type": "grant", "id": "01M2NE6VSRPZKD9QDNPW24DYCT", "from": from, "to": "did:web:alice.example",
                "session": "01M2NE6VSRPZKD9QDNPW24DYCT", "scope": ["dsip.message"], "valid_until": NOW + 86400,
                "issued_at": NOW, "expires_at": NOW + 30})
@@ -133,7 +133,7 @@ mod tests {
         resolver.insert(dsip_core::did::DidDocument::minimal_web("did:web:bob.example", &bob.public(), None));
         let ctx = Context::new(NOW, &resolver);
         let deleg_caps = |device: &KeyPair, caps: &[&str]| {
-            sign(&delegation_payload("did:web:bob.example", &device.did(), NOW - 60, NOW + 86400, caps), &bob, "did:web:bob.example#key-1")
+            sign(&delegation_payload("did:web:bob.example", &device.did(), NOW - 60, NOW + 86400, caps, Some(&device.mls_public())), &bob, "did:web:bob.example#key-1")
         };
         let deleg = |device: &KeyPair| deleg_caps(device, &["dsip.signaling", "dsip.messaging"]);
         let compact = |e: Envelope| format!("{}.{}.{}", e.protected, e.payload, e.signature);

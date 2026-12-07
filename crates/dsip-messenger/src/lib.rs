@@ -277,29 +277,29 @@ pub fn mailbox_of(identity: &str, resolver: &StaticResolver) -> Result<(String, 
 }
 
 /// The DID document an identity serves (§7.2, as `did:web` does) to be reachable for messaging: its controller key as
-/// `#key-1`, the X25519 key sealed introductions are encrypted to (M§6.9; spec-gap 55: derived from the controller
-/// key), and one `DSIPMailbox` service naming its mailbox (M§4.2).
+/// `#key-1` (a `JsonWebKey` holding the composite key as an AKP JWK, §7.2), the X-Wing key sealed introductions are
+/// encrypted to (M§6.9; core §7.3: the controller key's own key agreement key, never derived from its signing key),
+/// and one `DSIPMailbox` service naming its mailbox (M§4.2).
 ///
-/// Spec: M§4.2, M§6.9.
+/// Spec: §7.2, M§4.2, M§6.9.
 pub fn did_document(identity: &str, controller: &KeyPair, mailbox_did: &str, mailbox_uri: &str) -> Value {
-    let x25519 = dsip_messaging::first_contact::x25519_public(&dsip_messaging::first_contact::x25519_from_ed25519_seed(&controller.seed()));
     json!({
         "keyAgreement": [{
-            "id": format!("{identity}#key-agreement-1"), "type": "Multikey", "controller": identity,
-            "publicKeyMultibase": dsip_core::did::multibase_x25519(&x25519),
+            "id": format!("{identity}#key-agreement-1"), "type": "JsonWebKey", "controller": identity,
+            "publicKeyJwk": dsip_core::did::jwk_ka(controller.ka_public()),
         }],
-        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/jws-2020/v1"],
         "id": identity,
         "verificationMethod": [{
-            "id": format!("{identity}#key-1"), "type": "Multikey", "controller": identity,
-            "publicKeyMultibase": dsip_core::did::multibase_ed25519(&controller.public()),
+            "id": format!("{identity}#key-1"), "type": "JsonWebKey", "controller": identity,
+            "publicKeyJwk": dsip_core::did::jwk_sig(controller.public()),
         }],
         "authentication": [format!("{identity}#key-1")],
         "assertionMethod": [format!("{identity}#key-1")],
         "service": [{
             "id": format!("{identity}#dsip-mailbox"), "type": "DSIPMailbox",
             "serviceEndpoint": {
-                "uri": mailbox_uri, "bindings": ["ws/1.0"], "mailbox": mailbox_did, "priority": 0,
+                "uri": mailbox_uri, "bindings": ["ws/2.0"], "mailbox": mailbox_did, "priority": 0,
                 "profiles": [wire::PROFILE], "accepts": ["text", "audio", "image", "file"],
                 "voicemail": {"max_duration_s": 180},
             },
@@ -307,13 +307,14 @@ pub fn did_document(identity: &str, controller: &KeyPair, mailbox_did: &str, mai
     })
 }
 
-/// The identity JSON [`Engine::open`] takes: the identity, its device and controller seeds, the delegation to the
-/// device and a display name.
+/// The identity JSON [`Engine::open`] takes: the identity, its device and controller keys (each as
+/// [`KeyPair::secret_hex`], under the 1.0 member names `device_seed_hex` and `controller_seed_hex`), the delegation
+/// to the device and a display name.
 pub fn engine_identity(identity: &str, device: &KeyPair, controller: &KeyPair, delegation: &Envelope, display_name: &str) -> String {
     engine_identity_with(identity, device, Some(controller), delegation, display_name, None)
 }
 
-/// As [`engine_identity`], with the X25519 secret of a key agreement key the identity delegated (core §7.3,
+/// As [`engine_identity`], with the X-Wing seed of a key agreement key the identity delegated (core §7.3,
 /// spec-gap 179): sealed introductions open with it first. A device that joined without the identity key passes no
 /// `controller`, and opens with the key agreement key alone.
 pub fn engine_identity_with(
@@ -325,10 +326,10 @@ pub fn engine_identity_with(
     key_agreement: Option<&[u8; 32]>,
 ) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mut v = json!({"identity": identity, "device_seed_hex": hex(&device.seed()), "delegation": delegation.frame(),
+    let mut v = json!({"identity": identity, "device_seed_hex": device.secret_hex(), "delegation": delegation.frame(),
            "display_name": display_name});
     if let Some(c) = controller {
-        v["controller_seed_hex"] = json!(hex(&c.seed()));
+        v["controller_seed_hex"] = json!(c.secret_hex());
     }
     if let Some(sk) = key_agreement {
         v["key_agreement_secret_hex"] = json!(hex(sk));
@@ -407,7 +408,11 @@ impl<S: Store> Messenger<S> {
         let hint = hints.lookup(identity, &files, now).await.ok_or_else(|| {
             Error::NoMailbox(format!("no document for {identity}, and no verified hint on {} node(s)", hints.nodes().len()))
         })?;
-        // the key agreement delegation it carries: introductions to it are sealed to that key (core §7.3)
+        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
+        // are taken from; introductions to it are sealed to that key (core §7.3), else to its record's `#ka`
+        for record in &hint.keys {
+            self.m.hold_key_record(record);
+        }
         if let Some(ka) = &hint.key_agreement {
             self.m.hold_key_agreement(ka, now);
         }
@@ -699,14 +704,19 @@ impl<S: Store> Messenger<S> {
 
     /// Leave `hints` with our mailbox, to be published at their times while this device sleeps (W§4.5): scheduled
     /// hints in the order of their times ([`dsip_transport::hints::schedule`]). They go in as many messages as the
-    /// frame cap needs, the first with `replace`, so what the mailbox held for this device before is dropped. No
-    /// hints ends the schedule. Returns the mailbox's verified answer to the last message, or the first refusal.
-    /// Spec: W§4.5.
-    pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
-        let batches = dsip_wake::schedule_batches(hints);
+    /// frame cap needs, the first with `replace`, so what the mailbox held for this device before is dropped, and
+    /// with `credentials`, the credential bundle the hints name ([`dsip_transport::hints::credentials`]), which the
+    /// mailbox keeps and publishes with them. No hints ends the schedule. Returns the mailbox's verified answer to
+    /// the last message, or the first refusal.
+    /// Spec: W§4.5 (2.0, spec-gap 205).
+    pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope],
+                               credentials: Option<&dsip_transport::hints::Credentials>) -> Result<dsip_transport::wake::Answer> {
+        let bundle = credentials.map(|c| c.text.as_str());
+        let batches = dsip_wake::schedule_batches(hints, bundle);
         let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
         for (i, batch) in batches.iter().enumerate() {
-            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, Self::now() as i64);
+            // Impl: the first message carries the bundle; the mailbox holds it for the ones that follow
+            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, if i == 0 { bundle } else { None }, Self::now() as i64);
             answer = self.wake_request(host, msg).await?;
             if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
                 break;

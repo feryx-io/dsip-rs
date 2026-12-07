@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run -p dsip-cli -- identity init --dir /tmp/alice --name Alice     # an identity directory
-//! cargo run -p dsip-phone --example softphone -- /tmp/alice wss://127.0.0.1:8443/dsip relay/cert.pem [did:key:…]
+//! cargo run -p dsip-phone --example softphone -- /tmp/alice wss://127.0.0.1:8443/dsip relay/cert.pem [did:dsip:…]
 //! ```
 
 use dsip_phone::{AnswerPolicy, Identity, Media, Outcome, Phone};

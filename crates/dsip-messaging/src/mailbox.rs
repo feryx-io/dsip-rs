@@ -837,7 +837,7 @@ pub fn blob_replicate(inp: &Value) -> Value {
 /// [`crate::wire::fit_items`] by bytes, signed with the fixture key `context.mailbox_key`. Reports what every
 /// conforming mailbox shares, not where it splits: `{cursors, fit, within_limit, next_chain}`.
 ///
-/// Spec: M§5.4 (every `items` envelope fits the transport cap; spec-gap 180), §13.2 (65,536 bytes).
+/// Spec: M§5.4 (every `items` envelope fits the transport cap; spec-gap 180), §13.2 (262,144 bytes).
 pub fn items_pages(v: &Value) -> Value {
     let (ctx, inp) = (&v["context"], &v["input"]);
     let key = dsip_core::keys::KeyPair::from_fixture_name(ctx["mailbox_key"].as_str().unwrap_or(""));

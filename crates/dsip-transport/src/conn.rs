@@ -1,10 +1,10 @@
-//! A client `ws/1.0` connection: dial, `hello` exchange, framed send/receive.
+//! A client `ws/2.0` connection: dial, `hello` exchange, framed send/receive.
 //!
 //! Spec: §13.2 — connections are client-initiated over `wss`; the first
 //! envelope MUST be a `hello`; the relay's `hello` MUST echo our id in
 //! `in_reply_to` (close on mismatch, §20.5) and carry `capabilities` with
-//! `max_envelope_bytes = 65536`; one envelope per text frame; frames over
-//! 65,536 bytes are rejected (close 1009); Ping/Pong keepalive.
+//! `max_envelope_bytes = 262144`; one envelope per text frame; frames over
+//! 262,144 bytes are rejected (close 1009); Ping/Pong keepalive.
 //!
 //! Impl: a connection runs over a TLS socket ([`Connection::connect`]) or over any byte stream the host already holds
 //! ([`Connection::over`]): an in-process pipe to an embedded relay, which is how `dsip-testkit` runs a network

@@ -33,20 +33,12 @@ use types::{CallOuts, Consent, Contacts, EndpointConfig, HintEndpoints, HintSele
             OwnPresence, Placed, SealingStatus, Presence, PresenceStates, PresenceSubscription, Presences, RelayHello, Requests,
             SelectedHint, Sessions, Verdict, Voicemail, Whoami};
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-pub(crate) fn unhex(s: &str) -> Result<[u8; 32], JsValue> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return Err(JsValue::from_str("seed must be 64 hex chars"));
-    }
-    let mut out = [0u8; 32];
-    for (i, c) in s.as_bytes().chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(c).map_err(js)?, 16).map_err(js)?;
-    }
-    Ok(out)
+/// The key an identity JSON keeps under `member` (`controller_seed_hex`, `device_seed_hex`).
+///
+/// Impl: a key is kept as the hex of its 128 secret bytes ([`KeyPair::secret_hex`]) under the member's 1.0 name; one
+/// 32-byte seed (64 hex characters) is read too and expanded as [`KeyPair::from_seed`] does.
+pub(crate) fn key_of(id: &Value, member: &str) -> Result<KeyPair, JsValue> {
+    id[member].as_str().and_then(KeyPair::from_hex).ok_or_else(|| JsValue::from_str(&format!("{member} is not a key")))
 }
 
 pub(crate) fn js<E: std::fmt::Display>(e: E) -> JsValue {
@@ -59,29 +51,31 @@ pub fn start() {
     console_error_panic_hook::set_once();
 }
 
-/// Create an identity: `{"controller_seed_hex","device_seed_hex"}` are generated when absent.
-/// Returns JSON with seeds (keep private), DIDs, kid, and the signed delegation frame (§7.4).
+/// Create an identity: the controller and device keys are generated when absent; one given is a kept key (256 hex
+/// characters) or one 32-byte seed (64) to make it from. Returns JSON with the keys (keep private; each the hex of
+/// its 128 secret bytes), DIDs (`did:dsip`, §7.2), kid, and the signed delegation frame (§7.4), which names the
+/// device's MLS key (`mls_key`) since it grants `dsip.messaging`.
 #[wasm_bindgen]
 pub fn create_identity(controller_seed_hex: Option<String>, device_seed_hex: Option<String>, display_name: &str, now: f64) -> Result<String, JsValue> {
-    let controller = match controller_seed_hex {
-        Some(h) => KeyPair::from_seed(unhex(&h)?),
-        None => KeyPair::generate(),
+    let given = |h: Option<String>, what: &str| match h {
+        Some(h) => KeyPair::from_hex(&h).ok_or_else(|| JsValue::from_str(&format!("{what} is not a key or a seed"))),
+        None => Ok(KeyPair::generate()),
     };
-    let device = match device_seed_hex {
-        Some(h) => KeyPair::from_seed(unhex(&h)?),
-        None => KeyPair::generate(),
-    };
+    let controller = given(controller_seed_hex, "controller_seed_hex")?;
+    let device = given(device_seed_hex, "device_seed_hex")?;
     let now = now as i64;
-    let payload = dsip_core::delegation::delegation_payload(
+    let delegation = dsip_core::delegation::issue(
+        &controller,
+        &controller.kid(),
         &controller.did(),
         &device.did(),
+        DEVICE_CAPABILITIES,
+        Some(&device.mls_public()),
         now - 60,
         now + 365 * 86_400,
-        DEVICE_CAPABILITIES,
     );
-    let delegation = sign(&payload, &controller, &controller.kid());
     Ok(json!({
-        "controller_seed_hex": hex(&controller.seed()), "device_seed_hex": hex(&device.seed()),
+        "controller_seed_hex": controller.secret_hex(), "device_seed_hex": device.secret_hex(),
         "identity": controller.did(), "device": device.did(), "kid": device.kid(),
         "display_name": display_name, "delegation": delegation.frame(),
     })
@@ -94,7 +88,7 @@ pub fn create_identity(controller_seed_hex: Option<String>, device_seed_hex: Opt
 #[wasm_bindgen]
 pub fn revocation_frame(identity_json: &str, id: &str, device: &str, reason: &str, now: f64) -> Result<String, JsValue> {
     let idj: Value = serde_json::from_str(identity_json).map_err(js)?;
-    let controller = KeyPair::from_seed(unhex(idj["controller_seed_hex"].as_str().unwrap_or(""))?);
+    let controller = key_of(&idj, "controller_seed_hex")?;
     let now = now as i64;
     let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
     let p = dsip_core::delegation::revocation_payload(dsip, id, &controller.did(), device, now, reason, now);
@@ -110,23 +104,27 @@ pub fn rehome(identity_json: &str, did_web: &str, now: f64) -> Result<String, Js
         return Err(JsValue::from_str("not a did:web DID"));
     }
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
-    let controller = KeyPair::from_seed(unhex(id["controller_seed_hex"].as_str().unwrap_or(""))?);
-    let device = KeyPair::from_seed(unhex(id["device_seed_hex"].as_str().unwrap_or(""))?);
+    let controller = key_of(&id, "controller_seed_hex")?;
+    let device = key_of(&id, "device_seed_hex")?;
     let now = now as i64;
-    let payload = dsip_core::delegation::delegation_payload(
+    let delegation = dsip_core::delegation::issue(
+        &controller,
+        &format!("{did_web}#key-1"),
         did_web,
         &device.did(),
+        DEVICE_CAPABILITIES,
+        Some(&device.mls_public()),
         now - 60,
         now + 365 * 86_400,
-        DEVICE_CAPABILITIES,
     );
     id["identity"] = json!(did_web);
-    id["delegation"] = json!(sign(&payload, &controller, &format!("{did_web}#key-1")).frame());
+    id["delegation"] = json!(delegation.frame());
     Ok(id.to_string())
 }
 
-/// The DID document of a `did:web` identity (§7.2; the shape `dsip identity init --did-web` writes): one Multikey
-/// verification method for the identity key, and `alsoKnownAs` (`tel:+…` claims the number of a binding, N§3.3).
+/// The DID document of a `did:web` identity (§7.2; the shape `dsip identity init --did-web` writes): one `JsonWebKey`
+/// verification method for the identity key and one `keyAgreement` method for its X-Wing key, each an AKP JWK, and
+/// `alsoKnownAs` (`tel:+…` claims the number of a binding, N§3.3).
 /// Returns the document's text, to host as it is.
 #[wasm_bindgen]
 pub fn did_document(identity_json: &str, also_known_as: Vec<String>) -> Result<String, JsValue> {
@@ -135,16 +133,17 @@ pub fn did_document(identity_json: &str, also_known_as: Vec<String>) -> Result<S
     if !did.starts_with("did:web:") {
         return Err(JsValue::from_str("not a did:web identity"));
     }
-    let controller = KeyPair::from_seed(unhex(id["controller_seed_hex"].as_str().unwrap_or(""))?);
+    let controller = key_of(&id, "controller_seed_hex")?;
     let kid = format!("{did}#key-1");
-    let multibase = controller.did().trim_start_matches("did:key:").to_string();
     let aka = also_known_as;
     let mut doc = json!({
-        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/jws-2020/v1"],
         "id": did,
-        "verificationMethod": [{"id": kid, "type": "Multikey", "controller": did, "publicKeyMultibase": multibase}],
+        "verificationMethod": [{"id": kid, "type": "JsonWebKey", "controller": did, "publicKeyJwk": dsip_core::did::jwk_sig(controller.public())}],
         "authentication": [kid],
         "assertionMethod": [kid],
+        "keyAgreement": [{"id": format!("{did}#key-agreement-1"), "type": "JsonWebKey", "controller": did,
+                          "publicKeyJwk": dsip_core::did::jwk_ka(controller.ka_public())}],
     });
     if !aka.is_empty() {
         doc["alsoKnownAs"] = json!(aka);
@@ -152,14 +151,14 @@ pub fn did_document(identity_json: &str, also_known_as: Vec<String>) -> Result<S
     serde_json::to_string_pretty(&doc).map_err(js)
 }
 
-/// The X25519 secrets sealed bodies addressed to this identity and this device open with (§10.4): the identity's
+/// The X-Wing secrets sealed bodies addressed to this identity and this device open with (§10.4): the identity's
 /// when its key is on this device, and the device's.
 fn unseal_keys(id: &Value, keys: &IdentityKeys) -> Result<Vec<(String, [u8; 32])>, JsValue> {
     let mut out = vec![];
-    if let Some(seed) = id["controller_seed_hex"].as_str().filter(|s| !s.is_empty()) {
-        out.push((keys.identity.clone(), dsip_core::hpke::x25519_from_ed25519_seed(&unhex(seed)?)));
+    if id["controller_seed_hex"].as_str().is_some_and(|s| !s.is_empty()) {
+        out.push((keys.identity.clone(), key_of(id, "controller_seed_hex")?.ka_seed()));
     }
-    out.push((keys.device.did(), dsip_core::hpke::x25519_from_ed25519_seed(&keys.device.seed())));
+    out.push((keys.device.did(), keys.device.ka_seed()));
     Ok(out)
 }
 
@@ -196,13 +195,15 @@ pub fn tn_select(tn: &str, bindings: Ts<Json>, documents: Ts<Json>, now: f64, po
 
 /// A signed reachability hint for this identity (DHT Hints Profile §2; §8.3: `seq` is the publisher's, newer wins):
 /// the frame to `POST /dsip/v1/hints` on a node (§10). `endpoints` are `{uri, bindings?, service?, …}`: the
-/// signaling relay (`service` absent) and, with `"service": "DSIPMailbox"`, the mailbox entry a `did:key` identity
-/// advertises this way (Messaging Profile M§4.2). Signed by the device under its delegation, as the CLI's
-/// `--publish-hint` signs; `ttl_s` is clamped to the profile's maximum (§12.9, spec-gap 96).
+/// signaling relay (`service` absent) and, with `"service": "DSIPMailbox"`, the mailbox entry a `did:dsip` identity
+/// advertises this way (Messaging Profile M§4.2). Signed by the device, as the CLI's `--publish-hint` signs; it
+/// names the credential bundle [`hint_credentials`] returns, which the host posts to a node that answers `424`
+/// (`POST /dsip/v1/credentials`) before it posts the hint again. `ttl_s` is clamped to the profile's maximum (§12.9,
+/// spec-gap 96).
 #[wasm_bindgen]
 pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, ttl_s: f64, seq: f64, now: f64) -> Result<String, JsValue> {
     let id_v: Value = serde_json::from_str(identity_json).map_err(js)?;
-    let device = KeyPair::from_seed(unhex(id_v["device_seed_hex"].as_str().unwrap_or(""))?);
+    let device = key_of(&id_v, "device_seed_hex")?;
     let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
     let subject = id_v["identity"].as_str().unwrap_or("");
     let ttl = (ttl_s as i64).clamp(3, dsip_core::HINT_MAX_VALIDITY_S);
@@ -211,20 +212,48 @@ pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, t
         .into_iter()
         .map(|mut e| {
             if e.get("bindings").is_none() {
-                e["bindings"] = json!(["ws/1.0"]);
+                e["bindings"] = json!(["ws/2.0"]);
             }
             serde_json::from_value(e).map_err(js)
         })
         .collect::<Result<_, _>>()?;
-    let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, seq as i64, now as i64, ttl, id);
-    Ok(dsip_dht::record::sign_hint(&payload, &device, vec![delegation]).frame())
+    let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation));
+    let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, seq as i64, now as i64, ttl, Some(&credentials), id);
+    Ok(dsip_dht::record::sign_hint(&payload, &device).frame())
+}
+
+/// The credential bundle of this device's hints (DHT Hints Profile §2.1): the identity's key record (a `did:dsip`
+/// identity's, which its delegation presents), the device's, and the delegation.
+///
+/// Impl: as `dsip_transport::hints::credentials` makes it, the delegation goes in as the device holds it.
+fn credential_bundle(subject: &str, device: &KeyPair, delegation: &Envelope) -> Vec<u8> {
+    let presented = dsip_core::b64::decode(&delegation.protected)
+        .and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok())
+        .map(|h| h.key_records())
+        .unwrap_or_default();
+    let mut keys: Vec<String> = presented.get_b64(subject).into_iter().collect();
+    keys.push(device.record_b64());
+    dsip_dht::record::bundle_bytes(subject, &keys, Some(delegation), None)
+}
+
+/// The credential bundle the hints of [`hint_frame`] name, as its text (DHT Hints Profile §2.1, §10): what the host
+/// posts to `POST /dsip/v1/credentials` on a node that answered a hint with `424`. It changes only when the
+/// identity's delegation to this device does.
+#[wasm_bindgen]
+pub fn hint_credentials(identity_json: &str) -> Result<String, JsValue> {
+    let id_v: Value = serde_json::from_str(identity_json).map_err(js)?;
+    let device = key_of(&id_v, "device_seed_hex")?;
+    let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
+    String::from_utf8(credential_bundle(id_v["identity"].as_str().unwrap_or(""), &device, &delegation)).map_err(js)
 }
 
 /// Fold the hint frames a node (or several) returned for `did` down to the winner (§8.3: verified against the
-/// subject DID or its delegation, unexpired, highest `seq`), with every candidate's verdict. `documents` is
-/// `{did: document}` for `did:web` subjects. What it returns is a hint: never authority (§8.1 rule 6).
+/// subject DID or its delegation, unexpired, highest `seq`), with every candidate's verdict. `credentials` are the
+/// credential bundles the nodes returned beside the hints (`GET /dsip/v1/hints/<did>`, profile §10): each hint is
+/// verified with the one it names, found by its hash. `documents` is `{did: document}` for `did:web` subjects. What
+/// it returns is a hint: never authority (§8.1 rule 6).
 #[wasm_bindgen]
-pub fn hint_select(did: &str, frames: Vec<String>, documents: Ts<Json>, now: f64) -> Result<Ts<HintSelection>, JsError> {
+pub fn hint_select(did: &str, frames: Vec<String>, credentials: Vec<String>, documents: Ts<Json>, now: f64) -> Result<Ts<HintSelection>, JsError> {
     let mut resolver = StaticResolver::default();
     for d in documents.to_rust()?.0.as_object().map(|o| o.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
         if let Ok(doc) = serde_json::from_value::<dsip_core::did::DidDocument>(d) {
@@ -232,7 +261,8 @@ pub fn hint_select(did: &str, frames: Vec<String>, documents: Ts<Json>, now: f64
         }
     }
     let ctx = Context::new(now as i64, &resolver);
-    let (winner, report) = dsip_dht::record::select(&frames, &ctx);
+    let held = |name: &str| credentials.iter().find(|c| dsip_dht::record::bundle_name(c.as_bytes()) == name).map(|c| c.clone().into_bytes());
+    let (winner, report) = dsip_dht::record::select_with(&frames, &ctx, &held);
     let hint = winner.filter(|h| h.subject == did).map(|h| {
         // `uri` is the signaling endpoint's (profile §2: `service` absent); every endpoint is in `endpoints`
         let signaling = h.endpoints.iter().find(|e| e.service() == "DSIPSignaling").or(h.endpoints.first());
@@ -331,7 +361,7 @@ impl Endpoint {
     pub fn new(identity_json: &str, config: Ts<EndpointConfig>, now: f64) -> Result<Endpoint, JsValue> {
         let id: Value = serde_json::from_str(identity_json).map_err(js)?;
         let cfgv = config.to_rust().map_err(js)?;
-        let device = KeyPair::from_seed(unhex(id["device_seed_hex"].as_str().unwrap_or(""))?);
+        let device = key_of(&id, "device_seed_hex")?;
         let delegation = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
         let keys = IdentityKeys {
             identity: id["identity"].as_str().unwrap_or("").to_string(),

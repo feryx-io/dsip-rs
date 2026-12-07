@@ -1,13 +1,13 @@
 # dsip-node configuration (/etc/dsip-node/config.toml). Every key is optional and a command-line flag of the same
-# name overrides it (e.g. --state-dir, --http, --overlay-listen, --mainline-port). Unknown keys are an error.
+# name overrides it (e.g. --state-dir, --http, --overlay-listen, --max-records). Unknown keys are an error.
 # A hints node is never authoritative (DSIP core §8.1): it verifies before storing or serving, clients verify again.
 
 [node]
-# Identity, learned peers, held records and Mainline routing nodes. Without it, nothing survives a restart.
+# Identity, learned peers and held records. Without it, nothing survives a restart.
 state_dir = "/var/lib/dsip-node"
 
 [overlay]
-# The DSIP overlay (libp2p Kademlia, /dsip/hints/0.6). Leave `listen` empty to stay out of it.
+# The DSIP overlay (libp2p Kademlia, /dsip/hints/2.0). Leave `listen` empty to stay out of it.
 listen = ["/ip4/0.0.0.0/tcp/4610"]
 # Multiaddrs with /p2p/<PeerId>; /dns4/ names let an operator rotate nodes behind a name.
 bootstrap = []
@@ -19,18 +19,6 @@ republish_secs = 1200
 max_records = 1000000
 # Memory for the record store's page cache, MB: what bounds the node's memory for records, however many it holds.
 store_cache_mb = 256
-
-[mainline]
-# The BitTorrent Mainline DHT, for Pkarr packets (DHT Hints Profile §9).
-enabled = true
-port = 6881
-# Store and answer for others (needs a reachable UDP port), not only query.
-server = true
-# Empty: the library's public bootstrap nodes. A list REPLACES them, so list your own other nodes (host:6881) and
-# keep a public one that answers: on the WAN testbed (2026-10-16) router.bittorrent.com did not reply, and a node
-# whose saved routing nodes had dwindled to one stale entry could not rejoin until its peers were listed here.
-# e.g. bootstrap = ["<other-node>:6881", "dht.libtorrent.org:25401", "relay.pkarr.org:6881"]
-bootstrap = []
 
 [http]
 # The hints API (profile §10). Plain HTTP: put a TLS reverse proxy in front for public service.

@@ -27,7 +27,7 @@ fn keys(seed: u8, name: &str) -> IdentityKeys {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([seed.wrapping_add(100); 32]);
     let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400,
-                                                            &["dsip.signaling", "dsip.media.interactive"]);
+                                                            &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 
@@ -133,7 +133,7 @@ async fn enrol_and_register(w: &World, bob: &IdentityKeys, conn: &mut Connection
     let reg = dsip_wake::registration_payload(&wake_key.did(), w.relay.did(), &w.gateway, &handle, now - 1, now + 86_400);
     let reg = serde_json::to_value(sign(&reg, &wake_key, &wake_key.kid())).unwrap();
     let secret: [u8; 32] = rand::random();
-    let seal_key = dsip_core::hpke::x25519_public(&secret);
+    let seal_key = dsip_core::hpke::xwing_public(&secret);
     let msg = dsip_wake::register_message(&bob.device.did(), w.relay.did(), &reg, Some(&seal_key), None, now);
     let id = msg["id"].as_str().unwrap().to_string();
     conn.send(&sign(&msg, &bob.device, &bob.device.kid())).await.unwrap();

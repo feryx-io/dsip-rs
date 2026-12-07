@@ -17,7 +17,8 @@ bs58.workspace = true
 sha2.workspace = true
 aes-gcm.workspace = true
 hmac.workspace = true
-x25519-dalek.workspace = true
+ml-dsa.workspace = true
+x-wing.workspace = true
 rand.workspace = true
 getrandom = { workspace = true, optional = true }
 

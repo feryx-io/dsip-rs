@@ -1,7 +1,7 @@
 //! No input reaches a panic: arbitrary text, and real frames with bytes flipped, cut or spliced, go into
 //! `Core::inbound` and come back as a refusal or an event, never a panic.
 //!
-//! Spec: §10.2–§10.3 (a frame is verified before anything acts on it), §13.2 (the receive path of `ws/1.0`).
+//! Spec: §10.2–§10.3 (a frame is verified before anything acts on it), §13.2 (the receive path of `ws/2.0`).
 
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::sign;
@@ -20,8 +20,7 @@ fn keys(seed: u8, name: &str) -> IdentityKeys {
         &device.did(),
         NOW - 60,
         NOW + 86_400,
-        &["dsip.signaling", "dsip.media.interactive"],
-    );
+        &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()),);
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 

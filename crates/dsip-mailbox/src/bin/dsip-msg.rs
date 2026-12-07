@@ -32,7 +32,6 @@ use clap::Parser;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use dsip_core::delegation::delegation_payload;
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
@@ -210,34 +209,21 @@ struct Keys {
     device: KeyPair,
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Result<[u8; 32]> {
-    let s = s.trim();
-    anyhow::ensure!(s.len() == 64, "expected 64 hex chars");
-    let mut out = [0u8; 32];
-    for (i, c) in s.as_bytes().chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(c)?, 16)?;
-    }
-    Ok(out)
-}
-
 impl Keys {
     fn load_or_create(dir: &Path, controller: Option<&Path>) -> Result<Keys> {
         std::fs::create_dir_all(dir)?;
         let read = |p: PathBuf| -> Result<KeyPair> {
             if p.exists() {
-                Ok(KeyPair::from_seed(unhex(&std::fs::read_to_string(&p)?)?))
+                KeyPair::from_hex(&std::fs::read_to_string(&p)?).with_context(|| format!("{} does not hold a key", p.display()))
             } else {
                 let k = KeyPair::generate();
-                std::fs::write(&p, hex(&k.seed()))?;
+                std::fs::write(&p, k.secret_hex())?;
                 Ok(k)
             }
         };
         let controller = match controller {
-            Some(p) => KeyPair::from_seed(unhex(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)?),
+            Some(p) => KeyPair::from_hex(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
+                .with_context(|| format!("{} does not hold a key", p.display()))?,
             None => read(dir.join("controller.key"))?,
         };
         Ok(Keys { controller, device: read(dir.join("device.key"))? })
@@ -1463,8 +1449,9 @@ async fn main() -> Result<()> {
     if args.is_gateway() {
         caps.push("dsip.events");
     }
-    let deleg = delegation_payload(&args.identity, &keys.device.did(), now - 60, now + 365 * 86_400, &caps);
-    let delegation = sign(&deleg, &keys.controller, &format!("{}#key-1", args.identity));
+    // §7.4: it grants `dsip.messaging`, so it names the device's MLS leaf key
+    let delegation = dsip_core::delegation::issue(&keys.controller, &format!("{}#key-1", args.identity), &args.identity, &keys.device.did(), &caps,
+                                                   Some(&keys.device.mls_public()), now - 60, now + 365 * 86_400);
     let r = resolver(&args.resolver_files);
     let mailbox = mailbox_of(&args.identity, &r)?;
     println!("DEVICE {}", keys.device.did());

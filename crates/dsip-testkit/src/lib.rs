@@ -16,7 +16,7 @@
 //! # }
 //! ```
 //!
-//! Identities are `did:key`, with fresh keys in a directory the [`Network`] removes when dropped. Time is the wall
+//! Identities are `did:dsip`, with fresh keys in a directory the [`Network`] removes when dropped. Time is the wall
 //! clock: a test that waits on a protocol timer waits for it, so tests shorten timers through [`AgentConfig`].
 //!
 //! Spec: none (infrastructure)
@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod hints;
-pub use hints::hints_node;
+pub use hints::{hints_node, hints_node_holding};
 pub mod push;
 pub use push::PushGateway;
 

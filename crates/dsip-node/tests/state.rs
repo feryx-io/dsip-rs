@@ -1,53 +1,6 @@
-//! The state directory: what a node held survives a restart, checked again on the way back in; the config file.
+//! The state directory and the config file.
 
-use std::sync::Arc;
-
-use dsip_core::keys::KeyPair;
-use dsip_core::pkarr::{build_payload, z32_encode, PublishEndpoint};
 use dsip_node::config::{Config, StateDir};
-
-fn now_s() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
-fn node(state: &StateDir) -> dsip_node::Node {
-    dsip_node::Node::new(None, None, "-".into(), Some(state.clone()))
-}
-
-async fn serve(n: Arc<dsip_node::Node>) -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
-    let app = dsip_node::router(n);
-    tokio::spawn(async move { axum::serve(l, app).await });
-    base
-}
-
-#[tokio::test]
-async fn held_packets_survive_a_restart_and_are_checked_again() {
-    let dir = std::env::temp_dir().join(format!("dsip-node-state-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let st = StateDir::open(&dir).unwrap();
-    let (k, k2) = (KeyPair::from_seed([3; 32]), KeyPair::from_seed([4; 32]));
-    let ep = PublishEndpoint { uri: "wss://a.example/dsip".into(), bindings: vec!["ws/1.0".into()], service: None };
-    let p = build_payload(&k, std::slice::from_ref(&ep), 1800, now_s() as u64 * 1_000_000, &[]).unwrap();
-    let (z, z2) = (z32_encode(&k.public()), z32_encode(&k2.public()));
-
-    let base = serve(Arc::new(node(&st))).await;
-    let http = reqwest::Client::new();
-    assert_eq!(http.put(format!("{base}/{z}")).body(p.clone()).send().await.unwrap().status(), 204);
-    // a packet planted on disk under another key's name: it must not survive the check at restore
-    std::fs::write(st.pkarr(&z2), &p).unwrap();
-
-    let restarted = Arc::new(node(&st));
-    assert_eq!(restarted.restore().await, (1, 1), "the stored packet back, the planted one dropped");
-    assert!(!st.pkarr(&z2).exists(), "a packet that fails the check is removed from disk");
-    let base2 = serve(restarted).await;
-    let r = http.get(format!("{base2}/{z}")).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.bytes().await.unwrap().to_vec(), p, "served at once after the restart");
-    assert_eq!(http.get(format!("{base2}/{z2}")).send().await.unwrap().status(), 404);
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 #[test]
 fn the_overlay_identity_is_stable_and_private() {
@@ -67,11 +20,15 @@ fn config_keys_are_checked() {
     let dir = std::env::temp_dir().join(format!("dsip-node-cfg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let good = dir.join("good.toml");
-    std::fs::write(&good, "[node]\nstate_dir = \"/var/lib/dsip-node\"\n[mainline]\nenabled = true\nport = 6881\n").unwrap();
+    std::fs::write(&good, "[node]\nstate_dir = \"/var/lib/dsip-node\"\n[overlay]\nmax_records = 5000\nrepublish_secs = 600\n").unwrap();
     let c = Config::load(&good).unwrap();
-    assert_eq!((c.mainline.enabled, c.mainline.port), (Some(true), Some(6881)));
+    assert_eq!((c.overlay.max_records, c.overlay.republish_secs), (Some(5000), Some(600)));
     let bad = dir.join("bad.toml");
-    std::fs::write(&bad, "[mainline]\nenable = true\n").unwrap();
+    std::fs::write(&bad, "[overlay]\nmax_record = 5000\n").unwrap();
     assert!(Config::load(&bad).is_err(), "a misspelt key is an error, not ignored");
+    // the Mainline DHT carried Pkarr, withdrawn in 2.0 (Hints Profile §9): its section is no longer a key
+    let old = dir.join("old.toml");
+    std::fs::write(&old, "[mainline]\nenabled = true\n").unwrap();
+    assert!(Config::load(&old).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

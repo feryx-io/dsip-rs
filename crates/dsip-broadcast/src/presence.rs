@@ -299,7 +299,7 @@ impl Publisher {
         r.last_sent = Some(now);
         r.due = Some(now + lifetime * 2 / 3);
         let mut p = json!({
-            "dsip": {"core": "1.0", "min_core": "1.0", "profiles": [PROFILE], "extensions": [], "critical": []},
+            "dsip": {"core": "2.0", "min_core": "2.0", "profiles": [PROFILE], "extensions": [], "critical": []},
             "type": "presence", "to": self.authority, "subject": self.identity, "device": self.device,
             "state": r.state, "seq": r.seq,
         });

@@ -1,4 +1,4 @@
-//! How a hints node's record store holds up at scale: fills a [`DiskStore`] with N real, signed `did:key` hints and
+//! How a hints node's record store holds up at scale: fills a [`DiskStore`] with N real, signed `did:dsip` hints and
 //! measures what an operator needs to size a node — put rate, bytes on disk per record, lookup latency (with the
 //! verification every returned record gets), a full paced pass over the store, reopening it, and resident memory.
 //!
@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     let rss_start = rss_kb();
 
-    // 1. N signed hints as a browser publishes them: a did:key identity's device signs, presenting its delegation
+    // 1. N signed hints as a browser publishes them: a did:dsip identity's device signs, naming its credential bundle
     //    inline; a relay and a mailbox endpoint
     let t = Instant::now();
     let mut mailbox = Endpoint::signaling("wss://mailbox.example:9443/dsip");
@@ -47,26 +47,31 @@ fn main() -> anyhow::Result<()> {
     mailbox.extra.insert("mailbox".into(), "did:key:z6MkmDofjNWY2jwMsssxw3pkEUgHQqEQEX3ZPAm3eM7ghLKk".into());
     let endpoints = [Endpoint::signaling("wss://relay.example:8443/dsip"), mailbox];
     let mut sample_keys = vec![];
-    let mut store = DiskStore::open(Some(&path), PeerId::random(), StaticResolver::default(), n + 1, cache)?;
+    let mut store = DiskStore::open(Some(&path), PeerId::random(), StaticResolver::default(), 2 * n + 1, cache)?;
     let mut value_bytes = 0usize;
     let mut put_secs = 0f64;
     for i in 0..n {
         let (identity, device) = (KeyPair::generate(), KeyPair::generate());
         let caps = ["dsip.signaling", "dsip.media.interactive", "dsip.messaging"];
         let deleg = dsip_core::envelope::sign(
-            &dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 7 * 86_400, &caps),
+            &dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 7 * 86_400, &caps, Some(&device.mls_public())),
             &identity,
             &identity.kid(),
         );
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-        let p = hint_payload(&identity.did(), &identity.did(), &endpoints, at, at, 3600);
-        let frame = sign_hint(&p, &device, vec![deleg]).frame();
+        // a thin hint (DHT Hints Profile §2): it names its credential bundle, which a node holds once
+        let bundle = dsip_dht::record::bundle_bytes(&identity.did(), &[identity.record_b64(), device.record_b64()], Some(&deleg), None);
+        let p = hint_payload(&identity.did(), &identity.did(), &endpoints, at, at, 3600, Some(&dsip_dht::record::bundle_name(&bundle)));
+        let frame = sign_hint(&p, &device).frame();
         let key = key_for(&identity.did());
         value_bytes += frame.len();
         if i % (n / 1000).max(1) == 0 {
             sample_keys.push(key.clone());
         }
         let tp = Instant::now();
+        // the bundle is a record of its own, under the hash of its bytes (§3): two records an identity
+        store.put(Record { key: RecordKey::new(&dsip_dht::record::bundle_key(&bundle)), value: bundle, publisher: None, expires: None })
+            .map_err(|e| anyhow::anyhow!("put bundle {i}: {e:?}"))?;
         store.put(Record { key: RecordKey::new(&key), value: frame.into_bytes(), publisher: None, expires: None })
             .map_err(|e| anyhow::anyhow!("put {i}: {e:?}"))?;
         put_secs += tp.elapsed().as_secs_f64();
@@ -85,9 +90,9 @@ fn main() -> anyhow::Result<()> {
 
     // 2. reopen: what a restart costs before the node serves
     let t = Instant::now();
-    let store = DiskStore::open(Some(&path), PeerId::random(), StaticResolver::default(), n + 1, cache)?;
+    let store = DiskStore::open(Some(&path), PeerId::random(), StaticResolver::default(), 2 * n + 1, cache)?;
     let reopen_ms = t.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(store.len(), n);
+    assert_eq!(store.len(), 2 * n, "a hint and its bundle an identity");
 
     // 3. lookups: read and verify (what serving a GET costs)
     let t = Instant::now();

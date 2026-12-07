@@ -82,6 +82,9 @@ md-5 = "0.10"
 sha1 = "0.10"
 hmac = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+# DSIP 2.0: the composite signature's ML-DSA-65 half and X-Wing (§10.2, §10.4)
+ml-dsa = "0.1.2"
+x-wing = "0.1.1"
 hex = "0.4"
 rand = "0.8"
 openssl = "0.10"
@@ -106,7 +109,6 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 rcgen = "0.13"
 futures-util = "0.3"
-mainline = { version = "8.0.1", default-features = false, features = ["async"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = "0.3"
@@ -116,3 +118,27 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 [profile.release]
 lto = "thin"
+
+# The post-quantum primitives of DSIP 2.0 (§10.2, §10.4) unoptimized are slow enough to stretch the tests' timers
+# and the vector run (an ML-DSA-65 signature or check per envelope): they are built optimized in dev and test
+# builds too. Spec: none (infrastructure).
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3

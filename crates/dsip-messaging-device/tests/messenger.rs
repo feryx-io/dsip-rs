@@ -22,12 +22,12 @@ const PLAIN: &[&str] = &["dsip.signaling", "dsip.messaging"];
 const RECORDER: &[&str] = &["dsip.signaling", "dsip.messaging", "dsip.record"];
 
 fn delegation(identity: &KeyPair, device: &KeyPair, caps: &[&str]) -> dsip_core::envelope::Envelope {
-    sign(&delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, caps), identity, &identity.kid())
+    sign(&delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, caps, Some(&device.mls_public())), identity, &identity.kid())
 }
 
 fn identity_json(identity: &KeyPair, device: &KeyPair) -> String {
-    json!({"identity": identity.did(), "display_name": "Alice", "device_seed_hex": hex(&device.seed()),
-           "controller_seed_hex": hex(&identity.seed()), "delegation": delegation(identity, device, PLAIN).frame()}).to_string()
+    json!({"identity": identity.did(), "display_name": "Alice", "device_seed_hex": device.secret_hex(),
+           "controller_seed_hex": identity.secret_hex(), "delegation": delegation(identity, device, PLAIN).frame()}).to_string()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -225,7 +225,10 @@ fn first_contact_and_any_object_sent() {
     let mut m = Messenger::open(&identity_json(&alice, &phone), &hub.did(), "wss://mbx.example/dsip", MemoryStore::default(), &Value::Null,
                                 NOW as f64).unwrap();
 
-    // an introduction sealed to bob's key agreement key (a did:key's, M§6.9), announced to our own mailbox first
+    // an introduction sealed to bob's key agreement key (the `#ka` of his did:dsip's key record, core §7.2, M§6.9),
+    // announced to our own mailbox first; until alice holds his record there is no key to seal to
+    assert!(m.introduce(&bob.did(), "lunch?", false, NOW as f64).is_err());
+    assert!(m.hold_key_record(&bob.record_b64()));
     let intro: Value = serde_json::to_value(m.introduce(&bob.did(), "lunch?", false, NOW as f64).unwrap()).unwrap();
     let notice = wire::payload_of(&Envelope::from_frame(intro["send"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(notice["introductions_sent"], json!([intro["id"]]));
@@ -233,7 +236,7 @@ fn first_contact_and_any_object_sent() {
     let item = json!({"cursor": "c1", "class": "introduction", "envelope": wire::payload_of(&Envelope::from_frame(&deposit).unwrap()).unwrap()["envelope"]});
     // bob's side reads it as a request, its purpose opened with his identity key
     let resolver = dsip_core::did::StaticResolver::default();
-    let got = dsip_messaging_device::first_contact::received(&item, &bob.did(), &dsip_core::envelope::Context::new(NOW, &resolver), NOW, Some(&bob.seed()));
+    let got = dsip_messaging_device::first_contact::received(&item, &bob.did(), &dsip_core::envelope::Context::new(NOW, &resolver), NOW, Some(&bob.ka_seed()));
     assert!(matches!(got, dsip_messaging_device::first_contact::Received::Request(ref r) if r.purpose.as_deref() == Some("lunch?")), "{got:?}");
 
     // §19.4 (profile-card/1.0): a sealed introduction lists the extension, card or not; this one carried none
@@ -242,7 +245,7 @@ fn first_contact_and_any_object_sent() {
     let card = json!({"display_name": "Alice", "picture": {"content_type": "image/png", "data": "iVBORw0KGgo"}});
     let carded = m.introduce_with_card(&bob.did(), "lunch?", false, Some(&card), NOW as f64 + 1.0).unwrap();
     let item = json!({"cursor": "c2", "class": "introduction", "envelope": carded.envelope});
-    let got = dsip_messaging_device::first_contact::received(&item, &bob.did(), &dsip_core::envelope::Context::new(NOW, &resolver), NOW, Some(&bob.seed()));
+    let got = dsip_messaging_device::first_contact::received(&item, &bob.did(), &dsip_core::envelope::Context::new(NOW, &resolver), NOW, Some(&bob.ka_seed()));
     assert!(matches!(got, dsip_messaging_device::first_contact::Received::Request(ref r)
         if r.purpose.as_deref() == Some("lunch?") && r.profile.as_ref() == Some(&card) && r.profile_cards), "{got:?}");
     // a device that cannot open the seal sees no card

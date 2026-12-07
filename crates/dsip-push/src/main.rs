@@ -68,7 +68,7 @@ struct Args {
     /// DID document JSON files of did:web wakers (repeatable), used before fetching.
     #[arg(long)]
     did_document: Vec<PathBuf>,
-    /// Do not fetch did:web documents of wakers over HTTPS: only --did-document files, and did:key, verify.
+    /// Do not fetch did:web documents of wakers over HTTPS: only --did-document files, and did:dsip, verify.
     #[arg(long)]
     no_fetch_did_web: bool,
     /// PEM roots trusted, besides the public web PKI, for fetching did:web documents.
@@ -111,7 +111,21 @@ async fn main() -> Result<ExitCode> {
     if !args.did.starts_with("did:web:") {
         bail!("--did must be a did:web: its document names the DSIPWake endpoint (W§2)");
     }
-    let key = KeyPair::from_seed(secret(&args.state.join("push.key"))?);
+    // Impl: the key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`), its owner's alone
+    let key_path = args.state.join("push.key");
+    let key = if key_path.exists() {
+        let text = std::fs::read_to_string(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
+        KeyPair::from_hex(&text).with_context(|| format!("{} does not hold a key", key_path.display()))?
+    } else {
+        let k = KeyPair::generate();
+        std::fs::write(&key_path, k.secret_hex()).with_context(|| format!("writing {}", key_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        k
+    };
     let handle_key = secret(&args.state.join("handle.key"))?;
     let host = dsip_transport::resolver::did_web_url(&args.did)?
         .strip_prefix("https://")

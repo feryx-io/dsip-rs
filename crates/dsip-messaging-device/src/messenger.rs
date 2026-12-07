@@ -3,7 +3,7 @@
 //! and results are still JSON text until B3b). The host moves frames between it and the mailbox and keeps the clock. The browser (`dsip-wasm`) and dsip-msg are its hosts,
 //! which set its timeouts and nothing else of its behaviour.
 //!
-//! Spec: M§4.2 (the mailbox a `did:key` identity names in its reachability hint; the peer's found the same way),
+//! Spec: M§4.2 (the mailbox a `did:dsip` identity names in its reachability hint; the peer's found the same way),
 //! M§4.3 (bind with a verified `hello`; the delegation carries `dsip.messaging`), M§5.2–M§5.5 (`deposit`,
 //! `accepted`, `sync`/`items`, `key-packages`/`key-package-fetch`), M§6.2 (every leaf authenticated), M§6.4 (wire
 //! forms), M§6.5 (a commit is applied only on the hub's `accepted`; refusals as the vector-pinned `CommitRetry`
@@ -242,7 +242,8 @@ impl Pending {
 /// Messaging Profile asks a device to keep (M§5.4, M§8.5). The host moves frames between it and the mailbox.
 pub struct Messenger<S: Store = MemoryStore> {
     keys: IdentityKeys,
-    /// The identity's X25519 key agreement secrets, the delegated key's first (core §7.3, spec-gap 179).
+    /// The identity's X-Wing key agreement secrets (32-byte seeds), the delegated key's first, then the identity
+    /// key's own `#ka` (core §7.2, §7.3, spec-gap 179).
     key_agreement_secrets: Vec<[u8; 32]>,
     /// Verified key agreement delegations of other identities, from their hints (core §7.3): introductions to them are
     /// sealed to the key the current one names.
@@ -366,7 +367,9 @@ impl<S: Store> Messenger<S> {
     /// returned (null for a fresh device).
     pub fn open(identity_json: &str, mailbox_did: &str, mailbox_uri: &str, store: S, state: &Value, now: f64) -> Result<Messenger<S>, Error> {
         let id: Value = serde_json::from_str(identity_json).map_err(err)?;
-        let device = KeyPair::from_seed(unhex(id["device_seed_hex"].as_str().unwrap_or(""))?);
+        // Impl: a key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`); the member keeps its 1.0
+        // name, and one 32-byte seed is read too (`KeyPair::from_hex`)
+        let device = KeyPair::from_hex(id["device_seed_hex"].as_str().unwrap_or("")).ok_or_else(|| Error::from("device_seed_hex is not a key"))?;
         let delegation = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| Error::from(format!("{:?}", v.code)))?;
         let keys = IdentityKeys {
             identity: id["identity"].as_str().unwrap_or("").to_string(),
@@ -374,12 +377,12 @@ impl<S: Store> Messenger<S> {
             delegation: delegation.clone(),
             display_name: id["display_name"].as_str().unwrap_or("").to_string(),
         };
-        let controller_seed = id["controller_seed_hex"].as_str().and_then(|h| unhex(h).ok());
+        let controller = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex);
         let key_agreement_secrets: Vec<[u8; 32]> = id["key_agreement_secret_hex"]
             .as_str()
             .and_then(|h| unhex(h).ok())
             .into_iter()
-            .chain(controller_seed.map(|s| dsip_messaging::first_contact::x25519_from_ed25519_seed(&s)))
+            .chain(controller.map(|c| c.ka_seed()))
             .collect();
         let mls = Device::with_provider(device, compact(&delegation), store);
         let st = state;
@@ -1008,8 +1011,8 @@ impl<S: Store> Messenger<S> {
     /// `nonce ‖ ciphertext ‖ tag`.
     pub fn seal_blob(&self, plain_b64: &str) -> SealedBlob {
         let plain = dsip_core::b64::decode(plain_b64).unwrap_or_default();
-        let key = KeyPair::generate().seed();
-        let nonce: [u8; 12] = KeyPair::generate().seed()[..12].try_into().expect("12 bytes");
+        let key: [u8; 32] = dsip_core::keys::random();
+        let nonce: [u8; 12] = dsip_core::keys::random();
         let sealed = blob::seal_blob(&key, &nonce, &plain);
         SealedBlob { sealed: b64(&sealed.bytes), key: b64(&key), sha256: sealed.sha256, size: sealed.bytes.len() }
     }
@@ -1099,7 +1102,7 @@ impl<S: Store> Messenger<S> {
             .map_err(|v| v.code.and_then(|c| serde_json::to_value(c).ok()).and_then(|c| c.as_str().map(String::from)).unwrap_or_default())
     }
 
-    /// The mailbox sent a frame over the `ws/1.0` cap (§13.2), which the connection refused: the next `sync` asks for
+    /// The mailbox sent a frame over the `ws/2.0` cap (§13.2), which the connection refused: the next `sync` asks for
     /// half as many items. Returns `true` when it already asked for one, so the mailbox is at fault and the device waits
     /// out the reconnection backoff before the same `sync`. The reduced `limit` is not saved: a restart drops it.
     ///
@@ -1384,7 +1387,7 @@ impl<S: Store> Messenger<S> {
     /// A fresh archive key, current from now on, sent to the personal group `personal` as an object (M§12.1).
     fn new_archive_key(&mut self, personal: &str, now: i64) -> Vec<Event> {
         let akid = self.fresh_id(now);
-        let key = KeyPair::generate().seed(); // 32 random bytes (M§12.1)
+        let key: [u8; 32] = dsip_core::keys::random(); // 32 random bytes (M§12.1)
         self.archive_keys.insert(akid.clone(), (key.to_vec(), now));
         self.history.archive_key(&akid, now); // the current key, from now on
         let obj = json!({"object": "archive-key", "akid": akid, "key": b64(&key), "created_at": now});
@@ -2735,8 +2738,7 @@ impl<S: Store> Messenger<S> {
             Ok(k) => k,
             Err(e) => return vec![Event::error(format!("activity key: {e}"))],
         };
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&KeyPair::generate().seed()[..12]);
+        let nonce: [u8; 12] = dsip_core::keys::random();
         let use_ = SealUse::Activity { group: c.group.group_id().as_slice(), epoch: c.group.epoch().as_u64() };
         let sealed = seal(&key, &nonce, compact(&signed).as_bytes(), use_);
         let frame = self.hub_deposit(gid, "ephemeral", json!({"sealed": b64(&sealed)}), now);
@@ -2807,8 +2809,18 @@ impl<S: Store> Messenger<S> {
         compact(&self.sign_delegated(&p))
     }
 
-    /// Hold another identity's key agreement delegation, when it verifies (its hint carries it): introductions to it
-    /// are sealed to its key from now on. Whether it was taken.
+    /// Hold a key record (core §7.2), unpadded base64url, as an envelope's `dsip_keys` or a hint's credential bundle
+    /// carries it: what its `did:dsip` signs then verifies here, and an introduction to it is sealed to its `#ka`.
+    /// Whether it is a key record. It counts only for the DID it hashes to, whoever gave it.
+    ///
+    /// Spec: core §7.2, §7.3; DHT Hints Profile §5 (a reader takes the subject's key record from the winner's bundle).
+    pub fn hold_key_record(&mut self, record: &str) -> bool {
+        dsip_core::b64::decode(record).and_then(|raw| self.resolver.insert_record(&raw)).is_some()
+    }
+
+    /// Hold another identity's key agreement delegation, when it verifies (its hint's bundle carries it; hold the
+    /// bundle's key records first, [`Messenger::hold_key_record`]): introductions to it are sealed to its key from
+    /// now on. Whether it was taken.
     ///
     /// Spec: core §7.3 (spec-gap 179).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
@@ -2848,22 +2860,24 @@ impl<S: Store> Messenger<S> {
             "expires_at": now + 7 * 86_400});
         if !plain {
             // core §7.3, §10.4 rule 3: the document's key agreement key, else the current held delegation's, else for a
-            // did:key the derived key
+            // did:dsip the `#ka` key of its key record, when this device holds it
             let document = dsip_core::did::Resolver::resolve(&self.resolver, target)
-                .and_then(|d| d.x25519_key_agreement())
-                .map(|k| dsip_core::did::multibase_x25519(&k));
+                .and_then(|d| d.xwing_key_agreement())
+                .map(|k| dsip_core::did::jwk_ka(&k));
             let ctx = Context::new(now, &self.resolver);
-            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_deref(), &self.key_agreements, &ctx).map(|(_, k)| k);
-            let pk = pk.ok_or_else(|| Error::from(format!("{target} publishes no key agreement key: introduce it plain")))?;
-            let mut sk_e = [0u8; 32];
-            sk_e.copy_from_slice(&KeyPair::generate().seed());
-            match card {
-                Some(card) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &sk_e),
+            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
+            let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
+            let eseed = dsip_core::hpke::fresh_eseed();
+            let sealed = match card {
+                Some(card) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &eseed),
                 None => {
                     // §19.4: an introducer that supports the extension lists it on every introduction
                     dsip_core::profile_card::list_profile_card(&mut p);
-                    dsip_messaging::first_contact::seal_introduction(&mut p, purpose, &pk, &sk_e);
+                    dsip_messaging::first_contact::seal_introduction(&mut p, purpose, &pk, &eseed)
                 }
+            };
+            if !sealed {
+                return Err(Error::from(format!("the introduction to {target} could not be sealed")));
             }
         }
         let id = s_of(&p["id"]);
@@ -2972,7 +2986,7 @@ impl<S: Store> Messenger<S> {
         for (akid, record) in history::archive_records(decisions, &at, obj) {
             let Some((key, _)) = self.archive_keys.get(&akid).cloned() else { continue };
             let key: [u8; 32] = match key.as_slice().try_into() { Ok(k) => k, Err(_) => continue };
-            let nonce: [u8; 12] = KeyPair::generate().seed()[..12].try_into().expect("12 bytes");
+            let nonce: [u8; 12] = dsip_core::keys::random();
             let Some(fields) = archive::seal_record(&key, &nonce, &akid, &record) else { continue };
             let env = wire::deposit_delegated(&self.keys.device, vec![self.keys.delegation.clone()], &self.mailbox.0, now, gid, "archive", fields.clone());
             self.pending.insert(wire::payload_of(&env).map(|p| s_of(&p["id"])).unwrap_or_default(), Pending::Archive { fields });

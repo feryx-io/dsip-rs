@@ -24,7 +24,7 @@ fn device(identity: &str, dev: &str) -> (String, String, Device) {
 /// A device whose delegation lapses `days` from `NOW`.
 fn device_for(identity: &str, dev: &str, days: i64) -> (String, String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + days * 86400, &["dsip.signaling", "dsip.messaging"]);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + days * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let did = d.did();
     (i.did(), did, Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))

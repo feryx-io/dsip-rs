@@ -104,7 +104,7 @@ export interface RecordingConsent {
 }
 
 /** An endpoint a reachability hint advertises (DHT Hints Profile §2): the signaling relay (`service` absent), or
- *  another service's entry with its fields. `bindings` defaults to `["ws/1.0"]` when a hint is signed. */
+ *  another service's entry with its fields. `bindings` defaults to `["ws/2.0"]` when a hint is signed. */
 export interface HintEndpoint {
     uri: string;
     bindings: string[];

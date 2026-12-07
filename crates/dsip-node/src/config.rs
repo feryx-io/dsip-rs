@@ -18,9 +18,6 @@ pub struct Config {
     /// `[overlay]`.
     #[serde(default)]
     pub overlay: OverlaySection,
-    /// `[mainline]`.
-    #[serde(default)]
-    pub mainline: MainlineSection,
     /// `[http]`.
     #[serde(default)]
     pub http: HttpSection,
@@ -60,7 +57,7 @@ pub struct LimitsSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSection {
-    /// Where the identity, peers and held records live.
+    /// Where the overlay identity, learned peers and held records live.
     pub state_dir: Option<PathBuf>,
 }
 
@@ -80,20 +77,6 @@ pub struct OverlaySection {
     /// Seconds between re-announcing held records to the closest peers (default 1200: a third of a hint's 3600 s life,
     /// so a record reaches peers that joined near its key about twice before its publisher re-signs it at ⅔).
     pub republish_secs: Option<u64>,
-}
-
-/// `[mainline]`: the BitTorrent Mainline DHT.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MainlineSection {
-    /// Join it.
-    pub enabled: Option<bool>,
-    /// UDP port (0: any).
-    pub port: Option<u16>,
-    /// Store and answer for others, not only query.
-    pub server: Option<bool>,
-    /// Bootstrap nodes (`host:port`); empty: the public ones.
-    pub bootstrap: Option<Vec<String>>,
 }
 
 /// `[http]`: the hints API.
@@ -153,9 +136,9 @@ impl Config {
 pub struct StateDir(pub PathBuf);
 
 impl StateDir {
-    /// Create the directory (and `pkarr/`) if needed.
+    /// Create the directory if needed.
     pub fn open(path: &Path) -> Result<StateDir> {
-        std::fs::create_dir_all(path.join("pkarr")).map_err(file(path))?;
+        std::fs::create_dir_all(path).map_err(file(path))?;
         Ok(StateDir(path.to_path_buf()))
     }
 
@@ -194,32 +177,6 @@ impl StateDir {
     /// The overlay's record store (redb).
     pub fn overlay_db(&self) -> PathBuf {
         self.0.join("overlay-records.redb")
-    }
-
-    /// Mainline routing nodes, the next start's extra bootstrap.
-    pub fn mainline_nodes(&self) -> PathBuf {
-        self.0.join("mainline-nodes")
-    }
-
-    /// This node's public IPv4 address as the Mainline DHT last saw it, for a BEP 42 node id at the next start.
-    pub fn mainline_public_ip(&self) -> PathBuf {
-        self.0.join("mainline-public-ip")
-    }
-
-    /// The file holding the Pkarr packet for `z32`.
-    pub fn pkarr(&self, z32: &str) -> PathBuf {
-        self.0.join("pkarr").join(z32)
-    }
-
-    /// Every held Pkarr packet on disk, as (z32, bytes).
-    pub fn pkarr_all(&self) -> Vec<(String, Vec<u8>)> {
-        std::fs::read_dir(self.0.join("pkarr"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| Some((e.file_name().into_string().ok()?, std::fs::read(e.path()).ok()?)))
-            .filter(|(name, _)| !name.ends_with(".tmp"))
-            .collect()
     }
 }
 

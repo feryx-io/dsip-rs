@@ -16,7 +16,7 @@ const NOW: i64 = 1_790_000_000;
 
 fn device<S: Store>(store: S) -> Device<S> {
     let (i, d) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"]);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     Device::with_provider(d, format!("{}.{}.{}", e.protected, e.payload, e.signature), store)
 }

@@ -35,7 +35,7 @@ fn short(did: &str) -> String {
 }
 
 fn bcast_version() -> Value {
-    json!({"core": "1.0", "min_core": "1.0", "profiles": [PROFILE], "extensions": [], "critical": []})
+    json!({"core": "2.0", "min_core": "2.0", "profiles": [PROFILE], "extensions": [], "critical": []})
 }
 
 async fn connect(c: &Conn) -> Result<Agent> {
@@ -303,7 +303,7 @@ pub async fn presence_publish(c: &Conn, state: &str, audiences: &[String], then:
     let me = agent.identity_did().to_string();
     if sealed {
         // P§12.5: the device watches its own identity (admitted by P§6 rule 1) to learn its siblings' epochs
-        let p = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": [PROFILE, dsip_core::presence_seal::PROFILE], "extensions": [], "critical": []},
+        let p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [PROFILE, dsip_core::presence_seal::PROFILE], "extensions": [], "critical": []},
                        "type": "subscribe", "to": agent.relay().did.clone(), "target": me, "events": ["presence"], "expires_in": 3600});
         agent.send_payload(p, 30).await?;
         println!("→ subscribe  target our own identity, sealed records too   P§12.5");
@@ -402,7 +402,7 @@ fn show_record(record: &str, statements: Vec<Value>, resolver: &StaticResolver, 
     let Ok(env) = Envelope::from_frame(record) else { return println!("           record: malformed") };
     let prov: Vec<Envelope> = statements.iter().filter_map(Value::as_str).filter_map(|f| Envelope::from_frame(f).ok()).collect();
     let ctx = Context::new(now_s(), resolver);
-    let sem = SemanticContext { supported: dsip_core::version::Supported::from_json(Some(&json!({"core": "1.0", "profiles": [PROFILE, "interactive-media/1.0"], "extensions": []}))), ..Default::default() };
+    let sem = SemanticContext { supported: dsip_core::version::Supported::from_json(Some(&json!({"core": "2.0", "profiles": [PROFILE, "interactive-media/1.0"], "extensions": []}))), ..Default::default() };
     match evaluate_publication(&env, &prov, codecs, transports, &ctx, &sem) {
         Ok((signer, r)) => {
             let p = &r.publication;

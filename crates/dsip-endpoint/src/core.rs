@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use dsip_core::did::StaticResolver;
-use dsip_core::envelope::{sign_bytes, Context, Envelope};
+use dsip_core::envelope::{sign_presenting, Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::presence_seal;
 use dsip_core::ulid::Ulid;
@@ -67,7 +67,7 @@ pub struct CoreConfig {
     pub first_contact_required: bool,
     /// §10.4: seal outbound session bodies to the addressee's key agreement key when it can be resolved.
     pub seal: bool,
-    /// §10.4: X25519 secrets this endpoint opens sealed bodies with, by the DID they belong to (its identity and
+    /// §10.4: X-Wing seeds this endpoint opens sealed bodies with, by the DID they belong to (its identity and
     /// its device); the one matching an inbound payload's `to` is used.
     pub unseal_keys: Vec<(String, [u8; 32])>,
     /// §8.1: when a frame is signed, or carries a delegation issued, under a `did:web` whose document the core does
@@ -75,7 +75,7 @@ pub struct CoreConfig {
     /// without it. The host answers with [`Core::resolved`]. A host that cannot fetch leaves this off.
     pub resolve_on_demand: bool,
     /// P§12: seal this device's presence records and put keys in the grants it issues; `None` seals nothing (a
-    /// grantee still opens the keys of the grants it holds). The identity's X25519 secret is the
+    /// grantee still opens the keys of the grants it holds). The identity's X-Wing seed is the
     /// [`CoreConfig::unseal_keys`] entry of the identity (P§12.1).
     pub presence: Option<PresenceSealing>,
 }
@@ -153,7 +153,7 @@ pub struct ContactFile {
 pub enum CoreEvent {
     /// Transmit this frame.
     Send {
-        /// The exact text frame (one `ws/1.0` message).
+        /// The exact text frame (one `ws/2.0` message).
         frame: String,
         /// Message type.
         #[serde(rename = "type")]
@@ -463,19 +463,53 @@ impl Core {
                 self.subscriptions.pop_front();
             }
         }
-        Ok(sign_bytes(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()]).frame())
+        Ok(sign_presenting(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys())
+            .frame())
     }
 
-    /// The X25519 key agreement key of `did` at `now`: its resolved document's `keyAgreement`, else its current held
-    /// key agreement delegation, else for a `did:key` the derived key.
+    /// The X-Wing key agreement key of `did` at `now`: its resolved document's `keyAgreement`, else its current held
+    /// key agreement delegation, else for a `did:dsip` the `#ka` key of its key record, when held.
     ///
-    /// Spec: §10.4 rule 3, §7.3 (spec-gap 179), §8.1 — never hint data: a delegation is the subject's own credential.
-    fn key_agreement_of(&self, did: &str, now: i64) -> Option<[u8; 32]> {
+    /// Spec: §10.4 rule 3, §7.3 (spec-gap 179), §7.2, §8.1 — never hint data: a delegation is the subject's own
+    /// credential, and a key record hashes to its DID.
+    fn key_agreement_of(&self, did: &str, now: i64) -> Option<Vec<u8>> {
         let document = dsip_core::did::Resolver::resolve(&self.resolver, did)
-            .and_then(|d| d.x25519_key_agreement())
-            .map(|k| dsip_core::did::multibase_x25519(&k));
+            .and_then(|d| d.xwing_key_agreement())
+            .map(|k| dsip_core::did::jwk_ka(&k));
         let ctx = dsip_core::envelope::Context::new(now, &self.resolver);
-        dsip_schema::key_agreement::recipient_key(did, document.as_deref(), &self.key_agreements, &ctx).map(|(_, k)| k)
+        dsip_schema::key_agreement::recipient_key(did, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k)
+    }
+
+    /// The key records this endpoint presents with what it signs: its device's. Its identity's rides in the
+    /// delegation's own header ([`dsip_core::delegation::issue`]).
+    ///
+    /// Spec: §7.2. Impl: presented with every envelope. §7.2 lets a sender leave them out within a connection or
+    /// session once the receiver holds them; this endpoint does not track what each receiver holds.
+    fn presented_keys(&self) -> Vec<String> {
+        vec![self.keys.device.record_b64()]
+    }
+
+    /// Hold the key records a verified envelope presented, in its header and in the headers of its delegations:
+    /// later envelopes of the same peers verify without them, and what is sealed to a `did:dsip` goes to its `#ka`.
+    ///
+    /// Spec: §7.2 — a record counts for the DID it hashes to, whoever carried it.
+    fn learn_records(&mut self, header: &dsip_core::envelope::ProtectedHeader) {
+        self.resolver.insert_records(&header.key_records());
+        for d in header.delegation_envelopes() {
+            if let Some(h) = dsip_core::b64::decode(&d.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok()) {
+                self.resolver.insert_records(&h.key_records());
+            }
+        }
+    }
+
+    /// Hold key records (§7.2), unpadded base64url, as a hint's credential bundle carries them (DHT Hints Profile
+    /// §5): what their `did:dsip`s sign then verifies here, and what is sealed to one goes to its `#ka`. A record
+    /// counts only for the DID it hashes to, whoever gave it; an entry that is not a record is ignored. Returns how
+    /// many were records.
+    ///
+    /// Spec: §7.2, §7.3.
+    pub fn hold_key_records(&mut self, records: &[String]) -> usize {
+        records.iter().filter(|r| dsip_core::b64::decode(r).and_then(|raw| self.resolver.insert_record(&raw)).is_some()).count()
     }
 
     /// Hold another identity's key agreement delegation, when it verifies (as a hint carries it): what is sealed to
@@ -768,7 +802,7 @@ impl Core {
         let identity = inbound
             .verified
             .header
-            .delegations
+            .delegation_envelopes()
             .iter()
             .find_map(|d| {
                 let (subject, device) = dsip_core::delegation::names(d)?;
@@ -948,7 +982,7 @@ impl Core {
 
     // ------------------------------------------------------------ sealed presence (P§12)
 
-    /// The identity's X25519 key agreement secret: the [`CoreConfig::unseal_keys`] entry of the identity.
+    /// The identity's X-Wing key agreement seed: the [`CoreConfig::unseal_keys`] entry of the identity.
     ///
     /// Spec: P§12.1.
     fn identity_secret(&self) -> Option<[u8; 32]> {
@@ -1087,7 +1121,9 @@ impl Core {
         // Learn the signer's identity from a presented delegation, verified against the signer.
         let signer = inbound.verified.signer_did.clone();
         let mut identity = inbound.verified.identity.clone();
-        for d in &inbound.verified.header.delegations {
+        // §7.2: hold the key records the verified envelope presented
+        self.learn_records(&inbound.verified.header);
+        for d in &inbound.verified.header.delegation_envelopes() {
             if let Some((subject, device)) = dsip_core::delegation::names(d) {
                 if device == signer {
                     let ctx = Context::new(now, &self.resolver);
@@ -1318,13 +1354,15 @@ impl Core {
                     });
                     let pk = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now));
                     if let (Some(keys), Some(pk)) = (keys, pk) {
-                        p["presence_keys"] = presence_seal::seal_grant_keys(&p, &keys, &pk, &rand::random());
+                        if let Some(sealed) = presence_seal::seal_grant_keys(&p, &keys, &pk, &dsip_core::hpke::fresh_eseed()) {
+                            p["presence_keys"] = sealed;
+                        }
                     }
                 }
                 // §19.4 (profile-card/1.0): the card the host gave for this grant, sealed to the grantee identity
                 if let Some(card) = self.pending_profile.take() {
                     if let Some(pk) = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now)) {
-                        dsip_core::profile_card::seal_grant_profile(&mut p, &card, &pk, &rand::random());
+                        dsip_core::profile_card::seal_grant_profile(&mut p, &card, &pk, &dsip_core::hpke::fresh_eseed());
                     }
                 }
             }
@@ -1403,13 +1441,13 @@ impl Core {
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
         if self.cfg.seal {
-            // §10.4: seal to the DID in `to` when its key agreement key resolves (did:key, or a document key); else clear
+            // §10.4: seal to the DID in `to` when its key agreement key resolves (a document's, a delegation's, or a held key record's); else clear
             if let Some(pk) = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now)) {
-                dsip_schema::sealed::seal(&mut p, &pk, &rand::random());
+                dsip_schema::sealed::seal(&mut p, &pk, &dsip_core::hpke::fresh_eseed());
             }
         }
         // The device signs; its delegation rides in the header so peers can learn and verify the identity (spec-gap 8).
-        Ok(sign_bytes(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()]))
+        Ok(sign_presenting(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys()))
     }
 }
 

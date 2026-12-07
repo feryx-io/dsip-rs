@@ -4,7 +4,16 @@
 //! PUT is stored only if [`crate::record::evaluate`] accepts it against
 //! whatever this node already holds for the key; anything else is counted and
 //! dropped (the poisoning path of plan §10.3). GETs return every record the
-//! network offers and the caller ranks them with [`crate::record::select`].
+//! network offers and the caller ranks them with [`crate::record::select_with`].
+//!
+//! Spec: DHT Hints Profile §3, §4 (2.0, spec-gap 205) — a credential bundle is a record of its own under the hash of
+//! its bytes, checked before it is stored or returned; a hint is verified with the bundle it names, and a node that
+//! does not hold that bundle obtains it or does not store the hint.
+//! Impl: a hint a peer PUTs whose bundle this node lacks is set aside while the node asks the overlay for the
+//! bundle by its key (at most [`MAX_AWAITING`] such hints at a time, each for one query); it is verified when the
+//! bundle arrives and dropped, without charging the peer, when it does not. A hint published through this node
+//! ([`Handle::publish`]) is refused at once instead ([`Error::CredentialsMissing`]): its publisher holds the bundle
+//! and gives it ([`Handle::publish_bundle`]).
 //!
 //! Impl: records are re-announced every [`NodeConfig::republish_interval`]
 //! while unexpired so replication survives churn; re-*signing* before
@@ -28,9 +37,12 @@ use tokio::sync::{mpsc, oneshot};
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{Context, Envelope};
 
-use crate::record::{evaluate, key_for, select, Hint};
+use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, key_for, select_with, Hint};
 use crate::store::DiskStore;
 use crate::PROTOCOL;
+
+/// The most hints set aside at once while their credential bundles are fetched from the overlay.
+pub const MAX_AWAITING: usize = 256;
 
 /// Verification failures one peer may cause per [`REJECTION_WINDOW`] before its PUTs are dropped unverified.
 ///
@@ -50,13 +62,14 @@ fn counts_against_peer(code: &str) -> bool {
 
 /// Node configuration.
 pub struct NodeConfig {
-    /// libp2p identity (a `did:key` device seed makes the PeerId derive from the DSIP key).
+    /// libp2p identity: the overlay's own Ed25519 key, unrelated to any DSIP key.
     pub keypair: identity::Keypair,
     /// Listen addresses.
     pub listen: Vec<Multiaddr>,
     /// Bootstrap peers (`/ip4/…/tcp/…/p2p/<PeerId>`).
     pub bootstrap: Vec<Multiaddr>,
-    /// DID documents for `did:web` subjects/signers (hints for `did:key` need none).
+    /// DID documents for `did:web` subjects/signers (hints for `did:dsip` need none: their bundles carry the key
+    /// records).
     pub resolver: StaticResolver,
     /// How often held records are re-announced.
     pub republish_interval: Duration,
@@ -172,6 +185,9 @@ pub struct GetOutcome {
     pub candidates: Vec<(String, serde_json::Value)>,
     /// Number of raw records the network returned.
     pub returned: usize,
+    /// The credential bundles the returned records name, as their bytes, each checked (DHT Hints Profile §5, §10).
+    #[serde(default)]
+    pub credentials: Vec<String>,
 }
 
 /// Result of a publish.
@@ -187,6 +203,7 @@ pub struct PublishOutcome {
 
 enum Command {
     Publish(String, oneshot::Sender<Result<PublishOutcome>>),
+    PublishBundle(Vec<u8>, oneshot::Sender<Result<PublishOutcome>>),
     Get(String, oneshot::Sender<Result<GetOutcome>>),
     /// Test-only: inject a record under an arbitrary DID's key without evaluating it (poisoning experiments).
     PutRaw(String, String, oneshot::Sender<Result<PublishOutcome>>),
@@ -206,6 +223,16 @@ impl Handle {
     pub async fn publish(&self, frame: String) -> Result<PublishOutcome> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Command::Publish(frame, tx)).await.map_err(|_| Error::Stopped)?;
+        rx.await.map_err(|_| Error::Stopped)?
+    }
+
+    /// Store a credential bundle and put it on the overlay under its own key, once it passes the §2.1 check
+    /// ([`Error::Unverifiable`] otherwise). A publisher gives it before the first hint that names it.
+    ///
+    /// Spec: DHT Hints Profile §3, §10.
+    pub async fn publish_bundle(&self, bundle: Vec<u8>) -> Result<PublishOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Command::PublishBundle(bundle, tx)).await.map_err(|_| Error::Stopped)?;
         rx.await.map_err(|_| Error::Stopped)?
     }
 
@@ -254,7 +281,26 @@ struct Behaviour {
 struct PendingGet {
     did: String,
     frames: Vec<String>,
+    /// The bundles the frames name: those held, and those the overlay returned.
+    bundles: Vec<Vec<u8>>,
+    /// Bundle queries still running for this GET.
+    waiting: usize,
     reply: oneshot::Sender<Result<GetOutcome>>,
+}
+
+/// What a query for a credential bundle is for.
+enum BundleQuery {
+    /// A reader's GET (its hint query's id): the bundle goes to that GET's answer.
+    Get(QueryId),
+    /// A hint a peer PUT, set aside until its bundle is here.
+    Put(Record, PeerId),
+}
+
+/// The name of the credential bundle a hint's frame names, unverified.
+fn names_bundle(frame: &str) -> Option<String> {
+    let env = Envelope::from_frame(frame).ok()?;
+    let p: serde_json::Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
+    p["credentials"].as_str().map(String::from)
 }
 
 struct PendingPut {
@@ -285,6 +331,8 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
         .map_err(|e| Error::Swarm(e.to_string()))?
         .with_behaviour(|key| {
             let mut kcfg = kad::Config::new(StreamProtocol::new(PROTOCOL));
+            // DHT Hints Profile §3: a response holds a bundle at its cap and its closer peers (libp2p's default is 16 KiB)
+            kcfg.set_max_packet_size(crate::MAX_MESSAGE_BYTES);
             // Every inbound record is evaluated before it is stored (§8.3 at the storage boundary).
             kcfg.set_record_filtering(kad::StoreInserts::FilterBoth);
             kcfg.set_query_timeout(cfg.query_timeout);
@@ -322,11 +370,11 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
         for line in std::fs::read_to_string(f).unwrap_or_default().lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { dropped += 1; continue };
             let frame = v["frame"].as_str().unwrap_or("").to_string();
-            let Some(h) = evaluate(&frame, &ctx, None).hint else { dropped += 1; continue };
+            let Some(h) = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, None).hint else { dropped += 1; continue };
             let key = key_for(&h.subject);
             let existing = swarm.behaviour_mut().kad.store_mut().get(&RecordKey::new(&key))
                 .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok());
-            let ev = evaluate(&frame, &ctx, existing.as_ref());
+            let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
             if !(ev.verdict.ok() && ev.winner == "input") {
                 dropped += 1;
                 continue;
@@ -350,7 +398,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
         let ctx = Context::new(now_s(), &cfg.resolver);
         for key in st.held_keys() {
             let frame = st.raw(&key).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
-            match evaluate(&frame, &ctx, None).hint {
+            match st.evaluate(&frame, &ctx, None).hint {
                 Some(h) => { restored_held.insert(key, (frame, h.expires_at)); }
                 None => st.set_held(&key, false),
             }
@@ -372,6 +420,8 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
         let mut listen_addrs: Vec<Multiaddr> = vec![];
         let mut gets: HashMap<QueryId, PendingGet> = HashMap::new();
         let mut puts: HashMap<QueryId, PendingPut> = HashMap::new();
+        // queries for credential bundles: what each is for
+        let mut bundle_queries: HashMap<QueryId, BundleQuery> = HashMap::new();
         let mut held: HashMap<Vec<u8>, (String, i64)> = restored_held; // key → (frame, expires_at)
         let mut stats = Stats::default();
         // peer → (window start, verification failures in it)
@@ -443,12 +493,38 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                 continue;
                             }
                         }
+                        let ctx = Context::new(now_s(), &resolver);
+                        // DHT Hints Profile §3: a bundle is the value that hashes to its key, checked as §2.1 requires
+                        if bundle_key(&record.value) == record.key.as_ref() {
+                            match check_bundle_alone(&record.value, &ctx) {
+                                Ok(_) => {
+                                    let _ = swarm.behaviour_mut().kad.store_mut().put(record);
+                                    stats.puts_accepted += 1;
+                                }
+                                Err(v) => {
+                                    let code = v.code.map(|c| serde_json::to_value(c).unwrap().as_str().unwrap_or("?").to_string()).unwrap_or_default();
+                                    tracing::warn!("rejected bundle PUT from {source}: {code}");
+                                    charge(&mut rejections, source, now);
+                                    *stats.puts_rejected.entry(code).or_default() += 1;
+                                }
+                            }
+                            continue;
+                        }
                         // §8.3 at the storage boundary: verify against the subject, compare with what we hold.
                         let frame = String::from_utf8_lossy(&record.value).into_owned();
                         let existing = swarm.behaviour_mut().kad.store_mut().get(&record.key)
                             .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok());
-                        let ctx = Context::new(now_s(), &resolver);
-                        let ev = evaluate(&frame, &ctx, existing.as_ref());
+                        let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
+                        if ev.verdict.code == Some(dsip_core::RejectCode::CredentialsMissing) {
+                            // §4 step 1: obtain the bundle from the overlay by its key, and judge the hint when it is here
+                            let wanted = names_bundle(&frame).as_deref().and_then(bundle_key_of_name);
+                            let room = bundle_queries.values().filter(|q| matches!(q, BundleQuery::Put(..))).count() < MAX_AWAITING;
+                            if let (Some(key), true) = (wanted, room) {
+                                let qid = swarm.behaviour_mut().kad.get_record(RecordKey::new(&key));
+                                bundle_queries.insert(qid, BundleQuery::Put(record, source));
+                                continue;
+                            }
+                        }
                         match (&ev.verdict.ok(), ev.winner, &ev.hint) {
                             (true, "input", Some(h)) => {
                                 if record.key.as_ref() != key_for(&h.subject).as_slice() {
@@ -476,13 +552,107 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                             kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(pr))) => {
                                 if let Some(g) = gets.get_mut(&id) {
                                     g.frames.push(String::from_utf8_lossy(&pr.record.value).into_owned());
+                                } else if bundle_queries.contains_key(&id) {
+                                    // a bundle: bytes that hash to the key asked for and pass §2.1's check, or nothing
+                                    let ctx = Context::new(now_s(), &resolver);
+                                    let good = bundle_key(&pr.record.value) == pr.record.key.as_ref() && check_bundle_alone(&pr.record.value, &ctx).is_ok();
+                                    if !good {
+                                        continue;
+                                    }
+                                    match bundle_queries.remove(&id) {
+                                        Some(BundleQuery::Get(get)) => {
+                                            let done = gets.get_mut(&get).map(|g| {
+                                                g.bundles.push(pr.record.value.clone());
+                                                g.waiting = g.waiting.saturating_sub(1);
+                                                g.waiting == 0
+                                            });
+                                            if done == Some(true) {
+                                                if let Some(g) = gets.remove(&get) {
+                                                    finish_get(g, &resolver);
+                                                }
+                                            }
+                                        }
+                                        Some(BundleQuery::Put(hint, source)) => {
+                                            let _ = swarm.behaviour_mut().kad.store_mut().put(pr.record.clone());
+                                            // the hint that waited for it: §8.3 at the storage boundary, as any PUT
+                                            let frame = String::from_utf8_lossy(&hint.value).into_owned();
+                                            let existing = swarm.behaviour_mut().kad.store_mut().get(&hint.key)
+                                                .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok());
+                                            let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
+                                            match (ev.verdict.ok(), ev.winner, &ev.hint) {
+                                                (true, "input", Some(h)) if hint.key.as_ref() == key_for(&h.subject).as_slice() => {
+                                                    let _ = swarm.behaviour_mut().kad.store_mut().put(hint);
+                                                    stats.puts_accepted += 1;
+                                                }
+                                                (true, "input", _) => {
+                                                    *stats.puts_rejected.entry("key-mismatch".into()).or_default() += 1;
+                                                    charge(&mut rejections, source, std::time::Instant::now());
+                                                }
+                                                (true, _, _) => { stats.puts_superseded += 1; }
+                                                (false, _, _) => {
+                                                    let code = ev.verdict.code.map(|c| serde_json::to_value(c).unwrap().as_str().unwrap_or("?").to_string()).unwrap_or_default();
+                                                    tracing::warn!("rejected PUT from {source}: {code}");
+                                                    if counts_against_peer(&code) {
+                                                        charge(&mut rejections, source, std::time::Instant::now());
+                                                    }
+                                                    *stats.puts_rejected.entry(code).or_default() += 1;
+                                                }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                    if let Some(mut q) = swarm.behaviour_mut().kad.query_mut(&id) {
+                                        q.finish();
+                                    }
                                 }
                             }
                             kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }))
                             | kad::QueryResult::GetRecord(Err(_)) => {
                                 if step.last {
-                                    if let Some(g) = gets.remove(&id) {
-                                        finish_get(g, &resolver);
+                                    if gets.contains_key(&id) {
+                                        // DHT Hints Profile §5: each record is verified with the bundle it names; those
+                                        // this node does not hold are asked of the overlay by their keys
+                                        let g = gets.get_mut(&id).expect("checked");
+                                        let mut names: Vec<String> = g.frames.iter().filter_map(|f| names_bundle(f)).collect();
+                                        names.sort();
+                                        names.dedup();
+                                        let mut ask = vec![];
+                                        for name in names {
+                                            match swarm.behaviour_mut().kad.store_mut().bundle(&name) {
+                                                Some(b) => g.bundles.push(b),
+                                                None => ask.extend(bundle_key_of_name(&name)),
+                                            }
+                                        }
+                                        g.waiting = ask.len();
+                                        for key in ask {
+                                            let qid = swarm.behaviour_mut().kad.get_record(RecordKey::new(&key));
+                                            bundle_queries.insert(qid, BundleQuery::Get(id));
+                                        }
+                                        if g.waiting == 0 {
+                                            if let Some(g) = gets.remove(&id) {
+                                                finish_get(g, &resolver);
+                                            }
+                                        }
+                                    } else {
+                                        match bundle_queries.remove(&id) {
+                                            // the bundle is not to be had: the GET is answered with what there is
+                                            Some(BundleQuery::Get(get)) => {
+                                                let done = gets.get_mut(&get).map(|g| {
+                                                    g.waiting = g.waiting.saturating_sub(1);
+                                                    g.waiting == 0
+                                                });
+                                                if done == Some(true) {
+                                                    if let Some(g) = gets.remove(&get) {
+                                                        finish_get(g, &resolver);
+                                                    }
+                                                }
+                                            }
+                                            // §4 step 1: a hint whose bundle cannot be obtained is not stored
+                                            Some(BundleQuery::Put(..)) => {
+                                                *stats.puts_rejected.entry("credentials-missing".into()).or_default() += 1;
+                                            }
+                                            None => {}
+                                        }
                                     }
                                 }
                             }
@@ -513,9 +683,13 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         let existing = probe.as_ref().and_then(|k| swarm.behaviour_mut().kad.store_mut().get(&RecordKey::new(k))
                             .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok()));
                         let ctx = Context::new(now_s(), &resolver);
-                        let ev = evaluate(&frame, &ctx, existing.as_ref());
+                        let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
                         let Some(h) = ev.hint.as_ref() else {
-                            let _ = reply.send(Err(Error::Unverifiable(ev.to_expect().to_string())));
+                            let _ = reply.send(Err(if ev.verdict.code == Some(dsip_core::RejectCode::CredentialsMissing) {
+                                Error::CredentialsMissing
+                            } else {
+                                Error::Unverifiable(ev.to_expect().to_string())
+                            }));
                             continue;
                         };
                         if ev.winner != "input" {
@@ -527,11 +701,31 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         let _ = swarm.behaviour_mut().kad.store_mut().put(record.clone());
                         swarm.behaviour_mut().kad.store_mut().set_held(&key, true);
                         held.insert(key.clone(), (frame.clone(), h.expires_at));
+                        // DHT Hints Profile §3: the bundle is put before the hint that names it, and again with it
+                        if let Some(bundle) = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name)) {
+                            // a hint stored wants its bundle kept: storing the bundle again notes it
+                            let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
+                            let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
+                        }
                         // Impl: Quorum::All, not One. libp2p-kad ends a put as soon as its quorum is met,
                         // so with One the record reached only the first wave of closest peers (on the WAN
                         // testbed: 2 of 4 nodes, never the farthest). All waits for every closest peer.
                         match swarm.behaviour_mut().kad.put_record(record, Quorum::All) {
                             Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), verdict: ev.to_expect(), reply }); }
+                            Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, verdict: serde_json::json!({"stored_locally_only": e.to_string()}) })); }
+                        }
+                    }
+                    Some(Command::PublishBundle(bundle, reply)) => {
+                        let ctx = Context::new(now_s(), &resolver);
+                        if let Err(v) = check_bundle_alone(&bundle, &ctx) {
+                            let _ = reply.send(Err(Error::Unverifiable(v.to_expect().to_string())));
+                            continue;
+                        }
+                        let key = bundle_key(&bundle);
+                        let record = Record { key: RecordKey::new(&key), value: bundle, publisher: None, expires: None };
+                        let _ = swarm.behaviour_mut().kad.store_mut().put(record.clone());
+                        match swarm.behaviour_mut().kad.put_record(record, Quorum::All) {
+                            Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), verdict: serde_json::json!({"verdict": "accept"}), reply }); }
                             Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, verdict: serde_json::json!({"stored_locally_only": e.to_string()}) })); }
                         }
                     }
@@ -547,7 +741,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     Some(Command::Get(did, reply)) => {
                         stats.gets += 1;
                         let qid = swarm.behaviour_mut().kad.get_record(RecordKey::new(&key_for(&did)));
-                        gets.insert(qid, PendingGet { did, frames: vec![], reply });
+                        gets.insert(qid, PendingGet { did, frames: vec![], bundles: vec![], waiting: 0, reply });
                     }
                     Some(Command::Addrs(reply)) => { let _ = reply.send(listen_addrs.clone()); }
                     Some(Command::Stats(reply)) => {
@@ -565,6 +759,11 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     let now = now_s();
                     for (key, (frame, exp)) in &held {
                         if *exp > now {
+                            // DHT Hints Profile §3: a publisher puts the bundle again as it does its hints
+                            if let Some(bundle) = names_bundle(frame).and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(&name)) {
+                                let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
+                                let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
+                            }
                             let record = Record { key: RecordKey::new(key), value: frame.clone().into_bytes(), publisher: None, expires: None };
                             let _ = swarm.behaviour_mut().kad.put_record(record, Quorum::All);
                         }
@@ -591,11 +790,13 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         if held.contains_key(&key) {
                             continue; // re-announced on the republish tick
                         }
-                        let frame = String::from_utf8_lossy(&value).into_owned();
-                        if evaluate(&frame, &ctx, None).hint.is_none() {
+                        if !swarm.behaviour_mut().kad.store_mut().verifies(&key, &value, &ctx) {
                             swarm.behaviour_mut().kad.store_mut().remove(&RecordKey::new(&key));
                             stats.pruned += 1;
                             continue;
+                        }
+                        if swarm.behaviour_mut().kad.store_mut().is_idle_bundle(&key, &value, now) {
+                            continue; // kept while wanted; it travels with a hint that names it
                         }
                         let record = Record { key: RecordKey::new(&key), value, publisher: None, expires: None };
                         let _ = swarm.behaviour_mut().kad.put_record(record, Quorum::All);
@@ -794,8 +995,10 @@ fn charge(rejections: &mut HashMap<PeerId, (std::time::Instant, u32)>, peer: Pee
 fn finish_get(g: PendingGet, resolver: &StaticResolver) {
     let ctx = Context::new(now_s(), resolver);
     let returned = g.frames.len();
-    let (winner, candidates) = select(&g.frames, &ctx);
-    let _ = g.reply.send(Ok(GetOutcome { did: g.did, winner, candidates, returned }));
+    let held = |name: &str| g.bundles.iter().find(|b| crate::record::bundle_name(b) == name).cloned();
+    let (winner, candidates) = select_with(&g.frames, &ctx, &held);
+    let credentials = g.bundles.iter().filter_map(|b| String::from_utf8(b.clone()).ok()).collect();
+    let _ = g.reply.send(Ok(GetOutcome { did: g.did, winner, candidates, returned, credentials }));
 }
 
 fn hex(b: &[u8]) -> String {

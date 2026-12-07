@@ -27,7 +27,7 @@ fn keys() -> Keys {
     let (identity, device) = (KeyPair::generate(), KeyPair::generate());
     let now = now_s();
     let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400,
-        &["dsip.signaling", "dsip.messaging"]);
+        &["dsip.signaling", "dsip.messaging"], Some(&device.mls_public()));
     let delegation = sign(&p, &identity, &identity.kid());
     Keys { identity, device, delegation }
 }

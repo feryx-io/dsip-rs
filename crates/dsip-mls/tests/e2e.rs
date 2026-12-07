@@ -31,7 +31,7 @@ fn ulid(n: u8) -> String {
 }
 
 fn delegation(identity: &KeyPair, device: &KeyPair, caps: &[&str]) -> String {
-    let p = delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, caps);
+    let p = delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, caps, Some(&device.mls_public()));
     let e = sign(&p, identity, &identity.kid());
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
@@ -47,7 +47,7 @@ fn bytes(m: &MlsMessageOut) -> Vec<u8> {
 }
 
 fn deposit(id: &str, from: &str, group: &[u8], class: &str, fields: Value) -> Value {
-    let mut p = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": ["messaging/1.0"], "extensions": [], "critical": []},
+    let mut p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []},
         "type": "deposit", "id": id, "from": from, "to": HUB, "group": b64::encode(group), "class": class,
         "issued_at": NOW, "expires_at": NOW + 30});
     for (k, v) in fields.as_object().expect("fields") {
@@ -77,7 +77,7 @@ fn messaging_end_to_end_on_real_mls() {
     // --- M§5.5: Bob's KeyPackage fits the profile size limit and authenticates as Bob (M§6.2)
     let kp_bytes = bob_dev.key_package().unwrap();
     assert!(kp_bytes.len() <= MAX_MLS_BYTES);
-    let upload = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": ["messaging/1.0"], "extensions": [], "critical": []},
+    let upload = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []},
         "type": "key-packages", "id": ulid(1), "from": bob_dev.did(), "to": "did:web:mbx.bob.example", "subject": bob,
         "key_packages": [b64::encode(&kp_bytes)], "issued_at": NOW, "expires_at": NOW + 30});
     assert_eq!(check_message(&upload)["verdict"], "accept");
@@ -207,6 +207,37 @@ fn messaging_end_to_end_on_real_mls() {
         "epoch": ae, "digest": digest(&alice_update), "commit": {"adds": [], "removes": []}}}));
     assert_eq!(emitted[0]["error"]["reason"], "mailbox.commit-conflict");
     assert_eq!(hub_view.observe_commit(&alice_update, &ctx).unwrap()["valid"], false, "the public view also refuses the stale commit");
+}
+
+#[test]
+fn the_leaf_key_is_the_devices_ml_dsa_44_key_and_the_suite_is_the_x_wing_one() {
+    // M§6.1, M§6.2 (2.0, spec-gap 203): the KeyPackage's suite is X-Wing + ML-DSA-44; its leaf `signature_key` is,
+    // byte for byte, the ML-DSA-44 key the device's delegation names in `mls_key`, not its DSIP signing key
+    let (identity, phone) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
+    let (_, dev) = device("alice", "alice-phone", &["dsip.signaling", "dsip.messaging"]);
+    let kp_bytes = dev.key_package().unwrap();
+    let kp = KeyPackageIn::tls_deserialize(&mut &kp_bytes[..]).unwrap().validate(dev.provider().crypto(), ProtocolVersion::Mls10).expect("its ML-DSA-44 signatures verify");
+    assert_eq!(kp.ciphersuite(), Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
+    assert_eq!(kp.ciphersuite(), dsip_mls::CIPHERSUITE);
+    let leaf_key = kp.leaf_node().signature_key().as_slice().to_vec();
+    assert_eq!(leaf_key.len(), 1312);
+    assert_eq!(leaf_key, phone.mls_public(), "the key of KeyPair::mls_seed");
+    assert_ne!(leaf_key, phone.public());
+    let deleg = dsip_core::envelope::Envelope::from_compact(&delegation(&identity, &phone, &["dsip.signaling", "dsip.messaging"])).unwrap();
+    assert_eq!(dsip_core::delegation::mls_key(&deleg), Some(leaf_key));
+    // the value OpenMLS 0.9 writes for the suite, in the KeyPackage after the 2-byte protocol version: 0x0052, where
+    // the profile names 0x0020 (dsip_messaging::MLS_CIPHERSUITE records the deviation)
+    assert_eq!(u16::from_be_bytes([kp_bytes[2], kp_bytes[3]]), dsip_messaging::MLS_CIPHERSUITE);
+    assert_eq!(u16::from(dsip_mls::CIPHERSUITE), 0x0052);
+    // the DSIP authentication service accepts the leaf (M§6.2), and refuses one whose key the delegation does not name
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(NOW, &resolver);
+    assert!(dsip_mls::authenticate_leaf_node(kp.leaf_node(), &ctx).is_ok());
+    let other = Device::new(KeyPair::from_fixture_name("bob-phone"), delegation(&identity, &phone, &["dsip.signaling", "dsip.messaging"]));
+    let theirs = other.key_package().unwrap();
+    let theirs = KeyPackageIn::tls_deserialize(&mut &theirs[..]).unwrap().validate(dev.provider().crypto(), ProtocolVersion::Mls10).unwrap();
+    assert!(dsip_mls::authenticate_leaf_node(theirs.leaf_node(), &ctx).is_err());
+    eprintln!("KeyPackage: {} bytes", kp_bytes.len());
 }
 
 #[test]

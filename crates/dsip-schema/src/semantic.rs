@@ -37,7 +37,7 @@ pub struct SemanticContext {
     pub encoded_size: Option<usize>,
     /// The `kid` that signed the envelope, when known (`key-rotation` signer rule, §7.5).
     pub signer_kid: Option<String>,
-    /// The addressee's X25519 key agreement secret: with it the receiver opens sealed bodies (stage 12b, §10.4).
+    /// The addressee's X-Wing key agreement secret (a 32-byte seed): with it the receiver opens sealed bodies (stage 12b, §10.4).
     pub unseal_key: Option<[u8; 32]>,
     /// This receiver only routes: it never opens a seal, and `sealed-body/1.0` is no critical-extension failure
     /// for it — that rule binds the addressee (§10.4).

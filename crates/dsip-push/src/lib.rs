@@ -31,7 +31,7 @@ use dsip_wake::Handle;
 
 pub use providers::{Outcome, Provider};
 
-/// The largest request a gateway reads: the `ws/1.0` envelope cap (§13.2). Spec: W§2.1
+/// The largest request a gateway reads: the `ws/2.0` envelope cap (§13.2). Spec: W§2.1
 pub const MAX_REQUEST_BYTES: usize = dsip_core::WS_MAX_ENVELOPE_BYTES;
 /// The longest handle. Spec: W§3
 pub const MAX_HANDLE_CHARS: usize = 512;
@@ -70,7 +70,7 @@ pub struct GatewayConfig {
     pub providers: HashMap<String, Arc<dyn Provider>>,
     /// Documents of `did:web` wakers it holds; [`GatewayConfig::web`] fetches the others.
     pub resolver: StaticResolver,
-    /// Fetches the `did:web` documents of wakers (§8.1); `None`: only `did:key` wakers and the held documents verify.
+    /// Fetches the `did:web` documents of wakers (§8.1); `None`: only `did:dsip` wakers and the held documents verify.
     pub web: Option<Arc<WebDocuments>>,
     /// Rate limits.
     pub limits: Limits,

@@ -16,7 +16,6 @@ use dsip_core::keys::KeyPair;
 mod broadcast_cli;
 mod console;
 mod hints;
-mod pkarr_cli;
 mod record_fork;
 mod recorder;
 mod vectors;
@@ -30,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Generate an Ed25519 device key and print its did:key (seed to --out as hex).
+    /// Generate a device key and print its did:dsip (the key's 128 secret bytes to --out as hex).
     Keygen {
         /// Write the 32-byte seed (hex) here.
         #[arg(long)]
@@ -71,44 +70,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdentityCmd,
     },
-    /// Resolve a DID (did:key natively; did:web over HTTPS) and show its DSIP signaling endpoint.
+    /// Resolve a DID (did:dsip through the hints tier; did:web over HTTPS) and show its DSIP signaling endpoint.
     Resolve {
         /// The DID.
         did: String,
         /// Also consult the DHT hints tier via these bootstrap peers (never authoritative).
         #[arg(long)]
         dht: Vec<libp2p::Multiaddr>,
-        /// Also consult these Pkarr relays (DHT Hints Profile §9; never authoritative).
-        #[arg(long = "pkarr-relay")]
-        pkarr_relays: Vec<String>,
-        /// Also consult the Mainline DHT directly (DHT Hints Profile §9; never authoritative).
-        #[arg(long)]
-        mainline: bool,
-        /// Mainline bootstrap node(s) `host:port` (default: Mainline's public bootstrap nodes).
-        #[arg(long = "mainline-bootstrap", value_delimiter = ',')]
-        mainline_bootstrap: Vec<String>,
-    },
-    /// Publish this identity's Pkarr pointer to its devices (DHT Hints Profile §9.1), signed by the identity key: the
-    /// occasional step (valid up to 7 days) that lets each device publish its own hint.
-    PkarrPointer {
-        /// Identity directory (its identity key signs).
-        #[arg(long)]
-        identity: PathBuf,
-        /// A device's did:key (repeatable), in the order resolvers should try them.
-        #[arg(long = "device", required = true)]
-        devices: Vec<String>,
-        /// Pointer lifetime in seconds, at most 604,800.
-        #[arg(long, default_value_t = 604_800, value_parser = clap::value_parser!(u32).range(60..=604_800))]
-        ttl: u32,
-        /// Pkarr relays.
-        #[arg(long = "pkarr-relay")]
-        pkarr_relays: Vec<String>,
-        /// Also put it on the Mainline DHT directly.
-        #[arg(long)]
-        mainline: bool,
-        /// Mainline bootstrap nodes.
-        #[arg(long = "mainline-bootstrap", value_delimiter = ',')]
-        mainline_bootstrap: Vec<String>,
     },
     /// Run a recorder service (Recording Profile C§6): answer recording sessions only and record each stream.
     Recorder {
@@ -130,13 +98,6 @@ enum Cmd {
         /// Run for this many seconds.
         #[arg(long, default_value_t = 60)]
         seconds: u64,
-    },
-    /// Run a local Mainline DHT on 127.0.0.1 for demos and tests (nothing reaches the public DHT); prints its
-    /// bootstrap addresses and runs until killed.
-    MainlineTestnet {
-        /// Number of nodes.
-        #[arg(long, default_value_t = 10)]
-        nodes: usize,
     },
     /// Place a signed call through a relay (a held grant for the callee is attached automatically).
     Call {
@@ -395,14 +356,6 @@ struct ConnOpts {
     /// Publish a signed reachability hint for this identity at the relay we bind to (answer side).
     #[arg(long)]
     publish_hint: bool,
-    /// Pkarr relay(s) (https://…): discover the callee's relay from its `_dsip` records (did:key subjects; DHT Hints
-    /// Profile §9), or publish our own with --publish-pkarr.
-    #[arg(long = "pkarr-relay")]
-    pkarr_relays: Vec<String>,
-    /// Publish this identity's `_dsip` records to the Pkarr relays, signed by the identity key, and re-publish before
-    /// they expire (answer side).
-    #[arg(long)]
-    publish_pkarr: bool,
     /// Declare this side recorded (Recording Profile C§3) by this recorder identity: every invite, answer and update
     /// carries the signed declaration; change it mid-call with `record on|pause|off`.
     #[arg(long)]
@@ -442,18 +395,6 @@ struct ConnOpts {
     /// `always`, or `never` (decline at once, as `policy.recording: forbidden`).
     #[arg(long, default_value = "ask", value_parser = ["ask", "always", "never"])]
     recording_accept: String,
-    /// With --publish-pkarr: publish this **device's** own zone (its endpoint and its delegation, signed by the device
-    /// key) instead of the identity's, so the identity key can stay offline (DHT Hints Profile §9.1). The identity
-    /// lists its devices once with `dsip pkarr-pointer`.
-    #[arg(long)]
-    pkarr_device: bool,
-    /// Use the Mainline DHT directly for Pkarr (with or without --pkarr-relay): discover the callee's `_dsip` records,
-    /// or publish our own with --publish-pkarr. Never authoritative (§8.1).
-    #[arg(long)]
-    mainline: bool,
-    /// Mainline bootstrap node(s) `host:port` (default: Mainline's public bootstrap nodes).
-    #[arg(long = "mainline-bootstrap", value_delimiter = ',')]
-    mainline_bootstrap: Vec<String>,
     /// Hint lifetime in seconds, at most 3,600 (§12.9, DHT profile §2: nodes reject longer hints).
     #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(i64).range(3..=dsip_core::HINT_MAX_VALIDITY_S))]
     hint_ttl: i64,
@@ -521,8 +462,6 @@ impl ConnOpts {
             identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, script: self.script,
             did_documents: self.did_document, t_establish: self.t_establish, t_ring: self.t_ring, t_ring_local: self.t_ring_local,
             dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal: self.seal, seal_presence: self.seal_presence,
-            pkarr_relays: self.pkarr_relays, publish_pkarr: self.publish_pkarr, pkarr_device: self.pkarr_device,
-            mainline: self.mainline, mainline_bootstrap: self.mainline_bootstrap,
             tn_binding: self.tn_binding, tn_policy: self.tn_policy, contacts: self.contacts, tn_nodes: self.tn_nodes,
             gateway: self.gateway, destination: None, tn_authorities: self.tn_authorities,
             recorded_by: self.recorded_by, record_later: self.record_later, record_device: self.record_device, fork_taps: None, record_purpose: self.record_purpose, recording_accept: self.recording_accept,
@@ -570,8 +509,8 @@ async fn main() -> Result<()> {
                 None => KeyPair::generate(),
             };
             if let Some(p) = out {
-                std::fs::write(&p, hex(&k.seed())).with_context(|| format!("writing {}", p.display()))?;
-                println!("seed written to {}", p.display());
+                std::fs::write(&p, k.secret_hex()).with_context(|| format!("writing {}", p.display()))?;
+                println!("key written to {}", p.display());
             }
             println!("did: {}", k.did());
             println!("kid: {}", k.kid());
@@ -638,27 +577,15 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&id.meta)?);
             println!("delegation: {}", id.delegation.frame());
         }
-        Cmd::MainlineTestnet { nodes } => pkarr_cli::testnet(nodes).await?,
-        Cmd::PkarrPointer { identity, devices, ttl, pkarr_relays, mainline, mainline_bootstrap } => {
-            let p = pkarr_cli::Pkarr::new(&pkarr_relays, mainline, &mainline_bootstrap).await?
-                .context("give --pkarr-relay or --mainline")?;
-            p.publish_pointer(&dsip_transport::identity::Identity::load(&identity)?, &devices, ttl).await?;
-        }
         Cmd::Recorder { identity, relay, ca, dir, media_backend, seconds } => recorder::run(identity, relay, ca, dir, media_backend, seconds).await?,
-        Cmd::Resolve { did, dht, pkarr_relays, mainline, mainline_bootstrap } => {
-            if let Some(pk) = dsip_core::did::public_from_did_key(&did) {
-                println!("method     did:key (self-certifying; no network resolution)          §7.2, §8.5");
-                println!("key        {}", dsip_core::did::multibase_ed25519(&pk));
-                println!("kid        {}", dsip_core::did::did_key_kid(&pk));
-                println!("authority  the key itself (§8.1 step 2); no DID document ⇒ no authoritative service endpoint");
-                if let Some(p) = pkarr_cli::Pkarr::new(&pkarr_relays, mainline, &mainline_bootstrap).await? {
-                    if p.discover(&did).await?.is_none() {
-                        println!("hint       pkarr: no valid hint found");
-                    }
-                }
-                if dht.is_empty() && pkarr_relays.is_empty() && !mainline {
-                    println!("signaling  — (pass --dht, --pkarr-relay or --mainline to consult the hints tier)");
-                } else if !dht.is_empty() {
+        Cmd::Resolve { did, dht } => {
+            if did.starts_with(dsip_core::did::DID_DSIP) {
+                println!("method     did:dsip (self-certifying: the hash of a key record; no network resolution)          §7.2, §8.5");
+                println!("kid        {did}#sig");
+                println!("authority  the key record that hashes to it (§8.1 step 2); no DID document ⇒ no authoritative service endpoint");
+                if dht.is_empty() {
+                    println!("signaling  — (pass --dht to consult the hints tier)");
+                } else {
                     let h = hints::join(&dht).await?;
                     hints::discover(&h, &did).await?;
                     h.shutdown().await;
@@ -669,11 +596,11 @@ async fn main() -> Result<()> {
                 println!("authority  DID document (§8.1 rule 4)");
                 println!("{}", serde_json::to_string_pretty(&doc)?);
                 match doc.signaling_uri() {
-                    Some(u) => println!("signaling  {u}   (DSIPSignaling, ws/1.0)   §13.2"),
+                    Some(u) => println!("signaling  {u}   (DSIPSignaling, ws/2.0)   §13.2"),
                     None => println!("signaling  none advertised"),
                 }
             } else {
-                bail!("unsupported DID method in {did} (v1.0 requires did:key and did:web, §7.2)");
+                bail!("unsupported DID method in {did} (2.0 reads did:dsip, did:web and did:webvh, §7.2)");
             }
         }
         Cmd::Call { opts, to } => finish(console::run(opts.into_console(), console::Mode::Call { to }).await),
@@ -754,19 +681,6 @@ fn finish(r: Result<()>) -> ! {
     std::process::exit(code)
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 fn load_key(p: &PathBuf) -> Result<KeyPair> {
-    let text = std::fs::read_to_string(p)?;
-    let text = text.trim();
-    if text.len() != 64 {
-        bail!("seed file must hold 64 hex chars");
-    }
-    let mut seed = [0u8; 32];
-    for (i, chunk) in text.as_bytes().chunks(2).enumerate() {
-        seed[i] = u8::from_str_radix(std::str::from_utf8(chunk)?, 16)?;
-    }
-    Ok(KeyPair::from_seed(seed))
+    KeyPair::from_hex(&std::fs::read_to_string(p)?).with_context(|| format!("{} must hold a key: 256 hex chars (or a 64-char seed)", p.display()))
 }

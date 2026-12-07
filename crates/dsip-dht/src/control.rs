@@ -1,7 +1,7 @@
 //! JSON-lines control port for a node (used by the Python testnet harness and the CLI).
 //!
 //! Spec: none (infrastructure). One request object per line, one reply per line:
-//! `{"op":"publish","frame":…}`, `{"op":"get","did":…}`, `{"op":"addrs"}`,
+//! `{"op":"publish","frame":…}`, `{"op":"publish_bundle","bundle":…}`, `{"op":"get","did":…}`, `{"op":"addrs"}`,
 //! `{"op":"stats"}`, `{"op":"shutdown"}`, and the test-only `{"op":"put_raw","did":…,"frame":…}`.
 
 use crate::error::{Error, Result};
@@ -49,12 +49,16 @@ pub async fn dispatch(req: &Value, handle: &Handle) -> Value {
             .publish(req["frame"].as_str().unwrap_or("").to_string())
             .await
             .map(|o| json!({"ok": true, "key": o.key, "acknowledged": o.acknowledged, "verdict": o.verdict})),
+        "publish_bundle" => handle
+            .publish_bundle(req["bundle"].as_str().unwrap_or("").as_bytes().to_vec())
+            .await
+            .map(|o| json!({"ok": true, "key": o.key, "acknowledged": o.acknowledged, "verdict": o.verdict})),
         "put_raw" => handle
             .put_raw(req["did"].as_str().unwrap_or("").to_string(), req["frame"].as_str().unwrap_or("").to_string())
             .await
             .map(|o| json!({"ok": true, "key": o.key, "acknowledged": o.acknowledged, "verdict": o.verdict})),
         "get" => handle.get(req["did"].as_str().unwrap_or("").to_string()).await.map(|o| {
-            json!({"ok": true, "did": o.did, "returned": o.returned, "winner": o.winner,
+            json!({"ok": true, "did": o.did, "returned": o.returned, "winner": o.winner, "credentials": o.credentials,
                    "candidates": o.candidates.iter().map(|(f, v)| json!({"frame": f, "verdict": v})).collect::<Vec<_>>()})
         }),
         "addrs" => handle.addrs().await.map(|a| json!({"ok": true, "addrs": a.iter().map(ToString::to_string).collect::<Vec<_>>()})),
