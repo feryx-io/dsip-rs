@@ -8,7 +8,9 @@
 //! that delegation; leaves are authenticated by [`authenticate_leaf_node`]), M§6.3 (`dsip_conversation` in the GroupContext, required by
 //! `RequiredCapabilities`), M§6.4 (handshake messages as PublicMessage, application messages as
 //! PrivateMessage), M§6.5 (the hub validates commits against the public group state without group
-//! secrets — [`HubView`]), M§11.1 (the activity key is `MLS-Exporter("dsip activity", group_id, 32)`
+//! secrets — [`HubView`]; the ratchet tree outside a Welcome or a GroupInfo that would pass `MAX_MLS_BYTES` with it
+//! inline: [`ratchet_tree`], [`Device::join_from_with_tree`], [`Device::external_join_with_tree`],
+//! [`HubView::from_group_info_with_tree`]), M§11.1 (the activity key is `MLS-Exporter("dsip activity", group_id, 32)`
 //! — [`activity_key`]).
 //!
 //! Impl: the protocol rules themselves (extension encoding, the authentication service, the hub and
@@ -213,6 +215,16 @@ impl<P: OpenMlsProvider> Device<P> {
     ///
     /// Spec: M§6.8, M§6.4 (the external commit is a PublicMessage the hub validates).
     pub fn external_join(&self, group_info: &[u8]) -> Result<(MlsGroup, MlsMessageOut), MlsError> {
+        self.external_join_with_tree(group_info, None)
+    }
+
+    /// As [`Device::external_join`], for a GroupInfo whose ratchet tree came apart from it: `tree` is the blob its
+    /// `ratchet_tree_blob` names ([`ratchet_tree`]'s bytes), already checked against that reference's `sha256` and
+    /// `size`. MLS checks it against the tree hash the GroupInfo signs.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209), M§6.8.
+    pub fn external_join_with_tree(&self, group_info: &[u8], tree: Option<&[u8]>) -> Result<(MlsGroup, MlsMessageOut), MlsError> {
+        let tree = tree.map(tree_in).transpose()?;
         let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).map_err(err("group info bytes"))?;
         let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return Err(MlsError("not a group info".into())) };
         let config = MlsGroupJoinConfig::builder()
@@ -221,8 +233,11 @@ impl<P: OpenMlsProvider> Device<P> {
             .use_ratchet_tree_extension(true)
             .build();
         let leaf = LeafNodeParameters::builder().with_capabilities(capabilities()).with_extensions(self.leaf_extensions()?).build();
-        let (group, bundle) = MlsGroup::external_commit_builder()
-            .with_config(config)
+        let mut builder = MlsGroup::external_commit_builder().with_config(config);
+        if let Some(t) = tree {
+            builder = builder.with_ratchet_tree(t);
+        }
+        let (group, bundle) = builder
             .build_group(&self.provider, gi, self.credential_with_key())
             .map_err(err("external commit"))?
             .leaf_node_parameters(leaf)
@@ -245,6 +260,16 @@ impl<P: OpenMlsProvider> Device<P> {
     /// As [`Device::join`], with the leaf index of the member whose commit added this device: the GroupInfo's signer
     /// (RFC 9420 §12.4.3.1), so the joiner can attribute its own add (M§7.3).
     pub fn join_from(&self, welcome: &[u8]) -> Result<(MlsGroup, LeafNodeIndex), MlsError> {
+        self.join_from_with_tree(welcome, None)
+    }
+
+    /// As [`Device::join_from`], for a Welcome made without the `ratchet_tree` extension: `tree` is the blob its
+    /// deposit's `ratchet_tree_blob` names ([`ratchet_tree`]'s bytes), already checked against that reference's
+    /// `sha256` and `size`. MLS checks it against the tree hash the Welcome's GroupInfo signs.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209).
+    pub fn join_from_with_tree(&self, welcome: &[u8], tree: Option<&[u8]>) -> Result<(MlsGroup, LeafNodeIndex), MlsError> {
+        let tree = tree.map(tree_in).transpose()?;
         let msg = MlsMessageIn::tls_deserialize(&mut &welcome[..]).map_err(err("welcome bytes"))?;
         let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(MlsError("not a welcome".into())) };
         let config = MlsGroupJoinConfig::builder()
@@ -252,15 +277,68 @@ impl<P: OpenMlsProvider> Device<P> {
             .max_past_epochs(PAST_EPOCHS)
             .use_ratchet_tree_extension(true)
             .build();
-        let staged = StagedWelcome::new_from_welcome(&self.provider, &config, w, None).map_err(err("stage welcome"))?;
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &config, w, tree).map_err(err("stage welcome"))?;
         let sender = staged.welcome_sender_index();
         Ok((staged.into_group(&self.provider).map_err(err("join"))?, sender))
+    }
+
+    /// Whether a TLS-serialized Welcome holds group secrets for a KeyPackage this device still has, read without
+    /// consuming it: a welcome for a sibling device does not (M§12.3 step 5).
+    ///
+    /// Spec: M§6.4 — a device fetches a Welcome's ratchet tree only for a Welcome it can use.
+    pub fn welcome_is_for_device(&self, welcome: &[u8]) -> Result<bool, MlsError> {
+        use openmls_traits::storage::StorageProvider as _;
+        let msg = MlsMessageIn::tls_deserialize(&mut &welcome[..]).map_err(err("welcome bytes"))?;
+        let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(MlsError("not a welcome".into())) };
+        for egs in w.secrets() {
+            let held: Option<KeyPackageBundle> = self.provider.storage().key_package(&egs.new_member()).map_err(err("key package storage"))?;
+            if held.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A group this device already holds in its provider's storage, if any.
     pub fn load_group(&self, group_id: &[u8]) -> Result<Option<MlsGroup>, MlsError> {
         MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id)).map_err(err("load group"))
     }
+}
+
+/// A ratchet tree blob's bytes as MLS takes them.
+fn tree_in(bytes: &[u8]) -> Result<RatchetTreeIn, MlsError> {
+    RatchetTreeIn::tls_deserialize_exact(bytes).map_err(err("ratchet tree bytes"))
+}
+
+fn tree_out(tree: &openmls::treesync::RatchetTree) -> Result<Vec<u8>, MlsError> {
+    tree.tls_serialize_detached().map_err(err("serialize ratchet tree"))
+}
+
+/// A group's ratchet tree as the blob `ratchet_tree_blob` names: the data of RFC 9420's `ratchet_tree` extension,
+/// `optional<Node> ratchet_tree<V>`, as it would have been inlined.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209); RFC 9420 §12.4.3.3.
+pub fn ratchet_tree(group: &MlsGroup) -> Result<Vec<u8>, MlsError> {
+    tree_out(&group.export_ratchet_tree())
+}
+
+/// The ratchet tree `group` will have once its pending commit is merged, as [`ratchet_tree`] gives it: the tree a
+/// Welcome made by that commit without the `ratchet_tree` extension needs. `None` when no commit is pending.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209).
+pub fn pending_ratchet_tree<P: OpenMlsProvider>(group: &MlsGroup, provider: &P) -> Result<Option<Vec<u8>>, MlsError> {
+    let Some(staged) = group.pending_commit() else { return Ok(None) };
+    let tree = staged.export_ratchet_tree(provider.crypto(), group.export_ratchet_tree()).map_err(err("pending ratchet tree"))?;
+    tree.as_ref().map(tree_out).transpose()
+}
+
+/// Whether a TLS-serialized GroupInfo carries the `ratchet_tree` extension; `None` when the bytes are not a GroupInfo.
+///
+/// Spec: M§6.4.
+pub fn group_info_has_tree(group_info: &[u8]) -> Option<bool> {
+    let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).ok()?;
+    let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return None };
+    Some(gi.extensions().ratchet_tree().is_some())
 }
 
 /// Authenticate one leaf node with the DSIP authentication service.
@@ -461,16 +539,33 @@ pub struct HubView {
 impl HubView {
     /// Start tracking a group from a GroupInfo that carries the ratchet tree extension.
     pub fn from_group_info(group_info: &[u8]) -> Result<HubView, MlsError> {
+        HubView::from_group_info_with_tree(group_info, None)
+    }
+
+    /// As [`HubView::from_group_info`], for a GroupInfo whose ratchet tree came apart from it: `tree` is the blob its
+    /// deposit's `ratchet_tree_blob` names, already checked against that reference's `sha256` and `size`, and used
+    /// when the GroupInfo carries no tree of its own. MLS checks it against the tree hash the GroupInfo signs.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209), M§6.5 rule 6.
+    pub fn from_group_info_with_tree(group_info: &[u8], tree: Option<&[u8]>) -> Result<HubView, MlsError> {
         let (crypto, storage) = (openmls_rust_crypto::RustCrypto::default(), openmls_rust_crypto::MemoryStorage::default());
         let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).map_err(err("group info bytes"))?;
         let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return Err(MlsError("not a group info".into())) };
-        let tree = gi
-            .extensions()
-            .ratchet_tree()
-            .map(|t| t.ratchet_tree().clone())
-            .ok_or_else(|| MlsError("group info without ratchet tree".into()))?;
+        let tree = match (gi.extensions().ratchet_tree(), tree) {
+            (Some(t), _) => t.ratchet_tree().clone(),
+            (None, Some(bytes)) => tree_in(bytes)?,
+            (None, None) => return Err(MlsError("group info without ratchet tree".into())),
+        };
         let (group, _) = PublicGroup::from_external(&crypto, &storage, tree, gi, ProposalStore::new()).map_err(err("public group"))?;
         Ok(HubView { group, crypto, storage })
+    }
+
+    /// The tree this view holds, as [`ratchet_tree`] gives a member's: what a GroupInfo of the view's epoch made
+    /// without the `ratchet_tree` extension needs.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209).
+    pub fn ratchet_tree(&self) -> Result<Vec<u8>, MlsError> {
+        tree_out(&self.group.export_ratchet_tree())
     }
 
     /// The view's MLS storage as bytes, to be written wherever the hub keeps its state.

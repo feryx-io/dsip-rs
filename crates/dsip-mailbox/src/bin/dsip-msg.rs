@@ -517,6 +517,7 @@ impl Host<Db> for Console {
             Output::BlobPending { id, attempt, retry_in } => println!("AUDIO-PENDING {id} attempt={attempt} retry_in={retry_in}"),
             Output::BlobSourceRejected { uri, why } => println!("BLOB-SOURCE-REJECTED {uri}: {why}"),
             Output::BlobGaveUp { id, why } => println!("ERR blob {id}: given up ({why})"),
+            Output::TreePending { group, attempt, retry_in } => println!("TREE-PENDING group={group} attempt={attempt} retry_in={retry_in}"),
             Output::SuccessorExists { group, of } => {
                 println!("SUCCESSOR exists group={group} of={of}");
                 self.active = Some(group);
@@ -701,6 +702,7 @@ impl Console {
             Ui::Own { class, seq } => println!("SELF {class} seq={}", opt(seq)),
             Ui::Prejoin { class, seq } => println!("PREJOIN {class} seq={}", opt(seq)),
             Ui::Hold { class, seq } => println!("HOLD {class} seq={} (waiting for the gap to fill)", opt(seq)),
+            Ui::TreeWanted { group, sha256 } => println!("TREE-WANTED group={group} sha256={sha256} (the welcome's ratchet tree is a blob, M§6.4)"),
             Ui::Released { class, seq } => println!("RELEASED {} seq={seq}", s(class)),
             Ui::Unprocessable { class, cursor, why } => println!("?? unprocessable {class} {}: {why}", cursor.as_deref().unwrap_or("")),
             Ui::Dropped { why } => println!("DROP {why}"),

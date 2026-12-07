@@ -838,6 +838,14 @@ pub enum Ui {
         /// It went after an outage (M§9.4).
         after_outage: bool,
     },
+    /// A welcome came without its ratchet tree (M§6.4): it is joined once the host has fetched the blob
+    /// ([`crate::messenger::Messenger::tree_fetches`]).
+    TreeWanted {
+        /// The group.
+        group: String,
+        /// Hex SHA-256 of the tree.
+        sha256: String,
+    },
     /// A welcome for another device of this identity (M§12.3 step 5).
     SiblingWelcome {
         /// Its cursor.

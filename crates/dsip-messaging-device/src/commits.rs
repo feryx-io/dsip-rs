@@ -4,7 +4,8 @@
 //! Spec: M§6.5 (a commit is applied only on the hub's `accepted`; on a conflict the device syncs past the winning commit
 //! and re-proposes while still needed), M§7.2 (an identity's devices added in one commit), M§7.3 (another identity removed
 //! whole, every leaf of it; leaving by committing the leaver's Remove proposals), M§7.4 (a commit moving the hub),
-//! M§14.2 (an Add carries the grants that admitted it).
+//! M§14.2 (an Add carries the grants that admitted it), M§6.4 (a Welcome that would pass `MAX_MLS_BYTES` with the
+//! `ratchet_tree` extension inline is made without it, and the tree goes as a blob; 2.0, spec-gap 209).
 //!
 //! Impl (spec-gap 58, spec-gap 60): the decisions are `dsip_messaging::client::CommitRetry`'s; [`Retry`] reads them as
 //! types. When a host re-proposes, and what it calls still needed, stays the host's.
@@ -38,6 +39,9 @@ pub struct Built {
     pub commit: Vec<u8>,
     /// The welcome's MLS bytes.
     pub welcome: Option<Vec<u8>>,
+    /// The ratchet tree after the commit ([`dsip_mls::ratchet_tree`]'s bytes), when the welcome was made without it
+    /// (M§6.4): the committer uploads it as a blob and names it in the deposit's `ratchet_tree_blob`.
+    pub tree: Option<Vec<u8>>,
 }
 
 impl Built {
@@ -56,10 +60,56 @@ impl Built {
 }
 
 /// Stage a commit for `change` in `group` (M§6.5: merged only once the hub accepts it).
+///
+/// Spec: M§6.4 — a Welcome MUST NOT inline the `ratchet_tree` extension when that would exceed `MAX_MLS_BYTES`.
+/// Impl: the commit is built with the tree inline, as the group is configured; only when its Welcome comes out over
+/// the limit is that commit dropped (it never left the device) and the change committed again with a Welcome that
+/// leaves the tree out ([`Built::tree`]). A small group is built once, as before.
 pub fn build<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, change: Change) -> Result<Built, String> {
+    build_within(mls, group, change, dsip_messaging::checks::MAX_MLS_BYTES)
+}
+
+/// [`build`], with the size a Welcome may reach with its tree inline (`MAX_MLS_BYTES`; a test sets less).
+pub fn build_within<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, change: Change, limit: usize) -> Result<Built, String> {
+    let e = |x: &dyn std::fmt::Debug| format!("{x:?}");
+    let built = build_inline(mls, group, &change)?;
+    if built.welcome.as_ref().is_none_or(|w| w.len() <= limit) {
+        return Ok(built);
+    }
+    let provider = mls.provider();
+    group.clear_pending_commit(provider.storage()).map_err(|x| e(&x))?;
+    let b = group.commit_builder();
+    let b = match &change {
+        Change::Add(kps) => b.propose_adds(kps.iter().cloned()).force_self_update(true),
+        Change::Remove(leaves) => b.propose_removals(leaves.iter().cloned()),
+        Change::Update => b.leaf_node_parameters(LeafNodeParameters::default()),
+        Change::Proposals => b,
+        // a commit that moves the hub carries no welcome ([`build_inline`])
+        Change::MoveHub(_) => return Err("a hub move with a welcome".into()),
+    };
+    let bundle = b
+        .consume_proposal_store(true)
+        .load_psks(provider.storage())
+        .map_err(|x| e(&x))?
+        .use_ratchet_tree_extension(false)
+        .build(provider.rand(), provider.crypto(), &mls.signer(), |_| true)
+        .map_err(|x| e(&x))?
+        .stage_commit(provider)
+        .map_err(|x| e(&x))?;
+    let (commit, welcome, _) = bundle.into_messages();
+    let tree = dsip_mls::pending_ratchet_tree(group, provider).map_err(|x| x.0)?.ok_or("no tree for the staged commit")?;
+    Ok(Built {
+        commit: commit.tls_serialize_detached().map_err(|x| e(&x))?,
+        welcome: welcome.map(|w| w.tls_serialize_detached()).transpose().map_err(|x| e(&x))?,
+        tree: Some(tree),
+    })
+}
+
+/// The commit for `change` as the group's configuration makes it: its Welcome carries the ratchet tree.
+fn build_inline<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, change: &Change) -> Result<Built, String> {
     let (provider, signer) = (mls.provider(), mls.signer());
     let e = |x: &dyn std::fmt::Debug| format!("{x:?}");
-    let (commit, welcome) = match change {
+    let (commit, welcome) = match *change {
         Change::Add(kps) => {
             let (commit, welcome, _) = group.add_members(provider, &signer, kps).map_err(|x| e(&x))?;
             (commit, Some(welcome))
@@ -81,6 +131,7 @@ pub fn build<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, change: 
     Ok(Built {
         commit: commit.tls_serialize_detached().map_err(|x| e(&x))?,
         welcome: welcome.map(|w| w.tls_serialize_detached()).transpose().map_err(|x| e(&x))?,
+        tree: None,
     })
 }
 

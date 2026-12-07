@@ -66,6 +66,10 @@ pub struct Item {
     pub grants: Option<Value>,
     /// On a commit deposit to a hub: the committer's `welcome-origin`, compact, forwarded as `origin` (M§14.2).
     pub origin: Option<String>,
+    /// On a commit deposit to a hub whose Welcome left its ratchet tree out, on the `welcome` forwarded from it, and
+    /// on a `group-info`: where the tree is, `{uri, sha256, size}` (M§6.4; 2.0, spec-gap 209).
+    #[serde(default)]
+    pub ratchet_tree_blob: Option<Value>,
 }
 
 impl Item {
@@ -101,6 +105,12 @@ impl Item {
         if let Some(h) = &self.hub {
             v["hub"] = h.clone();
         }
+        if let Some(t) = self.ratchet_tree_blob.as_ref().filter(|_| matches!(self.class.as_str(), "welcome" | "group-info")) {
+            // M§5.4 (spec-gap 209): carried unchanged, or the device has a Welcome or a GroupInfo it cannot use
+            // Impl: not replicated here as a `blobs` entry is (M§8.4 rule 6), so the device fetches it from the
+            // committer's mailbox (spec-gap 209, open)
+            v["ratchet_tree_blob"] = t.clone();
+        }
         v
     }
 
@@ -128,6 +138,7 @@ impl Item {
             welcome: s("welcome"),
             grants: p.get("grants").cloned(),
             origin: None,
+            ratchet_tree_blob: p.get("ratchet_tree_blob").filter(|b| b.is_object()).cloned(),
         }
     }
 }

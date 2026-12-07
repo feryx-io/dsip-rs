@@ -284,3 +284,35 @@ pub struct Granted {
     /// The grant's compact envelope, to deposit at the requester's mailbox.
     pub envelope: String,
 }
+
+/// A ratchet tree for the host to upload to this identity's mailbox (M§6.4, M§5.6): a Welcome or a GroupInfo that
+/// would pass `MAX_MLS_BYTES` with it inline names it as `ratchet_tree_blob` instead (2.0, spec-gap 209).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
+pub struct TreeUpload {
+    /// Where it goes: `{blob_endpoint}/{sha256}`.
+    pub uri: String,
+    /// Hex SHA-256 of the tree's bytes.
+    pub sha256: String,
+    /// Their size.
+    pub size: usize,
+    /// The bytes, base64url: the data of RFC 9420's `ratchet_tree` extension, not encrypted.
+    pub tree: String,
+    /// The ids of the deposits that name it: sent after the upload, and not at all if it fails.
+    pub deposits: Vec<String>,
+}
+
+/// A ratchet tree for the host to fetch (M§6.4): the `ratchet_tree_blob` of a welcome or a GroupInfo this device
+/// uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
+pub struct TreeFetch {
+    /// The group it is the tree of.
+    pub group: String,
+    /// Where it is.
+    pub uri: String,
+    /// Hex SHA-256 of its bytes.
+    pub sha256: String,
+    /// Their size.
+    pub size: u64,
+}

@@ -150,6 +150,9 @@ struct Service {
     supported: Supported,
     hubs: HashMap<String, Hub>,
     views: HashMap<String, HubView>,
+    /// Ratchet trees fetched for a `group-info` deposit about to be dispatched, by SHA-256, checked against the
+    /// deposit's `ratchet_tree_blob` (M§6.4). Not saved.
+    trees: HashMap<String, Vec<u8>>,
     /// Items the hub has sequenced but whose fan-out is still in flight, by (group, seq).
     fanout: HashMap<(String, i64), Item>,
     /// `dsip_conversation` of each hubbed group: its kind and the hub reference welcomes carry.
@@ -776,6 +779,10 @@ impl Service {
                     if let Some(o) = item.origin {
                         fields["origin"] = json!(o);
                     }
+                    if let Some(t) = item.ratchet_tree_blob {
+                        // M§6.4 (spec-gap 209): the Welcome left its tree out; where it is goes with the welcome
+                        fields["ratchet_tree_blob"] = t;
+                    }
                     if let Some(s) = seq {
                         // spec-gap 83: the adding commit's seq — where the new member starts counting the group
                         fields["seq"] = json!(s);
@@ -821,6 +828,9 @@ impl Service {
                     }
                     if let Some(b) = &item.blobs {
                         fields["blobs"] = b.clone();
+                    }
+                    if let Some(t) = item.ratchet_tree_blob.as_ref().filter(|_| class == "group-info" && item.class == "group-info") {
+                        fields["ratchet_tree_blob"] = t.clone(); // M§6.4 (spec-gap 209): a GroupInfo without its tree
                     }
                     out.push(Out::Identity(to, wire::deposit(&self.key, "", now, group, &class, fields)));
                 }
@@ -1220,6 +1230,7 @@ impl MailboxServer {
             supported: Supported::all_known(),
             hubs: HashMap::new(),
             views: HashMap::new(),
+            trees: HashMap::new(),
             fanout: HashMap::new(),
             conversations: HashMap::new(),
             hub_refs: HashMap::new(),
@@ -1778,9 +1789,24 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         }
     };
     st.seen.insert(inb.payload()["id"].as_str().unwrap_or(""), now, now);
+    if let Some(blob) = tree_to_fetch(&st, inb.payload()) {
+        // M§6.4 (spec-gap 209): a GroupInfo for this hub came without its tree, which is not a blob held here. It is
+        // fetched with the service unlocked, and kept for the dispatch below.
+        let (http, max) = (https_client(st.ca.as_deref()), st.max_blob_bytes);
+        drop(st);
+        let fetched = match http {
+            Ok(http) => fetch_tree(&http, &blob, max).await,
+            Err(_) => None,
+        };
+        st = service.lock().await;
+        if let Some(tree) = fetched {
+            st.trees.insert(s_of(&blob["sha256"]), tree);
+        }
+    }
     let signer = inb.device().to_string();
     st.stats.frame_in(inb.payload()["type"].as_str().unwrap_or(""));
     let outs = dispatch(service, &mut st, &inb, &frame, sender, bound_identity, &resolver, now);
+    st.trees.clear(); // one fetched for this deposit, if its dispatch did not come to use it
     let envs: Vec<&Envelope> = outs.iter().map(|o| match o { Out::Device(_, e) | Out::Identity(_, e) => e }).collect();
     st.stats.refusals_in(&envs);
     let mut replies = vec![];
@@ -1803,6 +1829,90 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
     }
     st.persist();
     replies
+}
+
+/// A blob name is a lowercase hex SHA-256 (M§5.6).
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `bytes` are the blob a `{uri, sha256, size}` reference names.
+fn is_blob(blob: &Value, bytes: &[u8]) -> bool {
+    blob["size"].as_u64() == Some(bytes.len() as u64) && blob["sha256"].as_str() == Some(hex_sha256(bytes).as_str())
+}
+
+/// The ratchet tree a `ratchet_tree_blob` names, when it is a blob this mailbox holds: read and checked.
+fn stored_tree(st: &Service, blob: &Value) -> Option<Vec<u8>> {
+    let sha = blob["sha256"].as_str().filter(|s| is_sha256(s))?;
+    std::fs::read(st.blob_dir.join(sha)).ok().filter(|bytes| is_blob(blob, bytes))
+}
+
+/// The `ratchet_tree_blob` of a `group-info` deposit for this hub whose GroupInfo carries no tree and whose blob is
+/// not held here: it has to be fetched before the deposit is dispatched.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209), M§6.5 rule 6.
+fn tree_to_fetch(st: &Service, p: &Value) -> Option<Value> {
+    if p["type"] != "deposit" || p["class"] != "group-info" || p["to"].as_str() != Some(st.key.did().as_str()) {
+        return None;
+    }
+    let blob = p.get("ratchet_tree_blob").filter(|b| b.is_object() && b["sha256"].as_str().is_some_and(is_sha256))?;
+    let bytes = p["mls"].as_str().and_then(dsip_core::b64::decode)?;
+    if dsip_mls::group_info_has_tree(&bytes) != Some(false) || blob["size"].as_i64().is_none_or(|s| s > st.max_blob_bytes) {
+        return None;
+    }
+    if stored_tree(st, blob).is_some() {
+        return None;
+    }
+    Some(blob.clone())
+}
+
+/// Fetch the ratchet tree a `ratchet_tree_blob` names from its `uri`: the bytes, when they are the reference's.
+///
+/// Spec: M§6.4 — the `sha256` and `size` are verified before the tree is given to MLS.
+/// Impl: one attempt. The profile has a fetch that finds nothing tried again as for a content blob; a hub answers
+/// the deposit now, as it answers a GroupInfo it cannot read, and the depositor deposits again (spec-gap 129 for a
+/// group that moves here).
+async fn fetch_tree(http: &reqwest::Client, blob: &Value, max: i64) -> Option<Vec<u8>> {
+    let uri = blob["uri"].as_str()?;
+    let resp = match http.get(uri).send().await {
+        Ok(r) if r.status().as_u16() == 200 => r,
+        Ok(r) => {
+            tracing::info!("ratchet tree {uri}: {}", r.status());
+            return None;
+        }
+        Err(e) => {
+            tracing::info!("ratchet tree {uri}: {e}");
+            return None;
+        }
+    };
+    // no more is read than the reference names, and never more than a blob may be here
+    let size = blob["size"].as_u64().filter(|s| *s <= max.max(0) as u64)? as usize;
+    let mut resp = resp;
+    let mut body = Vec::with_capacity(size);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > size {
+            break;
+        }
+    }
+    if !is_blob(blob, &body) {
+        tracing::info!("ratchet tree {uri}: not the bytes its reference names");
+        return None;
+    }
+    Some(body)
+}
+
+/// The ratchet tree for a `group-info` deposit that names one (M§6.4): the one fetched for it, a blob held here, or
+/// the tree of the view this hub already keeps of the group when that is the tree the reference names.
+///
+/// Impl: the profile names only the `uri`; a tree this mailbox can already prove is the one named saves the fetch
+/// (spec-gap 209).
+fn deposited_tree(st: &mut Service, p: &Value, group: &str) -> Option<Vec<u8>> {
+    let blob = p.get("ratchet_tree_blob").filter(|b| b.is_object())?;
+    let fetched = blob["sha256"].as_str().and_then(|sha| st.trees.remove(sha));
+    fetched
+        .or_else(|| stored_tree(st, blob))
+        .or_else(|| st.views.get(group).and_then(|v| v.ratchet_tree().ok()).filter(|t| is_blob(blob, t)))
 }
 
 /// Route one verified message to the right state machine (M§5, M§6.5, M§6.6).
@@ -2146,8 +2256,9 @@ fn hub_deposit(
     let mut refreshed = None;
     let mut returning = None;
     if class == "group-info" {
-        // Bootstrap or refresh the public view (M§6.5 rule 6).
-        match HubView::from_group_info(&bytes) {
+        // Bootstrap or refresh the public view (M§6.5 rule 6); its tree is in the GroupInfo, or the blob it names (M§6.4).
+        let tree = deposited_tree(st, p, &group);
+        match HubView::from_group_info_with_tree(&bytes, tree.as_deref()) {
             Ok(view) if st.hubs.contains_key(&group) => {
                 // spec-gap 128: a handover group-info whose GroupInfo names this hub again brings back a group that left;
                 // the hub machine gets its epoch and roster (and refuses it unless the group had moved away)

@@ -7,7 +7,8 @@
 //! together: spec-gap 44), M§5.5 (KeyPackages selected), M§6.2 (every leaf authenticated), M§6.5 (commits built,
 //! checked, then merged, and retried), M§6.8 (an external join checked by every member, spec-gap 62), M§7.3 (roster
 //! rules, spec-gap 126; leaving, spec-gap 125), M§7.4 (the hub reference, spec-gap 60), M§7.5 (successor groups,
-//! spec-gap 61), M§8.1 (content objects checked before rendering), M§8.4 (blobs), M§9.2–M§9.4 (the outbox and hub
+//! spec-gap 61), M§8.1 (content objects checked before rendering), M§6.4 (the ratchet tree by blob, for a Welcome or a
+//! GroupInfo that would pass `MAX_MLS_BYTES` with it inline: the host uploads and fetches, spec-gap 209), M§8.4 (blobs), M§9.2–M§9.4 (the outbox and hub
 //! outages), M§10 (receipts), M§11.2 (activity), M§12 (history and archive records), M§13.3 (call events), M§14.1 (introductions and grants received), C§5
 //! (content from a recorder leaf; recorded conversations), C§9 (call records).
 
@@ -40,7 +41,7 @@ pub use events::{Event, OpInfo, Ui};
 pub use history::History;
 pub use inbound::{Inbound, Route};
 pub use outbox::{Deposit, Outbox};
-pub use process::{process, Outcome};
+pub use process::{process, process_with_tree, Outcome};
 pub use receipts::Receipts;
 pub use store::{MemoryStore, Store};
 pub use successors::Successors;
