@@ -107,8 +107,7 @@ impl Item {
         }
         if let Some(t) = self.ratchet_tree_blob.as_ref().filter(|_| matches!(self.class.as_str(), "welcome" | "group-info")) {
             // M§5.4 (spec-gap 209): carried unchanged, or the device has a Welcome or a GroupInfo it cannot use
-            // Impl: not replicated here as a `blobs` entry is (M§8.4 rule 6), so the device fetches it from the
-            // committer's mailbox (spec-gap 209, open)
+            // the service names its own copy once it has replicated the tree (M§8.4, spec-gap 210)
             v["ratchet_tree_blob"] = t.clone();
         }
         v
@@ -165,6 +164,11 @@ impl Store {
     /// The item at a cursor.
     pub fn get(&self, cursor: &str) -> Option<&Item> {
         self.items.get(cursor)
+    }
+
+    /// Whether an item held here names the ratchet tree `sha256` in its `ratchet_tree_blob` (M§8.4, spec-gap 211).
+    pub fn names_tree(&self, sha256: &str) -> bool {
+        self.items.values().any(|it| it.ratchet_tree_blob.as_ref().is_some_and(|t| t["sha256"] == sha256))
     }
 
     /// Forget the items whose cursor `live` no longer holds: a store loaded from a state file kept payloads its

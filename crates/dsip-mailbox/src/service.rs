@@ -197,6 +197,10 @@ struct Service {
     /// Refused admission codes per device: when its window began and how many (M§14.3: rate-limited, spec-gap 185).
     admission_refusals: HashMap<String, (i64, u32)>,
     mls_retention: i64,
+    /// Ratchet trees named by a deposit this service handled, by SHA-256, and when one last named each: what decides
+    /// how long a tree held here is kept (M§8.4; 2.0, spec-gap 211).
+    trees_named: BTreeMap<String, i64>,
+    blob_retention: i64,
     /// Counters for the status page (`--status-listen`).
     stats: status::Stats,
     /// Wake Profile (draft): registrations and the `message` wakes; `None` without [`MailboxConfig::wake`].
@@ -240,6 +244,7 @@ impl Service {
             ("enrolment".into(), json!(self.enrolment.entries())),
             ("admission".into(), json!(self.enrolment.codes())),
             ("blob_owners".into(), json!(self.blob_owners)),
+            ("trees_named".into(), json!(self.trees_named)),
             ("drop_box".into(), self.drop_box.full_state()),
             ("fanout".into(), json!(self.fanout.iter().map(|((g, seq), it)| json!([g, seq, it])).collect::<Vec<_>>())),
             ("conversations".into(), json!(self.conversations)),
@@ -373,6 +378,7 @@ impl Service {
                 self.enrolment.restore_codes(codes);
             }
             self.blob_owners = serde_json::from_value(v["blob_owners"].clone()).unwrap_or_default();
+            self.trees_named = serde_json::from_value(v["trees_named"].clone()).unwrap_or_default();
             if let Some(d) = Mailbox::from_full_state(&v["drop_box"]) {
                 self.drop_box = d;
             }
@@ -649,6 +655,35 @@ impl Service {
         Documents { files: r, web: self.web.clone() }
     }
 
+    /// Delete the ratchet trees this mailbox no longer has to keep, as the pinned `tree_retain` decides.
+    ///
+    /// Spec: M§8.4 "How long a ratchet tree is kept" (2.0, spec-gap 211) — a tree no stored item names is deleted once
+    /// `blob_retention_s` has passed since a deposit last named it, and then no longer counts against a quota.
+    /// Impl: only blobs a deposit named as a `ratchet_tree_blob` are ever deleted here; a content blob stays until
+    /// its owner goes (spec-gap 130). An item still being fanned out counts as stored.
+    fn drop_old_trees(&mut self, now: i64) {
+        let gone: Vec<String> = self.trees_named.iter()
+            .filter(|(sha, named_at)| {
+                let named = self.owned.values().any(|o| o.store.names_tree(sha))
+                    || self.fanout.values().any(|it| it.ratchet_tree_blob.as_ref().is_some_and(|t| t["sha256"] == sha.as_str()));
+                dsip_messaging::mailbox::tree_retain(&json!({"now": now, "named_at": named_at, "named_by_item": named,
+                    "blob_retention_s": self.blob_retention}))["keep"] != json!(true)
+            })
+            .map(|(sha, _)| sha.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        for sha in &gone {
+            self.trees_named.remove(sha);
+            self.blob_owners.remove(sha);
+            if std::fs::remove_file(self.blob_dir.join(sha)).is_ok() {
+                tracing::info!("ratchet tree {sha}: no item names it and its retention has passed: deleted");
+            }
+        }
+        self.persist();
+    }
+
     /// An item as `items` carries it, with blobs this mailbox holds named at its own blob endpoint (M§8.4 rule 6).
     fn item_value(&self, it: &Item, cursor: &str) -> Value {
         let mut v = it.to_value(cursor);
@@ -659,6 +694,15 @@ impl Service {
                 .map(|h| json!(h)).collect();
             v["blobs"] = dsip_messaging::mailbox::items_blobs(&json!({"blob_endpoint": self.blob_endpoint, "stored": stored,
                 "manifest": manifest}))["blobs"].clone();
+        }
+        if let Some(tree) = v.get("ratchet_tree_blob").cloned() {
+            // M§5.4, M§8.4 (2.0, spec-gap 210): a ratchet tree held here is named here, so the device fetches its own mailbox
+            let stored: Vec<Value> = tree["sha256"].as_str()
+                .filter(|h| is_sha256(h) && self.blob_dir.join(h).exists())
+                .map(|h| json!(h)).into_iter().collect();
+            let named = dsip_messaging::mailbox::items_blobs(&json!({"blob_endpoint": self.blob_endpoint, "stored": stored,
+                "manifest": [tree]}));
+            v["ratchet_tree_blob"] = named["blobs"][0].clone();
         }
         v
     }
@@ -869,6 +913,10 @@ impl Service {
                         let blobs = item.blobs.as_ref().and_then(Value::as_array).into_iter().flatten().cloned();
                         self.replicate.extend(blobs.map(|b| (owner.to_string(), b)));
                     }
+                    if let Some(tree) = item.ratchet_tree_blob.as_ref().filter(|_| matches!(item.class.as_str(), "welcome" | "group-info")) {
+                        // M§8.4 (2.0, spec-gap 210): the ratchet tree the item names is replicated as a manifest blob is
+                        self.replicate.push((owner.to_string(), tree.clone()));
+                    }
                     let class = item.class.clone();
                     if let Some(o) = self.owned.get_mut(owner) {
                         o.store.put(c, item.clone());
@@ -1059,6 +1107,9 @@ pub struct MailboxConfig {
     /// How long a hub keeps fanning out to a member identity that acknowledges nothing, seconds (M§4.4
     /// `mls_retention_s`; spec-gap 119).
     pub mls_retention: i64,
+    /// How long a ratchet tree is kept after a deposit last named it, when no stored item names it, seconds (M§8.4
+    /// rule 8 `blob_retention_s`; 2.0, spec-gap 211).
+    pub blob_retention: i64,
     /// End an enrolled identity's enrolment once none of its devices has bound within `mls_retention` (M§4.1;
     /// spec-gap 130).
     pub release_idle: bool,
@@ -1095,6 +1146,7 @@ impl MailboxConfig {
             quota_bytes: 10_737_418_240,
             handover_wait: dsip_messaging::mailbox::HANDOVER_WAIT_S,
             mls_retention: dsip_messaging::hub::MLS_RETENTION_S,
+            blob_retention: dsip_messaging::mailbox::BLOB_RETENTION_S,
             release_idle: false,
             admission: false,
             drop_fanout_to: None,
@@ -1252,6 +1304,8 @@ impl MailboxServer {
             release_idle: cfg.release_idle,
             admission_refusals: HashMap::new(),
             mls_retention: cfg.mls_retention,
+            trees_named: BTreeMap::new(),
+            blob_retention: cfg.blob_retention,
             stats: status::Stats::new(now_s()),
             wakes: None,
             liveness: cfg.liveness,
@@ -1321,6 +1375,7 @@ impl MailboxServer {
                 let now = now_s();
                 st.catch_up(now);
                 st.retry_fanout(&service, restarted);
+                st.drop_old_trees(now);
                 let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut st.replicate_later).into_iter().partition(|(_, _, _, at)| *at <= now);
                 st.replicate_later = waiting;
                 // W§4.5: the scheduled hints whose time has come
@@ -1789,6 +1844,10 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         }
     };
     st.seen.insert(inb.payload()["id"].as_str().unwrap_or(""), now, now);
+    if let Some(sha) = inb.payload()["ratchet_tree_blob"]["sha256"].as_str().filter(|s| is_sha256(s)) {
+        // M§8.4 (2.0, spec-gap 211): a tree is kept for `blob_retention_s` from the last deposit that named it
+        st.trees_named.insert(sha.to_string(), now);
+    }
     if let Some(blob) = tree_to_fetch(&st, inb.payload()) {
         // M§6.4 (spec-gap 209): a GroupInfo for this hub came without its tree, which is not a blob held here. It is
         // fetched with the service unlocked, and kept for the dispatch below.

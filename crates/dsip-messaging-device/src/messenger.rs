@@ -121,6 +121,14 @@ struct TreeOut {
 /// upload.
 const TREES_REMEMBERED: usize = 8;
 
+/// Why an Add was not proposed as given ([`Messenger::propose_if_it_fits`]).
+enum Fit {
+    /// Refused for a reason that taking less would not change.
+    Refused(Error),
+    /// Its deposit does not fit a frame, or its commit `MAX_MLS_BYTES`.
+    TooLarge(Error),
+}
+
 /// A membership change this device proposes (M§6.5): re-proposed after a lost conflict while still needed.
 #[derive(Clone)]
 enum Op {
@@ -381,6 +389,9 @@ pub struct Messenger<S: Store = MemoryStore> {
     trees: BTreeMap<String, Vec<u8>>,
     /// The `ratchet_tree_blob` of each group's latest GroupInfo, when it came without its tree (M§6.4).
     group_info_tree: BTreeMap<String, Value>,
+    /// The devices still to add to a group once the commit before them is accepted: what one commit could not carry
+    /// (M§7.2 "What one commit can add"; 2.0, spec-gap 212).
+    adds_waiting: BTreeMap<String, Op>,
 }
 
 impl Messenger<MemoryStore> {
@@ -502,6 +513,8 @@ impl<S: Store> Messenger<S> {
             rejoin_wait: serde_json::from_value(st["rejoin_wait"].clone()).unwrap_or_default(),
             trees: BTreeMap::new(),
             group_info_tree: serde_json::from_value(st["group_info_tree"].clone()).unwrap_or_default(),
+            adds_waiting: st["adds_waiting"].as_object().into_iter().flatten()
+                .filter_map(|(g, op)| Some((g.clone(), Op::from_json(op)?))).collect(),
         };
         if let Some(t) = st["hub_timeout"].as_i64() {
             m.outbox.hub_timeout = t;
@@ -545,7 +558,9 @@ impl<S: Store> Messenger<S> {
         let archive: serde_json::Map<String, Value> = self.archive_keys.iter().map(|(a, (k, at))| (a.clone(), json!({"key": b64(k), "created_at": at}))).collect();
         let tree_uploads: serde_json::Map<String, Value> =
             self.tree_uploads.iter().map(|(sha, u)| (sha.clone(), json!({"tree": b64(&u.tree), "uri": u.uri, "deposits": u.deposits}))).collect();
+        let adds_waiting: serde_json::Map<String, Value> = self.adds_waiting.iter().map(|(g, op)| (g.clone(), op.to_json())).collect();
         json!({
+            "adds_waiting": adds_waiting,
             "tree_uploads": tree_uploads, "trees_uploaded": self.trees_uploaded,
             "tree_wait": self.tree_wait, "rejoin_wait": self.rejoin_wait, "group_info_tree": self.group_info_tree,
             "convs": convs, "personal": self.personal, "resume": self.resume.snapshot(), "own": self.own, "outbox": self.outbox.items,
@@ -1525,7 +1540,7 @@ impl<S: Store> Messenger<S> {
         }
         let kps = self.pick_key_packages(target, key_packages, now_i)?;
         let grants: Vec<String> = self.grants_held.get(target).cloned().into_iter().collect();
-        self.propose(gid, &Op::Add { peer: target.to_string(), kps, grants, device: None }, now_i)
+        self.propose_add(gid, &Op::Add { peer: target.to_string(), kps, grants, device: None }, now_i)
     }
 
     /// Remove the member identity `target` from the conversation `gid`, every leaf of it (M§7.3: any member identity
@@ -1976,6 +1991,111 @@ impl<S: Store> Messenger<S> {
         env.frame()
     }
 
+    /// [`Messenger::propose`] for an Add, taking as much of it as one commit can carry: the rest waits in
+    /// `adds_waiting` and is committed once this commit is accepted. Any other op is proposed as it is.
+    ///
+    /// Spec: M§7.2 "What one commit can add" (2.0, spec-gap 212) — a commit's `mls` is bounded by `MAX_MLS_BYTES` and
+    /// its deposit by the `ws/2.0` frame (§13.2); identities are added whole while they fit, in the order given; of
+    /// one identity whose devices do not fit together the first that do are added, and the others are left to their
+    /// own identity (M§6.8) unless it is this one, whose devices this device adds in further commits.
+    /// Impl: what fits is found by building the commit and measuring its deposit; one that does not fit is dropped
+    /// (it never left the device) and built again with less.
+    fn propose_add(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Error> {
+        let Op::Add { peer, kps, device, .. } = op else { return self.propose(gid, op, now) };
+        // the KeyPackages by identity, in the order given
+        let mut by_identity: Vec<(String, Vec<Vec<u8>>)> = vec![];
+        {
+            let ctx = Context::new(now, &self.resolver);
+            for bytes in kps {
+                let (_, who) = authenticate_key_package(bytes, self.mls.provider(), &ctx).map_err(|e| err(e.0))?;
+                match by_identity.iter_mut().find(|(i, _)| *i == who.identity) {
+                    Some((_, list)) => list.push(bytes.clone()),
+                    None => by_identity.push((who.identity, vec![bytes.clone()])),
+                }
+            }
+        }
+        let me = self.keys.identity.clone();
+        let make = |this: &Self, ids: &[(String, Vec<Vec<u8>>)]| -> Option<Op> {
+            let first = ids.first()?;
+            let named = ids.iter().any(|(i, _)| i == peer);
+            Some(Op::Add {
+                peer: if named { peer.clone() } else { first.0.clone() },
+                kps: ids.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
+                grants: ids.iter().filter_map(|(i, _)| this.grants_held.get(i).cloned()).collect(),
+                device: device.clone().filter(|_| ids.len() == 1 && ids[0].0 == me),
+            })
+        };
+        // no commit carries more KeyPackages than `MAX_MLS_BYTES` of them: do not build what cannot fit
+        let mut take = by_identity.len();
+        while take > 1 && by_identity[..take].iter().flat_map(|(_, k)| k).map(Vec::len).sum::<usize>() > MAX_MLS_BYTES {
+            take -= 1;
+        }
+        let mut last = Error::from("nothing to add");
+        while take >= 1 {
+            let batch = make(self, &by_identity[..take]).ok_or_else(|| Error::from("nothing to add"))?;
+            match self.propose_if_it_fits(gid, &batch, now) {
+                Ok(frame) => {
+                    match make(self, &by_identity[take..]) {
+                        Some(rest) => self.adds_waiting.insert(gid.to_string(), rest),
+                        None => self.adds_waiting.remove(gid),
+                    };
+                    return Ok(frame);
+                }
+                Err(Fit::Refused(e)) => return Err(e),
+                Err(Fit::TooLarge(e)) => last = e,
+            }
+            take -= 1;
+        }
+        // one identity alone does not fit: the first of its devices that do
+        let (identity, devices) = by_identity[0].clone();
+        for n in (1..devices.len()).rev() {
+            let batch = make(self, &[(identity.clone(), devices[..n].to_vec())]).ok_or_else(|| Error::from("nothing to add"))?;
+            match self.propose_if_it_fits(gid, &batch, now) {
+                Ok(frame) => {
+                    // its own identity brings the others in (M§6.8); ours are this device's to add
+                    let mut rest: Vec<(String, Vec<Vec<u8>>)> = vec![];
+                    if identity == me {
+                        rest.push((identity, devices[n..].to_vec()));
+                    }
+                    rest.extend(by_identity[1..].iter().cloned());
+                    match make(self, &rest) {
+                        Some(rest) => self.adds_waiting.insert(gid.to_string(), rest),
+                        None => self.adds_waiting.remove(gid),
+                    };
+                    return Ok(frame);
+                }
+                Err(Fit::Refused(e)) => return Err(e),
+                Err(Fit::TooLarge(e)) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// [`Messenger::propose`], unless the deposit would pass the `ws/2.0` frame (§13.2) or its commit or Welcome
+    /// `MAX_MLS_BYTES` (M§5.2): then the staged commit is dropped, which never left the device, and nothing is pending.
+    fn propose_if_it_fits(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Fit> {
+        let frame = self.propose(gid, op, now).map_err(Fit::Refused)?;
+        let payload = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or(Value::Null);
+        let raw = |field: &str| payload[field].as_str().map_or(0, |s| s.len() / 4 * 3);
+        let why = if frame.len() > dsip_core::WS_MAX_ENVELOPE_BYTES {
+            format!("a deposit of {} bytes passes the ws/2.0 frame (§13.2)", frame.len())
+        } else if raw("mls") > MAX_MLS_BYTES || raw("welcome") > MAX_MLS_BYTES {
+            "the commit or its Welcome passes MAX_MLS_BYTES (M§5.2)".to_string()
+        } else {
+            return Ok(frame);
+        };
+        let id = s_of(&payload["id"]);
+        self.pending.remove(&id);
+        if let Some(c) = self.convs.get_mut(gid) {
+            let _ = c.group.clear_pending_commit(self.mls.provider().storage());
+        }
+        self.tree_uploads.retain(|_, u| {
+            let named = u.deposits.remove(&id);
+            !(named && u.deposits.is_empty())
+        });
+        Err(Fit::TooLarge(Error::from(why)))
+    }
+
     /// Stage a commit for `op` and deposit it (M§6.5); merged on `accepted`.
     fn propose(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Error> {
         let ctx = Context::new(now, &self.resolver);
@@ -2230,7 +2350,9 @@ impl<S: Store> Messenger<S> {
                 match self.group_info_frame_at(&gid, handover_seq, now) {
                     Ok(f) => {
                         let id = Envelope::from_frame(&f).ok().and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
-                        self.pending.insert(id, Pending::GroupInfo { gid, then: None });
+                        // M§7.2 (spec-gap 212): what this commit could not carry is added once the hub holds this epoch
+                        let then = self.adds_waiting.remove(&gid);
+                        self.pending.insert(id, Pending::GroupInfo { gid, then });
                         out.push(Event::send(f));
                     }
                     Err(e) => out.push(Event::error(e.0)),
@@ -2241,7 +2363,7 @@ impl<S: Store> Messenger<S> {
                     out.extend(self.flush_handover(&gid, now)); // a successor with nobody to add (M§9.4)
                 }
                 if let Some(op) = then {
-                    match self.propose(&gid, &op, now) {
+                    match self.propose_add(&gid, &op, now) {
                         Ok(f) => out.push(Event::send(f)),
                         Err(e) => out.push(Event::refused(format!("add: {}", e.0))),
                     }
@@ -2332,6 +2454,7 @@ impl<S: Store> Messenger<S> {
                         let _ = c.group.clear_pending_commit(self.mls.provider().storage());
                     }
                     if let Some(r) = surface {
+                        self.adds_waiting.remove(&gid); // the adds that waited behind it are not made either
                         out.push(Event::refused(format!("commit in {gid}: {r}")));
                     } else {
                         if reason == "mailbox.unknown-group" {

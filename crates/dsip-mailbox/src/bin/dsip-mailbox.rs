@@ -90,6 +90,10 @@ struct Args {
     /// RECOMMENDED 2,592,000; spec-gap 119).
     #[arg(long, default_value_t = dsip_messaging::hub::MLS_RETENTION_S)]
     mls_retention: i64,
+    /// How long a ratchet tree uploaded or replicated here is kept after a deposit last named it, seconds, once no
+    /// stored item names it (M§8.4 rule 8 `blob_retention_s`, RECOMMENDED 2,592,000; spec-gap 211).
+    #[arg(long, default_value_t = dsip_messaging::mailbox::BLOB_RETENTION_S)]
+    blob_retention: i64,
     /// End the enrolment of an enrolled identity once none of its devices has completed a verified `hello` within
     /// `--mls-retention` (M§4.1 idle expiry, a MAY; spec-gap 130): everything held for it is deleted and its place in
     /// `--serve-any` is freed. Configured `--owner` identities never expire.
@@ -161,6 +165,7 @@ async fn main() -> Result<ExitCode> {
     cfg.quota_bytes = args.quota_bytes;
     cfg.handover_wait = args.handover_wait;
     cfg.mls_retention = args.mls_retention;
+    cfg.blob_retention = args.blob_retention;
     cfg.release_idle = args.release_idle;
     cfg.admission = args.admission;
     cfg.drop_fanout_to = args.drop_fanout_to;

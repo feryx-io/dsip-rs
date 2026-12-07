@@ -880,6 +880,24 @@ pub fn items_pages(v: &Value) -> Value {
     json!({"cursors": cursors, "fit": fit, "within_limit": within, "next_chain": chain})
 }
 
+/// How long a source mailbox keeps a blob at least, seconds.
+///
+/// Spec: M§8.4 rule 8 (RECOMMENDED 2,592,000 s).
+pub const BLOB_RETENTION_S: i64 = 2_592_000;
+
+/// Whether a mailbox still has to keep a ratchet tree it holds: `{keep}`.
+///
+/// Spec: M§8.4 "How long a ratchet tree is kept" (2.0, spec-gap 211) — kept while an item the mailbox stores names
+/// it (`named_by_item`), and otherwise until `blob_retention_s` has passed since a deposit or item it handled last
+/// named it (`named_at`); at the bound it may go.
+pub fn tree_retain(inp: &Value) -> Value {
+    if inp["named_by_item"] == json!(true) {
+        return json!({"keep": true});
+    }
+    let retention = inp["blob_retention_s"].as_i64().unwrap_or(BLOB_RETENTION_S);
+    json!({"keep": inp["now"].as_i64().unwrap_or(0) - inp["named_at"].as_i64().unwrap_or(0) < retention})
+}
+
 /// The `blobs` manifest a mailbox puts in `items`: `uri` at its own blob endpoint for every blob it holds.
 ///
 /// Spec: M§8.4 rule 6 ("rewrite `uri` in `items`"). Impl (spec-gap 65): only held blobs are rewritten.

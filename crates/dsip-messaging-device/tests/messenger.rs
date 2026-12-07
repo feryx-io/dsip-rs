@@ -476,6 +476,7 @@ fn drive_uploading(hub: &mut Hub, m: &mut Messenger, out: impl serde::Serialize)
     let mut queue = events(out);
     while let Some(e) = (!queue.is_empty()).then(|| queue.remove(0)) {
         let Some(frame) = e.as_str().or(e["send"].as_str()).filter(|f| !f.is_empty()) else { continue };
+        assert!(frame.len() <= dsip_core::WS_MAX_ENVELOPE_BYTES, "a deposit fits a ws/2.0 frame (§13.2): {}", frame.len());
         let p = wire::payload_of(&Envelope::from_frame(frame).unwrap()).unwrap();
         for u in m.tree_uploads() {
             assert!(u.deposits.contains(&p["id"].as_str().unwrap().to_string()), "the upload names the deposit it is for");
@@ -657,4 +658,42 @@ fn a_ratchet_tree_goes_and_comes_by_blob() {
     assert_eq!(a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap().epoch, epoch);
     // and it can be proposed again
     assert!(a.add_member(&gid, &late_id, &late_kps, NOW as f64).is_ok());
+}
+
+/// More than one commit can carry is added over several, and of one identity with too many devices the first that
+/// fit are added, the others being left to that identity.
+///
+/// Spec: M§7.2 "What one commit can add" (2.0, spec-gap 212).
+#[test]
+fn an_add_too_large_for_one_commit_is_made_over_several() {
+    let (alice, phone) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
+    let mut hub = Hub::new();
+    let mut a = Messenger::open(&identity_json(&alice, &phone), &hub.did(), "wss://mbx.example/dsip", MemoryStore::default(), &Value::Null,
+                                NOW as f64).unwrap();
+    a.set_blob_endpoint(Some("https://mbx.example/blobs".into()));
+
+    // eight identities at once: every deposit fits (drive_uploading checks each), and all eight are members at the end
+    let many: Vec<(Messenger, String, Value)> = (0..8).map(|i| member(&hub, &format!("many-{i}"))).collect();
+    let targets: std::collections::BTreeMap<String, Value> = many.iter().map(|(_, id, kps)| (id.clone(), kps.clone())).collect();
+    let out = a.create_group(&targets, None, NOW as f64).unwrap();
+    let (deposits, _) = drive_uploading(&mut hub, &mut a, out);
+    let commits: Vec<&Value> = deposits.iter().filter(|d| d["class"] == "handshake").collect();
+    assert!(commits.len() > 1 && commits.iter().all(|d| d["welcome"].is_string() && d["origin"].is_string()), "{} commits, each with its welcome", commits.len());
+    let gid = commits[0]["group"].as_str().unwrap().to_string();
+    let conv = a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap();
+    assert_eq!(conv.members.len(), 9, "{:?}", conv.members);
+    assert!(a.state()["adds_waiting"].as_object().is_some_and(|w| w.is_empty()) && a.settled());
+
+    // one identity with seven devices: seven KeyPackages pass MAX_MLS_BYTES by themselves, so one commit adds the
+    // first that fit and nothing waits (the identity's own devices bring the others in, M§6.8)
+    let big = KeyPair::from_fixture_name("big");
+    let devices: Vec<String> = (0..7).map(|i| kp(&big, &KeyPair::from_fixture_name(&format!("big-device-{i}")), PLAIN)).collect();
+    let answer = json!({"type": "key-packages", "key_packages": devices});
+    let offered = a.key_package_devices(&big.did(), &answer, NOW as f64).unwrap().len();
+    assert_eq!(offered, 7);
+    let out = json!([a.add_member(&gid, &big.did(), &answer, NOW as f64).unwrap()]);
+    let (deposits, _) = drive_uploading(&mut hub, &mut a, out);
+    assert_eq!(deposits.iter().filter(|d| d["class"] == "handshake").count(), 1, "one commit: the rest is the identity's to add");
+    assert!(a.state()["adds_waiting"].as_object().is_some_and(|w| w.is_empty()) && a.settled());
+    assert!(a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap().members.contains(&big.did()));
 }

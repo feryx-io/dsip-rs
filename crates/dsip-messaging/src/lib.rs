@@ -79,6 +79,7 @@ pub fn run_vector(v: &Value) -> Value {
         "blob-replicate" => mailbox::blob_replicate(inp),
         "blob-fetch" => client::blob_fetch(inp),
         "items-blobs" => mailbox::items_blobs(inp),
+        "tree-retain" => mailbox::tree_retain(inp),
         "items-pages" => mailbox::items_pages(v),
         "welcome-origin" => welcome_origin::run_check(v),
         "blob-sources" => client::blob_sources(inp),

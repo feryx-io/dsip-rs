@@ -165,6 +165,18 @@ fn blobs(dir: &std::path::Path, mailbox: &str) -> Vec<String> {
     names
 }
 
+/// Wait until `mailbox` holds the blob `sha`: a member mailbox replicates a ratchet tree as it does a manifest blob
+/// (M§8.4; 2.0, spec-gap 210).
+async fn replicated(dir: &std::path::Path, mailbox: &str, sha: &str) {
+    for _ in 0..200 {
+        if blobs(dir, mailbox).iter().any(|b| b == sha) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{mailbox} never replicated the ratchet tree {sha}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     let dir = std::env::temp_dir().join(format!("dsip-tree-blob-{}", std::process::id()));
@@ -187,24 +199,23 @@ async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     assert!(bob.1.tree_wanted.is_empty(), "a two-leaf Welcome carries its tree");
     assert!(blobs(&dir, "mailbox-a").is_empty() && alice.0.engine().tree_uploads().is_empty(), "nothing was uploaded");
 
-    // --- a group of three leaves, then four more, one commit each: every member joins. (A commit carries the
-    // KeyPackage of each device it adds, and its deposit their grants: a few adds fill a `ws/2.0` frame.)
+    // --- a group created with six others at once. A commit carries the KeyPackage of each device it adds, and its
+    // deposit their grants, so one commit cannot add them all: the device adds what fits and commits again for the
+    // rest (M§7.2 "What one commit can add"; 2.0, spec-gap 212). Every member joins.
     let mut members = vec![];
     for i in 0..6 {
         members.push(Box::pin(device(&dir, &format!("member-{i}"), &a_box, &hints)).await);
     }
     let mut targets = BTreeMap::new();
-    for m in members.iter_mut().take(2) {
+    for m in members.iter_mut() {
         targets.insert(m.2.clone(), Box::pin(key_packages(&mut alice, m)).await);
     }
     let frames = alice.0.engine_mut().create_group(&targets, None, now_s() as f64).unwrap();
     let group = group_of(&frames);
     Box::pin(send(&mut alice, &frames)).await;
-    for m in members.iter_mut().skip(2) {
-        let answer = Box::pin(key_packages(&mut alice, m)).await;
-        let frame = alice.0.engine_mut().add_member(&group, &m.2, &answer, now_s() as f64).unwrap();
-        Box::pin(send(&mut alice, &[frame])).await;
-    }
+    let made = alice.0.engine().conversations(now_s() as f64).into_iter().find(|c| c.group == group).unwrap();
+    assert_eq!(made.members.len(), 7, "all six were added");
+    assert!(made.epoch > 1, "over more than one commit: epoch {}", made.epoch);
     for (i, m) in members.iter_mut().enumerate() {
         Box::pin(pump(m, &format!("member {i} joins"), |e| e.joined.contains(&group))).await;
     }
@@ -227,6 +238,8 @@ async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     assert_eq!(std::fs::metadata(dir.join("mailbox-a/blobs").join(blob["sha256"].as_str().unwrap())).unwrap().len(), blob["size"].as_u64().unwrap());
     Box::pin(pump(&mut nina, "Nina joins from a welcome whose tree came by blob", |e| e.joined.contains(&group))).await;
     assert_eq!(nina.1.tree_wanted, vec![group.clone()], "her welcome named the tree; she fetched it");
+    // her mailbox replicated the tree, so a device of hers need not go to Alice's mailbox for it (spec-gap 210)
+    replicated(&dir, "mailbox-b", blob["sha256"].as_str().unwrap()).await;
     assert_eq!(nina.0.engine().conversations(now_s() as f64).into_iter().find(|c| c.group == group).unwrap().members.len(), 8);
 
     // she reads what the group says, and so does a member who followed the commits
@@ -250,18 +263,22 @@ async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     Box::pin(say(&mut alice, &group, "welcome back")).await;
     Box::pin(pump(&mut again, "the rejoined device reads the group", |e| e.texts.contains(&"welcome back".to_string()))).await;
 
-    // --- a blob that is not the tree its reference names is never given to MLS: the mailbox serves other bytes under
-    // the tree's name, and the new member's device refuses them
+    // --- a blob that is not the tree its reference names is never given to MLS: her mailbox, which replicated the
+    // tree, and Alice's both serve other bytes under the tree's name, and the new member's device refuses them
     let mut olga = Box::pin(device(&dir, "olga", &b_box, &hints)).await;
     let answer = Box::pin(key_packages(&mut alice, &mut olga)).await;
     let frame = alice.0.engine_mut().add_member(&group, &olga.2, &answer, now_s() as f64).unwrap();
     let deposit = dsip_mailbox::wire::payload_of(&dsip_core::envelope::Envelope::from_frame(&frame).unwrap()).unwrap();
-    let at = dir.join("mailbox-a/blobs").join(deposit["ratchet_tree_blob"]["sha256"].as_str().expect("by blob"));
+    let sha = deposit["ratchet_tree_blob"]["sha256"].as_str().expect("by blob").to_string();
     Box::pin(send(&mut alice, &[frame])).await;
-    let mut other = std::fs::read(&at).unwrap();
-    let middle = other.len() / 2;
-    other[middle] ^= 1;
-    std::fs::write(&at, &other).unwrap();
+    replicated(&dir, "mailbox-b", &sha).await;
+    for mailbox in ["mailbox-a", "mailbox-b"] {
+        let at = dir.join(mailbox).join("blobs").join(&sha);
+        let mut other = std::fs::read(&at).unwrap();
+        let middle = other.len() / 2;
+        other[middle] ^= 1;
+        std::fs::write(&at, &other).unwrap();
+    }
     Box::pin(pump(&mut olga, "Olga's device refuses a tree that is not the reference's", |e| !e.unprocessable.is_empty())).await;
     assert!(olga.1.unprocessable[0].contains("mismatch"), "{:?}", olga.1.unprocessable);
     assert!(olga.1.joined.is_empty() && olga.0.engine().tree_fetches().is_empty() && olga.1.tree_wanted == vec![group.clone()]);
