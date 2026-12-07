@@ -82,4 +82,4 @@ pub const WS_MAX_ENVELOPE_BYTES: usize = 262_144;
 /// Maximum encoded size of an `introduction` envelope.
 ///
 /// Spec: §19.4 — a core constant, deliberately far below the transport cap.
-pub const INTRODUCTION_MAX_BYTES: usize = 24_576;
+pub const INTRODUCTION_MAX_BYTES: usize = 32_768;

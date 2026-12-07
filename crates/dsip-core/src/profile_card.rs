@@ -18,7 +18,7 @@ pub const PROFILE_CARD_EXT: &str = "profile-card/1.0";
 /// Maximum encoded size of an `introduction` that carries `sealed` and lists `profile-card/1.0`.
 ///
 /// Spec: §19.4.
-pub const INTRODUCTION_CARD_MAX_BYTES: usize = 36_864;
+pub const INTRODUCTION_CARD_MAX_BYTES: usize = 45_056;
 
 /// `display_name` bound of a card, in Unicode code points.
 ///

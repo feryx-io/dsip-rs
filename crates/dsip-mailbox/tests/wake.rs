@@ -131,9 +131,8 @@ async fn register(w: &World, k: &Keys, conn: &mut Connection, token: &str) -> Va
 }
 
 /// Alice introduces herself to Bob through his mailbox (M§14.1): an item stored for Bob's identity. Her purpose is
-/// sealed to Bob's key agreement key and the introduction lists `profile-card/1.0` (§19.4), as a device's does: under
-/// 2.0 a delegated device's plain introduction, with its key record and delegation, is over the 24,576-byte cap, and
-/// a sealed one that lists the extension is under its 36,864.
+/// sealed to Bob's key agreement key and the introduction lists `profile-card/1.0` (§19.4), as a device's does: its
+/// cap is then 45,056 bytes, where a plain introduction's is 32,768.
 async fn introduce(conn: &mut Connection, alice: &Keys, bob: &KeyPair, mailbox: &str) {
     let now = now_s();
     let mut p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": alice.identity.did(),

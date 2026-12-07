@@ -2,8 +2,8 @@
 //! as a delegated device signs them, presenting its key record and its delegation, against the caps of §19.4 and
 //! §13.2. The numbers are printed (`cargo test -p dsip-endpoint --test sizes -- --nocapture`).
 //!
-//! Spec: §7.2 (`dsip_keys`), §7.4 (`mls_key`), §10.2 (the composite signature), §13.2 (262,144 bytes), §19.4 (24,576
-//! bytes for an introduction; 36,864 for a sealed one that lists `profile-card/1.0`).
+//! Spec: §7.2 (`dsip_keys`), §7.4 (`mls_key`), §10.2 (the composite signature), §13.2 (262,144 bytes), §19.4 (32,768
+//! bytes for an introduction; 45,056 for a sealed one that lists `profile-card/1.0`).
 //! Impl: an introduction's cap is on its compact form; what a device presents is its own key record in `dsip_keys`
 //! and its delegation, whose header presents the identity's (`dsip_core::delegation::issue`).
 
@@ -61,6 +61,7 @@ fn the_sizes_of_an_introduction_and_an_invite_from_a_delegated_device() {
                 if compact <= cap { "fits" } else { "OVER" }
             );
             assert!(frame <= WS_MAX_ENVELOPE_BYTES);
+            assert!(compact <= cap, "an introduction a device signs fits its cap (§19.4)");
             assert!(cap == INTRODUCTION_MAX_BYTES || cap == INTRODUCTION_CARD_MAX_BYTES);
         }
     }

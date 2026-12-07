@@ -89,7 +89,7 @@ fn a_grant_carries_sealed_keys_the_grantee_opens_and_records_are_sealed() {
     let (mut alice, mut bob) = (core(1, 101, "Alice", true), core(2, 102, "Bob", false));
     let frame = grant(&mut alice, &mut bob, &ulid("NTR01"), &ulid("GRNT01"), NOW);
     let g = payload(&frame);
-    assert_eq!(g["presence_keys"]["alg"], "hpke-base-x25519-sha256-aes128gcm", "P§12.3: {g}");
+    assert_eq!(g["presence_keys"]["alg"], "hpke-base-xwing-sha256-aes256gcm", "P§12.3: {g}");
     assert!(bob.presence_key(&id(&alice), "main.0").is_some(), "P§12.4: the grantee holds main.0");
     assert_eq!(bob.presence_key(&id(&alice), "main.0"), alice.presence_key(&id(&alice), "main.0"));
 
