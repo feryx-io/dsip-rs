@@ -41,9 +41,9 @@ pub mod sqlite;
 /// The one ciphersuite of 2.0: X-Wing (ML-KEM-768 with X25519), ChaCha20-Poly1305, SHA-384, ML-DSA-44.
 ///
 /// Spec: M§6.1 (2.0, spec-gap 203).
-/// Impl: OpenMLS 0.9 offers this suite behind its feature `draft-ietf-mls-pq-ciphersuites` under the value `0x0052`,
-/// not the profile's `0x0020`; that is the value in every MLS message this crate makes
-/// ([`dsip_messaging::MLS_CIPHERSUITE`]). OpenMLS is not patched.
+/// Impl: OpenMLS 0.9 offers this suite behind its feature `draft-ietf-mls-pq-ciphersuites` under the value `0x0052`.
+/// The workspace patches `openmls_traits` so that it has the profile's `0x0020` (`vendor/README.md`): that is the
+/// value in every MLS message this crate makes ([`dsip_messaging::MLS_CIPHERSUITE`]).
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 /// Exporter label for the per-epoch activity key.

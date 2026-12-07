@@ -225,10 +225,10 @@ fn the_leaf_key_is_the_devices_ml_dsa_44_key_and_the_suite_is_the_x_wing_one() {
     assert_ne!(leaf_key, phone.public());
     let deleg = dsip_core::envelope::Envelope::from_compact(&delegation(&identity, &phone, &["dsip.signaling", "dsip.messaging"])).unwrap();
     assert_eq!(dsip_core::delegation::mls_key(&deleg), Some(leaf_key));
-    // the value OpenMLS 0.9 writes for the suite, in the KeyPackage after the 2-byte protocol version: 0x0052, where
-    // the profile names 0x0020 (dsip_messaging::MLS_CIPHERSUITE records the deviation)
+    // the suite's value in the KeyPackage, after the 2-byte protocol version: the profile's 0x0020 (M§6.1), which
+    // the patched openmls_traits writes where upstream 0.6.0 writes 0x0052 (vendor/README.md)
     assert_eq!(u16::from_be_bytes([kp_bytes[2], kp_bytes[3]]), dsip_messaging::MLS_CIPHERSUITE);
-    assert_eq!(u16::from(dsip_mls::CIPHERSUITE), 0x0052);
+    assert_eq!(u16::from(dsip_mls::CIPHERSUITE), 0x0020);
     // the DSIP authentication service accepts the leaf (M§6.2), and refuses one whose key the delegation does not name
     let resolver = StaticResolver::default();
     let ctx = Context::new(NOW, &resolver);

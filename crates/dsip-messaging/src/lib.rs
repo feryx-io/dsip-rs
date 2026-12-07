@@ -39,10 +39,10 @@ use serde_json::{json, Value};
 ///
 /// Spec: M§6.1, M§4.3 — the one suite of 2.0, which the profile gives the value `0x0020`
 /// (draft-ietf-mls-pq-ciphersuites-08).
-/// Impl: `0x0052`, the value OpenMLS 0.9 gives the same suite (an earlier provisional code point of the draft).
-/// `dsip-mls` does not patch OpenMLS, so this is what is on the wire and what is advertised, until OpenMLS takes the
-/// draft's value; a group made under it cannot move (M§6.1). A known deviation from the profile's value.
-pub const MLS_CIPHERSUITE: u16 = 0x0052;
+/// Impl: OpenMLS 0.9 gives the same suite `0x0052`, an earlier provisional code point of the draft; the workspace
+/// patches `openmls_traits` to the profile's value (`vendor/README.md`), so this is what is on the wire and what is
+/// advertised. A group cannot leave the value it was made under (M§6.1).
+pub const MLS_CIPHERSUITE: u16 = 0x0020;
 
 /// Run one `messaging/` vector and return the value to compare with its `expect`.
 ///

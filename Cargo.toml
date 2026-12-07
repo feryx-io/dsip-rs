@@ -29,6 +29,7 @@ members = [
     "crates/dsip-phone",
     "crates/dsip-messenger",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -142,3 +143,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
+
+# M§6.1 (spec-gap 203): the one MLS suite goes by the value 0x0020; openmls_traits 0.6.0 has it at 0x0052.
+# vendor/README.md says what is changed. A patch applies to this workspace only: a workspace that depends on
+# these crates from outside (an app) repeats it, or its groups are made under 0x0052.
+[patch.crates-io]
+openmls_traits = { path = "vendor/openmls_traits" }
