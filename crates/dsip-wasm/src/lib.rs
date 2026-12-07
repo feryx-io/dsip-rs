@@ -267,7 +267,7 @@ pub fn hint_select(did: &str, frames: Vec<String>, credentials: Vec<String>, doc
         // `uri` is the signaling endpoint's (profile §2: `service` absent); every endpoint is in `endpoints`
         let signaling = h.endpoints.iter().find(|e| e.service() == "DSIPSignaling").or(h.endpoints.first());
         SelectedHint { uri: signaling.map(|e| e.uri.clone()), bindings: signaling.map(|e| e.bindings.clone()), endpoints: h.endpoints.clone(),
-                       seq: h.seq, issued_at: h.issued_at, expires_at: h.expires_at, signer: h.signer }
+                       seq: h.seq, issued_at: h.issued_at, expires_at: h.expires_at, signer: h.signer, keys: h.keys, key_agreement: h.key_agreement }
     });
     Ok(HintSelection { hint, report: report.into_iter().map(|(_, v)| v).collect() }.into_ts()?)
 }
@@ -797,6 +797,19 @@ impl Endpoint {
             }
             Err(_) => false,
         })
+    }
+
+    /// Hold key records (§7.2), unpadded base64url, as a verified hint's credential bundle carries them (DHT Hints
+    /// Profile §5): what their `did:dsip`s sign then verifies here, and what is sealed to one goes to its `#ka`
+    /// (§10.4 rule 3). A record counts only for the DID it hashes to. Returns how many were records.
+    pub fn hold_key_records(&mut self, records: Vec<String>) -> usize {
+        self.core.hold_key_records(&records)
+    }
+
+    /// Hold another identity's key agreement delegation (as its hint carries it), when it verifies: sealing to that
+    /// identity uses its key from now on (§7.3, spec-gap 179). Whether it was taken.
+    pub fn hold_key_agreement(&mut self, credential: Ts<Json>, now: f64) -> Result<bool, JsError> {
+        Ok(self.core.hold_key_agreement(&credential.to_rust()?.0, now as i64))
     }
 
     /// Hold a `delegation-revocation` frame (one we signed, or one handed to us): every later verification applies

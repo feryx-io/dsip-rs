@@ -14,7 +14,7 @@
 // (a number that moved), N§6 (number lookup on the nodes in Settings), §8.1/§8.3 and DHT Hints Profile §10 (a
 // signed reachability hint published on the nodes and looked up before a call: hint-sourced, never authoritative;
 // a call to someone bound elsewhere goes through the relay their hint names), Messaging Profile M§4.2 (the mailbox a
-// did:key identity names in its hint, and the peer's found the same way), M§4.3 (bound with a verified hello), M§7.2
+// did:dsip identity names in its hint, and the peer's found the same way), M§4.3 (bound with a verified hello), M§7.2
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
 // saved together after each step).
 
@@ -71,7 +71,8 @@ let purposes = {};    // introduction id → {purpose, basis}: what a request sh
 let grantAudiences = {};   // grant id we issued → its presence audience (P§6): the engine keeps scope and valid_until only
 let links = [];       // contact links issued here: {token, url, created}
 let onBound = null;   // one action deferred until the relay is bound (a contact link opened before connecting)
-let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:key)
+let peerKeys = {};    // {did: {keys, key_agreement}}: what verified hints said of a peer's keys (profile §5), kept across reloads
+let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:dsip)
 let revoked = [];     // {device, reason, at, frame}: revocations this identity issued here (§7.4)
 let documents = {};   // did → DID document held here (§8.1; the CLI's --did-document): did:web signers verify against them
 let served = {};      // the operator's defaults, `config.json` beside this page (spec-gap 114); a setting left empty takes them
@@ -224,6 +225,8 @@ function liveGrantTo(did) {
 async function changeGrant(did, { audience, secs, presence }) {
   const old = liveGrantTo(did);
   if (!old) return notify('no live grant to change: they need to introduce themselves again');
+  // P§12.3: a grant carrying presence keys is sealed to them, which needs their key agreement key (§10.4 rule 3)
+  if (presence) await discover(did).catch(() => null);
   /** @type {LocalCommand} */
   const ev = { local: 'regrant', grant: old, id: engine.newId(), valid_until: Math.floor(now()) + secs,
                scope: ['dsip.invite', 'dsip.message', ...(presence ? ['dsip.subscribe'] : [])] };
@@ -379,7 +382,7 @@ function didWebUrl(did) {
 function bindingPayload(jws) { try { return JSON.parse(atob(jws.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch { return {}; } }
 function bindingNumber() { return bindingPayload(settings.binding || '').tn || ''; }
 
-/** Our own did:web document (§7.2): the identity key, and `tel:` for the bound number (N§3.3). `null` for did:key. */
+/** Our own did:web document (§7.2): the identity key, and `tel:` for the bound number (N§3.3). `null` for did:dsip. */
 function ownDocument() {
   if (!identity.identity.startsWith('did:web:')) return null;
   return JSON.parse(did_document(JSON.stringify(identity), bindingNumber() ? [`tel:${bindingNumber()}`] : []));
@@ -817,7 +820,7 @@ async function placeCall(to, video, destination) {
   $('btn-introduce-after').classList.add('hidden');
   show('call');
   try {
-    // §8.1: discovery before the invite. A did:key has no document; the hints tier may name the peer's relay, and a
+    // §8.1: discovery before the invite. A did:dsip has no document; the hints tier may name the peer's relay, and a
     // call to someone bound elsewhere goes through that relay on a connection of its own (the hint is not authority:
     // it only says where to try).
     // The route is chosen before the session exists (keyed by `route` until the call glue names the session).
@@ -896,7 +899,18 @@ async function discover(did) {
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
   if (out.hint) log(`hint for ${short(did)}: ${out.hint.uri} seq ${out.hint.seq}, signed by ${out.hint.signer === did ? 'the subject' : 'delegated device ' + short(out.hint.signer)} — HINT-SOURCED, NOT AUTHORITATIVE (§8.1 rule 6)`, '§8.3');
   else if (frames.length) log(`hint for ${short(did)}: none of ${frames.length} verified`, '§8.3');
+  if (out.hint) { peerKeys[did] = { keys: out.hint.keys || [], key_agreement: out.hint.key_agreement || null }; store.set(key('peer-keys'), peerKeys); holdPeerKeys(peerKeys[did]); }
   return out.hint;
+}
+
+/** Hand the engine what a verified hint's credential bundle said of its subject (DHT Hints Profile §5): its key
+ *  records (§7.2) and its key agreement delegation (§7.3). What is sealed to that identity goes to that key (§10.4
+ *  rule 3). A record counts only for the DID it hashes to and a delegation only when it verifies, so this is not
+ *  hint data taken as authority (§8.1). */
+function holdPeerKeys(p) {
+  if (!engine || !p) return;
+  if (p.keys?.length) engine.ep.hold_key_records(p.keys);
+  if (p.key_agreement) engine.ep.hold_key_agreement(p.key_agreement, now());
 }
 
 /** Route a call (or an introduction, keyed by the peer's DID) through another relay: the shared connection there
@@ -996,7 +1010,7 @@ async function publishReachabilityOnce() {
   const seq = Math.max(Math.floor(now()), hintSeq + 1);
   hintSeq = seq; store.set(key('hint_seq'), seq);
   const uri = relayUrl();
-  // M§4.2: a did:key identity advertises its mailbox in the hint, as a DSIPMailbox endpoint carrying the service
+  // M§4.2: a did:dsip identity advertises its mailbox in the hint, as a DSIPMailbox endpoint carrying the service
   // entry's fields; only once the mailbox has bound this device (it serves this identity, spec-gap 115)
   const endpoints = [{ uri }];
   const mb = mailboxOf();
@@ -1365,7 +1379,7 @@ function releasePeerRelay(r) {
 
 async function addContact(name, did, number = '') {
   did = did.trim();
-  if (!/^did:(key|web):/.test(did)) return notify('a DID starts with did:key: or did:web:');
+  if (!/^did:(dsip|web):/.test(did)) return notify('a DID starts with did:dsip: or did:web:');
   if (did === identity.identity) return notify('that is you');
   number = number.trim();
   if (number && !/^\+[1-9][0-9]{1,14}$/.test(number)) return notify('a number is E.164: +15551234567');
@@ -1437,7 +1451,7 @@ async function enrol(file) {
 
 /** Revoke another device of this identity (§7.4, v0.8): the record is signed by the identity key, not this device's,
  *  and covers delegations issued at or before now, so the device can be enrolled again later with a fresh delegation.
- *  It goes to the relay (the only distribution a did:key identity has here) and is held by this engine. */
+ *  It goes to the relay (the only distribution a did:dsip identity has here) and is held by this engine. */
 async function revoke(device) {
   const reason = (prompt('Why? lost, compromised, retired or policy (the §7.4 registry)', 'lost') || '').trim();
   if (!reason) return;
@@ -1703,6 +1717,8 @@ async function startEngine() {
   sealing = engine.ep.presence_sealing();
   renderSealing();
   engine.loadContactsFile(await store.get(key('engine.contacts')));
+  peerKeys = (await store.get(key('peer-keys'))) || {};
+  for (const p of Object.values(peerKeys)) holdPeerKeys(p);   // §7.2: an engine starts holding no one's key record
   engine.ep.presence_set(settings.presence || null, now());   // P§3: sent once our relay binds us
   for (const [a, st] of Object.entries(settings.presence_audiences || {})) engine.ep.presence_set_for(a, st, now());   // P§6
   for (const r of revoked) engine.ep.hold_revocation(r.frame);   // §7.4: revocations this identity issued apply here too
@@ -1797,13 +1813,15 @@ async function startMessagingNow() {
       const caps = /** @type {{ mailbox?: { hub?: boolean, modes?: string[] } } | undefined} */ (r.capabilities);
       log(`← hello        mailbox ${short(r.did)} bound us (in_reply_to matched); ${caps?.mailbox?.hub ? 'a hub' : 'no hub'}, modes ${(caps?.mailbox?.modes || []).join('/')}`, 'M§4.3 · §20.5');
       await driveMailbox(messenger.on_bound(now()));                      // pending items again, then sync live (M§9.3, M§5.4)
+      if (!mine() || !messenger) return;                                   // messaging restarted meanwhile (another mailbox chosen)
       await driveMailbox([messenger.key_packages_frame(2, now())]);        // M§5.5: fresh KeyPackages on every bind
+      if (!mine() || !messenger) return;
       if (messenger.is_recorder()) log('this device is a recorder: it never joins its identity\'s personal group (C§5)', 'C§5');
       else if (!messenger.personal()) {
         // M§7.1: the identity's first messaging device creates the personal group; a device that knows of siblings
         // (the identity file it was enrolled from listed them) waits to be added by one of them (M§12.3)
         const siblings = devices.filter((d) => d.device !== identity.device);
-        if (!siblings.length) { try { await driveMailbox(messenger.create_personal(now())); log('creating the personal group at the mailbox', 'M§7.1'); } catch (e) { log(`personal group: ${e.message || e}`, 'M§7.1'); } }
+        if (!siblings.length) { try { await driveMailbox(messenger.create_personal(now())); log('creating the personal group at the mailbox', 'M§7.1'); } catch (e) { log(`personal group: ${e.message || e}`, 'M§7.1'); } if (!mine() || !messenger) return; }
         else {
           log(`waiting for another device of this identity (${siblings.map((d) => short(d.device)).join(', ')}) to add this one to the personal group (M§12.3); joining by external commit in ${EXTERNAL_JOIN_WAIT_S} s if none does (M§6.8)`, 'M§12.3');
           clearTimeout(externalJoinTimer);
@@ -1831,7 +1849,13 @@ async function startMessagingNow() {
 async function driveMailbox(list) {
   const m = messenger;
   // M§6.4: a ratchet tree goes up before the deposit that names it; a deposit whose tree did not go up is not sent
-  const trees = await uploadTrees();
+  // Impl: with nothing to upload this stays synchronous up to the sends, as it was before trees: a caller's frames
+  // go out in the order it made them, and the Messenger cannot be stopped between its emissions and their sending
+  let trees = { skip: new Set(), events: [] };
+  if (m?.tree_uploads().length) {
+    trees = await uploadTrees();
+    if (m !== messenger) return;   // stopped while a tree went up: its deposits are not sent
+  }
   const unsent = (frame) => trees.skip.has(payloadOf(frame).id);
   list = [...list, ...trees.events];
   for (const e of list) {
@@ -2556,7 +2580,7 @@ function renderMessages() {
   $('device-add').onsubmit = async (e) => {
     e.preventDefault();
     const did = $('device-did').value.trim();
-    if (!/^did:key:/.test(did)) return alert('a device DID starts with did:key:');
+    if (!/^did:dsip:/.test(did)) return alert('a device DID starts with did:dsip:');
     if (!devices.some((d) => d.device === did)) devices.push({ device: did });
     await store.set(key('devices'), devices);
     $('device-did').value = '';

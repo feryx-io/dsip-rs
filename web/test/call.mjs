@@ -23,7 +23,7 @@ try {
   }
   alice = await person(browser, 'Alice');
   bob = await person(browser, 'Bob');
-  check('two identities, both bound to the relay', alice.did !== bob.did && alice.did.startsWith('did:key:'), `${alice.did.slice(0, 24)}… / ${bob.did.slice(0, 24)}…`);
+  check('two identities, both bound to the relay', alice.did !== bob.did && alice.did.startsWith('did:dsip:'), `${alice.did.slice(0, 24)}… / ${bob.did.slice(0, 24)}…`);
   check('header shows the name and the DID', (await alice.page.textContent('#me-name')) === 'Alice' && (await alice.page.textContent('#me-did')) === alice.did);
 
   // Alice adds Bob and calls him

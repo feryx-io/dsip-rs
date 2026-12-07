@@ -51,7 +51,7 @@
   <h2>Contacts</h2>
   <form id="contact-add" class="row">
     <input id="contact-name" placeholder="name" maxlength="80">
-    <input id="contact-did" placeholder="did:key:z6Mk… or did:web:…" size="52">
+    <input id="contact-did" placeholder="did:dsip:… or did:web:…" size="52">
     <input id="contact-number" placeholder="+15551234567 (optional)" size="20">
     <button type="submit">Add</button>
   </form>
@@ -182,7 +182,7 @@
   browser enrols that browser as a device of this identity: it makes its own device key there, and your identity key
   signs the delegation (§7.4). No server is involved. Importing it here replaces this browser's device key.</p>
   <h3>Devices</h3>
-  <p class="muted small">A <code>did:key</code> identity has no document and no registry of its devices: this list is what this
+  <p class="muted small">A <code>did:dsip</code> identity has no document and no registry of its devices: this list is what this
   browser knows (itself, and the devices the identity file it was enrolled from listed). A device enrolled elsewhere
   appears here when you add its DID, shown on its own Settings screen; with a mailbox set, this device then adds it to
   the personal group and every conversation and re-sends the archive keys, so it reads the history (M§12.3). Revoking a device signs a
@@ -191,7 +191,7 @@
   document instead, where every verifier finds it.</p>
   <ul id="device-list" class="list"></ul>
   <form id="device-add" class="row">
-    <input id="device-did" placeholder="did:key:z6Mk… of a device enrolled elsewhere" size="52">
+    <input id="device-did" placeholder="did:dsip:… of a device enrolled elsewhere" size="52">
     <button type="submit">Add device</button>
   </form>
   <ul id="revoked-list" class="list"></ul>
@@ -248,7 +248,7 @@
   <div class="row"><label>ICE servers</label><input id="set-ice" size="60" placeholder='[{"urls":"stun:stun.example:3478"}]'> <span class="muted small">empty: short-lived TURN credentials from the relay's origin (<code>/turn</code>), if it mints them</span></div>
   <div class="row"><label>nodes</label><input id="set-nodes" size="50" placeholder="https://node.example:8090, …"> <span class="muted small">dsip-nodes (DHT Hints Profile §10): reachability hints and number lookups (N§6); a hints tier, never authoritative (§8.1); <code>none</code> overrides the operator's</span></div>
   <div class="row"><label class="small"><input type="checkbox" id="set-publish-hint"> publish my reachability on the nodes: a signed, expiring hint naming my relay (§8.3), re-signed while this page is open, so someone on another relay can find me</label></div>
-  <div class="row"><label>mailbox</label><input id="set-mailbox" size="40" placeholder="wss://host:9443/dsip"> <input id="set-mailbox-did" size="52" placeholder="did:key:… of the mailbox service"> <span class="muted small">the Messaging Profile mailbox this identity uses (M§4.2); a <code>did:key</code> identity advertises it in its reachability hint; <code>none</code> turns messaging off</span></div>
+  <div class="row"><label>mailbox</label><input id="set-mailbox" size="40" placeholder="wss://host:9443/dsip"> <input id="set-mailbox-did" size="52" placeholder="did:dsip:… of the mailbox service"> <span class="muted small">the Messaging Profile mailbox this identity uses (M§4.2); a <code>did:dsip</code> identity advertises it in its reachability hint; <code>none</code> turns messaging off</span></div>
   <div class="row"><button id="set-network-save">Save and reconnect</button></div>
   <div id="relay-caps" class="muted small"></div>
   <div id="network-effective" class="muted small pre"></div>

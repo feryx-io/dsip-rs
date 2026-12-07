@@ -69,7 +69,7 @@ try {
   mbxC.kill('SIGKILL'); mbxC = null;
   await bob.page.evaluate(({ uri, did }) => window.dsip.setMailbox({ uri, did }), { uri: MAILBOX_B, did: MAILBOX_B_DID });
   await mailboxBound(bob, MAILBOX_B_DID);
-  await until(bob.page, () => /→ mailbox-config to mailbox/.test(document.getElementById('log').textContent.split('mailbox did:key').pop() || ''), null, 10000).catch(() => {});
+  await until(bob.page, () => /→ mailbox-config to mailbox/.test(document.getElementById('log').textContent.split('mailbox did:dsip').pop() || ''), null, 10000).catch(() => {});
   check('Bob: moved to mailbox B, enrolled there, and registered his groups (spec-gap 122)', await fileHas(`${FIXTURE}/mbx-b.log`, new RegExp(`enrolled ${bob.did}`)) && (await logOf(bob)).includes('mailbox-config'));
   await until(bob.page, () => /hint .*published|reachability/.test(document.getElementById('log').textContent), null, 10000).catch(() => {});
   await sleep(1500);

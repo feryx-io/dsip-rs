@@ -439,6 +439,12 @@ pub struct SelectedHint {
     pub expires_at: i64,
     /// The signing DID (device or subject).
     pub signer: String,
+    /// The key records of the hint's credential bundle, unpadded base64url (DHT Hints Profile §2.1, §5): what
+    /// `Endpoint::hold_key_records` takes, so that what is sealed to the subject goes to its `#ka` (§7.2).
+    pub keys: Vec<String>,
+    /// The subject's key agreement delegation in that bundle (§7.3), for `Endpoint::hold_key_agreement`.
+    #[tsify(type = "Json | null")]
+    pub key_agreement: Option<Value>,
 }
 
 /// A [`crate::messaging::Messenger`] step's outputs, in order: frames to send and events (dsip-rs B3a).
