@@ -326,7 +326,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let key = dsip_core::keys::KeyPair::from_seed([7; 32]);
         let mut held = StaticResolver::default();
-        held.insert(DidDocument::minimal_web("did:web:held.example", &key.public(), None));
+        held.insert(DidDocument::minimal_web("did:web:held.example", key.public(), None));
         let web = DidWebResolver::new();
         rt.block_on(async {
             assert_eq!(DidResolver::resolve(&held, "did:web:held.example").await.unwrap().id, "did:web:held.example");
@@ -355,7 +355,7 @@ mod tests {
         assert!(docs.missing(&frame, &held).is_empty(), "failed within RETRY_S");
         assert!(!docs.needs(did, &held));
         // A document the service holds answers first, and is never fetched.
-        held.insert(DidDocument::minimal_web("did:web:held.example", &key.public(), None));
+        held.insert(DidDocument::minimal_web("did:web:held.example", key.public(), None));
         assert!(!docs.needs("did:web:held.example", &held));
         assert!(dsip_core::did::Resolver::resolve(&Over(&held, Some(&docs)), "did:web:held.example").is_some());
     }

@@ -19,7 +19,7 @@ fn web_keys(n: u8) -> (IdentityKeys, DidDocument) {
     let device = KeyPair::from_seed([n.wrapping_add(100); 32]);
     let payload = dsip_core::delegation::delegation_payload(&did, &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     let delegation = sign(&payload, &controller, &format!("{did}#key-1"));
-    let doc = DidDocument::minimal_web(&did, &controller.public(), None);
+    let doc = DidDocument::minimal_web(&did, controller.public(), None);
     (IdentityKeys { identity: did, delegation, device, display_name: "Alice".into() }, doc)
 }
 

@@ -309,7 +309,7 @@ async fn a_changed_card_follows_the_grant_and_the_watch_goes_on() {
     let (old, new) = (payload(&first), payload(&sent[0]));
     assert_eq!(new["session"], old["id"], "it follows the grant issued: {new}");
     assert_eq!((&new["scope"], &new["valid_until"], &new["to"]), (&old["scope"], &old["valid_until"], &old["to"]));
-    assert_eq!(new["profile"]["alg"], "hpke-base-x25519-sha256-aes128gcm", "{new}");
+    assert_eq!(new["profile"]["alg"], dsip_core::hpke::ALG, "{new}");
     assert!(dsip_core::profile_card::lists_profile_card(&new), "{new}");
     assert!(alice.hold_grant(&sent[0]).await.unwrap(), "the grantee holds the grant that follows");
 

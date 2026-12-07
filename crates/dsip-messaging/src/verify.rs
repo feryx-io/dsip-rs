@@ -130,7 +130,7 @@ mod tests {
         let bob_phone = KeyPair::from_fixture_name("bob-phone");
         let mallory_phone = KeyPair::from_fixture_name("mallory");
         let mut resolver = StaticResolver::default();
-        resolver.insert(dsip_core::did::DidDocument::minimal_web("did:web:bob.example", &bob.public(), None));
+        resolver.insert(dsip_core::did::DidDocument::minimal_web("did:web:bob.example", bob.public(), None));
         let ctx = Context::new(NOW, &resolver);
         let deleg_caps = |device: &KeyPair, caps: &[&str]| {
             sign(&delegation_payload("did:web:bob.example", &device.did(), NOW - 60, NOW + 86400, caps, Some(&device.mls_public())), &bob, "did:web:bob.example#key-1")

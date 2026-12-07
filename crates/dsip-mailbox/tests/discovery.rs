@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use dsip_mailbox::{MailboxConfig, MailboxServer};
 use dsip_messaging_device::{Event, MemoryStore, Ui};
@@ -234,7 +233,7 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
 
     // a hint of another identity in Bob's schedule is refused whole (W§4.5 check 1)
     let alices = dsip_transport::hints::reachability(&alice.config().identity, &alice.config().device, &alice.config().delegation, &advertised, now + 9, now + 9, 3600);
-    let refused = bob.hint_schedule(&mut b_ears, &[alices.hint.clone()], Some(&alices.credentials)).await.unwrap();
+    let refused = bob.hint_schedule(&mut b_ears, std::slice::from_ref(&alices.hint), Some(&alices.credentials)).await.unwrap();
     assert!(matches!(&refused, dsip_transport::wake::Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
 
     // Bob sleeps, and the hint he published himself lapses; that refusal's `replace` dropped nothing, being refused

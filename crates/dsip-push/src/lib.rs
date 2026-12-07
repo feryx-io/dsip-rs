@@ -113,7 +113,7 @@ impl Gateway {
 
     /// The gateway's DID document: its key and its `DSIPWake` endpoint `endpoint` (W§2).
     pub fn document(&self, endpoint: &str) -> DidDocument {
-        let mut doc = DidDocument::minimal_web(&self.cfg.did, &self.cfg.key.public(), None);
+        let mut doc = DidDocument::minimal_web(&self.cfg.did, self.cfg.key.public(), None);
         doc.service.push(Service { id: format!("{}#dsip-wake", self.cfg.did), service_type: "DSIPWake".into(), service_endpoint: json!(endpoint) });
         doc
     }

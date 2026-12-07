@@ -130,11 +130,17 @@ async fn register(w: &World, k: &Keys, conn: &mut Connection, token: &str) -> Va
     answer(conn, &id).await
 }
 
-/// Alice introduces herself to Bob through his mailbox (M§14.1): an item stored for Bob's identity.
-async fn introduce(conn: &mut Connection, alice: &Keys, bob: &str, mailbox: &str) {
+/// Alice introduces herself to Bob through his mailbox (M§14.1): an item stored for Bob's identity. Her purpose is
+/// sealed to Bob's key agreement key and the introduction lists `profile-card/1.0` (§19.4), as a device's does: under
+/// 2.0 a delegated device's plain introduction, with its key record and delegation, is over the 24,576-byte cap, and
+/// a sealed one that lists the extension is under its 36,864.
+async fn introduce(conn: &mut Connection, alice: &Keys, bob: &KeyPair, mailbox: &str) {
     let now = now_s();
-    let p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": alice.identity.did(),
-        "to": bob, "identity": {"display_name": "Alice"}, "purpose": "hi", "issued_at": now, "expires_at": now + 86_400});
+    let mut p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": alice.identity.did(),
+        "to": bob.did(), "identity": {"display_name": "Alice"}, "purpose": "hi", "issued_at": now, "expires_at": now + 86_400});
+    dsip_core::profile_card::list_profile_card(&mut p);
+    assert!(dsip_messaging::first_contact::seal_introduction(&mut p, "hi", bob.ka_public(), &dsip_core::hpke::fresh_eseed()));
+    let bob = &bob.did();
     let e = sign_bytes(&encode_payload(&p), &alice.device, &alice.device.kid(), vec![alice.delegation.clone()]);
     let env = wire::message(&alice.device, "deposit", mailbox, now, wire::TTL_S,
         json!({"class": "introduction", "recipient": bob, "envelope": format!("{}.{}.{}", e.protected, e.payload, e.signature)}));
@@ -169,7 +175,7 @@ async fn a_sleeping_device_is_woken_once_a_minute_for_what_is_stored_for_it() {
 
     // stored while Bob is bound: no wake
     let mut alice_conn = bind(&w.server, &alice).await;
-    introduce(&mut alice_conn, &alice, &bob.identity.did(), w.server.did()).await;
+    introduce(&mut alice_conn, &alice, &bob.identity, w.server.did()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(w.recorder.pushes().is_empty(), "{:?}", w.recorder.pushes());
 
@@ -177,9 +183,9 @@ async fn a_sleeping_device_is_woken_once_a_minute_for_what_is_stored_for_it() {
     bob_conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "asleep").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let carol = keys();
-    introduce(&mut alice_conn, &carol, &bob.identity.did(), w.server.did()).await;
+    introduce(&mut alice_conn, &carol, &bob.identity, w.server.did()).await;
     let dave = keys();
-    introduce(&mut alice_conn, &dave, &bob.identity.did(), w.server.did()).await;
+    introduce(&mut alice_conn, &dave, &bob.identity, w.server.did()).await;
     let p = pushes(&w.recorder, 1).await;
     assert_eq!(p.len(), 1, "coalesced: {p:?}");
     assert_eq!((p[0]["class"].as_str(), p[0]["token"].as_str()), (Some("message"), Some("fcm-token-bob")));
@@ -204,7 +210,7 @@ async fn a_device_that_vanished_without_closing_is_unbound_as_dead_and_woken() {
     // Bob's connection stays open and says nothing from here on: no frame, no Pong to the mailbox's Pings (§13.2)
     tokio::time::sleep(Duration::from_millis(900)).await;
     let mut alice_conn = bind(&w.server, &alice).await;
-    introduce(&mut alice_conn, &alice, &bob.identity.did(), w.server.did()).await;
+    introduce(&mut alice_conn, &alice, &bob.identity, w.server.did()).await;
     let p = pushes(&w.recorder, 1).await;
     assert_eq!((p[0]["class"].as_str(), p[0]["token"].as_str()), (Some("message"), Some("fcm-token-bob")));
     drop(bob_conn);
@@ -230,7 +236,7 @@ async fn a_quiet_device_that_answers_pings_stays_bound() {
     });
     tokio::time::sleep(Duration::from_millis(900)).await;
     let mut alice_conn = bind(&w.server, &alice).await;
-    introduce(&mut alice_conn, &alice, &bob.identity.did(), w.server.did()).await;
+    introduce(&mut alice_conn, &alice, &bob.identity, w.server.did()).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(w.recorder.pushes().is_empty(), "bound: pushed to, not woken: {:?}", w.recorder.pushes());
     reading.abort();

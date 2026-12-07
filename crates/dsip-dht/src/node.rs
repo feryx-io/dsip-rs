@@ -293,7 +293,7 @@ enum BundleQuery {
     /// A reader's GET (its hint query's id): the bundle goes to that GET's answer.
     Get(QueryId),
     /// A hint a peer PUT, set aside until its bundle is here.
-    Put(Record, PeerId),
+    Put(Box<Record>, PeerId),
 }
 
 /// The name of the credential bundle a hint's frame names, unverified.
@@ -521,7 +521,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                             let room = bundle_queries.values().filter(|q| matches!(q, BundleQuery::Put(..))).count() < MAX_AWAITING;
                             if let (Some(key), true) = (wanted, room) {
                                 let qid = swarm.behaviour_mut().kad.get_record(RecordKey::new(&key));
-                                bundle_queries.insert(qid, BundleQuery::Put(record, source));
+                                bundle_queries.insert(qid, BundleQuery::Put(Box::new(record), source));
                                 continue;
                             }
                         }
@@ -581,7 +581,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                             let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
                                             match (ev.verdict.ok(), ev.winner, &ev.hint) {
                                                 (true, "input", Some(h)) if hint.key.as_ref() == key_for(&h.subject).as_slice() => {
-                                                    let _ = swarm.behaviour_mut().kad.store_mut().put(hint);
+                                                    let _ = swarm.behaviour_mut().kad.store_mut().put(*hint);
                                                     stats.puts_accepted += 1;
                                                 }
                                                 (true, "input", _) => {

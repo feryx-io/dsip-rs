@@ -7,12 +7,6 @@ state_dir = "/var/lib/dsip-node"
 listen = ["/ip4/0.0.0.0/tcp/4610"]
 bootstrap = []
 
-[mainline]
-enabled = true
-port = 6881
-server = true
-bootstrap = []
-
 [http]
 listen = "0.0.0.0:8080"
 

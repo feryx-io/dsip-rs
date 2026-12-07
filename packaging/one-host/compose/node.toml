@@ -8,12 +8,6 @@ listen = ["/ip4/0.0.0.0/tcp/4610"]
 # your other hints nodes: /dns4/<name>/tcp/4610/p2p/<PeerId>
 bootstrap = []
 
-[mainline]
-enabled = true
-port = 6881
-server = true
-bootstrap = []
-
 [http]
 # reached through the relay at https://<name>/dsip/v1/, not published itself
 listen = "127.0.0.1:8080"

@@ -30,10 +30,6 @@ fn identity_json(identity: &KeyPair, device: &KeyPair) -> String {
            "controller_seed_hex": identity.secret_hex(), "delegation": delegation(identity, device, PLAIN).frame()}).to_string()
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// One KeyPackage of `device`, a device of `identity` with `caps`, base64url.
 fn kp(identity: &KeyPair, device: &KeyPair, caps: &[&str]) -> String {
     let e = delegation(identity, device, caps);
