@@ -1,7 +1,7 @@
 //! `dsip-transport` — the `ws/2.0` signaling binding and the endpoint agent.
 //!
 //! Spec: sections owned by this crate — §13.1 (binding requirements), §13.2
-//! (`ws/2.0`: wss only, one envelope per text frame, 262,144-byte cap, `hello`
+//! (`ws/2.0`: wss only, one envelope per text frame, 524,288-byte cap, `hello`
 //! binding with `in_reply_to` anti-splicing, keepalive, reconnection), §20.5
 //! (connection binding), §8.1/§7.2 (`did:web` fetching behind the resolver).
 //!

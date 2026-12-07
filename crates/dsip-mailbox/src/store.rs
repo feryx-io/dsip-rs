@@ -64,7 +64,7 @@ pub struct Item {
     pub welcome: Option<String>,
     /// On a commit deposit to a hub: the grants authorizing each add (M§14.2).
     pub grants: Option<Value>,
-    /// On a commit deposit to a hub: the depositing device's envelope, compact, as `origin` (M§14.2).
+    /// On a commit deposit to a hub: the committer's `welcome-origin`, compact, forwarded as `origin` (M§14.2).
     pub origin: Option<String>,
 }
 

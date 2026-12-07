@@ -761,7 +761,7 @@ impl Service {
                 }
                 "fanout" if body["class"] == "welcome" => {
                     // M§6.5 rule 5, M§14.2: the welcome the commit carried, with the grants and the
-                    // committer's own deposit as `origin`, so the new member's mailbox can verify the adder.
+                    // committer's `origin`, so the new member's mailbox can verify the adder.
                     let seq = body["seq"].as_i64().or(batch_seq);
                     let Some(item) = seq.and_then(|s| self.fanout.get(&(group.to_string(), s)).cloned()) else { continue };
                     let Some(welcome) = item.welcome else { continue };
@@ -971,24 +971,18 @@ async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<dsi
     dsip_transport::waker::publish_scheduled(client, due).await;
 }
 
-/// Verify a hub-forwarded welcome's `origin`: the adder device's signed `handshake` deposit, with its
-/// delegation (M§14.2). Returns what the mailbox machine checks: identity, group, `issued_at`.
-fn origin_of(compact: &str, ctx: &Context) -> Option<Value> {
-    let mut parts = compact.split('.');
-    let env = Envelope {
-        protected: parts.next()?.to_string(),
-        payload: parts.next()?.to_string(),
-        signature: parts.next()?.to_string(),
-    };
+/// Verify a hub-forwarded welcome's `origin`: the adder device's signed `welcome-origin` for this group and this
+/// Welcome (M§14.2; spec-gap 208). Returns what the mailbox machine checks: identity, group, `issued_at`.
+fn origin_of(compact: &str, group: &str, mls: &str, ctx: &Context) -> Option<Value> {
     // Verified as a credential: it is presented after its own delivery, so the replay window does not apply;
     // the machine bounds its age against the hub deposit instead.
-    let ver = envelope::verify_raw(&env, ctx, false).ok()?;
-    let p = &ver.payload;
-    if p["type"] != "deposit" || p["class"] != "handshake" {
-        return None;
+    match dsip_messaging::welcome_origin::verify(compact, group, mls, ctx) {
+        Ok(o) => Some(json!({"identity": o.identity, "group": group, "issued_at": o.issued_at})),
+        Err(code) => {
+            tracing::info!("welcome for {group}: its origin proves nothing ({code})");
+            None
+        }
     }
-    let identity = delegated_identity(&ver, ctx)?;
-    Some(json!({"identity": identity, "group": p["group"], "issued_at": p["issued_at"]}))
 }
 
 fn grant_payload(compact: &str, ctx: &Context) -> Option<Value> {
@@ -1895,7 +1889,7 @@ fn dispatch(
                     w["via_hub"] = json!(true);
                     w["issued_at"] = p["issued_at"].clone();
                     w.as_object_mut().expect("object").remove("adder_identity");
-                    if let Some(o) = p["origin"].as_str().and_then(|o| origin_of(o, &ctx)) {
+                    if let Some(o) = p["origin"].as_str().and_then(|o| origin_of(o, &group, p["mls"].as_str().unwrap_or(""), &ctx)) {
                         w["origin"] = o;
                     }
                 }
@@ -1959,7 +1953,8 @@ fn dispatch(
             }
             let mut item = item;
             if class == "handshake" {
-                item.origin = Envelope::from_frame(frame).ok().map(|e| format!("{}.{}.{}", e.protected, e.payload, e.signature));
+                // M§14.2 (spec-gap 208): the adder's `welcome-origin`, copied unchanged onto the welcome this hub forwards
+                item.origin = p["origin"].as_str().map(String::from);
             }
             hub_deposit(st, &p, &device, &identity, item, resolver, now)
         }
@@ -2709,12 +2704,12 @@ mod tests {
     }
 
     /// The phone's case: 54 items, too many for one frame. Under 2.0 an MLS application message is 2.5 KB at the
-    /// least (its ML-DSA-44 signature, M§6.1) and the frame cap 262,144 bytes: about 6,000 bytes each here.
+    /// least (its ML-DSA-44 signature, M§6.1) and the frame cap 524,288 bytes: about 12,000 bytes each here.
     /// Spec: M§5.4, §13.2.
     #[test]
     fn a_page_too_big_for_one_frame_is_cut_at_the_cap_and_says_where_to_go_on() {
         let key = KeyPair::generate();
-        let items = items_of(54, 6000);
+        let items = items_of(54, 12000);
         assert!(build(&key)(items.clone(), Value::Null).frame().len() > dsip_core::WS_MAX_ENVELOPE_BYTES, "the whole page must not fit");
         let env = wire::fit_items(items.clone(), Value::Null, build(&key));
         let p = page(&env);

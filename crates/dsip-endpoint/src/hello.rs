@@ -2,7 +2,7 @@
 //!
 //! Spec: §13.2 — the first envelope on a connection MUST be a client `hello`;
 //! the relay's `hello` MUST echo the client id in `in_reply_to` (§20.5) and
-//! carry `capabilities.max_envelope_bytes = 262144`.
+//! carry `capabilities.max_envelope_bytes = 524288`.
 
 use serde_json::{json, Value};
 

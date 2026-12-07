@@ -27,6 +27,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     schema!("key-package-fetch"),
     schema!("blob-put"),
     schema!("mailbox-config"),
+    schema!("welcome-origin"),
     schema!("content"),
     schema!("receipt"),
     schema!("activity"),

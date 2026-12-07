@@ -2,7 +2,7 @@
 //! as a delegated device signs them, presenting its key record and its delegation, against the caps of §19.4 and
 //! §13.2. The numbers are printed (`cargo test -p dsip-endpoint --test sizes -- --nocapture`).
 //!
-//! Spec: §7.2 (`dsip_keys`), §7.4 (`mls_key`), §10.2 (the composite signature), §13.2 (262,144 bytes), §19.4 (32,768
+//! Spec: §7.2 (`dsip_keys`), §7.4 (`mls_key`), §10.2 (the composite signature), §13.2 (524,288 bytes), §19.4 (32,768
 //! bytes for an introduction; 45,056 for a sealed one that lists `profile-card/1.0`).
 //! Impl: an introduction's cap is on its compact form; what a device presents is its own key record in `dsip_keys`
 //! and its delegation, whose header presents the identity's (`dsip_core::delegation::issue`).

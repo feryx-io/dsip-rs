@@ -257,6 +257,13 @@ const FAILURE_ORDER: [RejectCode; 4] =
 /// Impl (spec-gap 207): one candidate that passes binds, wherever it sits; when none does, the verdict is the
 /// result latest in the order of the checks, so neither the order of a store nor a forged candidate decides it.
 pub fn check_binding(subject: &str, device: &str, candidates: &Candidates, ctx: &Context) -> Verdict {
+    check_binding_for(subject, device, SIGNALING_CAPABILITY, candidates, ctx)
+}
+
+/// [`check_binding`] by a delegation that carries `capability` in place of `dsip.signaling`.
+///
+/// Spec: §7.4; M§14.2 — the adder a `welcome-origin` names is bound by a delegation for `dsip.messaging`.
+pub fn check_binding_for(subject: &str, device: &str, capability: &str, candidates: &Candidates, ctx: &Context) -> Verdict {
     if subject == device {
         return Verdict::accept();
     }
@@ -268,7 +275,7 @@ pub fn check_binding(subject: &str, device: &str, candidates: &Candidates, ctx: 
             furthest = Some(v);
         }
     };
-    let check = |d: &Envelope| verify_delegation_at(d, subject, device, SIGNALING_CAPABILITY, ctx, candidates.carried, candidates.now);
+    let check = |d: &Envelope| verify_delegation_at(d, subject, device, capability, ctx, candidates.carried, candidates.now);
     for d in candidates.held.iter().chain(candidates.beside) {
         if !names_pair(&d.payload) {
             continue;

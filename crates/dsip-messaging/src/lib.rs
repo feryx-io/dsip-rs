@@ -29,6 +29,7 @@ pub mod mailbox;
 pub mod mls_wire;
 pub mod schemas;
 pub mod verify;
+pub mod welcome_origin;
 pub mod wire;
 
 use serde_json::{json, Value};
@@ -79,6 +80,7 @@ pub fn run_vector(v: &Value) -> Value {
         "blob-fetch" => client::blob_fetch(inp),
         "items-blobs" => mailbox::items_blobs(inp),
         "items-pages" => mailbox::items_pages(v),
+        "welcome-origin" => welcome_origin::run_check(v),
         "blob-sources" => client::blob_sources(inp),
         "voicemail-offer" => client::voicemail_offer(inp),
         "call-event" => client::call_event_decision(inp),

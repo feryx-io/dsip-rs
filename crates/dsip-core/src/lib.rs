@@ -77,7 +77,7 @@ pub fn is_presence_audience(a: &str) -> bool {
 /// Maximum encoded envelope size on `ws/2.0`, a fixed binding constant.
 ///
 /// Spec: §13.2.
-pub const WS_MAX_ENVELOPE_BYTES: usize = 262_144;
+pub const WS_MAX_ENVELOPE_BYTES: usize = 524_288;
 
 /// Maximum encoded size of an `introduction` envelope.
 ///

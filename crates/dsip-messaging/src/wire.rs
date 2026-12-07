@@ -147,7 +147,7 @@ pub fn items(key: &KeyPair, to: &str, now: i64, in_reply_to: Option<&str>, items
 /// fit. Found on a phone whose 54 items (44,756 bytes, about 80 KB as one frame) were sent as one page: it refused the
 /// frame, reconnected and synced from the start again, every second.
 ///
-/// Spec: M§5.4 ("A mailbox MUST paginate so every `items` envelope fits the transport cap"), §13.2 (262,144 bytes).
+/// Spec: M§5.4 ("A mailbox MUST paginate so every `items` envelope fits the transport cap"), §13.2 (524,288 bytes).
 /// Impl: the prefix is found by measuring the signed frame (a binary search over the prefix's length), not estimated
 /// from the items' sizes. The mailbox machine pages by count; this is the paging by bytes the `items-pages` vectors test
 /// (spec-gap 180).

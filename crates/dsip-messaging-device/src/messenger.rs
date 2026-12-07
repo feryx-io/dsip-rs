@@ -1770,7 +1770,12 @@ impl<S: Store> Messenger<S> {
         };
         // M§7.2: a welcome, whatever commit produced it, goes with the commit, or a member it adds is left out
         let built = commits::build(&self.mls, &mut c.group, change).map_err(err)?;
-        let fields = built.fields(grants);
+        let mut fields = built.fields(grants);
+        if let Some(w) = &built.welcome {
+            // M§14.2 (spec-gap 208): the proof of who made this Welcome, which the hub forwards with it
+            let hub = self.convs.get(gid).map(|c| c.hub.0.clone()).unwrap_or_default();
+            fields["origin"] = json!(dsip_messaging::welcome_origin::sign(&self.keys.device, vec![self.keys.delegation.clone()], &self.keys.identity, &hub, gid, w, now));
+        }
         let frame = self.hub_deposit(gid, "handshake", fields.clone(), now);
         let id = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
         self.pending.insert(id, Pending::Commit { gid: gid.to_string(), op: Some(op.clone()), fields });

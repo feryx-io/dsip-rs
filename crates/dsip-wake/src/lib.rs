@@ -383,7 +383,7 @@ pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: boo
 /// carries ([`schedule_message`]), whose size counts against that message.
 ///
 /// Spec: W§4.5 — about 26 hints fit a message with their bundle and 30 without.
-/// Impl: a payload budget of 150,000 bytes a message: base64 makes it 200,000 of the 262,144, and the rest is the
+/// Impl: a payload budget of 150,000 bytes a message: base64 makes it 200,000 of the 524,288, and beside it is the
 /// header (about 24,000 with a delegation that names an `mls_key` and two key records) and the signature.
 pub fn schedule_batches(hints: &[Envelope], credentials: Option<&str>) -> Vec<Vec<Value>> {
     const BUDGET: usize = 150_000;
