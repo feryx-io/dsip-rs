@@ -64,6 +64,15 @@ jobs:
           done
       - name: speech and Opus tools for the voicemail demo
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends espeak-ng ffmpeg
+      - name: what the demos build, before any of them is timed
+        # Each demo builds the packages it runs, and each distinct set of packages resolves its dependencies' features
+        # anew: the first demo to name a set compiles them. With dev builds optimized (Cargo.toml) that first build
+        # outlasts a demo's own time limit on a runner, so the builds are done here, once each.
+        run: |
+          set -eo pipefail
+          grep -oE 'bash demos/[a-z0-9-]+-demo\.sh' .github/workflows/ci.yml | cut -d' ' -f2 | sort -u | xargs grep -h '^cargo build' | sort -u | while read -r build; do
+            echo "::group::$build"; $build; echo "::endgroup::"
+          done
       - name: private relay (§13.6)
         # Self-verifying: an outsider reaches the served identity live and queued; outsider-to-outsider refused; nothing
         # held for an outsider; an introduction between outsiders dropped silently.
