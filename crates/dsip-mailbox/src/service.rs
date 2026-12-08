@@ -2487,7 +2487,7 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 /// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_with`)
 /// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
 /// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
-async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String)> {
+async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String, bool)> {
     // M§4.2: the identity's own document first, fetched when it is a did:web the files do not hold.
     let web = {
         let st = service.lock().await;
@@ -2500,7 +2500,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
         let st = service.lock().await;
         let resolver = st.resolver();
         if let Some(cached) = st.hinted.get(identity).filter(|(_, _, exp)| *exp > now_s()) {
-            return Some((cached.0.clone(), cached.1.clone()));
+            return Some((cached.0.clone(), cached.1.clone(), false));
         }
         (document_mailboxes(identity, &resolver), st.hints_nodes.clone(), st.ca.clone())
     };
@@ -2555,7 +2555,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                 let st = service.lock().await;
                 if st.serves(identity) {
                     tracing::info!("no document and no verified hint for {identity}, which is enrolled here: delivered here");
-                    return Some((st.key.did(), String::new()));
+                    return Some((st.key.did(), String::new(), false));
                 }
                 tracing::info!("no mailbox for {identity}: no document held and no verified hint on {} node(s)", nodes.len());
                 return None;
@@ -2572,9 +2572,10 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                 // goes, as no hint does, so an identity enrolled here is delivered to here. A device signs such a
                 // hint between binding its relay and binding its mailbox; a GroupInfo fanned out in that moment has
                 // no seq and is not sent again, and without this the identity's next device finds nothing to join
-                // its personal group from (M§6.8). Not cached: the hint that follows names the mailbox.
-                tracing::info!("the hint for {identity}, which is enrolled here, names no mailbox: delivered here");
-                return Some((st.key.did(), String::new()));
+                // its personal group from (M§6.8). Only that is delivered on such a hint (`true` below): the device may
+                // equally be on its way to another mailbox, and what the hub sends again waits for the hint that says.
+                tracing::info!("the hint for {identity}, which is enrolled here, names no mailbox: what is not sent again is delivered here");
+                return Some((st.key.did(), String::new(), true));
             }
             ("hint_entries", entries)
         }
@@ -2582,7 +2583,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
     let choice = select_mailbox(&json!({source: entries}));
     let mailbox_did = choice["selected"].as_str().map(String::from)?;
     let uri = entries.iter().find(|e| e["mailbox"] == json!(mailbox_did)).and_then(|e| e["uri"].as_str()).unwrap_or_default().to_string();
-    Some((mailbox_did, uri))
+    Some((mailbox_did, uri, false))
 }
 
 /// Send on the connection kept for `target`, dialling it first if needed.
@@ -2619,16 +2620,20 @@ async fn peer_task(
     let identity = target.key().to_string();
     let resolved = match target {
         PeerTarget::Identity(id) => resolve_mailbox(&service, &id).await,
-        PeerTarget::Service { did, uri } => Some((did, uri)),
+        PeerTarget::Service { did, uri } => Some((did, uri, false)),
     };
     let outcome = match resolved {
-        Some((mailbox_did, _)) if mailbox_did == key.did() => {
+        Some((mailbox_did, _, unsent_only)) if mailbox_did == key.did() => {
             // The member's mailbox is this service: in-process (M§6.5 rule 5). The resolution is re-done when this
             // task ends: once its reuse bound has passed (spec-gap 116: HINT_REUSE_S from the resolution, however busy
             // the task — a member that moved away keeps sending through its old groups), or at once when this mailbox
             // refuses a delivery for the member (it registered the group elsewhere, or has moved on), so the hub
             // follows the hint.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(HINT_REUSE_S as u64);
+            // Impl (DSIP spec-gap 196): on a hint that names no mailbox the task takes what is already waiting and
+            // ends, and of that delivers only what the hub would not send again; the rest is left to the hub's retry,
+            // which resolves anew, as it was before such a hint counted for anything.
+            let reuse = if unsent_only { 0 } else { HINT_REUSE_S as u64 };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(reuse);
             loop {
                 let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
                 let mut st = service.lock().await;
@@ -2641,6 +2646,10 @@ async fn peer_task(
                         let mut dep = wire::payload_of(&env).unwrap_or_default();
                         let (group, class, id) = (s_of(&dep["group"]), s_of(&dep["class"]), s_of(&dep["id"]));
                         let seq = dep["seq"].as_i64().unwrap_or(-1);
+                        if unsent_only && (seq >= 0 || class == "welcome") {
+                            tracing::info!("{identity}'s hint names no mailbox: {class} seq {} in {group} waits for one that does (queued, retried)", dep["seq"]);
+                            continue;
+                        }
                         dep["to"] = json!(st.key.did());
                         let env = envelope::sign(&dep, &st.key, &st.key.kid());
                         let frame = env.frame();
@@ -2706,7 +2715,7 @@ async fn peer_task(
             }
             Ok(())
         }
-        Some((mailbox_did, uri)) => {
+        Some((mailbox_did, uri, _)) => {
             let dropped = service.lock().await.drop_fanout_to.as_deref() == Some(mailbox_did.as_str());
             if dropped {
                 tracing::info!("dropping fan-out to {mailbox_did} (fault injection: --drop-fanout-to)");
