@@ -123,6 +123,16 @@ lto = "thin"
 # The post-quantum primitives of DSIP 2.0 (§10.2, §10.4) unoptimized are slow enough to stretch the tests' timers
 # and the vector run (an ML-DSA-65 signature or check per envelope): they are built optimized in dev and test
 # builds too. Spec: none (infrastructure).
+#
+# So is the rest, more lightly. 2.0's envelopes, key records and MLS messages are 10 to 100 times the size of
+# 1.0's, and the services of the demos and of the browser tests are dev builds: unoptimized, a mailbox took
+# seconds over a deposit on a CI runner and the browser tests ran out their waits. Measured on three messaging
+# tests: 45, 54 and 58 s unoptimized; 34, 31 and 33 s with dependencies at 2; 25, 23 and 27 s with this
+# workspace's crates at 1 as well. Debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
 [profile.dev.package.ml-dsa]
 opt-level = 3
 [profile.dev.package.ml-kem]

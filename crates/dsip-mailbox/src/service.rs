@@ -2567,6 +2567,14 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             let mut st = service.lock().await;
             if let Some(e) = entries.first() {
                 st.hinted.insert(identity.to_string(), (s_of(&e["mailbox"]), s_of(&e["uri"]), hint.expires_at.min(now_s() + HINT_REUSE_S)));
+            } else if st.serves(identity) {
+                // Impl (DSIP spec-gap 196): a hint that names no mailbox says nothing of where the identity's mail
+                // goes, as no hint does, so an identity enrolled here is delivered to here. A device signs such a
+                // hint between binding its relay and binding its mailbox; a GroupInfo fanned out in that moment has
+                // no seq and is not sent again, and without this the identity's next device finds nothing to join
+                // its personal group from (M§6.8). Not cached: the hint that follows names the mailbox.
+                tracing::info!("the hint for {identity}, which is enrolled here, names no mailbox: delivered here");
+                return Some((st.key.did(), String::new()));
             }
             ("hint_entries", entries)
         }
