@@ -1,7 +1,7 @@
 [package]
 name = "dsip-mls"
 description = "DSIP Messaging Profile 1.0 on real MLS (OpenMLS): DSIP device keys as MLS signers, dsip_delegation/dsip_conversation extensions, the DSIP authentication service on leaves, the hub's public view of a group, exporter-derived activity keys"
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
