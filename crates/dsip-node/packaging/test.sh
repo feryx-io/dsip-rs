@@ -2,10 +2,11 @@
 # Test the dsip-node packages as an operator would run them (after packaging/build.sh --image):
 #   1. the .deb in a Debian trixie container booted with systemd: installed and enabled; the hardened unit starts
 #      (a sandbox setting the binary trips over only shows at run time); systemd's exposure score; the identity key
-#      private; a held packet and the PeerId survive a restart; removal keeps the config (a conffile);
-#   2. the container image: non-root, read-only root filesystem, no capabilities; a held packet and the PeerId survive
+#      private; a held hint and the PeerId survive a restart; removal keeps the config (a conffile);
+#   2. the container image: non-root, read-only root filesystem, no capabilities; a held hint and the PeerId survive
 #      a container restart through the state volume.
-# Mainline is turned off in both, so nothing here touches the public DHT.
+# Neither has a bootstrap peer, so nothing here leaves the host. The record store is made durable once a maintenance
+# tick (60 s, dsip_dht::store), so each restart waits one out first.
 #
 # Spec: none (infrastructure).
 set -euo pipefail
@@ -18,13 +19,28 @@ cleanup() { docker rm -f $SD $CT >/dev/null 2>&1 || true; docker volume rm -f $V
 trap cleanup EXIT
 cleanup
 fail() { echo "FAIL: $*"; exit 1; }
-# a Pkarr packet (a fixture key's _dsip hint): its z32 key and its bytes
-read -r Z HEX < <(cd "$IMPL" && python3 -c '
-import sys; sys.path.insert(0, "spec/impl/tools")
-from dsipvec.gen.pkarr import payload, EP, K
-from dsipvec.pkarr import z32_encode
-print(z32_encode(K.public), payload([EP]))')
-echo "$HEX" | xxd -r -p > dist/.packet
+# a fixture identity's hint and the credential bundle it names (DHT Hints Profile §2, §2.1), dated now
+HERE=$PWD
+SUBJECT=$(cd "$IMPL" && python3 - "$HERE/dist/.hint" "$HERE/dist/.bundle" <<'PY'
+import sys, time
+sys.path.insert(0, "spec/impl/tools")
+from dht_testnet import bundle_text, hint_frame
+from dsipvec import fixtures as F
+now = int(time.time()); alice = F.did("alice")
+d = F.make_delegation(F.KEYS["alice"], alice, F.did("alice-phone"), issued_at=now - 60, expires_at=now + 86400)
+b = bundle_text("alice", "alice-phone", d)
+open(sys.argv[2], "w").write(b)
+open(sys.argv[1], "w").write(hint_frame("alice-phone", alice, now, bundle=b))
+print(alice)
+PY
+)
+# store the bundle, then the hint that names it (424 without it), through the HTTP API at $1 (a curl prefix)
+publish() {
+  [ "$("$@" -s -o /dev/null -w '%{http_code}' -X POST --data-binary @"$HINT" "$URL/dsip/v1/hints")" = 424 ] || fail "a hint without its bundle was not answered 424"
+  [ "$("$@" -s -o /dev/null -w '%{http_code}' -X POST --data-binary @"$BUNDLE" "$URL/dsip/v1/credentials")" = 204 ] || fail "POST credentials"
+  [ "$("$@" -s -o /dev/null -w '%{http_code}' -X POST --data-binary @"$HINT" "$URL/dsip/v1/hints")" = 202 ] || fail "POST hints"
+}
+held() { "$@" -s "$URL/dsip/v1/hints/$SUBJECT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["hints"]), len(d["credentials"]))'; }
 
 echo "════════ 1. the .deb under systemd ($(basename "$DEB"))"
 # the base image, retried across two registries: both have answered CI runners' anonymous pulls with HTTP 429
@@ -40,13 +56,14 @@ docker build -q --build-arg BASE=$BASE -f ../../packaging/systemd-test.Container
 docker run -d --name $SD --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
   dsip-node-systemd-test >/dev/null
 docker exec $SD systemctl is-system-running --wait >/dev/null 2>&1 || true
-docker cp "$DEB" $SD:/root/pkg.deb; docker cp dist/.packet $SD:/root/packet
+docker cp "$DEB" $SD:/root/pkg.deb; docker cp dist/.hint $SD:/root/hint; docker cp dist/.bundle $SD:/root/bundle
 sd() { docker exec $SD "$@"; }
 # a real host's behaviour: Debian's container images forbid maintainer scripts to start or stop services
 sd rm -f /usr/sbin/policy-rc.d
-# the operator's config, in place before the package (a conffile: dpkg keeps it); no public Mainline for a test
+# the operator's config, in place before the package (a conffile: dpkg keeps it), with an edit of the operator's
 dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./etc/dsip-node/config.toml \
-  | sed '/^\[mainline\]/,/^\[/ s/^enabled = true/enabled = false/' > dist/.config.toml
+  | sed 's/^ban_secs = 600/ban_secs = 601/' > dist/.config.toml
+grep -q '^ban_secs = 601' dist/.config.toml || fail "the packaged config has no ban_secs to edit"
 sd mkdir -p /etc/dsip-node; docker cp dist/.config.toml $SD:/etc/dsip-node/config.toml
 sd dpkg -i --force-confold /root/pkg.deb >/dev/null 2>&1 || fail "dpkg -i failed"
 [ "$(sd systemctl is-enabled dsip-node)" = enabled ] || fail "the unit is not enabled"
@@ -56,17 +73,19 @@ SCORE=$(sd systemd-analyze security dsip-node --no-pager 2>/dev/null | awk '/Ove
 python3 -c "import sys; sys.exit(0 if float('$SCORE') <= 2.0 else 1)" || fail "exposure $SCORE > 2.0"
 PEER=$(sd curl -s localhost:8080/dsip/v1/node | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_id"])')
 [ "$(sd stat -c '%a %U' /var/lib/private/dsip-node/overlay.key)" = "600 dsip-node" ] || fail "the identity key is not private"
-[ "$(sd curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @/root/packet localhost:8080/$Z)" = 204 ] || fail "PUT"
+URL=localhost:8080 HINT=/root/hint BUNDLE=/root/bundle publish sd curl
+[ "$(URL=localhost:8080 held sd curl)" = "1 1" ] || fail "the hint is not served"
+sleep 62
 sd systemctl restart dsip-node
 for _ in $(seq 50); do sd curl -sf localhost:8080/dsip/v1/node >/dev/null 2>&1 && break; sleep 0.2; done
 [ "$(sd curl -s localhost:8080/dsip/v1/node | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_id"])')" = "$PEER" ] \
   || fail "the PeerId changed across a restart"
-sd sh -c "curl -s localhost:8080/$Z | cmp -s - /root/packet" || fail "the packet did not survive the restart"
+[ "$(URL=localhost:8080 held sd curl)" = "1 1" ] || fail "the hint and its bundle did not survive the restart"
 sd dpkg -r dsip-node >/dev/null 2>&1
 [ "$(sd systemctl is-active dsip-node || true)" != active ] || fail "removal left the service running"
-sd grep -q '^enabled = false' /etc/dsip-node/config.toml || fail "removal did not keep the edited conffile"
+sd grep -q '^ban_secs = 601' /etc/dsip-node/config.toml || fail "removal did not keep the edited conffile"
 echo "  installed, enabled and started by dpkg; active under DynamicUser, exposure $SCORE (systemd-analyze security); key 0600"
-echo "  PeerId ${PEER:0:16}… and the held packet survived a restart; removal stopped it and kept the edited config"
+echo "  PeerId ${PEER:0:16}… and the held hint survived a restart; removal stopped it and kept the edited config"
 
 echo; echo "════════ 2. the container image (dsip-node:dev)"
 cat > dist/.ct.toml <<'EOF'
@@ -74,8 +93,6 @@ cat > dist/.ct.toml <<'EOF'
 state_dir = "/var/lib/dsip-node"
 [overlay]
 listen = ["/ip4/0.0.0.0/tcp/4610"]
-[mainline]
-enabled = false
 [http]
 listen = "0.0.0.0:8080"
 EOF
@@ -85,14 +102,16 @@ docker run -d --name $CT --read-only --cap-drop ALL --security-opt no-new-privil
 for _ in $(seq 50); do curl -sf localhost:$PORT/dsip/v1/node >/dev/null 2>&1 && break; sleep 0.2; done
 [ "$(docker inspect $CT --format '{{.Config.User}}')" = 65532:65532 ] || fail "the image does not run as non-root"
 PEER=$(curl -s localhost:$PORT/dsip/v1/node | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_id"])')
-[ "$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @dist/.packet localhost:$PORT/$Z)" = 204 ] || fail "PUT"
+URL=localhost:$PORT HINT=dist/.hint BUNDLE=dist/.bundle publish curl
+[ "$(URL=localhost:$PORT held curl)" = "1 1" ] || fail "the hint is not served"
+sleep 62
 docker restart $CT >/dev/null
 for _ in $(seq 50); do curl -sf localhost:$PORT/dsip/v1/node >/dev/null 2>&1 && break; sleep 0.2; done
 [ "$(curl -s localhost:$PORT/dsip/v1/node | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_id"])')" = "$PEER" ] \
   || fail "the PeerId changed across a container restart"
-curl -s localhost:$PORT/$Z | cmp -s - dist/.packet || fail "the packet did not survive the container restart"
-curl -s localhost:$PORT/metrics | grep >/dev/null '^dsip_node_pkarr_held 1$' || fail "metrics"
-echo "  non-root (65532), read-only root, no capabilities; PeerId ${PEER:0:16}… and the held packet survived a restart"
-rm -f dist/.packet dist/.ct.toml dist/.config.toml
+[ "$(URL=localhost:$PORT held curl)" = "1 1" ] || fail "the hint and its bundle did not survive the container restart"
+curl -s localhost:$PORT/metrics | grep >/dev/null '^dsip_node_overlay_records [1-9]' || fail "metrics"
+echo "  non-root (65532), read-only root, no capabilities; PeerId ${PEER:0:16}… and the held hint survived a restart"
+rm -f dist/.hint dist/.bundle dist/.ct.toml dist/.config.toml
 echo
 echo "PASS: the .deb installs, starts under its sandbox and keeps its state; the image runs locked down and keeps its state."

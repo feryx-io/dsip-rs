@@ -13,7 +13,6 @@ services:
       - "${DSIP_HTTPS_PORT:-443}:8443/tcp"       # the relay: wss, the client, /config.json, /turn, /dsip/v1/
       - "${DSIP_MAILBOX_PORT:-9443}:9443/tcp"    # the mailbox: wss and the blob endpoint
       - "${DSIP_OVERLAY_PORT:-4610}:4610/tcp"    # the hints node's overlay
-      - "${DSIP_MAINLINE_PORT:-6881}:6881/udp"   # and its Mainline DHT
 
   dsip-node:
     image: ${DSIP_IMAGES-ghcr.io/feryx-io/}dsip-node:${DSIP_VERSION:-latest}

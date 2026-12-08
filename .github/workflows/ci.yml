@@ -143,15 +143,10 @@ jobs:
         # keyless grant sees them unreadable; ending Alice's share revokes her grant, rotates main and re-grants Carol;
         # Bob's laptop adopts the phone's epoch from its own watch.
         run: timeout 300 bash demos/presence-sealed-demo.sh | tail -16
-      - name: reachability hints on Pkarr (v0.9 draft)
-        # Self-verifying: Bob publishes _dsip records signed by his did:key to two Pkarr relays (local stand-ins of the
-        # HTTP API); Alice, knowing only his did:key, rejects a hostile relay's forged newer packet and calls him through
-        # the honest one; Bob re-signs before expiry with a rising seq and keeps another application's record in his zone.
-        run: timeout 120 bash demos/pkarr-demo.sh | tail -16
-      - name: dsip-node, the deployable hints node (DHT Hints §10, v0.11)
-        # Self-verifying: three dsip-nodes (overlay + a local Mainline testnet + HTTP). DSIP's unchanged clients
-        # publish through node A; Alice's call resolves through node C via Mainline; a browser (curl) reads the
-        # overlay hint from C over HTTP; a forged packet is 400 and Bob's older one 409.
+      - name: dsip-node, the deployable hints node (DHT Hints §10)
+        # Self-verifying: three dsip-nodes (overlay + HTTP). DSIP's unchanged clients publish through node A;
+        # Alice's call resolves through node C; a browser (curl) reads the hint and its credential bundle from C
+        # over HTTP; a hint another identity signed is 400 and Bob's older one 409.
         run: timeout 180 bash demos/dsip-node-demo.sh | tail -16
       - name: dsip-node restarts with its state (stage 2)
         # Self-verifying: a bootstrap node run from a config file restarts with an empty state directory (new PeerId,
@@ -161,16 +156,6 @@ jobs:
         # Self-verifying: the same flood against three victims — budget only, ban in place, ban by address before
         # the handshake; the address ban must cost the least CPU and the in-place ban no more than the budget.
         run: timeout 300 bash demos/dsip-node-flood-demo.sh | tail -12
-      - name: reachability hints on Pkarr for a multi-device identity (DHT Hints §9.1)
-        # Self-verifying: one identity-signed pointer to two devices; each device publishes its own zone with its
-        # delegation (device key only); Bob, knowing only the identity did:key, reaches the phone on R1, and after the
-        # phone's hint lapses, the laptop on R2.
-        run: timeout 180 bash demos/pkarr-multidevice-demo.sh | tail -16
-      - name: reachability hints on the Mainline DHT directly (v0.9 draft)
-        # Self-verifying, on a local 10-node Mainline testnet (nothing public): Bob puts his signed _dsip packet as a
-        # BEP 44 item with no relay in his path; Alice gets it from the DHT, rejects a hostile relay's forgery, and
-        # calls him; the seq rises over re-publishes; a fresh node finds the newest packet after Bob left.
-        run: timeout 180 bash demos/pkarr-mainline-demo.sh | tail -18
       - name: messaging over the wire (two mailboxes, federated hub, real MLS)
         # Self-verifying: fails unless the MLS-encrypted text arrives live, after a disconnect, after a
         # device restart, after a crash between processing and commit (SQLite device state), and a

@@ -35,7 +35,7 @@ wait_for() { # file pattern seconds
 echo "=== mailboxes: Bob's allows 2 introductions per sender per hour (§19.4)"
 $MBX --state "$DIR/mbx-a" --listen 127.0.0.1:9491 --owner "$ALICE" "${RESOLVER[@]}" --ca "$DIR/ca.pem" >"$DIR/mbx-a.log" 2>&1 &
 $MBX --state "$DIR/mbx-b" --listen 127.0.0.1:9492 --owner "$BOB" --intro-limit 2 "${RESOLVER[@]}" --ca "$DIR/ca.pem" >"$DIR/mbx-b.log" 2>&1 &
-wait_for "$DIR/mbx-a.log" "mailbox did:key" 20; wait_for "$DIR/mbx-b.log" "mailbox did:key" 20
+wait_for "$DIR/mbx-a.log" "mailbox did:dsip" 20; wait_for "$DIR/mbx-b.log" "mailbox did:dsip" 20
 cat "$DIR/mbx-a/cert.pem" "$DIR/mbx-b/cert.pem" > "$DIR/ca.pem"
 MB=$(cat "$DIR/mbx-b/service.did")
 $MSG --state "$DIR/dev-a" --identity "$ALICE" --write-doc "$DIR/docs/alice.json" \

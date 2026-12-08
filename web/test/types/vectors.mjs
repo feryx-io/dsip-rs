@@ -9,9 +9,11 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 
-// impl/vectors: in DSIP beside the workspace, in dsip-rs in its spec/ submodule
-const vectors = [new URL('../../../vectors/', import.meta.url), new URL('../../../spec/impl/vectors/', import.meta.url)]
-  .find((u) => existsSync(u)) ?? new URL('../../../vectors/', import.meta.url);
+// impl/vectors: where DSIP_VECTORS says (as the Rust build takes it), else in dsip-rs's spec/ submodule
+import { pathToFileURL } from 'node:url';
+const vectors = [process.env.DSIP_VECTORS && pathToFileURL(`${process.env.DSIP_VECTORS.replace(/\/$/, '')}/`),
+  new URL('../../../vectors/', import.meta.url), new URL('../../../spec/impl/vectors/', import.meta.url)]
+  .find((u) => u && existsSync(u)) ?? new URL('../../../spec/impl/vectors/', import.meta.url);
 const found = { emissions: [], sessions: [], contacts: [], verdicts: [] };
 const walk = (x, name) => {
   if (Array.isArray(x)) x.forEach((y) => walk(y, name));

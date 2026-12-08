@@ -40,7 +40,7 @@ seen() { grep -cE "$2" "$1" 2>/dev/null || true; } # file pattern: how many matc
 echo "=== mailboxes, documents, devices"
 $MBX --state "$DIR/mbx-a" --listen 127.0.0.1:9501 --owner "$ALICE" "${RESOLVER[@]}" --ca "$DIR/ca.pem" >"$DIR/mbx-a.log" 2>&1 &
 $MBX --state "$DIR/mbx-b" --listen 127.0.0.1:9502 --owner "$BOB" "${RESOLVER[@]}" --ca "$DIR/ca.pem" >"$DIR/mbx-b.log" 2>&1 &
-wait_for "$DIR/mbx-a.log" "mailbox did:key" 20; wait_for "$DIR/mbx-b.log" "mailbox did:key" 20
+wait_for "$DIR/mbx-a.log" "mailbox did:dsip" 20; wait_for "$DIR/mbx-b.log" "mailbox did:dsip" 20
 cat "$DIR/mbx-a/cert.pem" "$DIR/mbx-b/cert.pem" > "$DIR/ca.pem"
 $MSG --state "$DIR/dev-a" --identity "$ALICE" --write-doc "$DIR/docs/alice.json" \
   --mailbox-did "$(cat "$DIR/mbx-a/service.did")" --mailbox-uri "wss://127.0.0.1:9501/dsip" >/dev/null

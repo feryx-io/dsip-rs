@@ -1,7 +1,7 @@
 // Node smoke test for the WASM endpoint: two endpoints exchange frames in memory (no relay),
 // exercising verify → engine → build inside dsip_wasm. Run: node web/test/engine.mjs
 import { readFile } from 'node:fs/promises';
-import init, { create_identity, Endpoint, verify_frame } from '../pkg/dsip_wasm.js';
+import init, { create_identity, hint_credentials, Endpoint, verify_frame } from '../pkg/dsip_wasm.js';
 
 await init({ module_or_path: await readFile(new URL('../pkg/dsip_wasm_bg.wasm', import.meta.url)) });
 const now = () => Date.now() / 1000;
@@ -14,6 +14,9 @@ const bob = JSON.parse(create_identity(null, null, 'Bob', now()));
 const A = new Endpoint(JSON.stringify(alice), { video: false, seal: true }, now());
 const B = new Endpoint(JSON.stringify(bob), { one_call: true }, now());
 const eps = () => ({ A, B });
+// §7.2, §10.4 rule 3: a body is sealed to the `#ka` key of the callee's key record, which a caller that has heard
+// nothing from the callee takes from its hint's credential bundle (DHT Hints Profile §5), as the page does
+A.hold_key_records(JSON.parse(hint_credentials(JSON.stringify(bob))).keys);
 
 // in-memory "relay": frames from A go to B and vice versa. The page is the media host: what the call glue asks for
 // (`media_request`) is answered at once with binding-valid SDP, as a browser's RTCPeerConnection would.

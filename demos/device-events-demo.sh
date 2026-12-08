@@ -54,7 +54,7 @@ mailbox() { # x
   eval "MBX_$1=$!"
 }
 for x in g n e; do mailbox $x; done
-for x in g n e; do wait_for "$DIR/mbx-$x.log" "mailbox did:key" 20; done
+for x in g n e; do wait_for "$DIR/mbx-$x.log" "mailbox did:dsip" 20; done
 cat "$DIR"/mbx-{g,n,e}/cert.pem > "$DIR/ca.pem"
 for x in g n e; do
   $MSG --state "$DIR/dev-$x" --identity "${ID[$x]}" --write-doc "$DIR/docs/${NAME[$x]}.json" \

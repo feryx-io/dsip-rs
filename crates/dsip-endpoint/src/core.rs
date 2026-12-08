@@ -143,6 +143,15 @@ pub struct ContactFile {
     /// The presence keys held, grantor identity → `kid` → the key, unpadded base64url (P§12.4).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub presence_held: BTreeMap<String, BTreeMap<String, String>>,
+    /// The key records (§7.2) of the `did:dsip` identities our grants name, issued and held, unpadded base64url.
+    ///
+    /// Spec: §7.2, §10.4 rule 3, P§12.5 — a grant that follows a rotation is sealed to the grantee's `#ka` key, and
+    /// the one who rotates may not have heard from the grantee since it started.
+    /// Impl: kept with the grants because an endpoint that starts again holds no record until an envelope presents
+    /// one, and a re-grant is not an answer to anything. A record counts only for the DID it hashes to, so a file
+    /// that was changed gains nothing by it. Only identities are kept: a device's record comes with what it signs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_records: Vec<String>,
 }
 
 /// What the core hands back to its host.
@@ -655,6 +664,11 @@ impl Core {
             })
             .collect();
         self.prune_held_keys();
+        for r in &file.key_records {
+            if let Some(raw) = dsip_core::b64::decode(r) {
+                self.resolver.insert_record(&raw);
+            }
+        }
     }
 
     /// Export first-contact state.
@@ -674,6 +688,11 @@ impl Core {
                 .iter()
                 .map(|(by, kids)| (by.clone(), kids.iter().map(|(kid, k)| (kid.clone(), dsip_core::b64::encode(k))).collect()))
                 .collect(),
+            key_records: {
+                let c = &self.ep.contacts;
+                let named: std::collections::BTreeSet<&str> = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.as_str()).collect();
+                named.into_iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
+            },
         }
     }
 

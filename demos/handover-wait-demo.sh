@@ -37,12 +37,12 @@ for x in a b c; do
   $MBX --state "$DIR/mbx-$x" --listen 127.0.0.1:${PORT[$x]} --owner "${ID[$x]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
     --handover-wait $WAIT >"$DIR/mbx-$x.log" 2>&1 &
 done
-for x in a b c; do wait_for "$DIR/mbx-$x.log" "mailbox did:key" 20; done
+for x in a b c; do wait_for "$DIR/mbx-$x.log" "mailbox did:dsip" 20; done
 MBX_B=$(cat "$DIR/mbx-b/service.did")
 $MBX --state "$DIR/mbx-h" --listen 127.0.0.1:${PORT[h]} --owner "${ID[h]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
   --drop-fanout-to "$MBX_B" >"$DIR/mbx-h.log" 2>&1 &
 PID_h=$!
-wait_for "$DIR/mbx-h.log" "mailbox did:key" 20
+wait_for "$DIR/mbx-h.log" "mailbox did:dsip" 20
 cat "$DIR"/mbx-{a,b,c,h}/cert.pem > "$DIR/ca.pem"
 for x in a b c; do
   $MSG --state "$DIR/dev-$x" --identity "${ID[$x]}" --write-doc "$DIR/docs/${NAME[$x]}.json" \

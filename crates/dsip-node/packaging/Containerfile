@@ -6,7 +6,7 @@
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG TARGETARCH
 LABEL org.opencontainers.image.title="dsip-node" \
-      org.opencontainers.image.description="DSIP hints node: overlay member, Mainline DHT participant, HTTP hints API" \
+      org.opencontainers.image.description="DSIP hints node: overlay member, HTTP hints API" \
       org.opencontainers.image.source="https://github.com/feryx-io/DSIP" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 COPY --chmod=0755 dist/${TARGETARCH}/dsip-node /usr/bin/dsip-node
@@ -14,5 +14,5 @@ COPY packaging/container.toml /etc/dsip-node/config.toml
 COPY --chown=65532:65532 --chmod=0700 dist/state /var/lib/dsip-node
 USER 65532:65532
 VOLUME ["/var/lib/dsip-node"]
-EXPOSE 8080/tcp 4610/tcp 6881/udp
+EXPOSE 8080/tcp 4610/tcp
 ENTRYPOINT ["/usr/bin/dsip-node", "--config", "/etc/dsip-node/config.toml"]
