@@ -32,7 +32,7 @@ jobs:
         with: { submodules: true }   # spec/: DSIP at the pinned tag (schemas, vectors)
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install jsonschema pynacl cryptography pysnmp
+      - run: pip install jsonschema pynacl "cryptography>=49" dilithium-py kyber-py pysnmp   # the harness's 2.0 keys (spec/impl/tools/dsipvec/pq.py)
       - name: Rust, as pinned in rust-toolchain.toml
         # installs the channel, components and targets the file names, and makes it the default
         run: rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)" && rustc --version
@@ -293,7 +293,7 @@ jobs:
         with: { node-version: "20" }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install pynacl cryptography   # the test number authority (demos/tn_issuer.py) behind the gateway fixture
+      - run: pip install pynacl "cryptography>=49" dilithium-py kyber-py   # the test number authority (demos/tn_issuer.py) behind the gateway fixture
       - run: web/build.sh
       - name: the dsip-web tarball (what the relay serves with --www)
         run: bash packaging/build.sh dsip-web
@@ -317,7 +317,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       # ziglang: zig is cargo-zigbuild's C compiler for ring on both musl targets; cryptography etc.: test.sh's packet
-      - run: pip install ziglang==0.13.0 pynacl cryptography
+      - run: pip install ziglang==0.13.0 pynacl "cryptography>=49" dilithium-py kyber-py
       - name: Rust, as pinned in rust-toolchain.toml, plus the musl targets
         run: |
           rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"

@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       # ziglang: zig is cargo-zigbuild's C compiler on both musl targets; pynacl, cryptography: the packages' tests
-      - run: pip install ziglang==0.13.0 pynacl cryptography
+      - run: pip install ziglang==0.13.0 pynacl "cryptography>=49" dilithium-py kyber-py
       - name: Rust, as pinned in rust-toolchain.toml, plus the musl targets
         run: |
           rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"

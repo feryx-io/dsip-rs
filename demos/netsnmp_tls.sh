@@ -32,8 +32,10 @@ else
     mkdir -p "$NETSNMP_DIR"
     for p in snmp libsnmp45; do
       f="$NETSNMP_DIR/${p}_${NETSNMP_VERSION}_amd64.deb"
-      curl -sfL -o "$f" "https://deb.debian.org/debian/pool/main/n/net-snmp/${p}_${NETSNMP_VERSION}_amd64.deb" \
-        || curl -sfL -o "$f" "https://snapshot.debian.org/file/${NETSNMP_SNAPSHOT[$p]}"
+      # retried, and the second source over HTTP/1.1: a CI run lost both in one go (curl 92, an HTTP/2 stream error)
+      curl -sfL --retry 3 --retry-all-errors -o "$f" "https://deb.debian.org/debian/pool/main/n/net-snmp/${p}_${NETSNMP_VERSION}_amd64.deb" \
+        || curl -sfL --http1.1 --retry 3 --retry-all-errors -o "$f" "https://snapshot.debian.org/file/${NETSNMP_SNAPSHOT[$p]}" \
+        || { echo "net-snmp package $p: not fetched from either source"; exit 1; }
       echo "${NETSNMP_SHA[$p]}  $f" | sha256sum -c --quiet - || { echo "net-snmp package $p: bad checksum"; exit 1; }
       dpkg -x "$f" "$NETSNMP_DIR/root"
     done
