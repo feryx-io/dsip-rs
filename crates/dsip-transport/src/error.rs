@@ -14,8 +14,8 @@ pub enum Error {
     /// The endpoint core refused the request.
     #[error(transparent)]
     Core(#[from] dsip_endpoint::Error),
-    /// A relay URL that is not `wss://`: `ws/1.0` has no plaintext form (§13.2).
-    #[error("ws/1.0 requires a wss:// URL (spec §13.2); refusing {0}")]
+    /// A relay URL that is not `wss://`: `ws/2.0` has no plaintext form (§13.2).
+    #[error("ws/2.0 requires a wss:// URL (spec §13.2); refusing {0}")]
     NotWss(String),
     /// Dialing the relay failed.
     #[error("connecting to {url}: {source}")]
@@ -41,8 +41,8 @@ pub enum Error {
     /// The relay did not complete the `hello` exchange.
     #[error("{0}")]
     Hello(HelloFailure),
-    /// An envelope over the `ws/1.0` cap, refused before sending (§13.2).
-    #[error("envelope is {len} bytes; ws/1.0 cap is {cap}")]
+    /// An envelope over the `ws/2.0` cap, refused before sending (§13.2).
+    #[error("envelope is {len} bytes; ws/2.0 cap is {cap}")]
     Oversize {
         /// The frame length.
         len: usize,
@@ -81,9 +81,13 @@ pub enum Error {
     /// key agreement key, §7.3): what needs it is done on a device that holds it.
     #[error("this device does not hold the identity key")]
     NoIdentityKey,
-    /// A key file that is not 32 bytes of hex.
-    #[error("{0}: expected 64 hex characters")]
+    /// A key file that is not the key's 128 secret bytes as hex.
+    #[error("{0}: expected 256 hex characters")]
     BadKey(PathBuf),
+    /// A delegation granting `dsip.messaging` was asked for without the device's 1,312-byte ML-DSA-44 key, which it
+    /// must name (§7.4 `mls_key`).
+    #[error("a delegation granting dsip.messaging needs the device's MLS key (§7.4 mls_key)")]
+    NoMlsKey,
     /// Reading or writing a file failed.
     #[error("{}: {source}", path.display())]
     File {

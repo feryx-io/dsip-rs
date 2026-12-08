@@ -2,15 +2,15 @@
 //! MLS leaves, `dsip_conversation` bytes, and the AES-256-GCM formats for blobs, activity and archive.
 //!
 //! Spec: M§6.2 (basic credential naming the device DID; `dsip_delegation` carrying a compact
-//! delegation with `dsip.messaging`; leaf signature key = the device's Ed25519 key), M§6.3
+//! delegation with `dsip.messaging`; leaf signature key = the device's ML-DSA-44 key, which that delegation names in `mls_key`), M§6.3
 //! (`dsip_conversation` is UTF-8 JSON under §10.3), M§8.4 (blob: nonce ‖ ciphertext ‖ tag, size and
 //! hash checked before decrypting), M§11.1 (activity AAD `group_id ‖ epoch`), M§12.2 (archive AAD
 //! `group_id ‖ seq`), M§17 (private-use extension codepoints), RFC 9420 §2.1.2 (variable-length
 //! vector lengths).
 //!
 //! Impl: extension codepoints `0xF0D1` (`dsip_delegation`) and `0xF0D2` (`dsip_conversation`) from the
-//! private-use range; blobs carry no AAD; a device DID must be `did:key` in this implementation (a
-//! `did:web` device would resolve its key through its document, not yet implemented).
+//! private-use range; blobs carry no AAD. A leaf's key is the one its delegation names, so a device of any DID method
+//! is authenticated the same way (2.0, spec-gap 203).
 
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use aes_gcm::Aes256Gcm;
@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use dsip_core::delegation::{names, verify_delegation_for};
-use dsip_core::did::public_from_did_key;
 use dsip_core::envelope::{Context, Envelope};
 
 use crate::checks::{check_conversation_ext, reject};
@@ -152,11 +151,12 @@ pub fn authenticate_leaf(
         return Err(match serde_json::to_value(code).ok().as_ref().and_then(Value::as_str) {
             Some("delegation-capability") => "delegation-capability",
             Some("delegation-expired") => "delegation-expired",
+            Some("delegation-revoked") => "delegation-revoked",
             _ => "delegation-invalid",
         });
     }
-    // Impl: did:key devices only (see module docs)
-    if public_from_did_key(device).is_none_or(|k| k.as_slice() != signature_key) {
+    // M§6.2 (2.0, spec-gap 203): the leaf key is the ML-DSA-44 key the delegation names in `mls_key`
+    if dsip_core::delegation::mls_key(&deleg).is_none_or(|k| k.as_slice() != signature_key) {
         return Err("credential-key-mismatch");
     }
     Ok(LeafIdentity { identity: subject, device: device.to_string(), capabilities: dsip_core::delegation::capabilities(&deleg) })

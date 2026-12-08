@@ -4,14 +4,15 @@
 //! Spec: M§14.1 (an introduction under the profile, `sealed` or `purpose` and never both; the purpose sealed to the
 //! identity's key agreement key, M§6.9), core §19.4 (an introduction lives until its `expires_at`; a grant until its
 //! `valid_until`), §7.4 (the signer bound to `from`), spec-gap 54 (they travel as mailbox deposits, held since they
-//! were checked fresh), spec-gap 55 (the key agreement key derived from the identity key).
+//! were checked fresh), core §7.3 (the identity's X-Wing key agreement key: its key record's, its document's, or one
+//! it delegated).
 //!
 //! Impl: a device that does not hold the identity key (a browser device linked without it) still keeps a checked
 //! sealed introduction as a request, its purpose unread ([`Request::purpose`] is `None`); M§6.9 leaves which devices
 //! hold the key to the identity.
 
 use dsip_core::envelope::{verify_raw, Context, Envelope};
-use dsip_messaging::first_contact::open_sealed_introduction_with;
+use dsip_messaging::first_contact::open_sealed_introduction;
 use serde_json::{json, Value};
 
 /// An introduction this device holds as a request (M§14.1: requests, never messages).
@@ -83,16 +84,16 @@ pub enum Received {
 }
 
 /// A mailbox item of class `introduction` or `grant` for identity `to`, at `now`: verified as a credential (its
-/// signature, and its signer bound to `from`, §7.4), then read. `seed` is the identity key's seed, when this device
-/// holds it, which the sealed purpose opens with (M§6.9, spec-gap 55).
-pub fn received(item: &Value, to: &str, ctx: &Context, now: i64, seed: Option<&[u8; 32]>) -> Received {
-    let secrets: Vec<[u8; 32]> = seed.map(dsip_messaging::first_contact::x25519_from_ed25519_seed).into_iter().collect();
+/// signature, and its signer bound to `from`, §7.4), then read. `secret` is the identity's X-Wing key agreement seed
+/// (its key record's `#ka`, core §7.2), when this device holds it, which the sealed purpose opens with (M§6.9).
+pub fn received(item: &Value, to: &str, ctx: &Context, now: i64, secret: Option<&[u8; 32]>) -> Received {
+    let secrets: Vec<[u8; 32]> = secret.copied().into_iter().collect();
     received_with(item, to, ctx, now, &secrets)
 }
 
-/// As [`received`], with the identity's X25519 key agreement secrets (none: this device opens no sealed purpose): a
-/// sealed introduction opens with the first that opens it, the delegated key before the derived one (core §7.3,
-/// spec-gap 179).
+/// As [`received`], with the identity's X-Wing key agreement secrets (none: this device opens no sealed purpose): a
+/// sealed introduction opens with the first that opens it, the delegated key before the key record's own (core
+/// §7.3, spec-gap 179).
 pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &[[u8; 32]]) -> Received {
     let class = item["class"].as_str().unwrap_or("");
     let compact = item["envelope"].as_str().unwrap_or("");
@@ -105,7 +106,18 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
             && ver.payload["to"] == json!(to)
             // an introduction lives until its expires_at; a grant's delivery expiry has passed, its valid_until has not (§19.4)
             && ver.payload[if class == "grant" { "valid_until" } else { "expires_at" }].as_i64().unwrap_or(0) > now
-            && dsip_core::delegation::check_binding(from, &ver.signer_did, &ver.header.delegations, ctx).ok()
+            && {
+                // §7.2: the key records the envelope presents serve its delegations too
+                let carried = ver.header.key_records();
+                let candidates = dsip_core::delegation::Candidates {
+                    held: &ctx.delegations,
+                    header: &ver.header.delegations,
+                    beside: &[],
+                    carried: &carried,
+                    now: ctx.now,
+                };
+                dsip_core::delegation::check_binding(from, &ver.signer_did, &candidates, ctx).ok()
+            }
     });
     let Some(ver) = checked else { return Received::DoesNotVerify };
     let mut p = ver.payload;
@@ -124,7 +136,7 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
         let checked = dsip_messaging::first_contact::check_introduction(&p);
         let opened = match secrets.split_first() {
             Some((first, rest)) if checked["verdict"] == "accept" => {
-                let try_one = |sk: &[u8; 32]| open_sealed_introduction_with(&p, sk);
+                let try_one = |sk: &[u8; 32]| open_sealed_introduction(&p, sk);
                 let attempt = try_one(first);
                 if attempt["verdict"] == "accept" || !sealed {
                     attempt
@@ -171,7 +183,7 @@ mod tests {
     fn a_grant_a_device_signs_in_its_own_name_is_the_identitys() {
         // §7.4: a calling engine names its device in `from`; its delegation binds it to the identity that grants
         let (identity, device) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([2; 32]));
-        let deleg = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"]);
+        let deleg = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
         let deleg = sign_bytes(&encode_payload(&deleg), &identity, &identity.kid(), vec![]);
         let grantee = KeyPair::from_seed([3; 32]).did();
         let p = json!({"type": "grant", "id": "01M6CNVZ51GZPHFE0WD2FGDNNC", "from": device.did(), "to": grantee, "session": "01M6CNVZ52H17DM49J4SAQPFW0",
@@ -192,16 +204,16 @@ mod tests {
     fn a_grants_profile_card_opens_for_the_grantee_and_a_bad_one_leaves_the_grant() {
         // §19.4 (profile-card/1.0): the card is sealed to the grantee identity and bound to the grant as signed
         let (identity, device, grantee) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([2; 32]), KeyPair::from_seed([3; 32]));
-        let deleg = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"]);
+        let deleg = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
         let deleg = sign_bytes(&encode_payload(&deleg), &identity, &identity.kid(), vec![]);
-        let pk = dsip_core::hpke::x25519_public(&dsip_core::hpke::x25519_from_ed25519_seed(&grantee.seed()));
+        let pk = grantee.ka_public().to_vec();
         let card = json!({"display_name": "Bob"});
         let read = |card: &Value, opener: Option<&[u8; 32]>| {
-            let mut p = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": [], "extensions": [], "critical": []},
+            let mut p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
                                "type": "grant", "id": "01M6CNVZ51GZPHFE0WD2FGDNNC", "from": device.did(), "to": grantee.did(),
                                "session": "01M6CNVZ52H17DM49J4SAQPFW0", "scope": ["dsip.message"], "valid_until": NOW + 3600,
                                "issued_at": NOW - 600, "expires_at": NOW - 570});
-            dsip_core::profile_card::seal_grant_profile(&mut p, card, &pk, &[7; 32]);
+            assert!(dsip_core::profile_card::seal_grant_profile(&mut p, card, &pk, &[7; 64]));
             let env = sign_bytes(&encode_payload(&p), &device, &device.kid(), vec![deleg.clone()]);
             let item = json!({"class": "grant", "envelope": format!("{}.{}.{}", env.protected, env.payload, env.signature)});
             let resolver = dsip_core::did::StaticResolver::default();
@@ -210,9 +222,9 @@ mod tests {
                 other => panic!("not read as a grant: {other:?}"),
             }
         };
-        assert_eq!(read(&card, Some(&grantee.seed())), (identity.did(), Some(card.clone()), true, true));
+        assert_eq!(read(&card, Some(&grantee.ka_seed())), (identity.did(), Some(card.clone()), true, true));
         // a card that fails its rules, or a device without the key: the grant is held as if it carried none
-        assert_eq!(read(&json!({"display_name": ""}), Some(&grantee.seed())), (identity.did(), None, true, true));
+        assert_eq!(read(&json!({"display_name": ""}), Some(&grantee.ka_seed())), (identity.did(), None, true, true));
         assert_eq!(read(&card, None), (identity.did(), None, true, true));
     }
 }

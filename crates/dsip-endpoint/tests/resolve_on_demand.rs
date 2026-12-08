@@ -17,16 +17,16 @@ fn web_keys(n: u8) -> (IdentityKeys, DidDocument) {
     let did = format!("did:web:alice{n}.example");
     let controller = KeyPair::from_seed([n; 32]);
     let device = KeyPair::from_seed([n.wrapping_add(100); 32]);
-    let payload = dsip_core::delegation::delegation_payload(&did, &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"]);
+    let payload = dsip_core::delegation::delegation_payload(&did, &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     let delegation = sign(&payload, &controller, &format!("{did}#key-1"));
-    let doc = DidDocument::minimal_web(&did, &controller.public(), None);
+    let doc = DidDocument::minimal_web(&did, controller.public(), None);
     (IdentityKeys { identity: did, delegation, device, display_name: "Alice".into() }, doc)
 }
 
 fn bob(on_demand: bool) -> Core {
     let controller = KeyPair::from_seed([200; 32]);
     let device = KeyPair::from_seed([201; 32]);
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: "Bob".into() };
     Core::new(keys, CoreConfig { resolve_on_demand: on_demand, ..Default::default() }, StaticResolver::default(), NOW)
 }
@@ -53,7 +53,7 @@ fn from(out: &[CoreEvent]) -> Vec<String> {
 
 /// Received from the bare device: the delegation was not verified.
 fn from_device(out: &[CoreEvent]) -> bool {
-    matches!(from(out).as_slice(), [d] if d.starts_with("did:key:"))
+    matches!(from(out).as_slice(), [d] if d.starts_with("did:dsip:"))
 }
 
 fn asks(out: &[CoreEvent]) -> Vec<String> {

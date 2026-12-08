@@ -13,15 +13,15 @@ use serde_json::{json, Value};
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
-use dsip_core::envelope::{self, Envelope};
+use dsip_core::envelope::Envelope;
 use dsip_core::keys::KeyPair;
 use dsip_messaging_device::blob::Tried;
 use dsip_messaging_device::messenger::{Error, Messenger as Inner};
 use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorded, Conversation, FetchDecision, Hub,
-                            RecordingAccepted, SealedBlob};
+                            RecordingAccepted, SealedBlob, TreeFetch, TreeUpload};
 
 use crate::types::{ByIdentity, Events, Grants, Json, Outages, RelayHello};
-use crate::{js, unhex};
+use crate::js;
 
 // Errors stay the strings this binding has always thrown; only values became objects (dsip-rs B3c).
 
@@ -311,6 +311,54 @@ impl Messenger {
         obj(&self.0.blob_fetch_decision(&lenient(&object).0, &tried, attempt))
     }
 
+    /// This identity's mailbox's `blob_endpoint` (M§4.3), from the `capabilities.mailbox` of its `hello`
+    /// ([`Messenger::relay_hello`]), said at every binding. By saying it the host takes on the uploads of
+    /// [`Messenger::tree_uploads`]; until it does, a commit or a GroupInfo that needs its ratchet tree apart (M§6.4)
+    /// is refused with an error that says so.
+    pub fn set_blob_endpoint(&mut self, endpoint: Option<String>) {
+        self.0.set_blob_endpoint(endpoint)
+    }
+
+    /// The ratchet trees to upload before the deposits that name them are sent (M§6.4, spec-gap 209: a Welcome or a
+    /// GroupInfo that would pass `MAX_MLS_BYTES` with its tree inline names it as `ratchet_tree_blob`). After every
+    /// call that returned frames the host `PUT`s each `tree` to its `uri`, authorized by [`Messenger::blob_put`], then
+    /// calls [`Messenger::tree_uploaded`] — or [`Messenger::tree_upload_failed`], and does not send the frames of its
+    /// `deposits`. There are none until the host has said [`Messenger::set_blob_endpoint`].
+    pub fn tree_uploads(&self) -> Result<Vec<Ts<TreeUpload>>, JsValue> {
+        list(&self.0.tree_uploads())
+    }
+
+    /// The host uploaded the ratchet tree `sha256` (M§6.4).
+    pub fn tree_uploaded(&mut self, sha256: &str) {
+        self.0.tree_uploaded(sha256)
+    }
+
+    /// The host could not upload the ratchet tree `sha256` and has not sent the deposits that name it: a commit among
+    /// them is discarded (M§6.4, M§6.5). Events, as `inbound` returns them.
+    pub fn tree_upload_failed(&mut self, sha256: &str, why: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.tree_upload_failed(sha256, why, now)))
+    }
+
+    /// The ratchet trees to fetch (M§6.4): a welcome, or the GroupInfo of an external join, names its tree as a blob.
+    /// The host `GET`s each `uri` and hands the bytes to [`Messenger::tree_fetched`]; a fetch that finds nothing is
+    /// tried again as a content blob's is ([`Messenger::blob_fetch_decision`] over `{blob: {sha256, size}}`), and
+    /// [`Messenger::tree_unavailable`] says it was given up. Asked again after every `inbound` and at start.
+    pub fn tree_fetches(&self) -> Result<Vec<Ts<TreeFetch>>, JsValue> {
+        list(&self.0.tree_fetches())
+    }
+
+    /// The bytes a source served for the ratchet tree `sha256`, base64url: used only when their SHA-256 and size are
+    /// the reference's (M§6.4). Frames and events, as `inbound` returns them.
+    pub fn tree_fetched(&mut self, sha256: &str, tree_b64: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.tree_fetched(sha256, tree_b64, now)))
+    }
+
+    /// The ratchet tree `sha256` could not be had (`why`: `unavailable`, `mismatch`): what waited for it is given up
+    /// (M§6.4, spec-gap 106). Events, as `inbound` returns them.
+    pub fn tree_unavailable(&mut self, sha256: &str, why: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.tree_unavailable(sha256, why, now)))
+    }
+
     /// The user played an `audio` or `video` content (M§10.4): a `played` receipt under the same opt-in as `read`
     /// (M§10.5). Frames and events, as `inbound` returns them.
     pub fn played(&mut self, gid: &str, content_id: &str, now: f64) -> Result<Ts<Events>, JsValue> {
@@ -472,7 +520,7 @@ impl Messenger {
 /// from a file holds only its own key).
 pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<String, JsValue> {
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
-    let controller = KeyPair::from_seed(unhex(id["controller_seed_hex"].as_str().ok_or_else(|| JsValue::from_str("no identity key on this device"))?)?);
+    let controller = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex).ok_or_else(|| JsValue::from_str("no identity key on this device"))?;
     let old = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
     let mut caps = dsip_core::delegation::capabilities(&old);
     for c in ["dsip.messaging"].into_iter().chain(extra) {
@@ -481,12 +529,12 @@ pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<
         }
     }
     let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), id["device"].as_str().unwrap_or(""), now - 60, now + 365 * 86_400, &caps_ref);
-    let kid = if id["identity"].as_str().is_some_and(|i| i.starts_with("did:web:")) {
-        format!("{}#key-1", id["identity"].as_str().unwrap_or(""))
-    } else {
-        controller.kid()
-    };
-    id["delegation"] = json!(envelope::sign(&payload, &controller, &kid).frame());
+    // §7.4: a delegation granting `dsip.messaging` names the device's MLS key; the device's key is in this JSON
+    let device = crate::key_of(&id, "device_seed_hex")?;
+    let identity = id["identity"].as_str().unwrap_or("").to_string();
+    let kid = if identity.starts_with("did:web:") { format!("{identity}#key-1") } else { controller.kid() };
+    let subject = if identity.starts_with("did:web:") { identity } else { controller.did() };
+    let delegation = dsip_core::delegation::issue(&controller, &kid, &subject, &device.did(), &caps_ref, Some(&device.mls_public()), now - 60, now + 365 * 86_400);
+    id["delegation"] = json!(delegation.frame());
     Ok(id.to_string())
 }

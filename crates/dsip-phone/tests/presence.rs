@@ -1,6 +1,6 @@
 //! Presence between phones on the testkit's in-process relays: a grant issued in answer to an introduction that came
 //! another way (as at a mailbox) and held by its grantee, a watch it admits, the relay's assertion and then a record
-//! the watched device signed, a watch no grant admits, a watch through the relay a `did:key`'s hint names, and sealed
+//! the watched device signed, a watch no grant admits, a watch through the relay a `did:dsip`'s hint names, and sealed
 //! records: read with the keys a grant carried, and rotated when a grant is withdrawn.
 //!
 //! Spec: P§3 (records to the authority, verified by the subscriber), P§4, P§6 (private unless granted; a grant in
@@ -38,6 +38,8 @@ async fn until(phone: &Phone, target: &str, what: &str, want: impl Fn(&Presence)
 
 /// `grantor` answers an introduction from `grantee` with a grant that shares presence, and `grantee` holds it.
 async fn grant(grantor: &Phone, grantee: &Phone) {
+    // §7.2: the introduction presented the requester's key records, which the grant's sealed parts go to
+    grantor.hold_key_records(grantee.key_records());
     let request = GrantRequest {
         introduction: dsip_core::ulid::Ulid::generate().to_string(),
         requester: grantee.identity().into(),
@@ -54,6 +56,8 @@ async fn a_grant_carries_the_profile_card_the_host_gave() {
     let net = Network::new();
     let alice = phone(&net, "Alice").await;
     let bob = phone(&net, "Bob").await;
+    // §7.2: the introduction presented the requester's key records, which the grant's sealed parts go to
+    bob.hold_key_records(alice.key_records());
     let issue = |profile: Option<serde_json::Value>| GrantRequest {
         introduction: dsip_core::ulid::Ulid::generate().to_string(),
         requester: alice.identity().into(),
@@ -66,7 +70,7 @@ async fn a_grant_carries_the_profile_card_the_host_gave() {
         serde_json::from_slice(&dsip_core::b64::decode(&part).expect("base64url")).expect("json")
     };
     let carded = payload(bob.grant_request(issue(Some(serde_json::json!({"display_name": "Bob"})))).await.unwrap().expect("a grant"));
-    assert_eq!(carded["profile"]["alg"], "hpke-base-x25519-sha256-aes128gcm", "{carded}");
+    assert_eq!(carded["profile"]["alg"], dsip_core::hpke::ALG, "{carded}");
     assert!(dsip_core::profile_card::lists_profile_card(&carded), "{carded}");
     let bare = payload(bob.grant_request(issue(None)).await.unwrap().expect("a grant"));
     assert!(bare.get("profile").is_none() && !dsip_core::profile_card::lists_profile_card(&bare), "{bare}");
@@ -215,6 +219,8 @@ async fn the_relay_carries_a_sealed_record_it_cannot_read() {
     let net = Network::new();
     let bob = sealing_phone(&net, "Bob").await;
     let mut dave = net.device("Dave").await;
+    // §7.2: the introduction presented the requester's key records, which the grant's sealed parts go to
+    bob.hold_key_records(dave.agent.key_records());
     let request = GrantRequest {
         introduction: dsip_core::ulid::Ulid::generate().to_string(),
         requester: dave.identity(),
@@ -226,7 +232,7 @@ async fn the_relay_carries_a_sealed_record_it_cannot_read() {
     bob.set_presence(Some("busy"));
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let p = serde_json::json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": ["broadcast/1.0", "presence/0.2"], "extensions": [], "critical": []},
+    let p = serde_json::json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["broadcast/1.0", "presence/0.2"], "extensions": [], "critical": []},
                                "type": "subscribe", "to": dave.agent.relay().did.clone(), "target": bob.identity(), "events": ["presence"],
                                "expires_in": 600, "claims": dave.agent.presence_claims(bob.identity())});
     dave.agent.send_payload(p, 30).await.unwrap();
@@ -277,6 +283,8 @@ async fn a_changed_card_follows_the_grant_and_the_watch_goes_on() {
     let net = Network::new();
     let bob = sealing_phone(&net, "Bob").await;
     let alice = phone(&net, "Alice").await;
+    // §7.2: the introduction presented the requester's key records, which the grant's sealed parts go to
+    bob.hold_key_records(alice.key_records());
     let request = GrantRequest {
         introduction: dsip_core::ulid::Ulid::generate().to_string(),
         requester: alice.identity().into(),
@@ -295,13 +303,13 @@ async fn a_changed_card_follows_the_grant_and_the_watch_goes_on() {
     until(&alice, bob.identity(), "Bob busy", |p| p.state == "busy" && p.unreadable == 0).await;
 
     assert_eq!(bob.granted().await.unwrap(), vec![alice.identity().to_string()]);
-    assert_eq!(bob.send_card("did:key:z6MkNobody", serde_json::json!({"display_name": "Bob"})).await.unwrap(), Vec::<String>::new());
+    assert_eq!(bob.send_card("did:dsip:nobody", serde_json::json!({"display_name": "Bob"})).await.unwrap(), Vec::<String>::new());
     let sent = bob.send_card(alice.identity(), serde_json::json!({"display_name": "Bob"})).await.unwrap();
     assert_eq!(sent.len(), 1, "one grant issued to Alice, one that follows it");
     let (old, new) = (payload(&first), payload(&sent[0]));
     assert_eq!(new["session"], old["id"], "it follows the grant issued: {new}");
     assert_eq!((&new["scope"], &new["valid_until"], &new["to"]), (&old["scope"], &old["valid_until"], &old["to"]));
-    assert_eq!(new["profile"]["alg"], "hpke-base-x25519-sha256-aes128gcm", "{new}");
+    assert_eq!(new["profile"]["alg"], dsip_core::hpke::ALG, "{new}");
     assert!(dsip_core::profile_card::lists_profile_card(&new), "{new}");
     assert!(alice.hold_grant(&sent[0]).await.unwrap(), "the grantee holds the grant that follows");
 

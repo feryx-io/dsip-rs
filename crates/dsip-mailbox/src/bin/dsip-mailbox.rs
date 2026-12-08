@@ -34,7 +34,7 @@ struct Args {
     #[arg(long = "owner")]
     owners: Vec<String>,
     /// Serve up to this many further identities that enrol by binding here with a verified `hello` (spec-gap 115):
-    /// an operator's mailbox open to `did:key` identities, as the browser client's are. Unset: only `--owner`.
+    /// an operator's mailbox open to `did:dsip` identities, as the browser client's are. Unset: only `--owner`.
     #[arg(long)]
     serve_any: Option<usize>,
     /// Hints nodes (`https://host:port`, repeatable) asked for the `DSIPMailbox` hint of a member identity that has no
@@ -50,7 +50,7 @@ struct Args {
     /// DID document files (re-read when resolving, so documents may be written after startup).
     #[arg(long = "resolver-file")]
     resolver_files: Vec<PathBuf>,
-    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --resolver-file documents, and `did:key`, verify.
+    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --resolver-file documents, and `did:dsip`, verify.
     #[arg(long)]
     no_fetch_did_web: bool,
     /// Seconds a fetched `did:web` document is reused before it is fetched again.
@@ -90,6 +90,10 @@ struct Args {
     /// RECOMMENDED 2,592,000; spec-gap 119).
     #[arg(long, default_value_t = dsip_messaging::hub::MLS_RETENTION_S)]
     mls_retention: i64,
+    /// How long a ratchet tree uploaded or replicated here is kept after a deposit last named it, seconds, once no
+    /// stored item names it (M§8.4 rule 8 `blob_retention_s`, RECOMMENDED 2,592,000; spec-gap 211).
+    #[arg(long, default_value_t = dsip_messaging::mailbox::BLOB_RETENTION_S)]
+    blob_retention: i64,
     /// End the enrolment of an enrolled identity once none of its devices has completed a verified `hello` within
     /// `--mls-retention` (M§4.1 idle expiry, a MAY; spec-gap 130): everything held for it is deleted and its place in
     /// `--serve-any` is freed. Configured `--owner` identities never expire.
@@ -161,6 +165,7 @@ async fn main() -> Result<ExitCode> {
     cfg.quota_bytes = args.quota_bytes;
     cfg.handover_wait = args.handover_wait;
     cfg.mls_retention = args.mls_retention;
+    cfg.blob_retention = args.blob_retention;
     cfg.release_idle = args.release_idle;
     cfg.admission = args.admission;
     cfg.drop_fanout_to = args.drop_fanout_to;

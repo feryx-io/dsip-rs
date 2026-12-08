@@ -25,13 +25,13 @@ use crate::checks::{accept, reject, ULID_TOLERANCE_S};
 /// The profile a usable mailbox entry must advertise.
 ///
 /// Spec: M§4.2.
-pub const MESSAGING_PROFILE: &str = "messaging/1.0";
+pub const MESSAGING_PROFILE: &str = "messaging/2.0";
 
 /// Choose a mailbox from what an identity advertises.
 ///
 /// Spec: M§4.2, §8.1 — DID document entries are authoritative and hints serve only identities with
 /// no document entry; an entry is usable when it satisfies the service schema and advertises
-/// `messaging/1.0`; order is by `priority` (absent = 0), stable within a priority; the selection is
+/// `messaging/2.0`; order is by `priority` (absent = 0), stable within a priority; the selection is
 /// the first usable entry that accepts a connection, and devices sync every usable one.
 pub fn select_mailbox(inp: &Value) -> Value {
     let list = |k: &str| -> Vec<Value> { inp[k].as_array().cloned().unwrap_or_default() };

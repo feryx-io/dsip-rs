@@ -837,7 +837,7 @@ pub fn blob_replicate(inp: &Value) -> Value {
 /// [`crate::wire::fit_items`] by bytes, signed with the fixture key `context.mailbox_key`. Reports what every
 /// conforming mailbox shares, not where it splits: `{cursors, fit, within_limit, next_chain}`.
 ///
-/// Spec: M§5.4 (every `items` envelope fits the transport cap; spec-gap 180), §13.2 (65,536 bytes).
+/// Spec: M§5.4 (every `items` envelope fits the transport cap; spec-gap 180), §13.2 (524,288 bytes).
 pub fn items_pages(v: &Value) -> Value {
     let (ctx, inp) = (&v["context"], &v["input"]);
     let key = dsip_core::keys::KeyPair::from_fixture_name(ctx["mailbox_key"].as_str().unwrap_or(""));
@@ -878,6 +878,24 @@ pub fn items_pages(v: &Value) -> Value {
         }
     }
     json!({"cursors": cursors, "fit": fit, "within_limit": within, "next_chain": chain})
+}
+
+/// How long a source mailbox keeps a blob at least, seconds.
+///
+/// Spec: M§8.4 rule 8 (RECOMMENDED 2,592,000 s).
+pub const BLOB_RETENTION_S: i64 = 2_592_000;
+
+/// Whether a mailbox still has to keep a ratchet tree it holds: `{keep}`.
+///
+/// Spec: M§8.4 "How long a ratchet tree is kept" (2.0, spec-gap 211) — kept while an item the mailbox stores names
+/// it (`named_by_item`), and otherwise until `blob_retention_s` has passed since a deposit or item it handled last
+/// named it (`named_at`); at the bound it may go.
+pub fn tree_retain(inp: &Value) -> Value {
+    if inp["named_by_item"] == json!(true) {
+        return json!({"keep": true});
+    }
+    let retention = inp["blob_retention_s"].as_i64().unwrap_or(BLOB_RETENTION_S);
+    json!({"keep": inp["now"].as_i64().unwrap_or(0) - inp["named_at"].as_i64().unwrap_or(0) < retention})
 }
 
 /// The `blobs` manifest a mailbox puts in `items`: `uri` at its own blob endpoint for every blob it holds.

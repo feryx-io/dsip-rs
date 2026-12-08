@@ -31,7 +31,7 @@ use dsip_wake::Handle;
 
 pub use providers::{Outcome, Provider};
 
-/// The largest request a gateway reads: the `ws/1.0` envelope cap (§13.2). Spec: W§2.1
+/// The largest request a gateway reads: the `ws/2.0` envelope cap (§13.2). Spec: W§2.1
 pub const MAX_REQUEST_BYTES: usize = dsip_core::WS_MAX_ENVELOPE_BYTES;
 /// The longest handle. Spec: W§3
 pub const MAX_HANDLE_CHARS: usize = 512;
@@ -70,7 +70,7 @@ pub struct GatewayConfig {
     pub providers: HashMap<String, Arc<dyn Provider>>,
     /// Documents of `did:web` wakers it holds; [`GatewayConfig::web`] fetches the others.
     pub resolver: StaticResolver,
-    /// Fetches the `did:web` documents of wakers (§8.1); `None`: only `did:key` wakers and the held documents verify.
+    /// Fetches the `did:web` documents of wakers (§8.1); `None`: only `did:dsip` wakers and the held documents verify.
     pub web: Option<Arc<WebDocuments>>,
     /// Rate limits.
     pub limits: Limits,
@@ -113,7 +113,7 @@ impl Gateway {
 
     /// The gateway's DID document: its key and its `DSIPWake` endpoint `endpoint` (W§2).
     pub fn document(&self, endpoint: &str) -> DidDocument {
-        let mut doc = DidDocument::minimal_web(&self.cfg.did, &self.cfg.key.public(), None);
+        let mut doc = DidDocument::minimal_web(&self.cfg.did, self.cfg.key.public(), None);
         doc.service.push(Service { id: format!("{}#dsip-wake", self.cfg.did), service_type: "DSIPWake".into(), service_endpoint: json!(endpoint) });
         doc
     }

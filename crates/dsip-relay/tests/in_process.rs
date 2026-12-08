@@ -21,7 +21,7 @@ fn keys(seed: u8, name: &str) -> IdentityKeys {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([seed.wrapping_add(100); 32]);
     let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400,
-                                                            &["dsip.signaling", "dsip.media.interactive"]);
+                                                            &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 

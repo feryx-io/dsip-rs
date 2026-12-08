@@ -38,7 +38,7 @@ for x in a b c h; do
     >"$DIR/mbx-$x.log" 2>&1 &
   eval "PID_$x=$!"
 done
-for x in a b c h; do wait_for "$DIR/mbx-$x.log" "mailbox did:key" 20; done
+for x in a b c h; do wait_for "$DIR/mbx-$x.log" "mailbox did:dsip" 20; done
 cat "$DIR"/mbx-{a,b,c,h}/cert.pem > "$DIR/ca.pem"
 for x in a b c; do
   $MSG --state "$DIR/dev-$x" --identity "${ID[$x]}" --write-doc "$DIR/docs/${NAME[$x]}.json" \

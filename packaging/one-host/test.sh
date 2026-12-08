@@ -58,7 +58,7 @@ json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 # and mailbox port the client config must name
 one_host() { # tag relay-port mailbox-port service-did origin mailbox-port-in-its-uri
   local tag=$1 rp=$2 mp=$3 did=$4 origin=$5 muri=$6 c
-  # the hints node opens its HTTP API once it has joined Mainline
+  # the hints node takes a moment to open its HTTP API
   until_ok 60 get "$rp" /dsip/v1/node || fail "$tag: the hints node is not at /dsip/v1/"
   get "$rp" / | grep >/dev/null '<script type="module" src="app.js"' || fail "$tag: the client is not served at /"
   get "$rp" /pkg/dsip_wasm_bg.wasm >"$D/$tag.wasm" && [ "$(od -An -c -N4 "$D/$tag.wasm" | tr -d ' ')" = '\0asm' ] \
@@ -141,7 +141,6 @@ DSIP_VERSION=dev
 DSIP_HTTPS_PORT=$CR
 DSIP_MAILBOX_PORT=$CM
 DSIP_OVERLAY_PORT=${CO_PORT:-14610}
-DSIP_MAINLINE_PORT=${CL_PORT:-16881}
 ENV
 mkdir -p "$D/compose/www"; tar -xzf "$WEB" --strip-components 1 -C "$D/compose/www"
 # coturn's image from Docker Hub, or Google's mirror of it (CI runners' anonymous pulls meet HTTP 429)

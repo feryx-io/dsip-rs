@@ -64,8 +64,12 @@ pub struct Item {
     pub welcome: Option<String>,
     /// On a commit deposit to a hub: the grants authorizing each add (M§14.2).
     pub grants: Option<Value>,
-    /// On a commit deposit to a hub: the depositing device's envelope, compact, as `origin` (M§14.2).
+    /// On a commit deposit to a hub: the committer's `welcome-origin`, compact, forwarded as `origin` (M§14.2).
     pub origin: Option<String>,
+    /// On a commit deposit to a hub whose Welcome left its ratchet tree out, on the `welcome` forwarded from it, and
+    /// on a `group-info`: where the tree is, `{uri, sha256, size}` (M§6.4; 2.0, spec-gap 209).
+    #[serde(default)]
+    pub ratchet_tree_blob: Option<Value>,
 }
 
 impl Item {
@@ -101,6 +105,11 @@ impl Item {
         if let Some(h) = &self.hub {
             v["hub"] = h.clone();
         }
+        if let Some(t) = self.ratchet_tree_blob.as_ref().filter(|_| matches!(self.class.as_str(), "welcome" | "group-info")) {
+            // M§5.4 (spec-gap 209): carried unchanged, or the device has a Welcome or a GroupInfo it cannot use
+            // the service names its own copy once it has replicated the tree (M§8.4, spec-gap 210)
+            v["ratchet_tree_blob"] = t.clone();
+        }
         v
     }
 
@@ -128,6 +137,7 @@ impl Item {
             welcome: s("welcome"),
             grants: p.get("grants").cloned(),
             origin: None,
+            ratchet_tree_blob: p.get("ratchet_tree_blob").filter(|b| b.is_object()).cloned(),
         }
     }
 }
@@ -154,6 +164,11 @@ impl Store {
     /// The item at a cursor.
     pub fn get(&self, cursor: &str) -> Option<&Item> {
         self.items.get(cursor)
+    }
+
+    /// Whether an item held here names the ratchet tree `sha256` in its `ratchet_tree_blob` (M§8.4, spec-gap 211).
+    pub fn names_tree(&self, sha256: &str) -> bool {
+        self.items.values().any(|it| it.ratchet_tree_blob.as_ref().is_some_and(|t| t["sha256"] == sha256))
     }
 
     /// Forget the items whose cursor `live` no longer holds: a store loaded from a state file kept payloads its

@@ -183,6 +183,9 @@ impl Runner {
             Cmd::HoldGrant { grant, reply } => {
                 let _ = reply.send(self.agent.hold_grant(&grant).await.map_err(Into::into));
             }
+            Cmd::HoldKeyRecords(records) => {
+                self.agent.hold_key_records(&records);
+            }
             Cmd::HoldKeyAgreement(credential) => {
                 if !self.agent.hold_key_agreement(&credential) {
                     tracing::debug!("a hint's key agreement delegation did not verify");
@@ -236,10 +239,12 @@ impl Runner {
                 let payload = match ask {
                     crate::WakeAsk::Register { registration, seal_key, kinds } => {
                         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
-                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_ref(), kinds.as_deref(), now)
+                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_deref(), kinds.as_deref(), now)
                     }
                     crate::WakeAsk::Remove => dsip_wake::remove_message(&device, &relay, now),
-                    crate::WakeAsk::Schedule { hints, replace } => dsip_wake::schedule_message(&device, &relay, &hints, replace, now),
+                    crate::WakeAsk::Schedule { hints, replace, credentials } => {
+                        dsip_wake::schedule_message(&device, &relay, &hints, replace, credentials.as_deref(), now)
+                    }
                 };
                 // the requests the relay never answered are let go with the next
                 self.requests.retain(|_, r| !r.is_closed());

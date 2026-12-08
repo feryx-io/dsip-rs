@@ -1,12 +1,14 @@
-//! Key agreement delegation (1.x, spec-gap 179): an identity-signed credential naming an independent X25519 key
-//! agreement key, so that an identity's devices open what is sealed to it (sealed introductions, sealed bodies, sealed
-//! presence) without holding its signing key, which a `did:key`'s derived secret is in effect.
+//! Key agreement delegation (1.x, spec-gap 179; 2.0, spec-gap 199): an identity-signed credential naming an X-Wing
+//! key agreement key, so that an identity's devices open what is sealed to it (sealed introductions, sealed bodies,
+//! sealed presence) without holding its signing key.
 //!
-//! Spec: §7.3 (the credential, its verification, which one is current, the key agreement key of a DID); §10.4 rule 3
-//! and M§6.9 (the recipient key); DHT Hints Profile §2 and §4 (carried in a hint, which is refused when it does not
-//! verify).
+//! Spec: §7.3 (the credential, its verification, which one is current, the key agreement key of a DID); §7.2 (a
+//! document's X-Wing JWK, a `did:dsip` record's `#ka`); §10.4 rule 3 and M§6.9 (the recipient key); DHT Hints
+//! Profile §2.1 (carried in a credential bundle, which is refused when it does not verify).
 
-use dsip_core::did::{multibase_x25519, public_from_did_key, x25519_from_multibase};
+use dsip_core::b64;
+use dsip_core::did::{jwk_public, KeyRecords};
+use dsip_core::hpke::KA_PUB_LEN;
 use dsip_core::envelope::{self, Context, Envelope};
 use serde_json::{json, Value};
 
@@ -22,10 +24,10 @@ pub const FUTURE_S: i64 = 300;
 pub struct KeyAgreementDelegation {
     /// The identity it is of.
     pub subject: String,
-    /// The X25519 key, multibase (`z6LS…`).
+    /// The X-Wing key, unpadded base64url.
     pub key: String,
-    /// The key's 32 bytes.
-    pub public: [u8; 32],
+    /// The key's 1,216 bytes.
+    pub public: Vec<u8>,
     /// When issued.
     pub issued_at: i64,
     /// When it ends.
@@ -36,14 +38,29 @@ pub struct KeyAgreementDelegation {
 ///
 /// Spec: §7.3.
 pub fn verify(credential: &Value, ctx: &Context, subject: Option<&str>) -> Result<KeyAgreementDelegation, &'static str> {
+    verify_with(credential, ctx, &KeyRecords::new(), None, subject)
+}
+
+/// [`verify`] with the key records of whatever carries the credential (a bundle's `keys`, §7.2), and `at`, the clock
+/// its times are judged at when that is not the receiver's (`None`: `ctx.now`).
+///
+/// Spec: §7.3; DHT Hints Profile §2.1.
+pub fn verify_with(
+    credential: &Value,
+    ctx: &Context,
+    carried: &KeyRecords,
+    at: Option<i64>,
+    subject: Option<&str>,
+) -> Result<KeyAgreementDelegation, &'static str> {
+    let now = at.unwrap_or(ctx.now);
     // as a delegation is: shape, header, kid resolution, signature, payload parse; no core fields, no replay window
     let env = Envelope::from_value(credential).map_err(|_| "credential-invalid")?;
-    let ver = envelope::verify_raw(&env, ctx, false).map_err(|_| "credential-invalid")?;
+    let ver = envelope::verify_raw_with(&env, ctx, carried, false).map_err(|_| "credential-invalid")?;
     let p = &ver.payload;
     validate_against("key-agreement-delegation", p).map_err(|_| "schema-invalid")?;
-    // the pattern admits strings that are not 0xec 0x01 and 32 bytes
+    // the pattern admits exactly the unpadded base64url of 1,216 bytes
     let key = p["key"].as_str().unwrap_or_default().to_string();
-    let public = x25519_from_multibase(&key).ok_or("schema-invalid")?;
+    let public = b64::decode(&key).filter(|k| k.len() == KA_PUB_LEN).ok_or("schema-invalid")?;
     let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
     let int = |k: &str| p[k].as_i64().unwrap_or_default();
     let (who, issued_at, expires_at) = (text("subject"), int("issued_at"), int("expires_at"));
@@ -57,10 +74,10 @@ pub fn verify(credential: &Value, ctx: &Context, subject: Option<&str>) -> Resul
     if !(issued_at < expires_at && expires_at <= issued_at + LIFETIME_CAP_S) {
         return Err("validity-invalid");
     }
-    if issued_at > ctx.now + FUTURE_S {
+    if issued_at > now + FUTURE_S {
         return Err("not-yet-valid");
     }
-    if ctx.now >= expires_at {
+    if now >= expires_at {
         return Err("expired");
     }
     Ok(KeyAgreementDelegation { subject: who, key, public, issued_at, expires_at })
@@ -83,8 +100,8 @@ pub enum Source {
     Document,
     /// Its current key agreement delegation.
     Delegation,
-    /// The key the `did:key` method derives from the Ed25519 key.
-    Derived,
+    /// The `#ka` key of the `did:dsip`'s key record.
+    Record,
 }
 
 impl Source {
@@ -92,33 +109,24 @@ impl Source {
         match self {
             Source::Document => "document",
             Source::Delegation => "delegation",
-            Source::Derived => "derived",
+            Source::Record => "record",
         }
     }
 }
 
-/// The X25519 key the `did:key` method derives from an Ed25519 public key (the Montgomery `u = (1 + y) / (1 − y)`).
-pub fn x25519_from_ed25519_public(public: &[u8; 32]) -> Option<[u8; 32]> {
-    let point = curve25519_dalek::edwards::CompressedEdwardsY(*public).decompress()?;
-    Some(point.to_montgomery().to_bytes())
-}
-
-/// The key agreement key of `did`: its document's (`document`, multibase), else its current delegation's, else for
-/// `did:key` the derived key; none for a DID with neither.
+/// The key agreement key of `did`, in this order: its document's X-Wing `keyAgreement` JWK (`document`; a JWK of
+/// another type or `alg` is ignored), else its current delegation's, else for a `did:dsip` the `#ka` key of its key
+/// record, when the verifier holds one; none for a DID with none of them.
 ///
-/// Spec: §7.3, §10.4 rule 3.
-pub fn recipient_key(did: &str, document: Option<&str>, delegations: &[Value], ctx: &Context) -> Option<(Source, [u8; 32])> {
-    if let Some(doc) = document {
-        return x25519_from_multibase(doc).map(|k| (Source::Document, k));
+/// Spec: §7.3, §7.2, §10.4 rule 3.
+pub fn recipient_key(did: &str, document: Option<&Value>, delegations: &[Value], ctx: &Context) -> Option<(Source, Vec<u8>)> {
+    if let Some(k) = document.and_then(|jwk| jwk_public(jwk, "X-Wing", KA_PUB_LEN)) {
+        return Some((Source::Document, k));
     }
     if let Some(cur) = current(delegations, did, ctx) {
         return Some((Source::Delegation, cur.public));
     }
-    public_from_did_key(did).and_then(|p| x25519_from_ed25519_public(&p)).map(|k| (Source::Derived, k))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    dsip_core::did::record_ka_public(did, ctx.resolver, &ctx.key_records).map(|k| (Source::Record, k))
 }
 
 /// Run a `key-agreement/` vector: its actual expectation object.
@@ -128,16 +136,13 @@ pub fn run_vector(v: &Value) -> Value {
     let i = &v["input"];
     match i["check"].as_str() {
         Some("delegation") => match verify(&i["delegation"], &ctx, i["subject"].as_str()) {
-            Ok(d) => json!({"verdict": "accept", "subject": d.subject, "key": d.key, "x25519_pk_hex": hex(&d.public),
-                            "expires_at": d.expires_at}),
+            Ok(d) => json!({"verdict": "accept", "subject": d.subject, "key": d.key, "expires_at": d.expires_at}),
             Err(code) => json!({"verdict": "reject", "code": code}),
         },
         Some("recipient-key") => {
             let dels: Vec<Value> = i["delegations"].as_array().cloned().unwrap_or_default();
-            match recipient_key(i["did"].as_str().unwrap_or_default(), i["document_key_agreement"].as_str(), &dels, &ctx) {
-                Some((src, k)) => {
-                    json!({"verdict": "accept", "source": src.name(), "key": multibase_x25519(&k), "x25519_pk_hex": hex(&k)})
-                }
+            match recipient_key(i["did"].as_str().unwrap_or_default(), i.get("document_key_agreement"), &dels, &ctx) {
+                Some((src, k)) => json!({"verdict": "accept", "source": src.name(), "key": b64::encode(&k)}),
                 None => json!({"verdict": "accept", "source": "none"}),
             }
         }

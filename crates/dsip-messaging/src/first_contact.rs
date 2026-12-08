@@ -1,30 +1,28 @@
 //! First contact for messaging: sealed introductions (HPKE) and how introductions and grants reach a mailbox.
 //!
-//! Spec: M§6.9 (HPKE base mode, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / AES-128-GCM; the recipient key is the
-//! identity's X25519 key agreement key, derived from Ed25519 as `did:key` defines — [`x25519_from_ed25519_seed`]),
+//! Spec: M§6.9 (HPKE base mode, X-Wing / HKDF-SHA256 / AES-256-GCM; the recipient key is the identity's X-Wing key
+//! agreement key, core §7.3),
 //! M§14.1 (`sealed` replaces `purpose`, `info` = `"dsip sealed introduction v1"`, AAD `id ‖ 0 ‖ from ‖ 0 ‖ to`,
 //! never both — [`check_introduction`], [`seal_introduction`], [`open_sealed_introduction`]), core §19.4
 //! (and its extension `profile-card/1.0`: a card beside the sealed purpose, a grant's `profile`, and whether one may
 //! be sent — [`seal_introduction_with_card`], [`seal_grant_profile`], [`open_grant_profile`], [`profile_card_send`]).
 //!
-//! Impl: RFC 9180 is implemented here from its definition (single-shot base mode, sequence 0), so that vectors can
-//! pin it byte for byte; it is anchored by the RFC's own Appendix A.1.1 test vector (`messaging/hpke-open-rfc9180-*`)
-//! and cross-checked against `hpke-rs` in `dsip-mls`. Introductions and grants for messaging identities travel as
-//! mailbox deposits (spec-gap 54, [`crate::mailbox`]); a `did:web` identity's devices hold its key agreement key
-//! (spec-gap 55).
+//! Impl: the HPKE is `dsip_core::hpke` (single-shot base mode, sequence 0), anchored by
+//! `messaging/hpke-open-xwing-known-answer`. Introductions and grants for messaging identities travel as mailbox
+//! deposits (spec-gap 54, [`crate::mailbox`]); an identity's devices hold its key agreement seed (spec-gap 55).
 
 use serde_json::{json, Value};
 
-pub use dsip_core::hpke::{hpke_derive_sk, hpke_open, hpke_seal, x25519_from_ed25519_seed, x25519_public};
+pub use dsip_core::hpke::{fresh_eseed, hpke_open, hpke_seal, xwing_public};
 
 use dsip_core::profile_card::{lists_profile_card, take_card, PROFILE_CARD_EXT};
 
 use crate::checks::{accept_effective, reject};
 
-/// The only sealing algorithm of 1.0.
+/// The only sealing algorithm of 2.0.
 ///
 /// Spec: M§6.9, M§14.1.
-pub const SEALED_ALG: &str = "hpke-base-x25519-sha256-aes128gcm";
+pub const SEALED_ALG: &str = dsip_core::hpke::ALG;
 /// HPKE `info` for sealed introductions.
 ///
 /// Spec: M§14.1.
@@ -60,27 +58,23 @@ pub fn check_introduction(p: &Value) -> Value {
     accept_effective(json!({"sealed": p.get("sealed").is_some()}))
 }
 
-/// Seal `purpose` into an introduction payload for the recipient's X25519 key (M§14.1).
-pub fn seal_introduction(p: &mut Value, purpose: &str, pk_r: &[u8; 32], sk_e: &[u8; 32]) {
-    let (enc, ct) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(p), &serde_json::to_vec(&json!({"purpose": purpose})).expect("json"), sk_e);
+/// Seal `purpose` into an introduction payload for the recipient's X-Wing key (M§14.1). `false`, and the payload
+/// unchanged, when `pk_r` is not an X-Wing key.
+pub fn seal_introduction(p: &mut Value, purpose: &str, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
+    let pt = serde_json::to_vec(&json!({"purpose": purpose})).expect("json");
+    let Some((enc, ct)) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(p), &pt, eseed) else { return false };
     if let Some(m) = p.as_object_mut() {
         m.remove("purpose");
     }
     p["sealed"] = json!({"alg": SEALED_ALG, "enc": dsip_core::b64::encode(&enc), "ct": dsip_core::b64::encode(&ct)});
+    true
 }
 
-/// Check an introduction and, if sealed, open it with the recipient's Ed25519 identity seed: `accept` with `purpose`.
-///
-/// Spec: M§14.1, M§6.9.
-pub fn open_sealed_introduction(p: &Value, recipient_seed: &[u8; 32]) -> Value {
-    open_sealed_introduction_with(p, &x25519_from_ed25519_seed(recipient_seed))
-}
-
-/// As [`open_sealed_introduction`], with the recipient's X25519 key agreement secret itself: a key agreement
-/// delegation's (core §7.3, spec-gap 179), or one derived from an identity key.
+/// Check an introduction and, if sealed, open it with the recipient identity's X-Wing seed (its record's, or a key
+/// agreement delegation's: core §7.3): `accept` with `purpose`.
 ///
 /// Spec: M§14.1, M§6.9, §7.3.
-pub fn open_sealed_introduction_with(p: &Value, sk: &[u8; 32]) -> Value {
+pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
     let v = check_introduction(p);
     if v["verdict"] != "accept" {
         return v;
@@ -118,32 +112,29 @@ pub fn open_sealed_introduction_with(p: &Value, sk: &[u8; 32]) -> Value {
 
 pub use dsip_core::profile_card::{seal_grant_profile, PROFILE_INFO};
 
-/// Seal `purpose` and the introducer's `card` into an introduction payload for the recipient's X25519 key, and list
-/// `profile-card/1.0`. Only for a recipient known to support the extension ([`profile_card_send`]).
+/// Seal `purpose` and the introducer's `card` into an introduction payload for the recipient's X-Wing key, and list
+/// `profile-card/1.0`. Only for a recipient known to support the extension ([`profile_card_send`]). `false`, and the
+/// payload unchanged, when `pk_r` is not an X-Wing key.
 ///
 /// Spec: §19.4, M§14.1.
-pub fn seal_introduction_with_card(p: &mut Value, purpose: &str, card: &Value, pk_r: &[u8; 32], sk_e: &[u8; 32]) {
-    dsip_core::profile_card::list_profile_card(p);
+pub fn seal_introduction_with_card(p: &mut Value, purpose: &str, card: &Value, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
+    let mut q = p.clone();
+    dsip_core::profile_card::list_profile_card(&mut q);
     let pt = serde_json::to_vec(&json!({"purpose": purpose, "profile": card})).expect("json");
-    let (enc, ct) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(p), &pt, sk_e);
-    if let Some(m) = p.as_object_mut() {
+    let Some((enc, ct)) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(&q), &pt, eseed) else { return false };
+    if let Some(m) = q.as_object_mut() {
         m.remove("purpose");
     }
-    p["sealed"] = json!({"alg": SEALED_ALG, "enc": dsip_core::b64::encode(&enc), "ct": dsip_core::b64::encode(&ct)});
+    q["sealed"] = json!({"alg": SEALED_ALG, "enc": dsip_core::b64::encode(&enc), "ct": dsip_core::b64::encode(&ct)});
+    *p = q;
+    true
 }
 
-/// The card a grant's `profile` carries, opened with the grantee's Ed25519 identity seed: `accept` with `profile`
+/// The card a grant's `profile` carries, opened with the grantee identity's X-Wing seed: `accept` with `profile`
 /// (`null` for a grant without one), or why the card is ignored. The grant stands either way.
 ///
-/// Spec: §19.4.
-pub fn open_grant_profile(g: &Value, recipient_seed: &[u8; 32]) -> Value {
-    open_grant_profile_with(g, &x25519_from_ed25519_seed(recipient_seed))
-}
-
-/// As [`open_grant_profile`], with the grantee's X25519 key agreement secret itself.
-///
 /// Spec: §19.4, §7.3.
-pub fn open_grant_profile_with(g: &Value, sk: &[u8; 32]) -> Value {
+pub fn open_grant_profile(g: &Value, sk: &[u8; 32]) -> Value {
     match dsip_core::profile_card::open_grant_profile(g, sk) {
         Ok(card) => json!({"verdict": "accept", "profile": card}),
         Err(why) => reject(why.code(), None),
@@ -190,14 +181,10 @@ pub fn run_check(check: &str, inp: &Value) -> Option<Value> {
             Some(pt) => json!({"verdict": "accept", "plaintext_hex": hex::encode(pt)}),
             None => reject("hpke-open-failed", None),
         },
-        "hpke-derive-key-pair" => {
-            let sk = hpke_derive_sk(&hex_in(&inp["ikm_hex"]));
-            json!({"sk_hex": hex::encode(sk), "pk_hex": hex::encode(x25519_public(&sk))})
-        }
-        "x25519-key-agreement" => json!({"x25519_pk_hex": hex::encode(x25519_public(&x25519_from_ed25519_seed(&arr32(&inp["ed25519_seed_hex"]))))}),
+        "xwing-public" => json!({"pk_hex": hex::encode(xwing_public(&arr32(&inp["seed_hex"])))}),
         "introduction" => check_introduction(&inp["payload"]),
-        "sealed-introduction-open" => open_sealed_introduction(&inp["payload"], &arr32(&inp["recipient_ed25519_seed_hex"])),
-        "grant-profile-open" => open_grant_profile(&inp["grant"], &arr32(&inp["recipient_ed25519_seed_hex"])),
+        "sealed-introduction-open" => open_sealed_introduction(&inp["payload"], &arr32(&inp["recipient_seed_hex"])),
+        "grant-profile-open" => open_grant_profile(&inp["grant"], &arr32(&inp["recipient_seed_hex"])),
         "profile-card-send" => profile_card_send(inp),
         _ => return None,
     })

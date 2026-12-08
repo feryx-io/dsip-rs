@@ -16,7 +16,7 @@ use crate::schemas::schema_ok;
 /// Maximum decoded size of an `mls`, `welcome`, `group_info`, `sealed` or `archive` value.
 ///
 /// Spec: M§5.1.
-pub const MAX_MLS_BYTES: usize = 24_576;
+pub const MAX_MLS_BYTES: usize = 131_072;
 /// Maximum `expires_at − issued_at` of every profile message.
 ///
 /// Spec: M§5.1 — delivery envelopes, not records.
@@ -36,7 +36,7 @@ pub const REACTION_MAX_BYTES: usize = 32;
 
 /// Profile message types with schemas.
 pub const MESSAGE_SCHEMAS: &[&str] =
-    &["deposit", "accepted", "sync", "items", "key-packages", "key-package-fetch", "blob-put", "mailbox-config"];
+    &["deposit", "accepted", "sync", "items", "key-packages", "key-package-fetch", "blob-put", "mailbox-config", "welcome-origin"];
 /// Content object types with schemas.
 pub const OBJECT_SCHEMAS: &[&str] =
     &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card"];
@@ -69,7 +69,7 @@ const SIZED_FIELDS: &[&str] = &["mls", "welcome", "group_info", "sealed", "archi
 /// Spec: M§5.2 class table.
 fn deposit_fields(class: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match class {
-        "handshake" => (&["mls"], &["mls", "seq", "welcome", "group_info", "ratchet_tree_blob", "grants"]),
+        "handshake" => (&["mls"], &["mls", "seq", "welcome", "group_info", "ratchet_tree_blob", "grants", "origin"]),
         "application" => (&["mls"], &["mls", "seq", "blobs"]),
         // `seq`: the adding commit's, so the new member knows where it starts counting the group (spec-gap 83)
         "welcome" => (&["mls", "hub"], &["mls", "hub", "grants", "origin", "successor_of", "ratchet_tree_blob", "seq"]),

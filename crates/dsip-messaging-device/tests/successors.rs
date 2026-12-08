@@ -75,7 +75,7 @@ fn the_creator_is_leaf_zero() {
     let resolver = StaticResolver::default();
     let ctx = Context::new(NOW, &resolver);
     let (i, d) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"]);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let dev = Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature));
     let conv = json!({"conversation": "01K742SG00XZRF7H1Z8WN9CGAD", "kind": "direct",

@@ -14,7 +14,7 @@ const NOW: i64 = 1_790_000_000;
 fn keys(seed: u8, name: &str) -> IdentityKeys {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([seed.wrapping_add(100); 32]);
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 
@@ -25,7 +25,7 @@ fn core(seed: u8, name: &str) -> (Core, String) {
 }
 
 fn dsip() -> serde_json::Value {
-    json!({"core": "1.0", "min_core": "1.0", "profiles": ["interactive-media/1.0"], "extensions": [], "critical": []})
+    json!({"core": "2.0", "min_core": "2.0", "profiles": ["interactive-media/1.0"], "extensions": [], "critical": []})
 }
 
 /// The authority's §9.3 refusal of `session`, signed by `relay`.

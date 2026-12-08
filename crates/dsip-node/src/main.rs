@@ -1,8 +1,8 @@
-//! `dsip-node` — run a DSIP hints node: overlay member, Mainline DHT participant, HTTP hints API.
+//! `dsip-node` — run a DSIP hints node: overlay member and HTTP hints API.
 //!
-//! Spec: DHT Reachability Hints Profile §10 (v0.11); plan `impl/docs/dsip-node-plan.md`. Configuration is a TOML
-//! file (`--config`) whose every key a flag overrides; the state directory keeps the overlay identity, learned peers,
-//! held records and Mainline routing nodes, so a restart rejoins at once.
+//! Spec: DHT Reachability Hints Profile §10 (v0.11; 2.0); plan `impl/docs/dsip-node-plan.md`. Configuration is a TOML
+//! file (`--config`) whose every key a flag overrides; the state directory keeps the overlay identity, learned peers
+//! and held records, so a restart rejoins at once. The Mainline DHT (Pkarr) is withdrawn in 2.0 (profile §9).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use dsip_node::config::{Config, StateDir};
 use libp2p::Multiaddr;
 
 #[derive(Parser)]
-#[command(name = "dsip-node", version, about = "DSIP hints node: overlay + Mainline DHT + HTTP hints API (never authoritative, §8.1)")]
+#[command(name = "dsip-node", version, about = "DSIP hints node: overlay + HTTP hints API (never authoritative, §8.1)")]
 struct Args {
     /// TOML config file; flags override its keys.
     #[arg(long)]
@@ -31,18 +31,6 @@ struct Args {
     /// Overlay bootstrap multiaddr(s), with `/p2p/<PeerId>`.
     #[arg(long)]
     overlay_bootstrap: Vec<Multiaddr>,
-    /// Join the Mainline DHT.
-    #[arg(long)]
-    mainline: bool,
-    /// Mainline bootstrap nodes (host:port), comma-separated; default: the public ones.
-    #[arg(long, value_delimiter = ',')]
-    mainline_bootstrap: Vec<String>,
-    /// Mainline UDP port (0: any).
-    #[arg(long)]
-    mainline_port: Option<u16>,
-    /// Serve Mainline as a server node (store and answer for others), not only as a client.
-    #[arg(long)]
-    mainline_server: bool,
     /// Serve number bindings (`/dsip/v1/tn/<tn>`, Number Attestation N§6), verified against this policy file.
     #[arg(long)]
     tn_policy: Option<PathBuf>,
@@ -81,8 +69,8 @@ async fn main() -> Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
     // As PID 1 in a container a process with no handler ignores SIGTERM (docker stop waited 10 s, then killed it). It
-    // leaves at once, as a kill would: the record store is made durable once per maintenance tick and Mainline's nodes
-    // are saved each minute, and republishing restores what a tick held (dsip_dht::store).
+    // leaves at once, as a kill would: the record store is made durable once per maintenance tick, and republishing
+    // restores what a tick held (dsip_dht::store).
     tokio::spawn(async {
         use tokio::signal::unix::{signal, SignalKind};
         let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
@@ -108,12 +96,6 @@ async fn main() -> Result<()> {
     } else {
         a.overlay_bootstrap.clone()
     };
-    let mainline_on = a.mainline || cfg.mainline.enabled.unwrap_or(false);
-    let mainline_server = a.mainline_server || cfg.mainline.server.unwrap_or(false);
-    let mainline_port = a.mainline_port.or(cfg.mainline.port).unwrap_or(0);
-    let mainline_bootstrap =
-        if a.mainline_bootstrap.is_empty() { cfg.mainline.bootstrap.clone().unwrap_or_default() } else { a.mainline_bootstrap.clone() };
-
     let (overlay, peer_id) = if overlay_listen.is_empty() {
         (None, String::from("-"))
     } else {
@@ -143,62 +125,7 @@ async fn main() -> Result<()> {
         (Some(h), id.to_string())
     };
 
-    let mainline = if mainline_on {
-        let mut b = mainline::Dht::builder();
-        if !mainline_bootstrap.is_empty() {
-            b.bootstrap(&mainline_bootstrap);
-        }
-        // the routing nodes known before the last restart join the configured bootstrap
-        let saved: Vec<String> = state
-            .as_ref()
-            .and_then(|st| std::fs::read_to_string(st.mainline_nodes()).ok())
-            .map(|t| t.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
-            .unwrap_or_default();
-        if !saved.is_empty() {
-            b.extra_bootstrap(&saved);
-        }
-        // Without a known public IP the node starts on a random id, learns its address from the first replies,
-        // then rotates to a BEP 42 id and resets its routing table — discarding the saved nodes above (measured on
-        // the WAN). Starting from the address seen last time gives a valid id at once; a changed address rotates once.
-        let public_ip: Option<std::net::Ipv4Addr> = state
-            .as_ref()
-            .and_then(|st| std::fs::read_to_string(st.mainline_public_ip()).ok())
-            .and_then(|t| t.trim().parse().ok());
-        if let Some(ip) = public_ip {
-            b.public_ip(ip);
-        }
-        if mainline_port != 0 {
-            b.port(mainline_port);
-        }
-        if mainline_server {
-            b.server_mode();
-        }
-        let dht = b.build().context("starting the Mainline node")?.as_async();
-        let joined = dht.bootstrapped().await;
-        println!("mainline: {} {} ({} saved node(s))", dht.info().await.local_addr(), if joined { "joined" } else { "did NOT join" },
-                 saved.len());
-        if let Some(st) = state.clone() {
-            let d = dht.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(60));
-                loop {
-                    tick.tick().await;
-                    let nodes = d.to_bootstrap().await;
-                    if !nodes.is_empty() {
-                        let _ = dsip_node::config::write_atomic(&st.mainline_nodes(), (nodes.join("\n") + "\n").as_bytes());
-                    }
-                    if let Some(addr) = d.info().await.public_address() {
-                        let _ = dsip_node::config::write_atomic(&st.mainline_public_ip(), format!("{}\n", addr.ip()).as_bytes());
-                    }
-                }
-            });
-        }
-        Some(dht)
-    } else {
-        None
-    };
-
-    let mut node = dsip_node::Node::new(overlay, mainline, peer_id, state);
+    let mut node = dsip_node::Node::new(overlay, peer_id, state);
     node.limits = dsip_node::Limits {
         http_per_ip_per_min: a.http_requests_per_ip_per_min.or(cfg.limits.http_requests_per_ip_per_min).unwrap_or(120),
         trust_forwarded_for: a.trust_x_forwarded_for || cfg.limits.trust_x_forwarded_for.unwrap_or(false),
@@ -210,10 +137,6 @@ async fn main() -> Result<()> {
         node.numbers = Some(dsip_node::Numbers { policy, held: Default::default() });
     }
     let node = Arc::new(node);
-    let (kept, dropped) = node.restore().await;
-    if kept + dropped > 0 {
-        println!("pkarr: restored {kept} packet(s), dropped {dropped} that no longer pass the store check");
-    }
     let listener = tokio::net::TcpListener::bind(&http).await.with_context(|| format!("binding {http}"))?;
     println!("http: {}", listener.local_addr()?);
     axum::serve(listener, dsip_node::router(node).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;

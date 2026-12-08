@@ -21,7 +21,7 @@ use dsip_transport::logging::LogTo;
 use dsip_transport::tls;
 
 #[derive(Parser)]
-#[command(name = "dsip-relay", version, about = "DSIP relay (ws/1.0, forking with leg tracking, store-and-forward within the §13.3 boundary)",
+#[command(name = "dsip-relay", version, about = "DSIP relay (ws/2.0, forking with leg tracking, store-and-forward within the §13.3 boundary)",
     after_help = "dsip-relay admin --help: operate a running relay (bindings) through its status port")]
 struct Args {
     /// TOML config file: each key is one of these flags in snake_case (`config.example.toml`); a flag given here
@@ -29,10 +29,10 @@ struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
     /// DID document JSON files (repeatable) for verifying `did:web` identities that bind here (§8.1: the document is
-    /// authoritative). Without them only `did:key` identities can bind.
+    /// authoritative). Without them only `did:dsip` identities can bind.
     #[arg(long)]
     did_document: Vec<PathBuf>,
-    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --did-document files, and `did:key`, verify.
+    /// Do not fetch `did:web` documents over HTTPS (§7.2): only the --did-document files, and `did:dsip`, verify.
     #[arg(long)]
     no_fetch_did_web: bool,
     /// Seconds a fetched `did:web` document is reused before it is fetched again.
@@ -146,19 +146,15 @@ async fn main() -> Result<ExitCode> {
     dsip_transport::logging::init(args.log);
     std::fs::create_dir_all(&args.state)?;
 
-    // Relay identity: a did:key from a persisted seed. Spec §7.2 recommends did:web for relays;
-    // Impl: did:key keeps the local demo free of DNS/Web PKI; a did:web document can wrap this key.
+    // Relay identity: a did:dsip from a persisted key. Spec §7.2 recommends did:web for relays;
+    // Impl: did:dsip keeps the local demo free of DNS/Web PKI; a did:web document can wrap this key.
     let seed_path = args.state.join("relay.key");
+    // Impl: the key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`)
     let key = if seed_path.exists() {
-        let hex = std::fs::read_to_string(&seed_path)?;
-        let mut seed = [0u8; 32];
-        for (i, c) in hex.trim().as_bytes().chunks(2).enumerate().take(32) {
-            seed[i] = u8::from_str_radix(std::str::from_utf8(c)?, 16)?;
-        }
-        KeyPair::from_seed(seed)
+        KeyPair::from_hex(&std::fs::read_to_string(&seed_path)?).with_context(|| format!("{} does not hold a key", seed_path.display()))?
     } else {
         let k = KeyPair::generate();
-        std::fs::write(&seed_path, k.seed().iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+        std::fs::write(&seed_path, k.secret_hex())?;
         k
     };
     // §13.3: what the relay holds for offline recipients survives a restart. Opened before the self-signed

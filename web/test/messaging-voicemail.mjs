@@ -66,6 +66,8 @@ try {
 
   // 4. Alice records it; it reaches Bob end to end as audio, purpose voicemail, carrying the session
   const vm = await alice.page.evaluate(() => window.dsip.leaveVoicemail(1500));
+  // the log line follows the mailbox's answer to the deposit, a moment after leaveVoicemail returns
+  await until(alice.page, () => /voicemail for call .* sent/.test(document.getElementById('log').textContent), null, 20000).catch(() => {});
   check('Alice: the voicemail was sealed, uploaded and sent', vm && vm.size > 0 && /voicemail for call .* sent/.test(await logOf(alice)), JSON.stringify(vm));
   await until(bob.page, (g) => window.dsip.thread(g).some((m) => m.object.purpose === 'voicemail'), bConv.group, 20000);
   const got = await bob.page.evaluate((g) => window.dsip.thread(g).find((m) => m.object.purpose === 'voicemail').object, bConv.group);

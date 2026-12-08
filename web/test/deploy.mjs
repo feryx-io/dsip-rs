@@ -43,7 +43,7 @@ try {
   const got = await (await fetch(`${URL.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(bob.did)}`)).json();
   check('the node, reached through the relay\'s origin, holds one record for Bob', got.hints?.length === 1);
   const sel = await alice.page.evaluate((did) => window.dsip.discover(did), bob.did);
-  check('Alice\'s lookup verifies it against Bob\'s DID and reads relay B from it', sel && sel.uri === RELAY_B && sel.signer.startsWith('did:key:') && sel.signer !== bob.did, JSON.stringify(sel));
+  check('Alice\'s lookup verifies it against Bob\'s DID and reads relay B from it', sel && sel.uri === RELAY_B && sel.signer.startsWith('did:dsip:') && sel.signer !== bob.did, JSON.stringify(sel));
 
   // 4. Alice calls Bob: through relay B, on a connection for the call
   await addContact(alice, bob);
@@ -81,7 +81,7 @@ try {
 
   // 6. a DID nobody published: no hint, the call goes through our own relay and ends as unknown there
   await alice.page.fill('#contact-name', 'Nobody');
-  await alice.page.fill('#contact-did', 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK');
+  await alice.page.fill('#contact-did', 'did:dsip:' + 'a'.repeat(52));
   await submit(alice.page, 'contact-add');
   await alice.page.waitForSelector('#contact-list li .name:text("Nobody")');
   await alice.page.click('#contact-list li:has(.name:text("Nobody")) button:text("Call")');

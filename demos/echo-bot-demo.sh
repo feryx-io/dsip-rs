@@ -32,8 +32,8 @@ $MBX --state "$DIR/mbx-a" --listen 127.0.0.1:9611 --owner "$ALICE" "${RESOLVER[@
   >"$DIR/mbx-a.log" 2>&1 &
 $MBX --state "$DIR/mbx-b" --listen 127.0.0.1:9612 --owner "$BOT" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
   >"$DIR/mbx-b.log" 2>&1 &
-wait_for "$DIR/mbx-a.log" "listening|mailbox did:key" 20
-wait_for "$DIR/mbx-b.log" "listening|mailbox did:key" 20
+wait_for "$DIR/mbx-a.log" "listening|mailbox did:dsip" 20
+wait_for "$DIR/mbx-b.log" "listening|mailbox did:dsip" 20
 MBX_A=$(cat "$DIR/mbx-a/service.did"); MBX_B=$(cat "$DIR/mbx-b/service.did")
 cat "$DIR/mbx-a/cert.pem" "$DIR/mbx-b/cert.pem" > "$DIR/ca.pem"     # both self-signed roots
 

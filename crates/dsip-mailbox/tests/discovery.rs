@@ -1,4 +1,4 @@
-//! Messaging between two `did:key` identities, each with its own mailbox, found through reachability hints alone: no
+//! Messaging between two `did:dsip` identities, each with its own mailbox, found through reachability hints alone: no
 //! DID documents anywhere. Each device enrols at its mailbox (spec-gap 115) and publishes a hint naming it on a hints
 //! node (DHT Hints Profile §10); Alice's device finds Bob's mailbox through Bob's hint to fetch his KeyPackages, her
 //! mailbox (the conversation's hub) finds it the same way to fan the welcome out, and her text reaches Bob.
@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use dsip_mailbox::{MailboxConfig, MailboxServer};
 use dsip_messaging_device::{Event, MemoryStore, Ui};
@@ -20,67 +19,16 @@ use dsip_transport::hints::{HintsClient, Published};
 use dsip_transport::identity::Identity;
 use dsip_transport::now_s;
 
-/// A hints node's HTTP API, reduced to what this test needs: the latest frame per subject. A real node verifies what
-/// it stores; here every reader verifies (§8.3), which is what the test is about.
+/// A hints node's HTTP API, reduced to what this test needs (`dsip_testkit::hints`): the latest frame per subject
+/// and the credential bundles posted to it. A real node verifies what it stores; here every reader verifies (§8.3),
+/// which is what the test is about.
 async fn hints_node() -> String {
-    hints_node_holding().await.0
+    dsip_testkit::hints_node().await
 }
 
 /// The node, and what it holds by subject: a test takes a hint away as its expiry would.
 async fn hints_node_holding() -> (String, Arc<Mutex<HashMap<String, String>>>) {
-    let held: Arc<Mutex<HashMap<String, String>>> = Arc::default();
-    let holds = held.clone();
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", tcp.local_addr().unwrap());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = tcp.accept().await else { return };
-            let held = held.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![];
-                let mut chunk = [0u8; 8192];
-                // one request: the headers, then a body of content-length bytes
-                let (head, body) = loop {
-                    let n = s.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(i) = text.find("\r\n\r\n") {
-                        let len = text[..i].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                        if buf.len() >= i + 4 + len {
-                            break (text[..i].to_string(), String::from_utf8_lossy(&buf[i + 4..i + 4 + len]).to_string());
-                        }
-                    }
-                };
-                let line = head.lines().next().unwrap_or("").to_string();
-                let (status, reply) = if let Some(did) = line.strip_prefix("GET /dsip/v1/hints/").and_then(|r| r.split(' ').next()) {
-                    match held.lock().unwrap().get(did) {
-                        Some(f) => ("200 OK", json!({"hints": [f]}).to_string()),
-                        None => ("404 Not Found", "{}".to_string()),
-                    }
-                } else if line.starts_with("POST /dsip/v1/hints ") {
-                    let subject = dsip_core::envelope::Envelope::from_frame(&body).ok()
-                        .and_then(|e| dsip_core::b64::decode(&e.payload))
-                        .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
-                        .and_then(|p| p["subject"].as_str().map(String::from));
-                    match subject {
-                        Some(sub) => {
-                            held.lock().unwrap().insert(sub, body);
-                            ("202 Accepted", json!({"acknowledged": 0}).to_string())
-                        }
-                        None => ("400 Bad Request", "{}".to_string()),
-                    }
-                } else {
-                    ("404 Not Found", "{}".to_string())
-                };
-                let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (url, holds)
+    dsip_testkit::hints_node_holding().await
 }
 
 /// A mailbox serving any identity that enrols, on 127.0.0.1 under the shared test certificate, finding other
@@ -148,7 +96,7 @@ async fn device_and_keys(dir: &std::path::Path, name: &str, mailbox: (String, St
     mx.settle(&mut ears).await;
     mx.sync(&mut ears, true).await.unwrap();
     mx.settle(&mut ears).await;
-    // M§4.2: a did:key identity's mailbox is in its hint, published once the mailbox has bound it
+    // M§4.2: a did:dsip identity's mailbox is in its hint, published once the mailbox has bound it
     let advertised = dsip_transport::hints::endpoints(None, Some((&mailbox.0, &mailbox.1)));
     let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, now, 3600);
     let published = HintsClient::new(vec![hints.into()], None).unwrap().publish(&hint).await;
@@ -275,12 +223,17 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
         .into_iter()
         .map(|at| dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, at, 3600))
         .collect();
-    let left = bob.hint_schedule(&mut b_ears, &scheduled).await.unwrap();
+    // the schedule carries the credential bundle its hints name (W§4.5): without it the mailbox, which holds none
+    // for this device, refuses the hints
+    let hints: Vec<_> = scheduled.iter().map(|s| s.hint.clone()).collect();
+    let bare = bob.hint_schedule(&mut b_ears, &hints, None).await.unwrap();
+    assert!(matches!(&bare, dsip_transport::wake::Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{bare:?}");
+    let left = bob.hint_schedule(&mut b_ears, &hints, Some(&scheduled[0].credentials)).await.unwrap();
     assert!(matches!(left, dsip_transport::wake::Answer::Accepted { .. }), "{left:?}");
 
     // a hint of another identity in Bob's schedule is refused whole (W§4.5 check 1)
     let alices = dsip_transport::hints::reachability(&alice.config().identity, &alice.config().device, &alice.config().delegation, &advertised, now + 9, now + 9, 3600);
-    let refused = bob.hint_schedule(&mut b_ears, &[alices]).await.unwrap();
+    let refused = bob.hint_schedule(&mut b_ears, std::slice::from_ref(&alices.hint), Some(&alices.credentials)).await.unwrap();
     assert!(matches!(&refused, dsip_transport::wake::Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
 
     // Bob sleeps, and the hint he published himself lapses; that refusal's `replace` dropped nothing, being refused

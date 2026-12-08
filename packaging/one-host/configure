@@ -226,7 +226,7 @@ wait_for 30 "dsip-relay status on 127.0.0.1:9101" curl -sf http://127.0.0.1:9101
 echo
 echo "One host, $NAME:"
 echo "  client and relay   $ORIGIN/   wss://$NAME$([ "$PORT" = 443 ] || echo ":$PORT")/dsip"
-echo "  hints node         $ORIGIN/dsip/v1/node   (overlay 4610/tcp, Mainline 6881/udp)"
+echo "  hints node         $ORIGIN/dsip/v1/node   (overlay 4610/tcp)"
 echo "  mailbox            wss://$NAME:$MPORT/dsip   $MAILBOX_DID"
 [ ${#TURN_URIS[@]} -eq 0 ] || echo "  TURN               ${TURN_URIS[*]}   credentials at $ORIGIN/turn"
 echo "  certificate        $CERT_DIR, renewed by /etc/letsencrypt/renewal-hooks/deploy/dsip-one-host"

@@ -12,7 +12,9 @@
 //!
 //! Spec: M§4.2 (the mailbox is found in the DID document), M§4.3 (bind with `hello`; rebinding re-sends what the
 //! last binding took with it, M§9.3), M§5.4–M§5.5 (sync, KeyPackage fetch), M§7.5 and M§9.4 (successors of a group
-//! whose hub is gone, retried with backoff), M§8.4 (blob fetch, verification, retries; spec-gap 106), §13.2
+//! whose hub is gone, retried with backoff), M§6.4 (the ratchet tree of a group too large to inline it: uploaded
+//! before the deposit that names it is sent, fetched for a welcome or an external join and tried again when nothing
+//! is served; spec-gap 209), M§8.4 (blob fetch, verification, retries; spec-gap 106), §13.2
 //! (reconnect with exponential backoff and full jitter: 1 s, ×2, 60 s).
 //!
 //! M§4.2 discovery of another identity's mailbox, in §8.1's order: the DID document files, then the identity's
@@ -27,7 +29,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,7 +42,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
-use dsip_messaging_device::{blob, Event, Store, Ui};
+use dsip_messaging_device::{blob, Event, Store, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
 use dsip_transport::verify::SeenIds;
@@ -164,6 +166,15 @@ pub enum Output {
         /// Why (`mismatch`, `unavailable`, or nothing).
         why: String,
     },
+    /// A ratchet tree was served by nobody yet: fetched again later (M§6.4, as a content blob, spec-gap 106).
+    TreePending {
+        /// The group it is the tree of.
+        group: String,
+        /// The attempt that found nothing.
+        attempt: i64,
+        /// Seconds until the next.
+        retry_in: i64,
+    },
     /// The successor of a group whose hub is gone: one this device had converged on (M§7.5).
     SuccessorExists {
         /// The successor.
@@ -212,6 +223,8 @@ enum Job {
     Blob { sender: String, object: Value, blobs: Value, attempt: i64 },
     /// Create (or use) the successor of a group whose hub is gone (M§7.5, M§9.4).
     Successor(String),
+    /// Fetch the ratchet tree a welcome or a GroupInfo names (M§6.4); `attempt` from 1.
+    Tree { fetch: TreeFetch, attempt: i64 },
 }
 
 /// What fetching a content's blob came to (M§8.4, spec-gap 106).
@@ -239,6 +252,14 @@ pub struct Messenger<S: Store> {
     jobs: Vec<Job>,
     /// Blob fetches to try again (spec-gap 106): `{object, blobs, sender, attempt, next_at}`, persisted.
     pending_blobs: Vec<Value>,
+    /// Ratchet tree fetches to try again (M§6.4): the fetch, its next attempt, and when. Not saved: the engine keeps
+    /// what waits for a tree, and a restart asks it again.
+    pending_trees: Vec<(TreeFetch, i64, i64)>,
+    /// SHA-256 of the trees being fetched or waiting to be fetched again.
+    trees_wanted: HashSet<String>,
+    /// Ids of the deposits whose ratchet tree could not be uploaded (M§6.4): the engine discarded them, and their
+    /// frames are not sent.
+    unsent: HashSet<String>,
     http: reqwest::Client,
     /// `did:web` documents fetched for discovery (§7.2), after the files.
     web: Option<Arc<dsip_transport::resolver::WebDocuments>>,
@@ -277,29 +298,29 @@ pub fn mailbox_of(identity: &str, resolver: &StaticResolver) -> Result<(String, 
 }
 
 /// The DID document an identity serves (§7.2, as `did:web` does) to be reachable for messaging: its controller key as
-/// `#key-1`, the X25519 key sealed introductions are encrypted to (M§6.9; spec-gap 55: derived from the controller
-/// key), and one `DSIPMailbox` service naming its mailbox (M§4.2).
+/// `#key-1` (a `JsonWebKey` holding the composite key as an AKP JWK, §7.2), the X-Wing key sealed introductions are
+/// encrypted to (M§6.9; core §7.3: the controller key's own key agreement key, never derived from its signing key),
+/// and one `DSIPMailbox` service naming its mailbox (M§4.2).
 ///
-/// Spec: M§4.2, M§6.9.
+/// Spec: §7.2, M§4.2, M§6.9.
 pub fn did_document(identity: &str, controller: &KeyPair, mailbox_did: &str, mailbox_uri: &str) -> Value {
-    let x25519 = dsip_messaging::first_contact::x25519_public(&dsip_messaging::first_contact::x25519_from_ed25519_seed(&controller.seed()));
     json!({
         "keyAgreement": [{
-            "id": format!("{identity}#key-agreement-1"), "type": "Multikey", "controller": identity,
-            "publicKeyMultibase": dsip_core::did::multibase_x25519(&x25519),
+            "id": format!("{identity}#key-agreement-1"), "type": "JsonWebKey", "controller": identity,
+            "publicKeyJwk": dsip_core::did::jwk_ka(controller.ka_public()),
         }],
-        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/jws-2020/v1"],
         "id": identity,
         "verificationMethod": [{
-            "id": format!("{identity}#key-1"), "type": "Multikey", "controller": identity,
-            "publicKeyMultibase": dsip_core::did::multibase_ed25519(&controller.public()),
+            "id": format!("{identity}#key-1"), "type": "JsonWebKey", "controller": identity,
+            "publicKeyJwk": dsip_core::did::jwk_sig(controller.public()),
         }],
         "authentication": [format!("{identity}#key-1")],
         "assertionMethod": [format!("{identity}#key-1")],
         "service": [{
             "id": format!("{identity}#dsip-mailbox"), "type": "DSIPMailbox",
             "serviceEndpoint": {
-                "uri": mailbox_uri, "bindings": ["ws/1.0"], "mailbox": mailbox_did, "priority": 0,
+                "uri": mailbox_uri, "bindings": ["ws/2.0"], "mailbox": mailbox_did, "priority": 0,
                 "profiles": [wire::PROFILE], "accepts": ["text", "audio", "image", "file"],
                 "voicemail": {"max_duration_s": 180},
             },
@@ -307,13 +328,14 @@ pub fn did_document(identity: &str, controller: &KeyPair, mailbox_did: &str, mai
     })
 }
 
-/// The identity JSON [`Engine::open`] takes: the identity, its device and controller seeds, the delegation to the
-/// device and a display name.
+/// The identity JSON [`Engine::open`] takes: the identity, its device and controller keys (each as
+/// [`KeyPair::secret_hex`], under the 1.0 member names `device_seed_hex` and `controller_seed_hex`), the delegation
+/// to the device and a display name.
 pub fn engine_identity(identity: &str, device: &KeyPair, controller: &KeyPair, delegation: &Envelope, display_name: &str) -> String {
     engine_identity_with(identity, device, Some(controller), delegation, display_name, None)
 }
 
-/// As [`engine_identity`], with the X25519 secret of a key agreement key the identity delegated (core §7.3,
+/// As [`engine_identity`], with the X-Wing seed of a key agreement key the identity delegated (core §7.3,
 /// spec-gap 179): sealed introductions open with it first. A device that joined without the identity key passes no
 /// `controller`, and opens with the key agreement key alone.
 pub fn engine_identity_with(
@@ -325,10 +347,10 @@ pub fn engine_identity_with(
     key_agreement: Option<&[u8; 32]>,
 ) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mut v = json!({"identity": identity, "device_seed_hex": hex(&device.seed()), "delegation": delegation.frame(),
+    let mut v = json!({"identity": identity, "device_seed_hex": device.secret_hex(), "delegation": delegation.frame(),
            "display_name": display_name});
     if let Some(c) = controller {
-        v["controller_seed_hex"] = json!(hex(&c.seed()));
+        v["controller_seed_hex"] = json!(c.secret_hex());
     }
     if let Some(sk) = key_agreement {
         v["key_agreement_secret_hex"] = json!(hex(sk));
@@ -370,9 +392,11 @@ impl<S: Store> Messenger<S> {
         let tls = dsip_transport::tls::client_config(cfg.ca.as_deref())?;
         let http = http_client(cfg.ca.as_deref())?;
         let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1,
-                                 seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs, http,
+                                 seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
+                                 pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
         mx.refresh_docs();
+        mx.queue_trees(); // a welcome that waited for its tree when the device last stopped (M§6.4)
         Ok(mx)
     }
 
@@ -407,7 +431,11 @@ impl<S: Store> Messenger<S> {
         let hint = hints.lookup(identity, &files, now).await.ok_or_else(|| {
             Error::NoMailbox(format!("no document for {identity}, and no verified hint on {} node(s)", hints.nodes().len()))
         })?;
-        // the key agreement delegation it carries: introductions to it are sealed to that key (core §7.3)
+        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
+        // are taken from; introductions to it are sealed to that key (core §7.3), else to its record's `#ka`
+        for record in &hint.keys {
+            self.m.hold_key_record(record);
+        }
         if let Some(ka) = &hint.key_agreement {
             self.m.hold_key_agreement(ka, now);
         }
@@ -510,6 +538,89 @@ impl<S: Store> Messenger<S> {
         Ok(UploadedBlob { uri, sha256: sealed.sha256, size, key: dsip_core::b64::encode(&key), content_type: content_type.to_string() })
     }
 
+    /// Upload the ratchet trees the engine made for deposits it has just returned (M§6.4: a Welcome or a GroupInfo that
+    /// would pass `MAX_MLS_BYTES` with its tree inline names the tree as a blob at this identity's mailbox), each
+    /// authorized by a signed `blob-put` and not encrypted. The deposits whose tree could not be uploaded are kept
+    /// in `unsent`: the engine has discarded them, and their frames are not sent.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209), M§5.6.
+    /// Impl: one attempt. A commit whose tree does not upload is given up and surfaced, as a commit the hub refuses is;
+    /// the application proposes the change again.
+    async fn upload_trees(&mut self, host: &mut impl Host<S>) {
+        for u in self.m.tree_uploads() {
+            let bytes = dsip_core::b64::decode(&u.tree).unwrap_or_default();
+            let auth = self.m.blob_put(&u.sha256, u.size as f64, Self::now());
+            let outcome = match self.http.put(&u.uri).header("Authorization", format!("DSIP {auth}")).body(bytes).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+                    if matches!(status, 200 | 201) && answer["type"] == "accepted" { Ok(()) } else { Err(format!("{status} {}", answer["reason"])) }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            match outcome {
+                Ok(()) => self.m.tree_uploaded(&u.sha256),
+                Err(why) => {
+                    self.unsent.extend(u.deposits.iter().cloned());
+                    for e in self.m.tree_upload_failed(&u.sha256, &why, Self::now()) {
+                        host.output(&self.m, Output::Event(e)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queue a fetch for every ratchet tree the engine waits for and is not being fetched already (M§6.4).
+    fn queue_trees(&mut self) {
+        for fetch in self.m.tree_fetches() {
+            if self.trees_wanted.insert(fetch.sha256.clone()) {
+                self.jobs.push(Job::Tree { fetch, attempt: 1 });
+            }
+        }
+    }
+
+    /// Queue the ratchet tree fetches that are due again.
+    fn retry_trees(&mut self) {
+        let now = now_s();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_trees).into_iter().partition(|(_, _, at)| *at <= now);
+        self.pending_trees = later;
+        self.jobs.extend(due.into_iter().map(|(fetch, attempt, _)| Job::Tree { fetch, attempt }));
+    }
+
+    /// Fetch the ratchet tree a welcome or a GroupInfo names and hand it to the engine, which uses it only when its
+    /// SHA-256 and size are the reference's (M§6.4). A fetch that finds nothing is tried again as a content blob's is
+    /// (M§8.4 "Fetching", spec-gap 106), and given up as that is.
+    async fn tree_in(&mut self, host: &mut impl Host<S>, fetch: TreeFetch, attempt: i64) -> Result<()> {
+        let (status, body) = match self.http.get(&fetch.uri).send().await {
+            Ok(resp) if resp.status().is_success() => (200, resp.bytes().await.ok()),
+            Ok(resp) => (resp.status().as_u16(), None),
+            Err(_) => (0, None),
+        };
+        let out = match body {
+            Some(body) => {
+                self.trees_wanted.remove(&fetch.sha256);
+                self.m.tree_fetched(&fetch.sha256, &dsip_core::b64::encode(&body), Self::now())
+            }
+            None => {
+                let object = json!({"blob": {"sha256": fetch.sha256, "size": fetch.size}});
+                match blob::fetch_decision(&object, &[blob::tried(&fetch.uri, status, None)], attempt) {
+                    blob::Fetch::Retry => {
+                        let retry_in = blob::retry_delay_s(attempt);
+                        host.output(&self.m, Output::TreePending { group: fetch.group.clone(), attempt, retry_in }).await;
+                        self.pending_trees.push((fetch, attempt + 1, now_s() + retry_in));
+                        return Ok(());
+                    }
+                    blob::Fetch::GiveUp(why) => {
+                        self.trees_wanted.remove(&fetch.sha256);
+                        self.m.tree_unavailable(&fetch.sha256, &why, Self::now())
+                    }
+                    blob::Fetch::Play(_) => vec![],
+                }
+            }
+        };
+        self.handle(host, out).await
+    }
+
     /// Hold every DID document the device resolves from, as the files say now.
     pub fn refresh_docs(&mut self) {
         for f in &self.cfg.resolver_files {
@@ -561,12 +672,19 @@ impl<S: Store> Messenger<S> {
             return Err(Error::WrongMailbox { expected: self.cfg.mailbox.0.clone(), got: conn.relay.did.clone() });
         }
         host.output(&self.m, Output::Connected { identity: self.cfg.identity.clone(), mailbox: self.cfg.mailbox.0.clone() }).await;
+        // M§4.3: where this identity's blobs go, a ratchet tree among them (M§6.4)
+        self.m.set_blob_endpoint(conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from));
         self.conn = Some(conn);
         self.held_offline = false;
         self.reconnect_at = None;
         self.reconnect_ceiling = 1;
-        for f in self.m.rebind(Self::now()) {
-            self.conn.as_mut().ok_or(Error::Offline)?.send(&envelope(&f)?).await?;
+        let frames = self.m.rebind(Self::now());
+        Box::pin(self.upload_trees(host)).await;
+        for f in &frames {
+            if self.unsent.remove(&frame_id(f)) {
+                continue; // M§6.4: its ratchet tree could not be uploaded
+            }
+            self.conn.as_mut().ok_or(Error::Offline)?.send(&envelope(f)?).await?;
         }
         self.save(host)
     }
@@ -615,6 +733,12 @@ impl<S: Store> Messenger<S> {
     pub async fn send_frame(&mut self, host: &mut impl Host<S>, frame: &str) -> Result<()> {
         if self.conn.is_none() {
             Box::pin(self.connect(host)).await?;
+        }
+        // M§6.4: a deposit that names a ratchet tree goes after the tree is uploaded, and not at all if it is not
+        // (boxed: every path that sends a frame carries this future)
+        Box::pin(self.upload_trees(host)).await;
+        if self.unsent.remove(&frame_id(frame)) {
+            return Err(Error::Blob("the deposit's ratchet tree could not be uploaded; it was not sent".into()));
         }
         let env = envelope(frame)?;
         Ok(self.conn.as_mut().ok_or(Error::Offline)?.send(&env).await?)
@@ -699,14 +823,19 @@ impl<S: Store> Messenger<S> {
 
     /// Leave `hints` with our mailbox, to be published at their times while this device sleeps (W§4.5): scheduled
     /// hints in the order of their times ([`dsip_transport::hints::schedule`]). They go in as many messages as the
-    /// frame cap needs, the first with `replace`, so what the mailbox held for this device before is dropped. No
-    /// hints ends the schedule. Returns the mailbox's verified answer to the last message, or the first refusal.
-    /// Spec: W§4.5.
-    pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
-        let batches = dsip_wake::schedule_batches(hints);
+    /// frame cap needs, the first with `replace`, so what the mailbox held for this device before is dropped, and
+    /// with `credentials`, the credential bundle the hints name ([`dsip_transport::hints::credentials`]), which the
+    /// mailbox keeps and publishes with them. No hints ends the schedule. Returns the mailbox's verified answer to
+    /// the last message, or the first refusal.
+    /// Spec: W§4.5 (2.0, spec-gap 205).
+    pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope],
+                               credentials: Option<&dsip_transport::hints::Credentials>) -> Result<dsip_transport::wake::Answer> {
+        let bundle = credentials.map(|c| c.text.as_str());
+        let batches = dsip_wake::schedule_batches(hints, bundle);
         let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
         for (i, batch) in batches.iter().enumerate() {
-            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, Self::now() as i64);
+            // Impl: the first message carries the bundle; the mailbox holds it for the ones that follow
+            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, if i == 0 { bundle } else { None }, Self::now() as i64);
             answer = self.wake_request(host, msg).await?;
             if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
                 break;
@@ -775,6 +904,7 @@ impl<S: Store> Messenger<S> {
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
         if self.conn.is_some() {
             self.refresh_docs();
+            self.retry_trees();
             let out = self.m.tick(Self::now());
             if let Err(e) = self.handle(host, out).await {
                 host.output(&self.m, Output::Error(e.to_string())).await;
@@ -849,13 +979,16 @@ impl<S: Store> Messenger<S> {
                 }
             }
         }
+        self.queue_trees(); // M§6.4: a welcome, or an external join, that waits for its ratchet tree
         self.save(host)
     }
 
     async fn run_jobs(&mut self, host: &mut impl Host<S>) {
+        self.queue_trees(); // M§6.4: an external join the application asked the engine for may wait for a tree
         while !self.jobs.is_empty() {
             let result = match self.jobs.remove(0) {
                 Job::Blob { sender, object, blobs, attempt } => self.blob_in(host, &sender, &object, &blobs, attempt).await,
+                Job::Tree { fetch, attempt } => Box::pin(self.tree_in(host, fetch, attempt)).await,
                 Job::Successor(dead) => match self.successor(host, &dead).await {
                     Ok(()) => Ok(()),
                     Err(e) => {

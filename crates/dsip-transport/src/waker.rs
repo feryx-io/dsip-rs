@@ -2,7 +2,8 @@
 //! registrations its devices send in `wake-register`, turns what [`dsip_wake::Waker`] decides into signed `wake`s for
 //! the devices' push gateways, and acts on the gateways' answers.
 //!
-//! Spec: W§4.2 (the checks on `wake-register`, one registration per device), W§4.3 (when a registration ends), W§5.1
+//! Spec: W§4.2 (the checks on `wake-register`, one registration per device), W§4.3 (when a registration ends), W§4.5
+//! (hint schedules and the credential bundles their hints name, published with them), W§5.1
 //! (`call`, `call-ended` from a relay; `message` from a mailbox), W§5.2 (the `wake`, one retry for a transport failure,
 //! never for an answered one), W§6 (the caller sealed to the device's `seal_key`).
 //! Impl: registrations are kept in a JSON file beside the service's state, so a restarted waker still wakes devices
@@ -76,19 +77,41 @@ pub struct Wakes {
     /// The hint schedules devices left (W§4.5), and the identity each device is of.
     schedules: dsip_wake::Schedules,
     schedule_of: HashMap<String, String>,
+    /// Per device, the credential bundles its scheduled hints name, as their bytes (W§4.5; Hints Profile §2.1): kept
+    /// for as long as a hint held for the device names them.
+    bundles: HashMap<String, Vec<String>>,
     /// Sends the wakes (W§2.1).
     pub client: WakeClient,
     tx: mpsc::UnboundedSender<Outgoing>,
 }
 
+/// A scheduled hint whose time has come ([`Wakes::due_hints`]).
+///
+/// Spec: W§4.5 ("Publishing").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueHint {
+    /// The device that left it.
+    pub device: String,
+    /// The hint.
+    pub hint: dsip_wake::ScheduledHint,
+    /// The credential bundle it names, as its bytes, when the waker holds it: posted to a node that lacks it.
+    pub credentials: Option<String>,
+}
+
+/// The name of the credential bundle the hint `frame` names (its payload's `credentials`), unverified.
+fn bundle_named(frame: &str) -> Option<String> {
+    let env = Envelope::from_frame(frame).ok()?;
+    let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
+    p["credentials"].as_str().map(String::from)
+}
+
 /// Publish scheduled hints whose time has come on the hints nodes (W§4.5 "Publishing"; Hints Profile §10): each is
-/// the frame its device signed, posted as any publisher posts a hint. A node that does not take it is logged; the
-/// device's next scheduled hint follows within the hint's lifetime.
-pub async fn publish_scheduled(client: crate::hints::HintsClient, due: Vec<(String, dsip_wake::ScheduledHint)>) {
-    for (device, hint) in due {
-        let Ok(env) = dsip_core::envelope::Envelope::from_frame(&hint.frame) else { continue };
-        for (node, r) in client.publish(&env).await {
-            tracing::info!("scheduled hint seq {} of {device} → {node}: {r:?}", hint.seq);
+/// the frame its device signed, posted as any publisher posts a hint, with the bundle it names where a node lacks
+/// it. A node that does not take it is logged; the device's next scheduled hint follows within the hint's lifetime.
+pub async fn publish_scheduled(client: crate::hints::HintsClient, due: Vec<DueHint>) {
+    for d in due {
+        for (node, r) in client.publish_frame(&d.hint.frame, d.credentials.as_deref()).await {
+            tracing::info!("scheduled hint seq {} of {} → {node}: {r:?}", d.hint.seq, d.device);
         }
     }
 }
@@ -98,12 +121,13 @@ impl Wakes {
     pub fn new(cfg: WakeConfig, now: i64) -> (Wakes, mpsc::UnboundedReceiver<Outgoing>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut w = Wakes { waker: Waker::new(), records: HashMap::new(), callers: HashMap::new(), gateways: cfg.gateways, store: cfg.store,
-                            schedules: dsip_wake::Schedules::new(), schedule_of: HashMap::new(), client: cfg.client, tx };
+                            schedules: dsip_wake::Schedules::new(), schedule_of: HashMap::new(), bundles: HashMap::new(), client: cfg.client, tx };
         if let Some(path) = w.schedule_store() {
             match std::fs::read(&path).map(|b| serde_json::from_slice::<Value>(&b)) {
                 Ok(Ok(held)) => {
                     w.schedules = dsip_wake::Schedules::from_json(&held["schedules"]);
                     w.schedule_of = serde_json::from_value(held["identities"].clone()).unwrap_or_default();
+                    w.bundles = serde_json::from_value(held["credentials"].clone()).unwrap_or_default();
                     w.schedules.due(now - dsip_core::HINT_MAX_VALIDITY_S); // what expired while we were away
                     tracing::info!("wake: hint schedules of {} device(s) restored", w.schedules.counts().len());
                 }
@@ -137,9 +161,20 @@ impl Wakes {
     fn persist_schedules(&mut self) {
         let held: std::collections::HashSet<String> = self.schedules.counts().into_iter().map(|(d, _)| d).collect();
         self.schedule_of.retain(|d, _| held.contains(d));
+        // W§4.5: a bundle is kept for as long as a held hint names it
+        let named: std::collections::HashSet<(String, String)> = self
+            .schedules
+            .frames()
+            .into_iter()
+            .filter_map(|(device, frame)| Some((device.to_string(), bundle_named(frame)?)))
+            .collect();
+        self.bundles.retain(|device, of| {
+            of.retain(|b| named.contains(&(device.clone(), dsip_dht::record::bundle_name(b.as_bytes()))));
+            !of.is_empty()
+        });
         let Some(path) = self.schedule_store() else { return };
         let tmp = path.with_extension("tmp");
-        let v = serde_json::json!({"schedules": self.schedules.to_json(), "identities": self.schedule_of});
+        let v = serde_json::json!({"schedules": self.schedules.to_json(), "identities": self.schedule_of, "credentials": self.bundles});
         let write = serde_json::to_vec(&v).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, &path));
         if let Err(e) = write {
             tracing::warn!("wake: writing {}: {e}", path.display());
@@ -149,11 +184,19 @@ impl Wakes {
     /// A verified `hint-schedule` from bound `device` of `identity`: the W§4.5 checks under `ctx` (the documents,
     /// delegations and revocations this waker verifies with, and its clock), then the hints are kept. Returns how many
     /// the device now holds; `Err` is the refusal's reason token (`transport.routing-refused` for a schema failure,
-    /// which has none). Spec: W§4.5
+    /// which has none). A hint is verified with the bundles held for the device and the one the message carries,
+    /// which is then kept with the schedule. Spec: W§4.5
     pub fn schedule(&mut self, payload: &Value, device: &str, identity: &str, ctx: &dsip_core::envelope::Context) -> Result<usize, &'static str> {
-        match dsip_wake::check_schedule(payload, identity, self.schedules.held(device), ctx) {
+        let held: Vec<Vec<u8>> = self.bundles.get(device).into_iter().flatten().map(|b| b.clone().into_bytes()).collect();
+        match dsip_wake::check_schedule(payload, identity, self.schedules.held(device), ctx, &held) {
             Ok(s) => {
                 let (replace, n) = (s.replace, s.entries.len());
+                if let Some(text) = s.credentials.as_ref().and_then(|c| String::from_utf8(c.clone()).ok()) {
+                    let of = self.bundles.entry(device.to_string()).or_default();
+                    if !of.contains(&text) {
+                        of.push(text);
+                    }
+                }
                 self.schedules.keep(device, s);
                 self.schedule_of.insert(device.to_string(), identity.to_string());
                 let held = self.schedules.held(device);
@@ -166,12 +209,22 @@ impl Wakes {
     }
 
     /// The scheduled hints to publish at `now`, each with its device: the caller publishes them to the hints tier
-    /// (Hints Profile §3, §10). They are held no longer. Spec: W§4.5 ("Publishing")
-    pub fn due_hints(&mut self, now: i64) -> Vec<(String, dsip_wake::ScheduledHint)> {
+    /// (Hints Profile §3, §10), with the bundle each names. They are held no longer. Spec: W§4.5 ("Publishing")
+    pub fn due_hints(&mut self, now: i64) -> Vec<DueHint> {
         if self.schedules.next_due().is_none_or(|at| at > now) {
             return vec![];
         }
-        let due = self.schedules.due(now);
+        let due = self
+            .schedules
+            .due(now)
+            .into_iter()
+            .map(|(device, hint)| {
+                let credentials = bundle_named(&hint.frame).and_then(|name| {
+                    self.bundles.get(&device)?.iter().find(|b| dsip_dht::record::bundle_name(b.as_bytes()) == name).cloned()
+                });
+                DueHint { device, hint, credentials }
+            })
+            .collect();
         self.persist_schedules();
         due
     }
@@ -339,9 +392,8 @@ impl Wakes {
     /// The caller of `session`, sealed to `seal_key` (W§6). `None` when the key does not decode or the hint is too long.
     fn seal(&self, session: &str, seal_key: &str) -> Option<Value> {
         let (from, obo, _) = self.callers.get(session)?;
-        let pk: [u8; 32] = dsip_core::b64::decode(seal_key)?.try_into().ok()?;
-        let ephemeral: [u8; 32] = rand::random();
-        dsip_wake::seal_hint(&pk, session, from, obo.as_deref(), &ephemeral)
+        let pk = dsip_core::b64::decode(seal_key)?;
+        dsip_wake::seal_hint(&pk, session, from, obo.as_deref(), &dsip_core::hpke::fresh_eseed())
     }
 }
 

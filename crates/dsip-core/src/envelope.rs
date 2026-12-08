@@ -2,7 +2,8 @@
 //!
 //! Spec: §10.2 — the signature covers the exact payload bytes; the `kid` is a
 //! DID URL resolved through the DID document and delegation credentials
-//! (§7.4); Ed25519 MUST, everything else rejected. §12.9 — replay window and
+//! (§7.4), or for a `did:dsip` through a key record held or presented in `dsip_keys` (§7.2); `ML-DSA-65-Ed25519`
+//! is the one algorithm, everything else rejected. §12.9 — replay window and
 //! id deduplication. §20.6 — ULID/`issued_at` consistency. §13.2 — size cap.
 //!
 //! The payload is carried as bytes through signature verification and only
@@ -14,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::b64;
-use crate::delegation::check_binding;
-use crate::did::{resolve_kid, split_did_url, Resolver, StaticResolver};
+use crate::delegation::{check_binding, Candidates};
+use crate::did::{resolve_kid, split_did_url, KeyRecords, Resolver, StaticResolver};
 use crate::keys::{self, KeyPair};
 use crate::ulid::Ulid;
 use crate::verdict::{RejectCode, Verdict};
@@ -36,12 +37,12 @@ pub struct Envelope {
     pub protected: String,
     /// base64url(payload bytes).
     pub payload: String,
-    /// base64url(Ed25519 signature over `protected.payload`).
+    /// base64url(composite signature over `protected.payload`).
     pub signature: String,
 }
 
 impl Envelope {
-    /// The `ws/1.0` text frame for this envelope (compact JSON).
+    /// The `ws/2.0` text frame for this envelope (compact JSON).
     ///
     /// Spec: §13.2 framing — one envelope per text frame.
     pub fn frame(&self) -> String {
@@ -58,21 +59,95 @@ impl Envelope {
     pub fn from_value(v: &Value) -> Result<Envelope, Verdict> {
         serde_json::from_value(v.clone()).map_err(|_| Verdict::reject(RejectCode::EnvelopeShape))
     }
+
+    /// Parse the compact form, `protected.payload.signature`; `None` unless it has exactly three parts.
+    pub fn from_compact(text: &str) -> Option<Envelope> {
+        let mut parts = text.split('.');
+        let env = Envelope { protected: parts.next()?.to_string(), payload: parts.next()?.to_string(), signature: parts.next()?.to_string() };
+        parts.next().is_none().then_some(env)
+    }
+
+    /// A credential a verifier holds or a document publishes, in either form: the envelope object or its compact
+    /// text.
+    ///
+    /// Spec: §7.4 (spec-gap 207: a revocation is read in either form wherever it is).
+    pub fn from_either(v: &Value) -> Option<Envelope> {
+        match v {
+            Value::String(s) => Envelope::from_compact(s),
+            Value::Object(_) => Envelope::from_value(v).ok(),
+            _ => None,
+        }
+    }
 }
+
+/// The most key records a protected header may carry in `dsip_keys`.
+///
+/// Spec: §7.2.
+pub const MAX_DSIP_KEYS: usize = 4;
 
 /// Protected header fields DSIP reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtectedHeader {
-    /// MUST be `EdDSA`.
+    /// MUST be `ML-DSA-65-Ed25519`.
     pub alg: String,
     /// DID URL of the verification method.
     pub kid: String,
     /// Media type hint; `dsip+json` when emitted by this crate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typ: Option<String>,
-    /// Optional delegation credentials presented inline (Impl, spec-gap 8).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub delegations: Vec<Envelope>,
+    /// Optional delegation credentials presented inline (Impl, spec-gap 8). Kept as received: an entry that is not
+    /// an envelope object links nothing (§7.4), it does not make the header invalid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_array")]
+    pub delegations: Vec<Value>,
+    /// Key records presented with the envelope, unpadded base64url, at most [`MAX_DSIP_KEYS`].
+    ///
+    /// Spec: §7.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsip_keys: Option<Vec<String>>,
+}
+
+fn lenient_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => a,
+        _ => vec![],
+    })
+}
+
+impl ProtectedHeader {
+    /// The presented delegations that are envelope objects.
+    pub fn delegation_envelopes(&self) -> Vec<Envelope> {
+        self.delegations.iter().filter_map(|d| Envelope::from_value(d).ok()).collect()
+    }
+
+    /// The key records the header presents.
+    ///
+    /// Spec: §7.2.
+    pub fn key_records(&self) -> KeyRecords {
+        KeyRecords::from_b64(self.dsip_keys.iter().flatten().map(String::as_str))
+    }
+
+    /// Parse the protected header bytes: a JSON object with string `alg` and `kid`, whose `dsip_keys`, when present,
+    /// is an array of at most [`MAX_DSIP_KEYS`] strings (`null` is not one). Anything else is `header-invalid`.
+    ///
+    /// Spec: §10.2, §7.2.
+    pub fn parse(raw: &[u8]) -> Result<ProtectedHeader, Verdict> {
+        let bad = || Verdict::reject(RejectCode::HeaderInvalid);
+        let h: Value = serde_json::from_slice(raw).map_err(|_| bad())?;
+        if !(h.get("alg").is_some_and(Value::is_string) && h.get("kid").is_some_and(Value::is_string)) {
+            return Err(bad());
+        }
+        if let Some(keys) = h.get("dsip_keys") {
+            if !keys.as_array().is_some_and(|a| a.len() <= MAX_DSIP_KEYS && a.iter().all(Value::is_string)) {
+                return Err(bad());
+            }
+        }
+        // `typ` is a hint nothing reads: one that is not a string is dropped, not refused
+        let mut h = h;
+        if h.get("typ").is_some_and(|t| !t.is_string()) {
+            h.as_object_mut().expect("object").remove("typ");
+        }
+        serde_json::from_value(h).map_err(|_| bad())
+    }
 }
 
 /// Compact-encode a JSON payload. Field order is whatever the value holds; the
@@ -81,25 +156,44 @@ pub fn encode_payload(payload: &Value) -> Vec<u8> {
     serde_json::to_vec(payload).expect("json serializes")
 }
 
-/// Sign raw payload bytes.
+/// Sign raw payload bytes, presenting `delegations` and the key records `dsip_keys` in the protected header.
 ///
-/// Spec: §10.2. The signing input is the ASCII `protected + "." + payload`.
-pub fn sign_bytes(payload: &[u8], signer: &KeyPair, kid: &str, delegations: Vec<Envelope>) -> Envelope {
-    let header = ProtectedHeader { alg: "EdDSA".into(), kid: kid.into(), typ: Some("dsip+json".into()), delegations };
+/// Spec: §10.2. The signing input is the ASCII `protected + "." + payload`. §7.2 — a sender presents the key
+/// records a receiver needs and may not hold.
+pub fn sign_presenting(payload: &[u8], signer: &KeyPair, kid: &str, delegations: Vec<Envelope>, dsip_keys: Vec<String>) -> Envelope {
+    let header = ProtectedHeader {
+        alg: keys::ALG.into(),
+        kid: kid.into(),
+        typ: Some("dsip+json".into()),
+        delegations: delegations.iter().map(|d| serde_json::to_value(d).expect("envelope serializes")).collect(),
+        dsip_keys: (!dsip_keys.is_empty()).then_some(dsip_keys),
+    };
     let protected = b64::encode(&serde_json::to_vec(&header).expect("header"));
     let payload = b64::encode(payload);
     let sig = signer.sign(format!("{protected}.{payload}").as_bytes());
     Envelope { protected, payload, signature: b64::encode(&sig) }
 }
 
-/// Sign a JSON payload.
+/// Sign raw payload bytes, presenting `delegations`, and the signer's own key record when `kid` is its `did:dsip`
+/// `#sig` (none for a key of a DID document, which the verifier resolves).
+///
+/// Spec: §10.2, §7.2 — what can be held or forwarded always carries the records that verify it.
+/// Impl: a `did:dsip` signer presents its record with everything it signs through here, and never leaves it out
+/// within a connection or session, as §7.2 would let it: this code does not track what each receiver holds.
+/// [`sign_presenting`] says exactly what is presented (a reachability hint presents nothing, DHT Hints Profile §2).
+pub fn sign_bytes(payload: &[u8], signer: &KeyPair, kid: &str, delegations: Vec<Envelope>) -> Envelope {
+    let own = if kid == signer.kid() { vec![signer.record_b64()] } else { vec![] };
+    sign_presenting(payload, signer, kid, delegations, own)
+}
+
+/// Sign a JSON payload, presenting the signer's own key record as [`sign_bytes`] does.
 pub fn sign(payload: &Value, signer: &KeyPair, kid: &str) -> Envelope {
     sign_bytes(&encode_payload(payload), signer, kid, vec![])
 }
 
 /// Receiver-side verification context.
 ///
-/// Spec: §8.1 (resolver is the authority), §7.4 (delegation store), §12.9
+/// Spec: §8.1 (resolver is the authority), §7.2 (key record store), §7.4 (delegation store), §12.9
 /// (clock and seen ids), §11 (supported versions).
 pub struct Context<'a> {
     /// Receiver clock, integer seconds.
@@ -115,12 +209,35 @@ pub struct Context<'a> {
     /// `delegation-revocation` records the receiver holds (v0.8 draft, spec-gap 57); the subject's DID document is
     /// consulted too.
     pub revocations: Vec<Envelope>,
+    /// Key records the receiver holds: its own store (§7.2).
+    pub key_records: KeyRecords,
+}
+
+/// Credentials presented beside an envelope and not in its header: a reachability hint's credential bundle.
+///
+/// Spec: DHT Hints Profile §2.1, §4.
+#[derive(Debug, Clone, Copy)]
+pub struct Presented<'p> {
+    /// Key records, presented as `dsip_keys` are.
+    pub records: &'p KeyRecords,
+    /// Delegations, presented as header delegations are.
+    pub delegations: &'p [Envelope],
+    /// The clock a delegation's time is judged at when it is not the receiver's: a hint's own `issued_at`.
+    pub binding_now: Option<i64>,
 }
 
 impl<'a> Context<'a> {
     /// A context over a resolver with no delegations and nothing seen.
     pub fn new(now: i64, resolver: &'a dyn Resolver) -> Context<'a> {
-        Context { now, resolver, delegations: vec![], seen_ids: HashSet::new(), supported: Supported::default(), revocations: vec![] }
+        Context {
+            now,
+            resolver,
+            delegations: vec![],
+            seen_ids: HashSet::new(),
+            supported: Supported::default(),
+            revocations: vec![],
+            key_records: KeyRecords::new(),
+        }
     }
 
     /// Build the resolver and context from a vector's `context` object.
@@ -150,8 +267,9 @@ impl<'a> Context<'a> {
             revocations: ctx
                 .get("revocations")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|d| Envelope::from_value(d).ok()).collect())
+                .map(|a| a.iter().filter_map(Envelope::from_either).collect())
                 .unwrap_or_default(),
+            key_records: KeyRecords::from_b64(ctx.get("key_records").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)),
         }
     }
 }
@@ -178,28 +296,46 @@ impl Verified {
     }
 }
 
-/// Stages 2–6: shape, header, kid resolution, signature, payload parse. No binding, no timing.
+/// Stages 2–3: `envelope-shape`, `header-invalid`, `alg-unsupported`, `kid-invalid`. On accept, the header, the
+/// payload bytes and the signature bytes.
 ///
-/// `core_shape=false` is for delegation credentials.
-pub fn verify_raw(env: &Envelope, ctx: &Context, core_shape: bool) -> Result<Verified, Verdict> {
+/// Spec: §10.2.
+pub fn verify_shape_and_header(env: &Envelope) -> Result<(ProtectedHeader, Vec<u8>, Vec<u8>), Verdict> {
     let shape = || Verdict::reject(RejectCode::EnvelopeShape);
     let prot = b64::decode(&env.protected).ok_or_else(shape)?;
     let pay = b64::decode(&env.payload).ok_or_else(shape)?;
     let sig = b64::decode(&env.signature).ok_or_else(shape)?;
-    let header: ProtectedHeader = serde_json::from_slice::<Value>(&prot)
-        .ok()
-        .filter(|h| h.get("alg").is_some_and(Value::is_string) && h.get("kid").is_some_and(Value::is_string))
-        .and_then(|h| serde_json::from_value(h).ok())
-        .ok_or_else(|| Verdict::reject(RejectCode::HeaderInvalid))?;
-    if header.alg != "EdDSA" {
-        // §10.2: Ed25519 MUST; ES256 MAY (not implemented); all others MUST be rejected.
+    let header = ProtectedHeader::parse(&prot)?;
+    if header.alg != keys::ALG {
+        // §10.2: ML-DSA-65-Ed25519 is the one algorithm; everything else MUST be rejected.
         return Err(Verdict::reject(RejectCode::AlgUnsupported));
     }
-    let (signer_did, _) = split_did_url(&header.kid).ok_or_else(|| Verdict::reject(RejectCode::KidInvalid))?;
-    let signer_did = signer_did.to_string();
-    let pk = resolve_kid(&header.kid, ctx.resolver).ok_or_else(|| Verdict::reject(RejectCode::KidUnresolvable))?;
+    if split_did_url(&header.kid).is_none() {
+        return Err(Verdict::reject(RejectCode::KidInvalid));
+    }
+    Ok((header, pay, sig))
+}
+
+/// Stages 2–6: shape, header, kid resolution, signature, payload parse. No binding, no timing.
+///
+/// `core_shape=false` is for delegation credentials.
+pub fn verify_raw(env: &Envelope, ctx: &Context, core_shape: bool) -> Result<Verified, Verdict> {
+    verify_raw_with(env, ctx, &KeyRecords::new(), core_shape)
+}
+
+/// [`verify_raw`] with `carried`, the key records of whatever carries this envelope (§7.2): the `dsip_keys` of the
+/// envelope a delegation is presented with, or a bundle's `keys`. The envelope's own `dsip_keys` serve it too, and
+/// it alone.
+pub fn verify_raw_with(env: &Envelope, ctx: &Context, carried: &KeyRecords, core_shape: bool) -> Result<Verified, Verdict> {
+    let (header, pay, sig) = verify_shape_and_header(env)?;
+    let signer_did = split_did_url(&header.kid).map(|(d, _)| d.to_string()).ok_or_else(|| Verdict::reject(RejectCode::KidInvalid))?;
+    let own = header.key_records();
+    let pk = [&own, carried, &ctx.key_records]
+        .into_iter()
+        .find_map(|records| resolve_kid(&header.kid, ctx.resolver, records))
+        .ok_or_else(|| Verdict::reject(RejectCode::KidUnresolvable))?;
     let signing_input = format!("{}.{}", env.protected, env.payload);
-    if sig.len() != 64 || !keys::verify(&pk, signing_input.as_bytes(), &sig) {
+    if !keys::verify(&pk, signing_input.as_bytes(), &sig) {
         return Err(Verdict::reject(RejectCode::SignatureInvalid));
     }
     let payload = parse_payload(&pay, core_shape)?;
@@ -208,14 +344,21 @@ pub fn verify_raw(env: &Envelope, ctx: &Context, core_shape: bool) -> Result<Ver
 
 /// Stages 1–11 of the pipeline (see `impl/vectors/README.md`).
 ///
-/// `frame` is the text frame when the envelope arrived over `ws/1.0` (size cap, §13.2).
+/// `frame` is the text frame when the envelope arrived over `ws/2.0` (size cap, §13.2).
 pub fn verify(env: &Envelope, ctx: &Context, frame: Option<&str>) -> Result<Verified, Verdict> {
+    verify_presented(env, ctx, frame, &Presented { records: &KeyRecords::new(), delegations: &[], binding_now: None })
+}
+
+/// [`verify`] with credentials presented beside the envelope: a hint's credential bundle.
+///
+/// Spec: DHT Hints Profile §4.
+pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, beside: &Presented) -> Result<Verified, Verdict> {
     if let Some(f) = frame {
         if f.len() > WS_MAX_ENVELOPE_BYTES {
             return Err(Verdict::reject_with(RejectCode::FrameTooLarge, "transport.envelope-too-large"));
         }
     }
-    let mut ver = verify_raw(env, ctx, true)?;
+    let mut ver = verify_raw_with(env, ctx, beside.records, true)?;
     let p = &ver.payload;
     let msg_type = ver.msg_type().to_string();
     // Stage 4 (core shape, `verify_raw` above) guarantees these fields; a payload without them is refused, never a panic.
@@ -225,16 +368,24 @@ pub fn verify(env: &Envelope, ctx: &Context, frame: Option<&str>) -> Result<Veri
     let with_hello_reason = |v: Verdict| if hello { Verdict { reason: Some("transport.hello-rejected"), ..v } } else { v };
 
     // Stage 7: bind kid → from (→ on_behalf_of on hello)
-    let mut presented = ctx.delegations.clone();
-    presented.extend(ver.header.delegations.iter().cloned());
-    let b = check_binding(&from, &ver.signer_did, &presented, ctx);
+    // §7.2: the key records this envelope presents, or its bundle does, also serve the delegations checked for it
+    // and the revocations the receiver holds
+    let carried = ver.header.key_records().with(beside.records);
+    let candidates = Candidates {
+        held: &ctx.delegations,
+        header: &ver.header.delegations,
+        beside: beside.delegations,
+        carried: &carried,
+        now: beside.binding_now.unwrap_or(ctx.now),
+    };
+    let b = check_binding(&from, &ver.signer_did, &candidates, ctx);
     if !b.ok() {
         return Err(with_hello_reason(b));
     }
     let mut identity = from.clone();
     if hello {
         if let Some(obo) = p.get("on_behalf_of").and_then(Value::as_str) {
-            let b = check_binding(obo, &from, &presented, ctx);
+            let b = check_binding(obo, &from, &candidates, ctx);
             if !b.ok() {
                 return Err(with_hello_reason(b));
             }
@@ -321,21 +472,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_verify_round_trip_did_key() {
+    fn sign_verify_round_trip_did_dsip() {
         let k = KeyPair::from_fixture_name("alice-phone");
         let id = Ulid::from_parts(1_760_000_000_000, [0; 10]);
         let payload = serde_json::json!({
-            "dsip": {"core":"1.0","min_core":"1.0","profiles":[],"extensions":[],"critical":[]},
-            "type": "hello", "id": id.as_str(), "from": k.did(), "bindings": ["ws/1.0"],
+            "dsip": {"core":"2.0","min_core":"2.0","profiles":[],"extensions":[],"critical":[]},
+            "type": "hello", "id": id.as_str(), "from": k.did(), "bindings": ["ws/2.0"],
             "issued_at": 1_760_000_000, "expires_at": 1_760_000_030,
         });
-        let env = sign(&payload, &k, &k.kid());
+        let env = sign_presenting(&encode_payload(&payload), &k, &k.kid(), vec![], vec![k.record_b64()]);
         let resolver = StaticResolver::default();
         let ctx = Context::new(1_760_000_001, &resolver);
         let ver = verify(&env, &ctx, Some(&env.frame())).expect("valid");
         assert_eq!(ver.identity, k.did());
+        // without the record the kid does not resolve; a receiver that holds it needs none presented
+        let bare = sign_presenting(&encode_payload(&payload), &k, &k.kid(), vec![], vec![]);
+        assert_eq!(verify(&bare, &ctx, None).unwrap_err().code, Some(RejectCode::KidUnresolvable));
+        let mut holding = Context::new(1_760_000_001, &resolver);
+        holding.key_records.insert(k.record());
+        assert!(verify(&bare, &holding, None).is_ok());
         let mut bad = env.clone();
-        bad.payload.push('A');
+        bad.payload.push_str("AAAA");
         assert_eq!(verify(&bad, &ctx, None).unwrap_err().code, Some(RejectCode::SignatureInvalid));
     }
 }

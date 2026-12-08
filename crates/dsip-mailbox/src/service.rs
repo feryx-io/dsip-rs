@@ -9,7 +9,7 @@
 //! Impl: every decision comes from `dsip_messaging::{mailbox::Mailbox, hub::Hub}` and, for commits,
 //! `dsip_mls::HubView`; this module only moves bytes and keeps the payloads the cursors name.
 //! One instance serves the owner identities it is configured with ([`MailboxConfig::owners`]) and, with
-//! [`MailboxConfig::serve_any`] N, up to N more that enrol by binding with a verified `hello` — how a `did:key` identity with no
+//! [`MailboxConfig::serve_any`] N, up to N more that enrol by binding with a verified `hello` — how a `did:dsip` identity with no
 //! document comes to have a mailbox (spec-gap 115); it hubs the groups whose deposits name it. A member whose
 //! identity has no document is reached through its DHT reachability hint's `DSIPMailbox` endpoint (M§4.2), looked
 //! up on the hints nodes in [`MailboxConfig::hints_nodes`]. An owner
@@ -150,6 +150,9 @@ struct Service {
     supported: Supported,
     hubs: HashMap<String, Hub>,
     views: HashMap<String, HubView>,
+    /// Ratchet trees fetched for a `group-info` deposit about to be dispatched, by SHA-256, checked against the
+    /// deposit's `ratchet_tree_blob` (M§6.4). Not saved.
+    trees: HashMap<String, Vec<u8>>,
     /// Items the hub has sequenced but whose fan-out is still in flight, by (group, seq).
     fanout: HashMap<(String, i64), Item>,
     /// `dsip_conversation` of each hubbed group: its kind and the hub reference welcomes carry.
@@ -194,6 +197,10 @@ struct Service {
     /// Refused admission codes per device: when its window began and how many (M§14.3: rate-limited, spec-gap 185).
     admission_refusals: HashMap<String, (i64, u32)>,
     mls_retention: i64,
+    /// Ratchet trees named by a deposit this service handled, by SHA-256, and when one last named each: what decides
+    /// how long a tree held here is kept (M§8.4; 2.0, spec-gap 211).
+    trees_named: BTreeMap<String, i64>,
+    blob_retention: i64,
     /// Counters for the status page (`--status-listen`).
     stats: status::Stats,
     /// Wake Profile (draft): registrations and the `message` wakes; `None` without [`MailboxConfig::wake`].
@@ -237,6 +244,7 @@ impl Service {
             ("enrolment".into(), json!(self.enrolment.entries())),
             ("admission".into(), json!(self.enrolment.codes())),
             ("blob_owners".into(), json!(self.blob_owners)),
+            ("trees_named".into(), json!(self.trees_named)),
             ("drop_box".into(), self.drop_box.full_state()),
             ("fanout".into(), json!(self.fanout.iter().map(|((g, seq), it)| json!([g, seq, it])).collect::<Vec<_>>())),
             ("conversations".into(), json!(self.conversations)),
@@ -370,6 +378,7 @@ impl Service {
                 self.enrolment.restore_codes(codes);
             }
             self.blob_owners = serde_json::from_value(v["blob_owners"].clone()).unwrap_or_default();
+            self.trees_named = serde_json::from_value(v["trees_named"].clone()).unwrap_or_default();
             if let Some(d) = Mailbox::from_full_state(&v["drop_box"]) {
                 self.drop_box = d;
             }
@@ -646,6 +655,35 @@ impl Service {
         Documents { files: r, web: self.web.clone() }
     }
 
+    /// Delete the ratchet trees this mailbox no longer has to keep, as the pinned `tree_retain` decides.
+    ///
+    /// Spec: M§8.4 "How long a ratchet tree is kept" (2.0, spec-gap 211) — a tree no stored item names is deleted once
+    /// `blob_retention_s` has passed since a deposit last named it, and then no longer counts against a quota.
+    /// Impl: only blobs a deposit named as a `ratchet_tree_blob` are ever deleted here; a content blob stays until
+    /// its owner goes (spec-gap 130). An item still being fanned out counts as stored.
+    fn drop_old_trees(&mut self, now: i64) {
+        let gone: Vec<String> = self.trees_named.iter()
+            .filter(|(sha, named_at)| {
+                let named = self.owned.values().any(|o| o.store.names_tree(sha))
+                    || self.fanout.values().any(|it| it.ratchet_tree_blob.as_ref().is_some_and(|t| t["sha256"] == sha.as_str()));
+                dsip_messaging::mailbox::tree_retain(&json!({"now": now, "named_at": named_at, "named_by_item": named,
+                    "blob_retention_s": self.blob_retention}))["keep"] != json!(true)
+            })
+            .map(|(sha, _)| sha.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        for sha in &gone {
+            self.trees_named.remove(sha);
+            self.blob_owners.remove(sha);
+            if std::fs::remove_file(self.blob_dir.join(sha)).is_ok() {
+                tracing::info!("ratchet tree {sha}: no item names it and its retention has passed: deleted");
+            }
+        }
+        self.persist();
+    }
+
     /// An item as `items` carries it, with blobs this mailbox holds named at its own blob endpoint (M§8.4 rule 6).
     fn item_value(&self, it: &Item, cursor: &str) -> Value {
         let mut v = it.to_value(cursor);
@@ -656,6 +694,15 @@ impl Service {
                 .map(|h| json!(h)).collect();
             v["blobs"] = dsip_messaging::mailbox::items_blobs(&json!({"blob_endpoint": self.blob_endpoint, "stored": stored,
                 "manifest": manifest}))["blobs"].clone();
+        }
+        if let Some(tree) = v.get("ratchet_tree_blob").cloned() {
+            // M§5.4, M§8.4 (2.0, spec-gap 210): a ratchet tree held here is named here, so the device fetches its own mailbox
+            let stored: Vec<Value> = tree["sha256"].as_str()
+                .filter(|h| is_sha256(h) && self.blob_dir.join(h).exists())
+                .map(|h| json!(h)).into_iter().collect();
+            let named = dsip_messaging::mailbox::items_blobs(&json!({"blob_endpoint": self.blob_endpoint, "stored": stored,
+                "manifest": [tree]}));
+            v["ratchet_tree_blob"] = named["blobs"][0].clone();
         }
         v
     }
@@ -761,7 +808,7 @@ impl Service {
                 }
                 "fanout" if body["class"] == "welcome" => {
                     // M§6.5 rule 5, M§14.2: the welcome the commit carried, with the grants and the
-                    // committer's own deposit as `origin`, so the new member's mailbox can verify the adder.
+                    // committer's `origin`, so the new member's mailbox can verify the adder.
                     let seq = body["seq"].as_i64().or(batch_seq);
                     let Some(item) = seq.and_then(|s| self.fanout.get(&(group.to_string(), s)).cloned()) else { continue };
                     let Some(welcome) = item.welcome else { continue };
@@ -775,6 +822,10 @@ impl Service {
                     }
                     if let Some(o) = item.origin {
                         fields["origin"] = json!(o);
+                    }
+                    if let Some(t) = item.ratchet_tree_blob {
+                        // M§6.4 (spec-gap 209): the Welcome left its tree out; where it is goes with the welcome
+                        fields["ratchet_tree_blob"] = t;
                     }
                     if let Some(s) = seq {
                         // spec-gap 83: the adding commit's seq — where the new member starts counting the group
@@ -822,6 +873,9 @@ impl Service {
                     if let Some(b) = &item.blobs {
                         fields["blobs"] = b.clone();
                     }
+                    if let Some(t) = item.ratchet_tree_blob.as_ref().filter(|_| class == "group-info" && item.class == "group-info") {
+                        fields["ratchet_tree_blob"] = t.clone(); // M§6.4 (spec-gap 209): a GroupInfo without its tree
+                    }
                     out.push(Out::Identity(to, wire::deposit(&self.key, "", now, group, &class, fields)));
                 }
                 _ => {}
@@ -858,6 +912,10 @@ impl Service {
                         // M§8.4 rule 6: the blobs this item references are replicated after it is stored
                         let blobs = item.blobs.as_ref().and_then(Value::as_array).into_iter().flatten().cloned();
                         self.replicate.extend(blobs.map(|b| (owner.to_string(), b)));
+                    }
+                    if let Some(tree) = item.ratchet_tree_blob.as_ref().filter(|_| matches!(item.class.as_str(), "welcome" | "group-info")) {
+                        // M§8.4 (2.0, spec-gap 210): the ratchet tree the item names is replicated as a manifest blob is
+                        self.replicate.push((owner.to_string(), tree.clone()));
                     }
                     let class = item.class.clone();
                     if let Some(o) = self.owned.get_mut(owner) {
@@ -965,30 +1023,24 @@ impl Service {
 /// Publish scheduled hints whose time has come on the hints nodes (W§4.5 "Publishing"; Hints Profile §10): each is
 /// the frame its device signed, posted as any publisher posts a hint. A node that does not take it is logged; the
 /// device's next scheduled hint follows within the hint's lifetime.
-async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<(String, dsip_wake::ScheduledHint)>) {
+async fn publish_scheduled(nodes: Vec<String>, ca: Option<PathBuf>, due: Vec<dsip_transport::waker::DueHint>) {
     let pem = ca.as_deref().and_then(|p| std::fs::read(p).ok());
     let Ok(client) = dsip_transport::hints::HintsClient::new(nodes, pem.as_deref()) else { return };
     dsip_transport::waker::publish_scheduled(client, due).await;
 }
 
-/// Verify a hub-forwarded welcome's `origin`: the adder device's signed `handshake` deposit, with its
-/// delegation (M§14.2). Returns what the mailbox machine checks: identity, group, `issued_at`.
-fn origin_of(compact: &str, ctx: &Context) -> Option<Value> {
-    let mut parts = compact.split('.');
-    let env = Envelope {
-        protected: parts.next()?.to_string(),
-        payload: parts.next()?.to_string(),
-        signature: parts.next()?.to_string(),
-    };
+/// Verify a hub-forwarded welcome's `origin`: the adder device's signed `welcome-origin` for this group and this
+/// Welcome (M§14.2; spec-gap 208). Returns what the mailbox machine checks: identity, group, `issued_at`.
+fn origin_of(compact: &str, group: &str, mls: &str, ctx: &Context) -> Option<Value> {
     // Verified as a credential: it is presented after its own delivery, so the replay window does not apply;
     // the machine bounds its age against the hub deposit instead.
-    let ver = envelope::verify_raw(&env, ctx, false).ok()?;
-    let p = &ver.payload;
-    if p["type"] != "deposit" || p["class"] != "handshake" {
-        return None;
+    match dsip_messaging::welcome_origin::verify(compact, group, mls, ctx) {
+        Ok(o) => Some(json!({"identity": o.identity, "group": group, "issued_at": o.issued_at})),
+        Err(code) => {
+            tracing::info!("welcome for {group}: its origin proves nothing ({code})");
+            None
+        }
     }
-    let identity = delegated_identity(&ver, ctx)?;
-    Some(json!({"identity": identity, "group": p["group"], "issued_at": p["issued_at"]}))
 }
 
 fn grant_payload(compact: &str, ctx: &Context) -> Option<Value> {
@@ -1033,7 +1085,7 @@ pub struct MailboxConfig {
     /// DID document files, re-read when resolving.
     pub resolver_files: Vec<PathBuf>,
     /// Fetch `did:web` documents over HTTPS (§7.2, §8.1), after [`MailboxConfig::resolver_files`]. `None`: only the
-    /// files (and `did:key`) verify.
+    /// files (and `did:dsip`) verify.
     pub did_web: Option<Arc<WebDocuments>>,
     /// Trust anchor for dialling peer mailboxes.
     pub ca: Option<PathBuf>,
@@ -1055,6 +1107,9 @@ pub struct MailboxConfig {
     /// How long a hub keeps fanning out to a member identity that acknowledges nothing, seconds (M§4.4
     /// `mls_retention_s`; spec-gap 119).
     pub mls_retention: i64,
+    /// How long a ratchet tree is kept after a deposit last named it, when no stored item names it, seconds (M§8.4
+    /// rule 8 `blob_retention_s`; 2.0, spec-gap 211).
+    pub blob_retention: i64,
     /// End an enrolled identity's enrolment once none of its devices has bound within `mls_retention` (M§4.1;
     /// spec-gap 130).
     pub release_idle: bool,
@@ -1091,6 +1146,7 @@ impl MailboxConfig {
             quota_bytes: 10_737_418_240,
             handover_wait: dsip_messaging::mailbox::HANDOVER_WAIT_S,
             mls_retention: dsip_messaging::hub::MLS_RETENTION_S,
+            blob_retention: dsip_messaging::mailbox::BLOB_RETENTION_S,
             release_idle: false,
             admission: false,
             drop_fanout_to: None,
@@ -1188,17 +1244,12 @@ impl MailboxServer {
         }
         std::fs::create_dir_all(&cfg.state)?;
         let key_path = cfg.state.join("service.key");
+        // Impl: the key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`)
         let key = if key_path.exists() {
-            let hex = std::fs::read_to_string(&key_path)?;
-            let mut seed = [0u8; 32];
-            for (i, c) in hex.trim().as_bytes().chunks(2).enumerate().take(32) {
-                seed[i] = std::str::from_utf8(c).ok().and_then(|c| u8::from_str_radix(c, 16).ok())
-                    .ok_or_else(|| bad("service.key", "not hex"))?;
-            }
-            KeyPair::from_seed(seed)
+            KeyPair::from_hex(&std::fs::read_to_string(&key_path)?).ok_or_else(|| bad("service.key", "not a key"))?
         } else {
             let k = KeyPair::generate();
-            std::fs::write(&key_path, k.seed().iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+            std::fs::write(&key_path, k.secret_hex())?;
             k
         };
         std::fs::write(cfg.state.join("service.did"), key.did())?;
@@ -1231,6 +1282,7 @@ impl MailboxServer {
             supported: Supported::all_known(),
             hubs: HashMap::new(),
             views: HashMap::new(),
+            trees: HashMap::new(),
             fanout: HashMap::new(),
             conversations: HashMap::new(),
             hub_refs: HashMap::new(),
@@ -1252,6 +1304,8 @@ impl MailboxServer {
             release_idle: cfg.release_idle,
             admission_refusals: HashMap::new(),
             mls_retention: cfg.mls_retention,
+            trees_named: BTreeMap::new(),
+            blob_retention: cfg.blob_retention,
             stats: status::Stats::new(now_s()),
             wakes: None,
             liveness: cfg.liveness,
@@ -1321,6 +1375,7 @@ impl MailboxServer {
                 let now = now_s();
                 st.catch_up(now);
                 st.retry_fanout(&service, restarted);
+                st.drop_old_trees(now);
                 let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut st.replicate_later).into_iter().partition(|(_, _, _, at)| *at <= now);
                 st.replicate_later = waiting;
                 // W§4.5: the scheduled hints whose time has come
@@ -1598,7 +1653,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                 let now = now_s();
                 // Addressed from the rejected hello's own (unverified) fields: it is only ever sent back on this socket.
                 let claimed = Envelope::from_frame(&first).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
-                let mut body = json!({"dsip": {"core": "1.0", "min_core": "1.0", "profiles": [], "extensions": [], "critical": []},
+                let mut body = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
                     "type": "error", "id": wire::new_id(now), "from": st.key.did(), "to": claimed["from"],
                     "reason": "transport.hello-rejected", "detail": r.code, "issued_at": now, "expires_at": now + wire::TTL_S});
                 if let Some(h) = claimed["id"].as_str() {
@@ -1789,9 +1844,28 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         }
     };
     st.seen.insert(inb.payload()["id"].as_str().unwrap_or(""), now, now);
+    if let Some(sha) = inb.payload()["ratchet_tree_blob"]["sha256"].as_str().filter(|s| is_sha256(s)) {
+        // M§8.4 (2.0, spec-gap 211): a tree is kept for `blob_retention_s` from the last deposit that named it
+        st.trees_named.insert(sha.to_string(), now);
+    }
+    if let Some(blob) = tree_to_fetch(&st, inb.payload()) {
+        // M§6.4 (spec-gap 209): a GroupInfo for this hub came without its tree, which is not a blob held here. It is
+        // fetched with the service unlocked, and kept for the dispatch below.
+        let (http, max) = (https_client(st.ca.as_deref()), st.max_blob_bytes);
+        drop(st);
+        let fetched = match http {
+            Ok(http) => fetch_tree(&http, &blob, max).await,
+            Err(_) => None,
+        };
+        st = service.lock().await;
+        if let Some(tree) = fetched {
+            st.trees.insert(s_of(&blob["sha256"]), tree);
+        }
+    }
     let signer = inb.device().to_string();
     st.stats.frame_in(inb.payload()["type"].as_str().unwrap_or(""));
     let outs = dispatch(service, &mut st, &inb, &frame, sender, bound_identity, &resolver, now);
+    st.trees.clear(); // one fetched for this deposit, if its dispatch did not come to use it
     let envs: Vec<&Envelope> = outs.iter().map(|o| match o { Out::Device(_, e) | Out::Identity(_, e) => e }).collect();
     st.stats.refusals_in(&envs);
     let mut replies = vec![];
@@ -1814,6 +1888,90 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
     }
     st.persist();
     replies
+}
+
+/// A blob name is a lowercase hex SHA-256 (M§5.6).
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `bytes` are the blob a `{uri, sha256, size}` reference names.
+fn is_blob(blob: &Value, bytes: &[u8]) -> bool {
+    blob["size"].as_u64() == Some(bytes.len() as u64) && blob["sha256"].as_str() == Some(hex_sha256(bytes).as_str())
+}
+
+/// The ratchet tree a `ratchet_tree_blob` names, when it is a blob this mailbox holds: read and checked.
+fn stored_tree(st: &Service, blob: &Value) -> Option<Vec<u8>> {
+    let sha = blob["sha256"].as_str().filter(|s| is_sha256(s))?;
+    std::fs::read(st.blob_dir.join(sha)).ok().filter(|bytes| is_blob(blob, bytes))
+}
+
+/// The `ratchet_tree_blob` of a `group-info` deposit for this hub whose GroupInfo carries no tree and whose blob is
+/// not held here: it has to be fetched before the deposit is dispatched.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209), M§6.5 rule 6.
+fn tree_to_fetch(st: &Service, p: &Value) -> Option<Value> {
+    if p["type"] != "deposit" || p["class"] != "group-info" || p["to"].as_str() != Some(st.key.did().as_str()) {
+        return None;
+    }
+    let blob = p.get("ratchet_tree_blob").filter(|b| b.is_object() && b["sha256"].as_str().is_some_and(is_sha256))?;
+    let bytes = p["mls"].as_str().and_then(dsip_core::b64::decode)?;
+    if dsip_mls::group_info_has_tree(&bytes) != Some(false) || blob["size"].as_i64().is_none_or(|s| s > st.max_blob_bytes) {
+        return None;
+    }
+    if stored_tree(st, blob).is_some() {
+        return None;
+    }
+    Some(blob.clone())
+}
+
+/// Fetch the ratchet tree a `ratchet_tree_blob` names from its `uri`: the bytes, when they are the reference's.
+///
+/// Spec: M§6.4 — the `sha256` and `size` are verified before the tree is given to MLS.
+/// Impl: one attempt. The profile has a fetch that finds nothing tried again as for a content blob; a hub answers
+/// the deposit now, as it answers a GroupInfo it cannot read, and the depositor deposits again (spec-gap 129 for a
+/// group that moves here).
+async fn fetch_tree(http: &reqwest::Client, blob: &Value, max: i64) -> Option<Vec<u8>> {
+    let uri = blob["uri"].as_str()?;
+    let resp = match http.get(uri).send().await {
+        Ok(r) if r.status().as_u16() == 200 => r,
+        Ok(r) => {
+            tracing::info!("ratchet tree {uri}: {}", r.status());
+            return None;
+        }
+        Err(e) => {
+            tracing::info!("ratchet tree {uri}: {e}");
+            return None;
+        }
+    };
+    // no more is read than the reference names, and never more than a blob may be here
+    let size = blob["size"].as_u64().filter(|s| *s <= max.max(0) as u64)? as usize;
+    let mut resp = resp;
+    let mut body = Vec::with_capacity(size);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > size {
+            break;
+        }
+    }
+    if !is_blob(blob, &body) {
+        tracing::info!("ratchet tree {uri}: not the bytes its reference names");
+        return None;
+    }
+    Some(body)
+}
+
+/// The ratchet tree for a `group-info` deposit that names one (M§6.4): the one fetched for it, a blob held here, or
+/// the tree of the view this hub already keeps of the group when that is the tree the reference names.
+///
+/// Impl: the profile names only the `uri`; a tree this mailbox can already prove is the one named saves the fetch
+/// (spec-gap 209).
+fn deposited_tree(st: &mut Service, p: &Value, group: &str) -> Option<Vec<u8>> {
+    let blob = p.get("ratchet_tree_blob").filter(|b| b.is_object())?;
+    let fetched = blob["sha256"].as_str().and_then(|sha| st.trees.remove(sha));
+    fetched
+        .or_else(|| stored_tree(st, blob))
+        .or_else(|| st.views.get(group).and_then(|v| v.ratchet_tree().ok()).filter(|t| is_blob(blob, t)))
 }
 
 /// Route one verified message to the right state machine (M§5, M§6.5, M§6.6).
@@ -1900,7 +2058,7 @@ fn dispatch(
                     w["via_hub"] = json!(true);
                     w["issued_at"] = p["issued_at"].clone();
                     w.as_object_mut().expect("object").remove("adder_identity");
-                    if let Some(o) = p["origin"].as_str().and_then(|o| origin_of(o, &ctx)) {
+                    if let Some(o) = p["origin"].as_str().and_then(|o| origin_of(o, &group, p["mls"].as_str().unwrap_or(""), &ctx)) {
                         w["origin"] = o;
                     }
                 }
@@ -1964,7 +2122,8 @@ fn dispatch(
             }
             let mut item = item;
             if class == "handshake" {
-                item.origin = Envelope::from_frame(frame).ok().map(|e| format!("{}.{}.{}", e.protected, e.payload, e.signature));
+                // M§14.2 (spec-gap 208): the adder's `welcome-origin`, copied unchanged onto the welcome this hub forwards
+                item.origin = p["origin"].as_str().map(String::from);
             }
             hub_deposit(st, &p, &device, &identity, item, resolver, now)
         }
@@ -2156,8 +2315,9 @@ fn hub_deposit(
     let mut refreshed = None;
     let mut returning = None;
     if class == "group-info" {
-        // Bootstrap or refresh the public view (M§6.5 rule 6).
-        match HubView::from_group_info(&bytes) {
+        // Bootstrap or refresh the public view (M§6.5 rule 6); its tree is in the GroupInfo, or the blob it names (M§6.4).
+        let tree = deposited_tree(st, p, &group);
+        match HubView::from_group_info_with_tree(&bytes, tree.as_deref()) {
             Ok(view) if st.hubs.contains_key(&group) => {
                 // spec-gap 128: a handover group-info whose GroupInfo names this hub again brings back a group that left;
                 // the hub machine gets its epoch and roster (and refuses it unless the group had moved away)
@@ -2263,7 +2423,7 @@ fn hub_deposit(
 
 /// Deposit into a member identity's mailbox (M§6.5 rule 5), on the connection kept for that identity; the mailbox is
 /// resolved when the connection is dialled: its DID document (M§4.2, authoritative), or for an identity with no
-/// document its reachability hint's `DSIPMailbox` endpoint (M§4.2 `did:key`; §8.1 rule 6: a hint, never authority),
+/// document its reachability hint's `DSIPMailbox` endpoint (M§4.2 `did:dsip`; §8.1 rule 6: a hint, never authority),
 /// looked up on the hints nodes (DHT Hints Profile §10). The deposit is addressed to the resolved mailbox there —
 /// or, when that mailbox is this service, taken in-process. An identity enrolled here (spec-gap 115) whose hint
 /// names another mailbox is reached there: what it advertises decides, not where it once bound.
@@ -2324,10 +2484,10 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 }
 
 /// Resolve `identity`'s mailbox to `(mailbox DID, uri)`: the document's entries through the vector-pinned
-/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select`)
+/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_with`)
 /// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
 /// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
-async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String)> {
+async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String, bool)> {
     // M§4.2: the identity's own document first, fetched when it is a did:web the files do not hold.
     let web = {
         let st = service.lock().await;
@@ -2340,7 +2500,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
         let st = service.lock().await;
         let resolver = st.resolver();
         if let Some(cached) = st.hinted.get(identity).filter(|(_, _, exp)| *exp > now_s()) {
-            return Some((cached.0.clone(), cached.1.clone()));
+            return Some((cached.0.clone(), cached.1.clone(), false));
         }
         (document_mailboxes(identity, &resolver), st.hints_nodes.clone(), st.ca.clone())
     };
@@ -2360,6 +2520,8 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                 b.build().ok()?
             };
             let mut frames: Vec<String> = vec![];
+            // DHT Hints Profile §5, §10: the credential bundles the nodes return, each hint verified with the one it names
+            let mut bundles: Vec<String> = vec![];
             for n in &nodes {
                 let url = format!("{}/dsip/v1/hints/{}", n.trim_end_matches('/'), identity);
                 match http.get(&url).send().await {
@@ -2370,6 +2532,11 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                                 frames.push(f.to_string());
                             }
                         }
+                        for b in v["credentials"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            if !bundles.iter().any(|x| x == b) {
+                                bundles.push(b.to_string());
+                            }
+                        }
                     }
                     Ok(r) => tracing::info!("hints for {identity} at {n}: {}", r.status()),
                     Err(e) => tracing::info!("hints for {identity} at {n}: {e}"),
@@ -2377,7 +2544,9 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             }
             let resolver = StaticResolver::default();
             let ctx = Context::new(now_s(), &resolver);
-            let (winner, _) = dsip_dht::record::select(&frames, &ctx);
+            // a bundle is found by hashing what was received, so a node cannot pass one off as another
+            let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b.as_bytes()) == name).map(|b| b.clone().into_bytes());
+            let (winner, _) = dsip_dht::record::select_with(&frames, &ctx, &held);
             let Some(hint) = winner.filter(|h| h.subject == identity) else {
                 // Impl (DSIP spec-gap 196): an identity enrolled here (M§4.1) whose hint has lapsed is delivered to
                 // here. A hint lives an hour and only a device re-signs it, so a sleeping phone has none: without
@@ -2386,7 +2555,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
                 let st = service.lock().await;
                 if st.serves(identity) {
                     tracing::info!("no document and no verified hint for {identity}, which is enrolled here: delivered here");
-                    return Some((st.key.did(), String::new()));
+                    return Some((st.key.did(), String::new(), false));
                 }
                 tracing::info!("no mailbox for {identity}: no document held and no verified hint on {} node(s)", nodes.len());
                 return None;
@@ -2398,6 +2567,15 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             let mut st = service.lock().await;
             if let Some(e) = entries.first() {
                 st.hinted.insert(identity.to_string(), (s_of(&e["mailbox"]), s_of(&e["uri"]), hint.expires_at.min(now_s() + HINT_REUSE_S)));
+            } else if st.serves(identity) {
+                // Impl (DSIP spec-gap 196): a hint that names no mailbox says nothing of where the identity's mail
+                // goes, as no hint does, so an identity enrolled here is delivered to here. A device signs such a
+                // hint between binding its relay and binding its mailbox; a GroupInfo fanned out in that moment has
+                // no seq and is not sent again, and without this the identity's next device finds nothing to join
+                // its personal group from (M§6.8). Only that is delivered on such a hint (`true` below): the device may
+                // equally be on its way to another mailbox, and what the hub sends again waits for the hint that says.
+                tracing::info!("the hint for {identity}, which is enrolled here, names no mailbox: what is not sent again is delivered here");
+                return Some((st.key.did(), String::new(), true));
             }
             ("hint_entries", entries)
         }
@@ -2405,7 +2583,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
     let choice = select_mailbox(&json!({source: entries}));
     let mailbox_did = choice["selected"].as_str().map(String::from)?;
     let uri = entries.iter().find(|e| e["mailbox"] == json!(mailbox_did)).and_then(|e| e["uri"].as_str()).unwrap_or_default().to_string();
-    Some((mailbox_did, uri))
+    Some((mailbox_did, uri, false))
 }
 
 /// Send on the connection kept for `target`, dialling it first if needed.
@@ -2442,16 +2620,20 @@ async fn peer_task(
     let identity = target.key().to_string();
     let resolved = match target {
         PeerTarget::Identity(id) => resolve_mailbox(&service, &id).await,
-        PeerTarget::Service { did, uri } => Some((did, uri)),
+        PeerTarget::Service { did, uri } => Some((did, uri, false)),
     };
     let outcome = match resolved {
-        Some((mailbox_did, _)) if mailbox_did == key.did() => {
+        Some((mailbox_did, _, unsent_only)) if mailbox_did == key.did() => {
             // The member's mailbox is this service: in-process (M§6.5 rule 5). The resolution is re-done when this
             // task ends: once its reuse bound has passed (spec-gap 116: HINT_REUSE_S from the resolution, however busy
             // the task — a member that moved away keeps sending through its old groups), or at once when this mailbox
             // refuses a delivery for the member (it registered the group elsewhere, or has moved on), so the hub
             // follows the hint.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(HINT_REUSE_S as u64);
+            // Impl (DSIP spec-gap 196): on a hint that names no mailbox the task takes what is already waiting and
+            // ends, and of that delivers only what the hub would not send again; the rest is left to the hub's retry,
+            // which resolves anew, as it was before such a hint counted for anything.
+            let reuse = if unsent_only { 0 } else { HINT_REUSE_S as u64 };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(reuse);
             loop {
                 let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
                 let mut st = service.lock().await;
@@ -2464,6 +2646,10 @@ async fn peer_task(
                         let mut dep = wire::payload_of(&env).unwrap_or_default();
                         let (group, class, id) = (s_of(&dep["group"]), s_of(&dep["class"]), s_of(&dep["id"]));
                         let seq = dep["seq"].as_i64().unwrap_or(-1);
+                        if unsent_only && (seq >= 0 || class == "welcome") {
+                            tracing::info!("{identity}'s hint names no mailbox: {class} seq {} in {group} waits for one that does (queued, retried)", dep["seq"]);
+                            continue;
+                        }
                         dep["to"] = json!(st.key.did());
                         let env = envelope::sign(&dep, &st.key, &st.key.kid());
                         let frame = env.frame();
@@ -2529,7 +2715,7 @@ async fn peer_task(
             }
             Ok(())
         }
-        Some((mailbox_did, uri)) => {
+        Some((mailbox_did, uri, _)) => {
             let dropped = service.lock().await.drop_fanout_to.as_deref() == Some(mailbox_did.as_str());
             if dropped {
                 tracing::info!("dropping fan-out to {mailbox_did} (fault injection: --drop-fanout-to)");
@@ -2704,11 +2890,13 @@ mod tests {
         wire::payload_of(env).expect("payload")
     }
 
-    /// The phone's case: 54 items, about 830 bytes each, too many for one frame. Spec: M§5.4, §13.2.
+    /// The phone's case: 54 items, too many for one frame. Under 2.0 an MLS application message is 2.5 KB at the
+    /// least (its ML-DSA-44 signature, M§6.1) and the frame cap 524,288 bytes: about 12,000 bytes each here.
+    /// Spec: M§5.4, §13.2.
     #[test]
     fn a_page_too_big_for_one_frame_is_cut_at_the_cap_and_says_where_to_go_on() {
         let key = KeyPair::generate();
-        let items = items_of(54, 830);
+        let items = items_of(54, 12000);
         assert!(build(&key)(items.clone(), Value::Null).frame().len() > dsip_core::WS_MAX_ENVELOPE_BYTES, "the whole page must not fit");
         let env = wire::fit_items(items.clone(), Value::Null, build(&key));
         let p = page(&env);

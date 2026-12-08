@@ -19,7 +19,7 @@ use dsip_mls::{Device, MlsError};
 const NOW: i64 = 1_790_000_000;
 
 fn delegation(identity: &KeyPair, device: &KeyPair) -> String {
-    let p = delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.messaging"]);
+    let p = delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.messaging"], Some(&device.mls_public()));
     let e = sign(&p, identity, &identity.kid());
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
@@ -51,7 +51,7 @@ fn device_state_survives_restart_and_rolls_back_atomically() {
     let db = dir.join("device.sqlite");
 
     let (ai, ad) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
-    let alice = Device::new(KeyPair::from_seed(ad.seed()), delegation(&ai, &ad));
+    let alice = Device::new(ad.clone(), delegation(&ai, &ad));
     let gid = b"01M2PERSISTGROUP000000000".to_vec();
     let conv = serde_json::to_vec(&json!({"conversation": "c", "kind": "direct", "hub": {"did": "h", "uri": "u"}, "successor_of": null})).unwrap();
 

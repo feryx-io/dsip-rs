@@ -30,7 +30,7 @@ fn keys(seed: u8, name: &str) -> IdentityKeys {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([seed.wrapping_add(100); 32]);
     let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400,
-                                                            &["dsip.signaling", "dsip.media.interactive"]);
+                                                            &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 
@@ -159,7 +159,7 @@ fn pair(answer: AnswerPolicy) -> (Side, Side) {
 
 /// An `error` as a relay without `sealed-body/1.0` answers a sealed invite (§10.4, §11.3), signed by `by`.
 fn refusal(by: &mut Side, to: &str, session: &str) -> String {
-    let dsip = json!({"core": "1.0", "min_core": "1.0", "profiles": [], "extensions": [], "critical": []});
+    let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
     by.core.sign_payload(json!({"dsip": dsip, "type": "error", "to": to, "session": session, "in_reply_to": session,
                                 "reason": "session.unsupported-critical-extension"}), NOW, 30).unwrap()
 }
@@ -451,6 +451,9 @@ fn a_recording_declined_by_policy_rejects_the_call() {
 fn a_sealed_call_refused_as_an_unknown_critical_extension_is_placed_once_more_in_clear() {
     let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig { seal: true, ..Default::default() });
     let mut b = Side::new(2, "Bob", CallsConfig::default(), CoreConfig::default());
+    // §7.2, §10.4 rule 3: a `did:dsip` is sealed to the `#ka` of its key record, which Alice holds (as its hint's
+    // bundle gives it); a key agreement key is never derived from the DID
+    assert_eq!(a.core.hold_key_records(&[KeyPair::from_seed([2; 32]).record_b64()]), 1);
     let sid = place(&mut a, &b);
     assert!(a.sent_of("invite")[0].get("media").is_none(), "the invite went out sealed: {:?}", a.sent_of("invite")[0]);
     // what a relay without sealed-body/1.0 answers (§10.4, §11.3)
@@ -477,12 +480,12 @@ fn a_sealed_call_refused_as_an_unknown_critical_extension_is_placed_once_more_in
 
 #[test]
 fn a_sealed_invite_goes_to_the_key_the_callees_key_agreement_delegation_names() {
-    // core §7.3, §10.4 rule 3 (spec-gap 179): Bob's identity delegated an X25519 key; his device holds that alone
+    // core §7.3, §10.4 rule 3 (spec-gap 179): Bob's identity delegated an X-Wing key; his device holds that alone
     let bob_identity = KeyPair::from_seed([2; 32]);
     let secret = [42u8; 32];
-    let public = dsip_core::hpke::x25519_public(&secret);
+    let public = dsip_core::hpke::xwing_public(&secret);
     let payload = json!({"type": "KeyAgreementDelegation", "subject": bob_identity.did(),
-                         "key": dsip_core::did::multibase_x25519(&public), "issued_at": NOW - 60, "expires_at": NOW + 86_400});
+                         "key": dsip_core::b64::encode(&public), "issued_at": NOW - 60, "expires_at": NOW + 86_400});
     let credential: Value = serde_json::from_str(&sign(&payload, &bob_identity, &bob_identity.kid()).frame()).unwrap();
 
     let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig { seal: true, ..Default::default() });

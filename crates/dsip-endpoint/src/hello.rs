@@ -2,7 +2,7 @@
 //!
 //! Spec: §13.2 — the first envelope on a connection MUST be a client `hello`;
 //! the relay's `hello` MUST echo the client id in `in_reply_to` (§20.5) and
-//! carry `capabilities.max_envelope_bytes = 65536`.
+//! carry `capabilities.max_envelope_bytes = 524288`.
 
 use serde_json::{json, Value};
 
@@ -16,7 +16,7 @@ use crate::core::IdentityKeys;
 use crate::verify::{verify_frame, SeenIds};
 
 /// The binding identifier.
-pub const BINDING: &str = "ws/1.0";
+pub const BINDING: &str = "ws/2.0";
 
 /// Build and sign a client `hello` (`on_behalf_of` = our identity, delegation inline). Returns (id, envelope).
 pub fn client_hello(keys: &IdentityKeys, supported: &Supported, id: &str, now: i64) -> Envelope {

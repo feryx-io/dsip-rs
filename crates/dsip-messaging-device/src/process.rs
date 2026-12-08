@@ -112,8 +112,17 @@ fn leaf_device(group: &MlsGroup, idx: LeafNodeIndex) -> String {
 /// `class` the item's class (`welcome`, else a handshake or application message), `me` this device's identity.
 pub fn process<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8], ctx: &Context,
                                    me: &str) -> Result<Outcome, MlsError> {
+    process_with_tree(mls, group, class, bytes, None, ctx, me)
+}
+
+/// [`process()`], for a welcome made without the `ratchet_tree` extension: `tree` is the blob its item's
+/// `ratchet_tree_blob` names, already checked against that reference's `sha256` and `size`.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209).
+pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8],
+                                             tree: Option<&[u8]>, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
     if class == "welcome" {
-        let (joined, adder) = match mls.join_from(bytes) {
+        let (joined, adder) = match mls.join_from_with_tree(bytes, tree) {
             Ok(g) => g,
             Err(e) if e.0.contains("NoMatchingKeyPackage") => return Ok(Outcome::NotForDevice),
             Err(e) => return Err(e),

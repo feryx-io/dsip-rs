@@ -19,7 +19,7 @@ use dsip_transport::verify::SeenIds;
 async fn bind(relay: &RelayServer, seed: u8) -> (Connection, tokio::task::JoinHandle<()>) {
     let now = now_s();
     let (identity, device) = (KeyPair::from_seed([seed; 32]), KeyPair::from_seed([seed.wrapping_add(100); 32]));
-    let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"]);
+    let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
     let (ours, theirs) = tokio::io::duplex(1 << 17);
     let r = relay.clone();
     let served = tokio::spawn(async move {
@@ -71,7 +71,7 @@ async fn a_client_whose_relay_went_silent_gives_the_connection_up() {
     let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig::default());
     let now = now_s();
     let (identity, device) = (KeyPair::from_seed([3; 32]), KeyPair::from_seed([103; 32]));
-    let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"]);
+    let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
     // the path between them, which stops carrying anything when told to and closes neither end
     let (ours, mut path_a) = tokio::io::duplex(1 << 17);
     let (mut path_b, theirs) = tokio::io::duplex(1 << 17);

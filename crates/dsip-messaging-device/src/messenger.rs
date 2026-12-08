@@ -3,7 +3,7 @@
 //! and results are still JSON text until B3b). The host moves frames between it and the mailbox and keeps the clock. The browser (`dsip-wasm`) and dsip-msg are its hosts,
 //! which set its timeouts and nothing else of its behaviour.
 //!
-//! Spec: M§4.2 (the mailbox a `did:key` identity names in its reachability hint; the peer's found the same way),
+//! Spec: M§4.2 (the mailbox a `did:dsip` identity names in its reachability hint; the peer's found the same way),
 //! M§4.3 (bind with a verified `hello`; the delegation carries `dsip.messaging`), M§5.2–M§5.5 (`deposit`,
 //! `accepted`, `sync`/`items`, `key-packages`/`key-package-fetch`), M§6.2 (every leaf authenticated), M§6.4 (wire
 //! forms), M§6.5 (a commit is applied only on the hub's `accepted`; refusals as the vector-pinned `CommitRetry`
@@ -46,12 +46,13 @@ use crate::commits::{self, Answer, Change, Synced};
 use crate::history::{self, Decision, Restored};
 use crate::receipts::{self, Emission};
 use crate::successors::{self, Converge, Create, Successors};
-use crate::{archive, blob, calls, first_contact, key_packages, CallLog, process, recording, Deposit, Deposits, History, Inbound, MemoryStore, Outbox, Outcome,
+use crate::{archive, blob, calls, first_contact, key_packages, CallLog, process_with_tree, recording, Deposit, Deposits, History, Inbound, MemoryStore, Outbox, Outcome,
     Receipts, Retry, Route};
 use crate::Store;
 use crate::events::{Event, HandedOver, NewRecorder, OpInfo, Rejected, SuccessorDue, Ui};
-use crate::types::{Available, ArchiveKey, BlobRef, CallEnded, CallLeg, CallRecorded, Conversation, FetchDecision, Granted, Hub, Introduction,
+use crate::types::{Available, ArchiveKey, BlobRef, TreeFetch, TreeUpload, CallEnded, CallLeg, CallRecorded, Conversation, FetchDecision, Granted, Hub, Introduction,
     KeyPackageDevice, Outage, ReceiptPolicy, RecordingAccepted, SealedBlob, Sent};
+use dsip_messaging::checks::MAX_MLS_BYTES;
 use dsip_messaging::client::{registration_on_removal, GapTracker, MoveArrival, Resume};
 use dsip_messaging::verify::verify_frame;
 use dsip_messaging::mls_wire::{open, seal, SealUse};
@@ -95,6 +96,37 @@ struct Conv {
     receipts: Receipts,
     /// The epoch this device joined at: items from before are history (M§12.3), not for this device's MLS state.
     joined_epoch: u64,
+}
+
+/// A welcome whose ratchet tree is a blob this device does not hold yet (M§6.4), and what arrived for its group
+/// since: processed in order once the host hands the tree in.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TreeWait {
+    /// The item's `ratchet_tree_blob`: `{uri, sha256, size}`.
+    blob: Value,
+    /// The welcome, then the group's handshake and application items after it, as they came.
+    items: Vec<Value>,
+}
+
+/// A ratchet tree the host has still to upload (M§6.4), and the deposits that name it.
+#[derive(Clone, Default)]
+struct TreeOut {
+    tree: Vec<u8>,
+    /// Where it goes: `{blob_endpoint}/{sha256}`, as the deposits name it.
+    uri: String,
+    deposits: BTreeSet<String>,
+}
+
+/// How many uploaded trees are remembered, so a GroupInfo that follows its commit names the same blob without a second
+/// upload.
+const TREES_REMEMBERED: usize = 8;
+
+/// Why an Add was not proposed as given ([`Messenger::propose_if_it_fits`]).
+enum Fit {
+    /// Refused for a reason that taking less would not change.
+    Refused(Error),
+    /// Its deposit does not fit a frame, or its commit `MAX_MLS_BYTES`.
+    TooLarge(Error),
 }
 
 /// A membership change this device proposes (M§6.5): re-proposed after a lost conflict while still needed.
@@ -242,7 +274,8 @@ impl Pending {
 /// Messaging Profile asks a device to keep (M§5.4, M§8.5). The host moves frames between it and the mailbox.
 pub struct Messenger<S: Store = MemoryStore> {
     keys: IdentityKeys,
-    /// The identity's X25519 key agreement secrets, the delegated key's first (core §7.3, spec-gap 179).
+    /// The identity's X-Wing key agreement secrets (32-byte seeds), the delegated key's first, then the identity
+    /// key's own `#ka` (core §7.2, §7.3, spec-gap 179).
     key_agreement_secrets: Vec<[u8; 32]>,
     /// Verified key agreement delegations of other identities, from their hints (core §7.3): introductions to them are
     /// sealed to the key the current one names.
@@ -341,6 +374,24 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// Object keys of the messages this device's user deleted ([`Messenger::forget_message`]): kept out of `shown`'s
     /// rebuild, so a copy from the archive or MLS is not shown again.
     forgotten: BTreeSet<String>,
+    /// This identity's mailbox's `blob_endpoint` (M§4.3), where a ratchet tree too large to inline is uploaded (M§6.4),
+    /// once the host has said it ([`Messenger::set_blob_endpoint`]). Not saved: said again at every binding.
+    blob_endpoint: Option<String>,
+    /// Ratchet trees for the host to upload, by SHA-256 (M§6.4, spec-gap 209).
+    tree_uploads: BTreeMap<String, TreeOut>,
+    /// SHA-256 of the trees last uploaded, oldest first.
+    trees_uploaded: Vec<String>,
+    /// Welcomes waiting for their ratchet tree, by group (M§6.4).
+    tree_wait: BTreeMap<String, TreeWait>,
+    /// Groups this device joins by external commit once the tree of their GroupInfo is fetched (M§6.4, M§6.8).
+    rejoin_wait: BTreeSet<String>,
+    /// Ratchet trees the host fetched, checked against their reference, by SHA-256, until used. Not saved.
+    trees: BTreeMap<String, Vec<u8>>,
+    /// The `ratchet_tree_blob` of each group's latest GroupInfo, when it came without its tree (M§6.4).
+    group_info_tree: BTreeMap<String, Value>,
+    /// The devices still to add to a group once the commit before them is accepted: what one commit could not carry
+    /// (M§7.2 "What one commit can add"; 2.0, spec-gap 212).
+    adds_waiting: BTreeMap<String, Op>,
 }
 
 impl Messenger<MemoryStore> {
@@ -366,7 +417,9 @@ impl<S: Store> Messenger<S> {
     /// returned (null for a fresh device).
     pub fn open(identity_json: &str, mailbox_did: &str, mailbox_uri: &str, store: S, state: &Value, now: f64) -> Result<Messenger<S>, Error> {
         let id: Value = serde_json::from_str(identity_json).map_err(err)?;
-        let device = KeyPair::from_seed(unhex(id["device_seed_hex"].as_str().unwrap_or(""))?);
+        // Impl: a key is kept as the hex of its 128 secret bytes (`KeyPair::secret_hex`); the member keeps its 1.0
+        // name, and one 32-byte seed is read too (`KeyPair::from_hex`)
+        let device = KeyPair::from_hex(id["device_seed_hex"].as_str().unwrap_or("")).ok_or_else(|| Error::from("device_seed_hex is not a key"))?;
         let delegation = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| Error::from(format!("{:?}", v.code)))?;
         let keys = IdentityKeys {
             identity: id["identity"].as_str().unwrap_or("").to_string(),
@@ -374,12 +427,12 @@ impl<S: Store> Messenger<S> {
             delegation: delegation.clone(),
             display_name: id["display_name"].as_str().unwrap_or("").to_string(),
         };
-        let controller_seed = id["controller_seed_hex"].as_str().and_then(|h| unhex(h).ok());
+        let controller = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex);
         let key_agreement_secrets: Vec<[u8; 32]> = id["key_agreement_secret_hex"]
             .as_str()
             .and_then(|h| unhex(h).ok())
             .into_iter()
-            .chain(controller_seed.map(|s| dsip_messaging::first_contact::x25519_from_ed25519_seed(&s)))
+            .chain(controller.map(|c| c.ka_seed()))
             .collect();
         let mls = Device::with_provider(device, compact(&delegation), store);
         let st = state;
@@ -450,6 +503,18 @@ impl<S: Store> Messenger<S> {
             leaving: serde_json::from_value(st["leaving"].clone()).unwrap_or_default(),
             roster_log: serde_json::from_value(st["roster_log"].clone()).unwrap_or_default(),
             forgotten: serde_json::from_value(st["forgotten"].clone()).unwrap_or_default(),
+            blob_endpoint: None,
+            tree_uploads: st["tree_uploads"].as_object().into_iter().flatten()
+                .map(|(sha, u)| (sha.clone(), TreeOut { tree: unb64(&u["tree"]), uri: s_of(&u["uri"]),
+                                                        deposits: serde_json::from_value(u["deposits"].clone()).unwrap_or_default() }))
+                .collect(),
+            trees_uploaded: serde_json::from_value(st["trees_uploaded"].clone()).unwrap_or_default(),
+            tree_wait: serde_json::from_value(st["tree_wait"].clone()).unwrap_or_default(),
+            rejoin_wait: serde_json::from_value(st["rejoin_wait"].clone()).unwrap_or_default(),
+            trees: BTreeMap::new(),
+            group_info_tree: serde_json::from_value(st["group_info_tree"].clone()).unwrap_or_default(),
+            adds_waiting: st["adds_waiting"].as_object().into_iter().flatten()
+                .filter_map(|(g, op)| Some((g.clone(), Op::from_json(op)?))).collect(),
         };
         if let Some(t) = st["hub_timeout"].as_i64() {
             m.outbox.hub_timeout = t;
@@ -491,7 +556,13 @@ impl<S: Store> Messenger<S> {
             "conversation": c.conversation, "kind": c.kind, "hub": {"did": c.hub.0, "uri": c.hub.1}, "peer": c.peer, "joined_epoch": c.joined_epoch,
         }))).collect();
         let archive: serde_json::Map<String, Value> = self.archive_keys.iter().map(|(a, (k, at))| (a.clone(), json!({"key": b64(k), "created_at": at}))).collect();
+        let tree_uploads: serde_json::Map<String, Value> =
+            self.tree_uploads.iter().map(|(sha, u)| (sha.clone(), json!({"tree": b64(&u.tree), "uri": u.uri, "deposits": u.deposits}))).collect();
+        let adds_waiting: serde_json::Map<String, Value> = self.adds_waiting.iter().map(|(g, op)| (g.clone(), op.to_json())).collect();
         json!({
+            "adds_waiting": adds_waiting,
+            "tree_uploads": tree_uploads, "trees_uploaded": self.trees_uploaded,
+            "tree_wait": self.tree_wait, "rejoin_wait": self.rejoin_wait, "group_info_tree": self.group_info_tree,
             "convs": convs, "personal": self.personal, "resume": self.resume.snapshot(), "own": self.own, "outbox": self.outbox.items,
             "messages": self.messages, "grants_held": self.grants_held, "archive_keys": archive, "group_info": self.group_info,
             "held_items": self.held_items, "requests": self.requests, "held_archive": self.held_archive, "restored": self.restored.items(),
@@ -606,7 +677,8 @@ impl<S: Store> Messenger<S> {
             match self.external_commit(&gid, now_i) {
                 Ok(frame) => {
                     self.retries.insert(gid, (Retry::default(), Op::Rejoin));
-                    out.push(Event::send(frame));
+                    // empty: the GroupInfo's tree is fetched first (M§6.4), and the commit follows it
+                    out.extend(Some(frame).filter(|f| !f.is_empty()).map(Event::send));
                 }
                 Err(e) => out.push(Event::Error { error: e.0, group: Some(gid), reason: None, detail: None }),
             }
@@ -785,7 +857,8 @@ impl<S: Store> Messenger<S> {
         }
         let frame = self.external_commit(gid, now as i64)?;
         self.retries.insert(gid.to_string(), (Retry::default(), Op::Rejoin));
-        Ok(vec![frame])
+        // M§6.4: none while the GroupInfo's ratchet tree is fetched ([`Messenger::tree_fetches`]); the commit follows it
+        Ok(Some(frame).filter(|f| !f.is_empty()).into_iter().collect())
     }
 
     /// A callee leg of this device ended (M§13.3): whether it sends a `call-event` to the personal group, by the
@@ -1008,8 +1081,8 @@ impl<S: Store> Messenger<S> {
     /// `nonce ‖ ciphertext ‖ tag`.
     pub fn seal_blob(&self, plain_b64: &str) -> SealedBlob {
         let plain = dsip_core::b64::decode(plain_b64).unwrap_or_default();
-        let key = KeyPair::generate().seed();
-        let nonce: [u8; 12] = KeyPair::generate().seed()[..12].try_into().expect("12 bytes");
+        let key: [u8; 32] = dsip_core::keys::random();
+        let nonce: [u8; 12] = dsip_core::keys::random();
         let sealed = blob::seal_blob(&key, &nonce, &plain);
         SealedBlob { sealed: b64(&sealed.bytes), key: b64(&key), sha256: sealed.sha256, size: sealed.bytes.len() }
     }
@@ -1099,7 +1172,180 @@ impl<S: Store> Messenger<S> {
             .map_err(|v| v.code.and_then(|c| serde_json::to_value(c).ok()).and_then(|c| c.as_str().map(String::from)).unwrap_or_default())
     }
 
-    /// The mailbox sent a frame over the `ws/1.0` cap (§13.2), which the connection refused: the next `sync` asks for
+    /// This identity's mailbox's `blob_endpoint` (M§4.3), as its `hello` advertised it (`capabilities.mailbox`): where
+    /// the ratchet tree of a group too large to inline it is uploaded (M§6.4). The host says it at every binding.
+    ///
+    /// Impl: by saying it a host takes on the uploads ([`Messenger::tree_uploads`]). Until it does, a commit or a
+    /// GroupInfo that needs its tree apart is refused here, with an error that says so, and nothing is deposited that
+    /// names a blob nobody uploads.
+    pub fn set_blob_endpoint(&mut self, endpoint: Option<String>) {
+        self.blob_endpoint = endpoint;
+    }
+
+    /// The ratchet trees to upload before the deposits that name them are sent. A commit whose Welcome, or a GroupInfo
+    /// that, would pass `MAX_MLS_BYTES` with its ratchet tree inline is made without it, and its deposit names the
+    /// tree as `ratchet_tree_blob`, at this identity's mailbox ([`Messenger::set_blob_endpoint`]). The engine does no
+    /// I/O: after every call that returned frames, the host `PUT`s each of these to its `uri`, authorized by
+    /// [`Messenger::blob_put`], and then says [`Messenger::tree_uploaded`] — or [`Messenger::tree_upload_failed`],
+    /// and does not send the frames of its `deposits`.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209), M§5.6.
+    /// Impl: the blob is uploaded before the deposit goes, so nobody is handed a reference that serves nothing; the
+    /// spec orders neither.
+    pub fn tree_uploads(&self) -> Vec<TreeUpload> {
+        self.tree_uploads.iter().map(|(sha, u)| TreeUpload {
+            uri: u.uri.clone(), sha256: sha.clone(), size: u.tree.len(), tree: b64(&u.tree), deposits: u.deposits.iter().cloned().collect(),
+        }).collect()
+    }
+
+    /// The host uploaded the ratchet tree `sha256` ([`Messenger::tree_uploads`]).
+    pub fn tree_uploaded(&mut self, sha256: &str) {
+        if self.tree_uploads.remove(sha256).is_some() {
+            self.trees_uploaded.retain(|s| s != sha256);
+            self.trees_uploaded.push(sha256.to_string());
+            let extra = self.trees_uploaded.len().saturating_sub(TREES_REMEMBERED);
+            self.trees_uploaded.drain(..extra);
+        }
+    }
+
+    /// The host could not upload the ratchet tree `sha256`, and has not sent the deposits that name it: a commit among
+    /// them is discarded (it never left the device), a GroupInfo is not deposited. Events, as `inbound` returns them.
+    ///
+    /// Spec: M§6.4, M§6.5 (a commit is applied only on the hub's `accepted`).
+    pub fn tree_upload_failed(&mut self, sha256: &str, why: &str, now: f64) -> Vec<Event> {
+        let _ = now;
+        let mut out = vec![];
+        let Some(u) = self.tree_uploads.remove(sha256) else { return out };
+        for id in u.deposits {
+            match self.pending.remove(&id) {
+                Some(Pending::Commit { gid, .. }) => {
+                    if let Some(c) = self.convs.get_mut(&gid) {
+                        let _ = c.group.clear_pending_commit(self.mls.provider().storage());
+                    }
+                    self.retries.remove(&gid);
+                    out.push(Event::Refused { refused: format!("commit: its ratchet tree could not be uploaded ({why})"), group: Some(gid), item: None, pending: None });
+                }
+                Some(Pending::GroupInfo { gid, .. }) => {
+                    out.push(Event::Error { error: format!("group-info: its ratchet tree could not be uploaded ({why})"), group: Some(gid), reason: None, detail: None });
+                }
+                Some(other) => self.pending.insert(id, other),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The ratchet trees to fetch: a welcome this device can use, or the GroupInfo of a group it is joining by external
+    /// commit, came without its tree and names it as `ratchet_tree_blob` (`{uri, sha256, size}`). The host `GET`s each
+    /// `uri` and hands the bytes to [`Messenger::tree_fetched`]; when nothing is served it tries again as for a content
+    /// blob ([`Messenger::blob_fetch_decision`] over `{"blob": {sha256, size}}`, [`Messenger::blob_retry_delay_s`]),
+    /// and says [`Messenger::tree_unavailable`] when that gives up. The list is kept with the state, so a host asks
+    /// again after a restart.
+    ///
+    /// Spec: M§6.4 (2.0, spec-gap 209), M§8.4 "Fetching" (spec-gap 106).
+    /// Impl: while a welcome waits, its group's later items are acknowledged, kept with the state and processed in
+    /// order once joined; a welcome holding none of this device's KeyPackages asks for no tree (spec-gap 209).
+    pub fn tree_fetches(&self) -> Vec<TreeFetch> {
+        let welcomes = self.tree_wait.iter().map(|(g, w)| (g, &w.blob));
+        let rejoins = self.rejoin_wait.iter().filter_map(|g| Some((g, self.group_info_tree.get(g)?)));
+        let mut seen = BTreeSet::new();
+        welcomes.chain(rejoins)
+            .filter(|(_, b)| !self.trees.contains_key(b["sha256"].as_str().unwrap_or("")) && seen.insert(s_of(&b["sha256"])))
+            .map(|(g, b)| TreeFetch { group: g.clone(), uri: s_of(&b["uri"]), sha256: s_of(&b["sha256"]), size: b["size"].as_u64().unwrap_or(0) })
+            .collect()
+    }
+
+    /// The bytes a source served for the ratchet tree `sha256` (base64url). They are used only when their SHA-256 and
+    /// size are the reference's; then the welcome that waited is joined and what arrived for its group since is
+    /// processed, or the external commit is made. Other bytes are a mismatch, and what waited is given up. Frames and
+    /// events, as `inbound` returns them.
+    ///
+    /// Spec: M§6.4 — the user of a Welcome or GroupInfo MUST verify the blob's `sha256` and `size` before giving the
+    /// tree to MLS, which then checks it against the tree hash the GroupInfo signs.
+    pub fn tree_fetched(&mut self, sha256: &str, tree_b64: &str, now: f64) -> Vec<Event> {
+        let tree = dsip_core::b64::decode(tree_b64).unwrap_or_default();
+        let wanted = self.tree_wait.values().map(|w| &w.blob).chain(self.rejoin_wait.iter().filter_map(|g| self.group_info_tree.get(g)))
+            .find(|b| b["sha256"] == json!(sha256)).cloned();
+        let Some(blob) = wanted else { return vec![] };
+        if digest(&tree) != sha256 || blob["size"].as_u64() != Some(tree.len() as u64) {
+            return self.tree_unavailable(sha256, "mismatch", now);
+        }
+        self.trees.insert(sha256.to_string(), tree);
+        let now_i = now as i64;
+        let mut out = vec![];
+        let welcomes: Vec<String> = self.tree_wait.iter().filter(|(_, w)| w.blob["sha256"] == json!(sha256)).map(|(g, _)| g.clone()).collect();
+        for gid in welcomes {
+            let Some(w) = self.tree_wait.remove(&gid) else { continue };
+            // the items were acknowledged when they were kept: the cursor stays where the mailbox's delivery reached
+            let cursor = self.resume.snapshot()["cursor"].clone();
+            for mut item in w.items {
+                item["cursor"] = cursor.clone();
+                match self.item(&item, now_i) {
+                    Ok(more) => out.extend(more),
+                    Err(e) => out.push(Event::error(format!("item of {gid}: {}", e.0))),
+                }
+            }
+        }
+        let rejoins: Vec<String> = self.rejoin_wait.iter().filter(|g| self.group_info_tree.get(*g).is_some_and(|b| b["sha256"] == json!(sha256))).cloned().collect();
+        for gid in rejoins {
+            self.rejoin_wait.remove(&gid);
+            match self.external_commit(&gid, now_i) {
+                Ok(frame) => out.extend(Some(frame).filter(|f| !f.is_empty()).map(Event::send)),
+                Err(e) => {
+                    self.retries.remove(&gid);
+                    out.push(Event::Error { error: e.0, group: Some(gid), reason: None, detail: None });
+                }
+            }
+        }
+        self.trees.remove(sha256);
+        out.extend(self.receipts_batch(now_i));
+        out.extend(self.apply_restored(now_i));
+        out.extend(self.recording_changes(now_i));
+        out
+    }
+
+    /// The ratchet tree `sha256` could not be had (`why`: `unavailable` after the last attempt, or `mismatch`): the
+    /// welcome that waited for it is given up, as an item that cannot be processed, with what was kept behind it, and
+    /// an external join that waited is not made. Events, as `inbound` returns them.
+    ///
+    /// Spec: M§6.4, M§8.4 "Fetching" (spec-gap 106: give up).
+    /// Impl: the profile names the retry and not its end. What waited is dropped as an item that cannot be processed
+    /// (as spec-gap 138); the device is then a leaf that never joined, recovered by an external join or a new Add
+    /// (spec-gap 209).
+    pub fn tree_unavailable(&mut self, sha256: &str, why: &str, now: f64) -> Vec<Event> {
+        let _ = now;
+        let mut out = vec![];
+        self.trees.remove(sha256);
+        let welcomes: Vec<String> = self.tree_wait.iter().filter(|(_, w)| w.blob["sha256"] == json!(sha256)).map(|(g, _)| g.clone()).collect();
+        for gid in welcomes {
+            self.tree_wait.remove(&gid);
+            out.push(Ui::Unprocessable { class: "welcome".into(), cursor: None, why: format!("ratchet tree of {gid}: {why}") }.into());
+        }
+        let rejoins: Vec<String> = self.rejoin_wait.iter().filter(|g| self.group_info_tree.get(*g).is_some_and(|b| b["sha256"] == json!(sha256))).cloned().collect();
+        for gid in rejoins {
+            self.rejoin_wait.remove(&gid);
+            self.retries.remove(&gid);
+            out.push(Event::Error { error: format!("external join: the group's ratchet tree: {why}"), group: Some(gid), reason: None, detail: None });
+        }
+        out
+    }
+
+    /// Name `tree` as a `ratchet_tree_blob` at this identity's mailbox (M§6.4), and keep it for the host to upload
+    /// unless it was uploaded lately.
+    fn tree_blob(&mut self, tree: Vec<u8>) -> Result<Value, Error> {
+        let endpoint = self.blob_endpoint.clone()
+            .ok_or_else(|| Error::from("the group's ratchet tree must go as a blob (M§6.4), and the host has not said the mailbox's blob_endpoint"))?;
+        let sha = digest(&tree);
+        let uri = format!("{}/{sha}", endpoint.trim_end_matches('/'));
+        let blob = json!({"uri": uri, "sha256": sha, "size": tree.len()});
+        if !self.trees_uploaded.contains(&sha) {
+            let out = self.tree_uploads.entry(sha).or_default();
+            (out.tree, out.uri) = (tree, uri);
+        }
+        Ok(blob)
+    }
+
+    /// The mailbox sent a frame over the `ws/2.0` cap (§13.2), which the connection refused: the next `sync` asks for
     /// half as many items. Returns `true` when it already asked for one, so the mailbox is at fault and the device waits
     /// out the reconnection backoff before the same `sync`. The reduced `limit` is not saved: a restart drops it.
     ///
@@ -1294,7 +1540,7 @@ impl<S: Store> Messenger<S> {
         }
         let kps = self.pick_key_packages(target, key_packages, now_i)?;
         let grants: Vec<String> = self.grants_held.get(target).cloned().into_iter().collect();
-        self.propose(gid, &Op::Add { peer: target.to_string(), kps, grants, device: None }, now_i)
+        self.propose_add(gid, &Op::Add { peer: target.to_string(), kps, grants, device: None }, now_i)
     }
 
     /// Remove the member identity `target` from the conversation `gid`, every leaf of it (M§7.3: any member identity
@@ -1384,7 +1630,7 @@ impl<S: Store> Messenger<S> {
     /// A fresh archive key, current from now on, sent to the personal group `personal` as an object (M§12.1).
     fn new_archive_key(&mut self, personal: &str, now: i64) -> Vec<Event> {
         let akid = self.fresh_id(now);
-        let key = KeyPair::generate().seed(); // 32 random bytes (M§12.1)
+        let key: [u8; 32] = dsip_core::keys::random(); // 32 random bytes (M§12.1)
         self.archive_keys.insert(akid.clone(), (key.to_vec(), now));
         self.history.archive_key(&akid, now); // the current key, from now on
         let obj = json!({"object": "archive-key", "akid": akid, "key": b64(&key), "created_at": now});
@@ -1682,8 +1928,18 @@ impl<S: Store> Messenger<S> {
     fn group_info_frame_at(&mut self, gid: &str, handover_seq: Option<i64>, now: i64) -> Result<String, Error> {
         let c = self.convs.get(gid).ok_or_else(|| Error::from("group"))?;
         let gi = c.group.export_group_info(self.mls.provider().crypto(), &self.mls.signer(), true).map_err(|e| err(format!("{e:?}")))?;
-        let bytes = gi.tls_serialize_detached().map_err(|e| err(format!("{e:?}")))?;
+        let mut bytes = gi.tls_serialize_detached().map_err(|e| err(format!("{e:?}")))?;
+        let mut tree = None;
+        if bytes.len() > MAX_MLS_BYTES {
+            // M§6.4 (spec-gap 209): the same rule as a Welcome's — the GroupInfo without its tree, the tree as a blob
+            let gi = c.group.export_group_info(self.mls.provider().crypto(), &self.mls.signer(), false).map_err(|e| err(format!("{e:?}")))?;
+            bytes = gi.tls_serialize_detached().map_err(|e| err(format!("{e:?}")))?;
+            tree = Some(dsip_mls::ratchet_tree(&c.group).map_err(|e| err(e.0))?);
+        }
         let mut fields = json!({"mls": b64(&bytes)});
+        if let Some(t) = tree {
+            fields["ratchet_tree_blob"] = self.tree_blob(t)?;
+        }
         if let Some(h) = handover_seq {
             fields["handover_seq"] = json!(h);
         }
@@ -1727,9 +1983,117 @@ impl<S: Store> Messenger<S> {
         }
         let env = wire::deposit_delegated(&self.keys.device, vec![self.keys.delegation.clone()], &hub, now, gid, class, fields);
         if let Some(p) = wire::payload_of(&env) {
+            if let Some(u) = p["ratchet_tree_blob"]["sha256"].as_str().and_then(|sha| self.tree_uploads.get_mut(sha)) {
+                u.deposits.insert(s_of(&p["id"])); // M§6.4: sent once the host has uploaded the tree
+            }
             self.pending.addressed(s_of(&p["id"]), hub);
         }
         env.frame()
+    }
+
+    /// [`Messenger::propose`] for an Add, taking as much of it as one commit can carry: the rest waits in
+    /// `adds_waiting` and is committed once this commit is accepted. Any other op is proposed as it is.
+    ///
+    /// Spec: M§7.2 "What one commit can add" (2.0, spec-gap 212) — a commit's `mls` is bounded by `MAX_MLS_BYTES` and
+    /// its deposit by the `ws/2.0` frame (§13.2); identities are added whole while they fit, in the order given; of
+    /// one identity whose devices do not fit together the first that do are added, and the others are left to their
+    /// own identity (M§6.8) unless it is this one, whose devices this device adds in further commits.
+    /// Impl: what fits is found by building the commit and measuring its deposit; one that does not fit is dropped
+    /// (it never left the device) and built again with less.
+    fn propose_add(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Error> {
+        let Op::Add { peer, kps, device, .. } = op else { return self.propose(gid, op, now) };
+        // the KeyPackages by identity, in the order given
+        let mut by_identity: Vec<(String, Vec<Vec<u8>>)> = vec![];
+        {
+            let ctx = Context::new(now, &self.resolver);
+            for bytes in kps {
+                let (_, who) = authenticate_key_package(bytes, self.mls.provider(), &ctx).map_err(|e| err(e.0))?;
+                match by_identity.iter_mut().find(|(i, _)| *i == who.identity) {
+                    Some((_, list)) => list.push(bytes.clone()),
+                    None => by_identity.push((who.identity, vec![bytes.clone()])),
+                }
+            }
+        }
+        let me = self.keys.identity.clone();
+        let make = |this: &Self, ids: &[(String, Vec<Vec<u8>>)]| -> Option<Op> {
+            let first = ids.first()?;
+            let named = ids.iter().any(|(i, _)| i == peer);
+            Some(Op::Add {
+                peer: if named { peer.clone() } else { first.0.clone() },
+                kps: ids.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
+                grants: ids.iter().filter_map(|(i, _)| this.grants_held.get(i).cloned()).collect(),
+                device: device.clone().filter(|_| ids.len() == 1 && ids[0].0 == me),
+            })
+        };
+        // no commit carries more KeyPackages than `MAX_MLS_BYTES` of them: do not build what cannot fit
+        let mut take = by_identity.len();
+        while take > 1 && by_identity[..take].iter().flat_map(|(_, k)| k).map(Vec::len).sum::<usize>() > MAX_MLS_BYTES {
+            take -= 1;
+        }
+        let mut last = Error::from("nothing to add");
+        while take >= 1 {
+            let batch = make(self, &by_identity[..take]).ok_or_else(|| Error::from("nothing to add"))?;
+            match self.propose_if_it_fits(gid, &batch, now) {
+                Ok(frame) => {
+                    match make(self, &by_identity[take..]) {
+                        Some(rest) => self.adds_waiting.insert(gid.to_string(), rest),
+                        None => self.adds_waiting.remove(gid),
+                    };
+                    return Ok(frame);
+                }
+                Err(Fit::Refused(e)) => return Err(e),
+                Err(Fit::TooLarge(e)) => last = e,
+            }
+            take -= 1;
+        }
+        // one identity alone does not fit: the first of its devices that do
+        let (identity, devices) = by_identity[0].clone();
+        for n in (1..devices.len()).rev() {
+            let batch = make(self, &[(identity.clone(), devices[..n].to_vec())]).ok_or_else(|| Error::from("nothing to add"))?;
+            match self.propose_if_it_fits(gid, &batch, now) {
+                Ok(frame) => {
+                    // its own identity brings the others in (M§6.8); ours are this device's to add
+                    let mut rest: Vec<(String, Vec<Vec<u8>>)> = vec![];
+                    if identity == me {
+                        rest.push((identity, devices[n..].to_vec()));
+                    }
+                    rest.extend(by_identity[1..].iter().cloned());
+                    match make(self, &rest) {
+                        Some(rest) => self.adds_waiting.insert(gid.to_string(), rest),
+                        None => self.adds_waiting.remove(gid),
+                    };
+                    return Ok(frame);
+                }
+                Err(Fit::Refused(e)) => return Err(e),
+                Err(Fit::TooLarge(e)) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// [`Messenger::propose`], unless the deposit would pass the `ws/2.0` frame (§13.2) or its commit or Welcome
+    /// `MAX_MLS_BYTES` (M§5.2): then the staged commit is dropped, which never left the device, and nothing is pending.
+    fn propose_if_it_fits(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Fit> {
+        let frame = self.propose(gid, op, now).map_err(Fit::Refused)?;
+        let payload = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or(Value::Null);
+        let raw = |field: &str| payload[field].as_str().map_or(0, |s| s.len() / 4 * 3);
+        let why = if frame.len() > dsip_core::WS_MAX_ENVELOPE_BYTES {
+            format!("a deposit of {} bytes passes the ws/2.0 frame (§13.2)", frame.len())
+        } else if raw("mls") > MAX_MLS_BYTES || raw("welcome") > MAX_MLS_BYTES {
+            "the commit or its Welcome passes MAX_MLS_BYTES (M§5.2)".to_string()
+        } else {
+            return Ok(frame);
+        };
+        let id = s_of(&payload["id"]);
+        self.pending.remove(&id);
+        if let Some(c) = self.convs.get_mut(gid) {
+            let _ = c.group.clear_pending_commit(self.mls.provider().storage());
+        }
+        self.tree_uploads.retain(|_, u| {
+            let named = u.deposits.remove(&id);
+            !(named && u.deposits.is_empty())
+        });
+        Err(Fit::TooLarge(Error::from(why)))
     }
 
     /// Stage a commit for `op` and deposit it (M§6.5); merged on `accepted`.
@@ -1767,7 +2131,24 @@ impl<S: Store> Messenger<S> {
         };
         // M§7.2: a welcome, whatever commit produced it, goes with the commit, or a member it adds is left out
         let built = commits::build(&self.mls, &mut c.group, change).map_err(err)?;
-        let fields = built.fields(grants);
+        let mut fields = built.fields(grants);
+        if let Some(tree) = built.tree.clone() {
+            // M§6.4 (spec-gap 209): the Welcome left its tree out; the deposit names the blob the host uploads
+            match self.tree_blob(tree) {
+                Ok(blob) => fields["ratchet_tree_blob"] = blob,
+                Err(e) => {
+                    if let Some(c) = self.convs.get_mut(gid) {
+                        let _ = c.group.clear_pending_commit(self.mls.provider().storage());
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if let Some(w) = &built.welcome {
+            // M§14.2 (spec-gap 208): the proof of who made this Welcome, which the hub forwards with it
+            let hub = self.convs.get(gid).map(|c| c.hub.0.clone()).unwrap_or_default();
+            fields["origin"] = json!(dsip_messaging::welcome_origin::sign(&self.keys.device, vec![self.keys.delegation.clone()], &self.keys.identity, &hub, gid, w, now));
+        }
         let frame = self.hub_deposit(gid, "handshake", fields.clone(), now);
         let id = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
         self.pending.insert(id, Pending::Commit { gid: gid.to_string(), op: Some(op.clone()), fields });
@@ -1969,7 +2350,9 @@ impl<S: Store> Messenger<S> {
                 match self.group_info_frame_at(&gid, handover_seq, now) {
                     Ok(f) => {
                         let id = Envelope::from_frame(&f).ok().and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
-                        self.pending.insert(id, Pending::GroupInfo { gid, then: None });
+                        // M§7.2 (spec-gap 212): what this commit could not carry is added once the hub holds this epoch
+                        let then = self.adds_waiting.remove(&gid);
+                        self.pending.insert(id, Pending::GroupInfo { gid, then });
                         out.push(Event::send(f));
                     }
                     Err(e) => out.push(Event::error(e.0)),
@@ -1980,7 +2363,7 @@ impl<S: Store> Messenger<S> {
                     out.extend(self.flush_handover(&gid, now)); // a successor with nobody to add (M§9.4)
                 }
                 if let Some(op) = then {
-                    match self.propose(&gid, &op, now) {
+                    match self.propose_add(&gid, &op, now) {
                         Ok(f) => out.push(Event::send(f)),
                         Err(e) => out.push(Event::refused(format!("add: {}", e.0))),
                     }
@@ -2071,6 +2454,7 @@ impl<S: Store> Messenger<S> {
                         let _ = c.group.clear_pending_commit(self.mls.provider().storage());
                     }
                     if let Some(r) = surface {
+                        self.adds_waiting.remove(&gid); // the adds that waited behind it are not made either
                         out.push(Event::refused(format!("commit in {gid}: {r}")));
                     } else {
                         if reason == "mailbox.unknown-group" {
@@ -2151,7 +2535,8 @@ impl<S: Store> Messenger<S> {
                         self.retries.insert(gid.clone(), (retry.clone(), op.clone()));
                         let epoch = self.convs.get(&gid).map(|c| c.group.epoch().as_u64());
                         out.push(Ui::Repropose { group: gid.clone(), op: op.describe(), attempt, epoch }.into());
-                        out.push(Event::send(f));
+                        // empty: a rejoin waiting for its GroupInfo's tree (M§6.4)
+                        out.extend(Some(f).filter(|f| !f.is_empty()).map(Event::send));
                     }
                     Err(e) => out.push(Event::refused(e.0)),
                 },
@@ -2214,6 +2599,27 @@ impl<S: Store> Messenger<S> {
         let class = s_of(&item["class"]);
         let gid = s_of(&item["group"]);
         let joined = self.convs.get(&gid).map(|c| c.joined_epoch);
+        let mut tree = None;
+        if matches!(class.as_str(), "welcome" | "handshake" | "application") && !self.resume.is_duplicate(item) {
+            if let Some(w) = self.tree_wait.get_mut(&gid) {
+                // M§6.4: behind a welcome whose tree is being fetched; processed after it, in the order they came
+                w.items.push(item.clone());
+                self.resume.commit(item, true);
+                out.push(Ui::Hold { class, seq: item["seq"].as_i64() }.into());
+                return Ok(out);
+            }
+            if let Some(blob) = item.get("ratchet_tree_blob").filter(|b| class == "welcome" && b.is_object() && joined.is_none()) {
+                let sha = s_of(&blob["sha256"]);
+                tree = self.trees.get(&sha).filter(|t| blob["size"].as_u64() == Some(t.len() as u64)).cloned();
+                // a sibling's welcome needs no tree: it is passed over as before (M§12.3 step 5)
+                if tree.is_none() && self.mls.welcome_is_for_device(&unb64(&item["mls"])).unwrap_or(false) {
+                    self.tree_wait.insert(gid.clone(), TreeWait { blob: blob.clone(), items: vec![item.clone()] });
+                    self.resume.commit(item, true);
+                    out.push(Ui::TreeWanted { group: gid, sha256: sha }.into());
+                    return Ok(out);
+                }
+            }
+        }
         // M§12.3: items from before this device joined are history; a group it is not in is skipped
         let route = self.delivery().route(item, joined.is_some(), |epoch| joined.is_some_and(|j| epoch < j), now);
         let (bytes, released) = match route {
@@ -2237,6 +2643,11 @@ impl<S: Store> Messenger<S> {
                 return Ok(out);
             }
             Route::GroupInfo { group, mls } => {
+                // M§5.4, M§6.4: a GroupInfo made without its tree names the blob, which an external join fetches
+                match item.get("ratchet_tree_blob").filter(|b| b.is_object()) {
+                    Some(b) => self.group_info_tree.insert(group.clone(), b.clone()),
+                    None => self.group_info_tree.remove(&group),
+                };
                 self.group_info.insert(group, s_of(&mls));
                 return Ok(out);
             }
@@ -2266,7 +2677,7 @@ impl<S: Store> Messenger<S> {
             let mut delivery = Inbound { resume: &mut self.resume, own: &self.own, gaps: &mut self.gaps, held_items: &mut self.held_items,
                                          gap_timeout: self.gap_timeout };
             // committed: the delivery state records the item with its MLS effect (the host saves both together)
-            delivery.commit_processed(mls.provider(), item, || process(mls, target, &class, &bytes, &ctx, &me))
+            delivery.commit_processed(mls.provider(), item, || process_with_tree(mls, target, &class, &bytes, tree.as_deref(), &ctx, &me))
         };
         let outcome = match result {
             Ok(o) => o,
@@ -2476,12 +2887,24 @@ impl<S: Store> Messenger<S> {
     }
 
     /// Build the external commit from the latest GroupInfo held for `gid` and deposit it at the group's hub (M§6.8).
+    ///
+    /// The frame is empty while the GroupInfo's ratchet tree, which came as a blob, is fetched (M§6.4): the commit is
+    /// made by [`Messenger::tree_fetched`].
     fn external_commit(&mut self, gid: &str, now: i64) -> Result<String, Error> {
         let gi = self.group_info.get(gid).cloned().ok_or_else(|| Error::from("no GroupInfo for that group from this mailbox; sync first"))?;
+        let mut tree = None;
+        if let Some(blob) = self.group_info_tree.get(gid) {
+            // M§6.4 (spec-gap 209): the GroupInfo came without its tree; the host fetches the blob, and the commit follows
+            tree = self.trees.get(blob["sha256"].as_str().unwrap_or("")).filter(|t| blob["size"].as_u64() == Some(t.len() as u64)).cloned();
+            if tree.is_none() {
+                self.rejoin_wait.insert(gid.to_string());
+                return Ok(String::new());
+            }
+        }
         if let Some(mut old) = self.convs.remove(gid) {
             let _ = old.group.delete(self.mls.provider().storage()); // superseded: the resync removes the old leaf
         }
-        let (group, commit) = self.mls.external_join(&unb64(&json!(gi))).map_err(|e| err(e.0))?;
+        let (group, commit) = self.mls.external_join_with_tree(&unb64(&json!(gi)), tree.as_deref()).map_err(|e| err(e.0))?;
         let conv: Value = conversation_extension(&group).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| Error::from("no dsip_conversation"))?;
         let epoch = group.epoch().as_u64();
         let kind = s_of(&conv["kind"]);
@@ -2735,8 +3158,7 @@ impl<S: Store> Messenger<S> {
             Ok(k) => k,
             Err(e) => return vec![Event::error(format!("activity key: {e}"))],
         };
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&KeyPair::generate().seed()[..12]);
+        let nonce: [u8; 12] = dsip_core::keys::random();
         let use_ = SealUse::Activity { group: c.group.group_id().as_slice(), epoch: c.group.epoch().as_u64() };
         let sealed = seal(&key, &nonce, compact(&signed).as_bytes(), use_);
         let frame = self.hub_deposit(gid, "ephemeral", json!({"sealed": b64(&sealed)}), now);
@@ -2807,8 +3229,18 @@ impl<S: Store> Messenger<S> {
         compact(&self.sign_delegated(&p))
     }
 
-    /// Hold another identity's key agreement delegation, when it verifies (its hint carries it): introductions to it
-    /// are sealed to its key from now on. Whether it was taken.
+    /// Hold a key record (core §7.2), unpadded base64url, as an envelope's `dsip_keys` or a hint's credential bundle
+    /// carries it: what its `did:dsip` signs then verifies here, and an introduction to it is sealed to its `#ka`.
+    /// Whether it is a key record. It counts only for the DID it hashes to, whoever gave it.
+    ///
+    /// Spec: core §7.2, §7.3; DHT Hints Profile §5 (a reader takes the subject's key record from the winner's bundle).
+    pub fn hold_key_record(&mut self, record: &str) -> bool {
+        dsip_core::b64::decode(record).and_then(|raw| self.resolver.insert_record(&raw)).is_some()
+    }
+
+    /// Hold another identity's key agreement delegation, when it verifies (its hint's bundle carries it; hold the
+    /// bundle's key records first, [`Messenger::hold_key_record`]): introductions to it are sealed to its key from
+    /// now on. Whether it was taken.
     ///
     /// Spec: core §7.3 (spec-gap 179).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
@@ -2848,22 +3280,24 @@ impl<S: Store> Messenger<S> {
             "expires_at": now + 7 * 86_400});
         if !plain {
             // core §7.3, §10.4 rule 3: the document's key agreement key, else the current held delegation's, else for a
-            // did:key the derived key
+            // did:dsip the `#ka` key of its key record, when this device holds it
             let document = dsip_core::did::Resolver::resolve(&self.resolver, target)
-                .and_then(|d| d.x25519_key_agreement())
-                .map(|k| dsip_core::did::multibase_x25519(&k));
+                .and_then(|d| d.xwing_key_agreement())
+                .map(|k| dsip_core::did::jwk_ka(&k));
             let ctx = Context::new(now, &self.resolver);
-            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_deref(), &self.key_agreements, &ctx).map(|(_, k)| k);
-            let pk = pk.ok_or_else(|| Error::from(format!("{target} publishes no key agreement key: introduce it plain")))?;
-            let mut sk_e = [0u8; 32];
-            sk_e.copy_from_slice(&KeyPair::generate().seed());
-            match card {
-                Some(card) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &sk_e),
+            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
+            let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
+            let eseed = dsip_core::hpke::fresh_eseed();
+            let sealed = match card {
+                Some(card) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &eseed),
                 None => {
                     // §19.4: an introducer that supports the extension lists it on every introduction
                     dsip_core::profile_card::list_profile_card(&mut p);
-                    dsip_messaging::first_contact::seal_introduction(&mut p, purpose, &pk, &sk_e);
+                    dsip_messaging::first_contact::seal_introduction(&mut p, purpose, &pk, &eseed)
                 }
+            };
+            if !sealed {
+                return Err(Error::from(format!("the introduction to {target} could not be sealed")));
             }
         }
         let id = s_of(&p["id"]);
@@ -2972,7 +3406,7 @@ impl<S: Store> Messenger<S> {
         for (akid, record) in history::archive_records(decisions, &at, obj) {
             let Some((key, _)) = self.archive_keys.get(&akid).cloned() else { continue };
             let key: [u8; 32] = match key.as_slice().try_into() { Ok(k) => k, Err(_) => continue };
-            let nonce: [u8; 12] = KeyPair::generate().seed()[..12].try_into().expect("12 bytes");
+            let nonce: [u8; 12] = dsip_core::keys::random();
             let Some(fields) = archive::seal_record(&key, &nonce, &akid, &record) else { continue };
             let env = wire::deposit_delegated(&self.keys.device, vec![self.keys.delegation.clone()], &self.mailbox.0, now, gid, "archive", fields.clone());
             self.pending.insert(wire::payload_of(&env).map(|p| s_of(&p["id"])).unwrap_or_default(), Pending::Archive { fields });

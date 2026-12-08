@@ -45,14 +45,6 @@ pub struct ConsoleOpts {
     pub publish_hint: bool,
     /// Hint TTL.
     pub hint_ttl: i64,
-    /// Pkarr relays (DHT Hints Profile §9).
-    pub pkarr_relays: Vec<String>,
-    /// Publish our `_dsip` records to the Pkarr relays and/or the Mainline DHT.
-    pub publish_pkarr: bool,
-    /// Publish this device's own zone (§9.1) rather than the identity's.
-    pub pkarr_device: bool,
-    /// Use the Mainline DHT directly for Pkarr.
-    pub mainline: bool,
     /// A number binding to present as a `tel` claim on our invites (Number Attestation N§4).
     pub tn_binding: Option<PathBuf>,
     /// The binding policy file for verifying callers' bound numbers (N§3.4).
@@ -79,8 +71,6 @@ pub struct ConsoleOpts {
     pub record_purpose: String,
     /// `ask`, `always` or `never` when the other side declares recording (C§4).
     pub recording_accept: String,
-    /// Mainline bootstrap nodes (empty: the public ones).
-    pub mainline_bootstrap: Vec<String>,
     /// §10.4: seal outbound session bodies (`sealed-body/1.0`).
     pub seal: bool,
     /// P§12: seal this identity's presence (keys in grants, rotation when a share ends).
@@ -481,21 +471,17 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
     };
     let resolver = build_resolver(&opts.did_documents, &fetch).await?;
 
-    // Discovery (§8.1): DID document first; did:key has none, so the hints tier may name the peer's relay.
+    // Discovery (§8.1): DID document first; did:dsip has none, so the hints tier may name the peer's relay.
     let dht = if opts.dht.is_empty() { None } else { Some(crate::hints::join(&opts.dht).await?) };
     let mut relay_url = opts.relay.clone();
+    // the hint that named the peer's relay: its bundle's key records and key agreement delegation are held below
+    let mut hinted: Option<dsip_dht::record::Hint> = None;
     if let (Mode::Call { to }, Some(h)) = (&mode, &dht) {
         if relay_url.is_none() {
             if let Some(hint) = crate::hints::discover(h, to).await? {
                 relay_url = hint.endpoints.first().map(|e| e.uri.clone());
+                hinted = Some(hint);
             }
-        }
-    }
-    // …or the Pkarr carrier of the hints tier (v0.9, DHT Hints Profile §9)
-    let pkarr = crate::pkarr_cli::Pkarr::new(&opts.pkarr_relays, opts.mainline, &opts.mainline_bootstrap).await?;
-    if let (Mode::Call { to }, None, Some(p)) = (&mode, &relay_url, &pkarr) {
-        if let Some(hint) = p.discover(to).await? {
-            relay_url = hint.endpoints.first().and_then(|e| e["uri"].as_str()).map(String::from);
         }
     }
     let relay_url = relay_url.unwrap_or_else(|| DEFAULT_RELAY.to_string());
@@ -532,6 +518,14 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         calls: Some(CallsConfig { media: media_enabled(&opts), answer, recording: accept_policy, one_call: false }),
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
+    if let Some(hint) = &hinted {
+        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
+        // are taken from (§7.2, §7.3): what is sealed to the callee goes to that key
+        agent.hold_key_records(&hint.keys);
+        if let Some(ka) = &hint.key_agreement {
+            agent.hold_key_agreement(ka);
+        }
+    }
     if let Mode::Answer { first_contact, tokens, .. } = &mode {
         if *first_contact {
             println!("policy    first contact required — ungranted invites are rejected policy.first-contact-required   §19.4");
@@ -552,17 +546,6 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
     }
     let mut republish = tokio::time::interval(Duration::from_secs((opts.hint_ttl.max(3) as u64) * 2 / 3));
     republish.tick().await;
-    if opts.publish_pkarr {
-        let Some(p) = &pkarr else { anyhow::bail!("--publish-pkarr needs --pkarr-relay <https://…> or --mainline") };
-        // a hint is best-effort (§8.1): a failed publish is reported and tried again at the next re-sign
-        if let Err(e) = if opts.pkarr_device {
-                p.publish_device(&Identity::load(&opts.identity)?, &relay_url, opts.hint_ttl as u32).await
-            } else {
-                p.publish(&Identity::load(&opts.identity)?, &relay_url, opts.hint_ttl as u32).await
-            } {
-            println!("hint       pkarr publish failed, retrying at the next re-sign: {e}");
-        }
-    }
 
     // command source: script or stdin
     let (ctx, mut crx) = mpsc::unbounded_channel::<String>();
@@ -756,21 +739,10 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                 println!("·  no response — silence is the default outcome and means nothing (§19.4)");
                 break;
             }
-            _ = republish.tick(), if opts.publish_hint || opts.publish_pkarr => {
+            _ = republish.tick(), if opts.publish_hint => {
                 // Re-sign before expiry (§8.3: expired records are invalid); the node re-announces in between.
                 if let Some(h) = &dht {
                     crate::hints::publish(h, &Identity::load(&opts.identity)?, &relay_url, opts.hint_ttl).await?;
-                }
-                if let (true, Some(p)) = (opts.publish_pkarr, &pkarr) {
-                    // DHT Hints Profile §9: the identity key re-signs before expires_at (re-announcing never extends it);
-                    // a failed publish is reported and tried again at the next re-sign, never fatal to the session
-                    if let Err(e) = if opts.pkarr_device {
-                p.publish_device(&Identity::load(&opts.identity)?, &relay_url, opts.hint_ttl as u32).await
-            } else {
-                p.publish(&Identity::load(&opts.identity)?, &relay_url, opts.hint_ttl as u32).await
-            } {
-                        println!("hint       pkarr publish failed, retrying at the next re-sign: {e}");
-                    }
                 }
             }
             cmd = crx.recv(), if !cmds_closed => {

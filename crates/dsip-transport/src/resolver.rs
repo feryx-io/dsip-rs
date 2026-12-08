@@ -296,6 +296,11 @@ impl dsip_core::did::Resolver for Over<'_> {
     fn resolve(&self, did: &str) -> Option<DidDocument> {
         self.0.resolve(did).or_else(|| self.1?.held(did))
     }
+
+    /// The key records the static resolver holds (§7.2): fetched documents have none.
+    fn key_record(&self, did: &str) -> Option<Vec<u8>> {
+        self.0.key_record(did)
+    }
 }
 
 /// Ask the first resolver, then the second when the first has no document (or does not handle the method).
@@ -321,7 +326,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let key = dsip_core::keys::KeyPair::from_seed([7; 32]);
         let mut held = StaticResolver::default();
-        held.insert(DidDocument::minimal_web("did:web:held.example", &key.public(), None));
+        held.insert(DidDocument::minimal_web("did:web:held.example", key.public(), None));
         let web = DidWebResolver::new();
         rt.block_on(async {
             assert_eq!(DidResolver::resolve(&held, "did:web:held.example").await.unwrap().id, "did:web:held.example");
@@ -329,7 +334,7 @@ mod tests {
             assert!(matches!(web.resolve(&key.did()).await, Err(ResolveError::Unsupported(_))));
             let chain = Chain(Arc::new(held), Arc::new(web));
             assert_eq!(chain.resolve("did:web:held.example").await.unwrap().id, "did:web:held.example");
-            // Falls through to the fetcher, which refuses a did:key without touching the network.
+            // Falls through to the fetcher, which refuses a did:dsip without touching the network.
             assert!(matches!(chain.resolve(&key.did()).await, Err(ResolveError::Unsupported(_))));
         });
     }
@@ -350,7 +355,7 @@ mod tests {
         assert!(docs.missing(&frame, &held).is_empty(), "failed within RETRY_S");
         assert!(!docs.needs(did, &held));
         // A document the service holds answers first, and is never fetched.
-        held.insert(DidDocument::minimal_web("did:web:held.example", &key.public(), None));
+        held.insert(DidDocument::minimal_web("did:web:held.example", key.public(), None));
         assert!(!docs.needs("did:web:held.example", &held));
         assert!(dsip_core::did::Resolver::resolve(&Over(&held, Some(&docs)), "did:web:held.example").is_some());
     }

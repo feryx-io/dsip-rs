@@ -14,11 +14,11 @@
 // (a number that moved), N§6 (number lookup on the nodes in Settings), §8.1/§8.3 and DHT Hints Profile §10 (a
 // signed reachability hint published on the nodes and looked up before a call: hint-sourced, never authoritative;
 // a call to someone bound elsewhere goes through the relay their hint names), Messaging Profile M§4.2 (the mailbox a
-// did:key identity names in its hint, and the peer's found the same way), M§4.3 (bound with a verified hello), M§7.2
+// did:dsip identity names in its hint, and the peer's found the same way), M§4.3 (bound with a verified hello), M§7.2
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
 // saved together after each step).
 
-import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
+import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
 import { Engine } from './host/engine.js';
 import { Relay } from './host/relay.js';
@@ -71,7 +71,8 @@ let purposes = {};    // introduction id → {purpose, basis}: what a request sh
 let grantAudiences = {};   // grant id we issued → its presence audience (P§6): the engine keeps scope and valid_until only
 let links = [];       // contact links issued here: {token, url, created}
 let onBound = null;   // one action deferred until the relay is bound (a contact link opened before connecting)
-let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:key)
+let peerKeys = {};    // {did: {keys, key_agreement}}: what verified hints said of a peer's keys (profile §5), kept across reloads
+let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:dsip)
 let revoked = [];     // {device, reason, at, frame}: revocations this identity issued here (§7.4)
 let documents = {};   // did → DID document held here (§8.1; the CLI's --did-document): did:web signers verify against them
 let served = {};      // the operator's defaults, `config.json` beside this page (spec-gap 114); a setting left empty takes them
@@ -224,6 +225,8 @@ function liveGrantTo(did) {
 async function changeGrant(did, { audience, secs, presence }) {
   const old = liveGrantTo(did);
   if (!old) return notify('no live grant to change: they need to introduce themselves again');
+  // P§12.3: a grant carrying presence keys is sealed to them, which needs their key agreement key (§10.4 rule 3)
+  if (presence) await discover(did).catch(() => null);
   /** @type {LocalCommand} */
   const ev = { local: 'regrant', grant: old, id: engine.newId(), valid_until: Math.floor(now()) + secs,
                scope: ['dsip.invite', 'dsip.message', ...(presence ? ['dsip.subscribe'] : [])] };
@@ -379,7 +382,7 @@ function didWebUrl(did) {
 function bindingPayload(jws) { try { return JSON.parse(atob(jws.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch { return {}; } }
 function bindingNumber() { return bindingPayload(settings.binding || '').tn || ''; }
 
-/** Our own did:web document (§7.2): the identity key, and `tel:` for the bound number (N§3.3). `null` for did:key. */
+/** Our own did:web document (§7.2): the identity key, and `tel:` for the bound number (N§3.3). `null` for did:dsip. */
 function ownDocument() {
   if (!identity.identity.startsWith('did:web:')) return null;
   return JSON.parse(did_document(JSON.stringify(identity), bindingNumber() ? [`tel:${bindingNumber()}`] : []));
@@ -817,7 +820,7 @@ async function placeCall(to, video, destination) {
   $('btn-introduce-after').classList.add('hidden');
   show('call');
   try {
-    // §8.1: discovery before the invite. A did:key has no document; the hints tier may name the peer's relay, and a
+    // §8.1: discovery before the invite. A did:dsip has no document; the hints tier may name the peer's relay, and a
     // call to someone bound elsewhere goes through that relay on a connection of its own (the hint is not authority:
     // it only says where to try).
     // The route is chosen before the session exists (keyed by `route` until the call glue names the session).
@@ -879,20 +882,35 @@ async function discover(did) {
   const nodes = nodesInEffect();
   if (!nodes.length) return null;
   const frames = [];
+  const credentials = [];
   const t0 = performance.now();
   for (const n of nodes) {
     try {
       const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`);
-      const got = r.ok ? (await r.json()).hints || [] : [];
+      const body = r.ok ? await r.json() : {};
+      const got = body.hints || [];
       for (const f of got) if (!frames.includes(f)) frames.push(f);
+      // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
+      for (const c of body.credentials || []) if (!credentials.includes(c)) credentials.push(c);
       log(`hints for ${short(did)}: ${r.ok ? `${got.length} record(s)` : r.status === 404 ? 'none (no overlay at that node)' : r.status} from ${n} in ${Math.round(performance.now() - t0)} ms (hints tier)`, '§8.5 · profile §10');
     } catch (e) { log(`hints for ${short(did)}: ${n} did not answer (${e.message})`, '§8.5'); }
   }
-  const out = hint_select(did, frames, documents, now());
+  const out = hint_select(did, frames, credentials, documents, now());
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
   if (out.hint) log(`hint for ${short(did)}: ${out.hint.uri} seq ${out.hint.seq}, signed by ${out.hint.signer === did ? 'the subject' : 'delegated device ' + short(out.hint.signer)} — HINT-SOURCED, NOT AUTHORITATIVE (§8.1 rule 6)`, '§8.3');
   else if (frames.length) log(`hint for ${short(did)}: none of ${frames.length} verified`, '§8.3');
+  if (out.hint) { peerKeys[did] = { keys: out.hint.keys || [], key_agreement: out.hint.key_agreement || null }; store.set(key('peer-keys'), peerKeys); holdPeerKeys(peerKeys[did]); }
   return out.hint;
+}
+
+/** Hand the engine what a verified hint's credential bundle said of its subject (DHT Hints Profile §5): its key
+ *  records (§7.2) and its key agreement delegation (§7.3). What is sealed to that identity goes to that key (§10.4
+ *  rule 3). A record counts only for the DID it hashes to and a delegation only when it verifies, so this is not
+ *  hint data taken as authority (§8.1). */
+function holdPeerKeys(p) {
+  if (!engine || !p) return;
+  if (p.keys?.length) engine.ep.hold_key_records(p.keys);
+  if (p.key_agreement) engine.ep.hold_key_agreement(p.key_agreement, now());
 }
 
 /** Route a call (or an introduction, keyed by the peer's DID) through another relay: the shared connection there
@@ -992,15 +1010,22 @@ async function publishReachabilityOnce() {
   const seq = Math.max(Math.floor(now()), hintSeq + 1);
   hintSeq = seq; store.set(key('hint_seq'), seq);
   const uri = relayUrl();
-  // M§4.2: a did:key identity advertises its mailbox in the hint, as a DSIPMailbox endpoint carrying the service
+  // M§4.2: a did:dsip identity advertises its mailbox in the hint, as a DSIPMailbox endpoint carrying the service
   // entry's fields; only once the mailbox has bound this device (it serves this identity, spec-gap 115)
   const endpoints = [{ uri }];
   const mb = mailboxOf();
-  if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/1.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
+  if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/2.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
   const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, seq, now());
   for (const n of nodesInEffect()) {
     try {
-      const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
+      const post = () => fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
+      let r = await post();
+      if (r.status === 424) {
+        // 2.0 (profile §2.1, §10): the node does not hold the credential bundle the hint names: post it, then the hint
+        const c = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/credentials`, { method: 'POST', body: hint_credentials(JSON.stringify(identity)), headers: { 'content-type': 'text/plain' } });
+        log(`credential bundle posted → ${n}: ${c.status}`, 'profile §2.1');
+        r = await post();
+      }
       const text = r.status === 202 ? `accepted (${(await r.json()).acknowledged ?? '?'} peer(s) acknowledged)` : r.status === 409 ? 'a held record wins (§8.3)' : `${r.status} ${(await r.text()).slice(0, 80)}`;
       log(`hint published → ${n}: ${uri}${endpoints.length > 1 ? ' + mailbox' : ''} seq ${seq} for ${HINT_TTL_S} s: ${text}`, '§8.3 · profile §10');
     } catch (e) { log(`hint not published: ${n} did not answer (${e.message})`, '§8.5'); }
@@ -1354,7 +1379,7 @@ function releasePeerRelay(r) {
 
 async function addContact(name, did, number = '') {
   did = did.trim();
-  if (!/^did:(key|web):/.test(did)) return notify('a DID starts with did:key: or did:web:');
+  if (!/^did:(dsip|web):/.test(did)) return notify('a DID starts with did:dsip: or did:web:');
   if (did === identity.identity) return notify('that is you');
   number = number.trim();
   if (number && !/^\+[1-9][0-9]{1,14}$/.test(number)) return notify('a number is E.164: +15551234567');
@@ -1426,7 +1451,7 @@ async function enrol(file) {
 
 /** Revoke another device of this identity (§7.4, v0.8): the record is signed by the identity key, not this device's,
  *  and covers delegations issued at or before now, so the device can be enrolled again later with a fresh delegation.
- *  It goes to the relay (the only distribution a did:key identity has here) and is held by this engine. */
+ *  It goes to the relay (the only distribution a did:dsip identity has here) and is held by this engine. */
 async function revoke(device) {
   const reason = (prompt('Why? lost, compromised, retired or policy (the §7.4 registry)', 'lost') || '').trim();
   if (!reason) return;
@@ -1692,6 +1717,8 @@ async function startEngine() {
   sealing = engine.ep.presence_sealing();
   renderSealing();
   engine.loadContactsFile(await store.get(key('engine.contacts')));
+  peerKeys = (await store.get(key('peer-keys'))) || {};
+  for (const p of Object.values(peerKeys)) holdPeerKeys(p);   // §7.2: an engine starts holding no one's key record
   engine.ep.presence_set(settings.presence || null, now());   // P§3: sent once our relay binds us
   for (const [a, st] of Object.entries(settings.presence_audiences || {})) engine.ep.presence_set_for(a, st, now());   // P§6
   for (const r of revoked) engine.ep.hold_revocation(r.frame);   // §7.4: revocations this identity issued apply here too
@@ -1781,16 +1808,20 @@ async function startMessagingNow() {
         conn.close(); renderMessages(); return;
       }
       mailboxInfo = r;
+      // M§6.4: with the blob endpoint said, a group too large to inline its ratchet tree can be committed to from here
+      messenger.set_blob_endpoint(blobEndpoint() ?? undefined);
       const caps = /** @type {{ mailbox?: { hub?: boolean, modes?: string[] } } | undefined} */ (r.capabilities);
       log(`← hello        mailbox ${short(r.did)} bound us (in_reply_to matched); ${caps?.mailbox?.hub ? 'a hub' : 'no hub'}, modes ${(caps?.mailbox?.modes || []).join('/')}`, 'M§4.3 · §20.5');
       await driveMailbox(messenger.on_bound(now()));                      // pending items again, then sync live (M§9.3, M§5.4)
+      if (!mine() || !messenger) return;                                   // messaging restarted meanwhile (another mailbox chosen)
       await driveMailbox([messenger.key_packages_frame(2, now())]);        // M§5.5: fresh KeyPackages on every bind
+      if (!mine() || !messenger) return;
       if (messenger.is_recorder()) log('this device is a recorder: it never joins its identity\'s personal group (C§5)', 'C§5');
       else if (!messenger.personal()) {
         // M§7.1: the identity's first messaging device creates the personal group; a device that knows of siblings
         // (the identity file it was enrolled from listed them) waits to be added by one of them (M§12.3)
         const siblings = devices.filter((d) => d.device !== identity.device);
-        if (!siblings.length) { try { await driveMailbox(messenger.create_personal(now())); log('creating the personal group at the mailbox', 'M§7.1'); } catch (e) { log(`personal group: ${e.message || e}`, 'M§7.1'); } }
+        if (!siblings.length) { try { await driveMailbox(messenger.create_personal(now())); log('creating the personal group at the mailbox', 'M§7.1'); } catch (e) { log(`personal group: ${e.message || e}`, 'M§7.1'); } if (!mine() || !messenger) return; }
         else {
           log(`waiting for another device of this identity (${siblings.map((d) => short(d.device)).join(', ')}) to add this one to the personal group (M§12.3); joining by external commit in ${EXTERNAL_JOIN_WAIT_S} s if none does (M§6.8)`, 'M§12.3');
           clearTimeout(externalJoinTimer);
@@ -1817,7 +1848,18 @@ async function startMessagingNow() {
  *  events, then save its state (MLS and delivery state together, spec-gap 44). */
 async function driveMailbox(list) {
   const m = messenger;
+  // M§6.4: a ratchet tree goes up before the deposit that names it; a deposit whose tree did not go up is not sent
+  // Impl: with nothing to upload this stays synchronous up to the sends, as it was before trees: a caller's frames
+  // go out in the order it made them, and the Messenger cannot be stopped between its emissions and their sending
+  let trees = { skip: new Set(), events: [] };
+  if (m?.tree_uploads().length) {
+    trees = await uploadTrees();
+    if (m !== messenger) return;   // stopped while a tree went up: its deposits are not sent
+  }
+  const unsent = (frame) => trees.skip.has(payloadOf(frame).id);
+  list = [...list, ...trees.events];
   for (const e of list) {
+    if (typeof e === 'string' ? unsent(e) : e.send && unsent(e.send)) continue;
     if (typeof e === 'string') { mailboxConn.send(e); log(`→ ${payloadOf(e).type?.padEnd(12)} to mailbox${payloadOf(e).class ? ` (${payloadOf(e).class})` : ''}`, 'M§5'); continue; }
     if (e.send === '') continue;   // M§9.4: queued behind an unreachable hub, or kept for a successor
     if (e.send) { mailboxConn.send(e.send); const p = payloadOf(e.send); log(`→ ${(p.type || '').padEnd(12)} to ${p.to === mailboxOf()?.did ? 'mailbox' : 'hub ' + short(p.to)}${p.class ? ` (${p.class})` : ''}`, 'M§5'); }
@@ -1836,7 +1878,68 @@ async function driveMailbox(list) {
   }
   // a messenger stopped meanwhile (messaging restarted, or the device became a recorder) is not saved over its successor
   if (m && m === messenger) await store.set(key('messenger'), JSON.parse(m.save()));
+  // M§6.4: a welcome or a GroupInfo that named its ratchet tree waits for it
+  if (m && m === messenger) for (const f of m.tree_fetches()) if (!treeFetching.has(f.sha256)) fetchTree(f);
   renderMessages();
+}
+
+/** Upload the ratchet trees the Messenger's last deposits name (M§6.4, M§5.6; 2.0, spec-gap 209): a Welcome or a
+ *  GroupInfo that would pass MAX_MLS_BYTES with its tree inline leaves it out, and the tree goes to our mailbox as a
+ *  blob, not encrypted, before the deposit is sent. Returns the ids of the deposits whose tree did not go up, which
+ *  are not sent, and what the Messenger made of each failure. */
+async function uploadTrees() {
+  const skip = new Set();
+  const events = [];
+  const m = messenger;
+  if (!m) return { skip, events };
+  for (const u of m.tree_uploads()) {
+    try {
+      const auth = m.blob_put(u.sha256, u.size, now());
+      const r = await fetch(u.uri, { method: 'PUT', headers: { Authorization: `DSIP ${auth}`, 'Content-Type': 'application/octet-stream' }, body: b64u.decode(u.tree) });
+      const answer = payloadOf(await r.text());
+      if (!(r.status === 200 || r.status === 201) || answer.type !== 'accepted') throw new Error(`${r.status} ${answer.reason || ''}`);
+      m.tree_uploaded(u.sha256);
+      log(`ratchet tree ${u.sha256.slice(0, 12)}… (${u.size} B) uploaded to ${u.uri}: ${r.status}${answer.duplicate ? ' (already held)' : ''}`, 'M§6.4');
+    } catch (e) {
+      for (const id of u.deposits) skip.add(id);
+      events.push(...m.tree_upload_failed(u.sha256, e.message || String(e), now()));
+      log(`✗ ratchet tree ${u.sha256.slice(0, 12)}… not uploaded (${e.message || e}): its deposit is not sent`, 'M§6.4');
+    }
+  }
+  return { skip, events };
+}
+
+const treeFetching = new Set();                  // SHA-256 of the ratchet trees being fetched
+
+/** Fetch a ratchet tree a welcome or a GroupInfo named (M§6.4): the Messenger checks its SHA-256 and size before MLS
+ *  sees it. A source with nothing to serve is tried again as a content blob's is (M§8.4, spec-gap 106). */
+async function fetchTree(f, attempt = 1) {
+  const m = messenger;
+  treeFetching.add(f.sha256);
+  let tried;
+  try {
+    const r = await fetch(f.uri);
+    if (r.ok) {
+      const bytes = await r.arrayBuffer();
+      treeFetching.delete(f.sha256);
+      if (m !== messenger) return;
+      log(`ratchet tree of ${short(f.group)} fetched from ${f.uri} (${bytes.byteLength} B)`, 'M§6.4');
+      return driveMailbox(m.tree_fetched(f.sha256, b64u.encode(bytes), now()));
+    }
+    tried = m.blob_tried(f.uri, r.status, '');
+    log(`ratchet tree source ${f.uri}: ${r.status}`, 'M§6.4');
+  } catch (e) { tried = m.blob_tried(f.uri, 0, ''); log(`ratchet tree source ${f.uri}: ${e.message}`, 'M§6.4'); }
+  if (m !== messenger) { treeFetching.delete(f.sha256); return; }
+  const d = m.blob_fetch_decision({ blob: { sha256: f.sha256, size: f.size } }, [tried], attempt);
+  if (d.action === 'retry') {
+    const delay = m.blob_retry_delay_s(attempt) * 1000;
+    log(`ratchet tree of ${short(f.group)}: nothing served yet, trying again in ${delay / 1000} s (attempt ${attempt})`, 'spec-gap 106');
+    setTimeout(() => { if (m === messenger) fetchTree(f, attempt + 1); else treeFetching.delete(f.sha256); }, delay);
+  } else {
+    treeFetching.delete(f.sha256);
+    log(`ratchet tree of ${short(f.group)} given up: the welcome that named it cannot be used`, 'M§6.4');
+    return driveMailbox(m.tree_unavailable(f.sha256, 'unavailable', now()));
+  }
 }
 
 function onMessagingUi(e) {
@@ -1844,7 +1947,7 @@ function onMessagingUi(e) {
     key_packages_uploaded: 'M§5.5', archive_key: 'M§12.1', archive_key_created: 'M§12.1', granted: 'M§14.1', request: 'M§14.1', duplicate: 'M§8.5', self: 'spec-gap 47', hold: 'M§6.5', released: 'M§6.5', conflict: 'M§6.5',
     archive: 'M§12.2', archived: 'M§12.2', archive_held: 'M§12.3', history: 'M§12.3', history_receipt: 'M§12.2', history_applied: 'M§12.2', read_private_kept: 'M§10.5',
     call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
-    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138' }[e.ui] || 'M§';
+    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4' }[e.ui] || 'M§';
   const fields = Object.entries(e).filter(([k]) => k !== 'ui' && k !== 'text' && k !== 'object').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v) : JSON.stringify(v)}`).join(' ');
   log(`◇ ${e.ui} ${fields}`, sec);
   if (e.ui === 'message') { if (!activeConv) activeConv = e.group; notify(`Message from ${nameOf(e.from) || short(e.from)}`); }
@@ -2477,7 +2580,7 @@ function renderMessages() {
   $('device-add').onsubmit = async (e) => {
     e.preventDefault();
     const did = $('device-did').value.trim();
-    if (!/^did:key:/.test(did)) return alert('a device DID starts with did:key:');
+    if (!/^did:dsip:/.test(did)) return alert('a device DID starts with did:dsip:');
     if (!devices.some((d) => d.device === did)) devices.push({ device: did });
     await store.set(key('devices'), devices);
     $('device-did').value = '';

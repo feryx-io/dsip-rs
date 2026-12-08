@@ -24,7 +24,7 @@ fn device(identity: &str, dev: &str) -> (String, String, Device) {
 /// A device whose delegation lapses `days` from `NOW`.
 fn device_for(identity: &str, dev: &str, days: i64) -> (String, String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + days * 86400, &["dsip.signaling", "dsip.messaging"]);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + days * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let did = d.did();
     (i.did(), did, Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
@@ -142,4 +142,93 @@ fn a_lapsed_leaf_is_still_a_member() {
     assert!(commits::build(&alice_dev, &mut g, Change::Add(&[kp])).is_err(), "MLS refuses a second leaf with one signature key");
     // M§7.5 (spec-gap 139): Bob stays in the roster recorded for successor checks
     assert_eq!(commits::roster(&g), Some(both));
+}
+
+/// A group grown past the size at which a Welcome carries its ratchet tree: the commit that adds the ninth leaf is
+/// made with a Welcome that leaves the tree out, and the tree is the blob a joiner, a hub and an external joiner take
+/// beside the Welcome or the GroupInfo.
+///
+/// Spec: M§6.4 (2.0, spec-gap 209), M§6.5 rule 6, M§6.8.
+#[test]
+fn a_welcome_past_the_limit_leaves_its_ratchet_tree_to_a_blob() {
+    use dsip_messaging::checks::MAX_MLS_BYTES;
+    use openmls::prelude::tls_codec::Serialize as _;
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(NOW, &resolver);
+    let (_, _, alice_dev) = device("alice", "alice-phone");
+    let conv = json!({"conversation": "01K742SG00XZRF7H1Z8WN9CGAD", "kind": "group",
+                      "hub": {"did": "did:web:mbx.example", "uri": "wss://mbx.example/dsip"}, "successor_of": null});
+    let mut g = alice_dev.create_group(b"group-big", &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let kp = |d: &Device| authenticate_key_package(&d.key_package().unwrap(), alice_dev.provider(), &ctx).unwrap().0;
+
+    // a small group: one build, the tree inline, as before
+    let (_, _, bob) = device("bob", "bob-phone");
+    let built = commits::build(&alice_dev, &mut g, Change::Add(&[kp(&bob)])).unwrap();
+    assert!(built.tree.is_none(), "two leaves fit");
+    assert!(built.fields(&[]).get("ratchet_tree_blob").is_none());
+    let small = bob.join_from(built.welcome.as_ref().unwrap()).unwrap().0;
+    assert_eq!(small.members().count(), 2);
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+
+    // six more: eight leaves
+    let others: Vec<Device> = (0..6).map(|i| device(&format!("member-{i}"), &format!("member-{i}-phone")).2).collect();
+    let kps: Vec<KeyPackage> = others.iter().map(kp).collect();
+    let _ = commits::build(&alice_dev, &mut g, Change::Add(&kps)).unwrap();
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+    assert_eq!(g.members().count(), 8);
+
+    // the ninth: with its tree inline the Welcome passes MAX_MLS_BYTES, so it is made without, and the tree is apart
+    let (_, _, ninth) = device("ninth", "ninth-phone");
+    let package = ninth.key_package().unwrap();
+    let built = commits::build(&alice_dev, &mut g, Change::Add(&[authenticate_key_package(&package, alice_dev.provider(), &ctx).unwrap().0])).unwrap();
+    let (welcome, tree) = (built.welcome.clone().unwrap(), built.tree.clone().expect("the tree goes as a blob"));
+    assert!(welcome.len() <= MAX_MLS_BYTES, "the Welcome fits now: {} bytes", welcome.len());
+    assert!(welcome.len() + tree.len() > MAX_MLS_BYTES, "and would not with its tree: {} + {}", welcome.len(), tree.len());
+    assert_eq!(Some(tree.clone()), dsip_mls::pending_ratchet_tree(&g, alice_dev.provider()).unwrap());
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+    assert_eq!(tree, dsip_mls::ratchet_tree(&g).unwrap(), "the blob is the tree the group has once the commit is merged");
+
+    // the Welcome alone cannot be joined; with other bytes for a tree MLS refuses it (the GroupInfo signs the tree hash)
+    assert!(ninth.welcome_is_for_device(&welcome).unwrap() && !bob.welcome_is_for_device(&welcome).unwrap());
+    let mut other = tree.clone();
+    let at = other.len() / 2;
+    other[at] ^= 1;
+    assert!(ninth.join_from_with_tree(&welcome, Some(&other)).is_err(), "a tree that is not the group's");
+    // (a KeyPackage is consumed by the attempt: the join that follows is another device's, added the same way)
+    let (_, _, tenth) = device("tenth", "tenth-phone");
+    let built = commits::build(&alice_dev, &mut g, Change::Add(&[kp(&tenth)])).unwrap();
+    let (welcome, tree) = (built.welcome.clone().unwrap(), built.tree.clone().expect("by blob again"));
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+    assert!(tenth.join_from(&welcome).is_err(), "no tree, no join");
+    assert_eq!(tree.len(), dsip_mls::ratchet_tree(&g).unwrap().len());
+    let (_, _, eleventh) = device("eleventh", "eleventh-phone");
+    let built = commits::build(&alice_dev, &mut g, Change::Add(&[kp(&eleventh)])).unwrap();
+    let (welcome, tree2) = (built.welcome.clone().unwrap(), built.tree.clone().unwrap());
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+    assert_ne!(tree, tree2);
+    let (joined, _) = eleventh.join_from_with_tree(&welcome, Some(&tree2)).unwrap();
+    assert_eq!(joined.members().count(), g.members().count());
+    assert_eq!(joined.epoch(), g.epoch());
+
+    // the GroupInfo: over the limit with its tree, so exported without; the hub and an external joiner take the blob
+    let export = |with: bool| g.export_group_info(alice_dev.provider().crypto(), &alice_dev.signer(), with).unwrap().tls_serialize_detached().unwrap();
+    let (inline, bare) = (export(true), export(false));
+    assert!(inline.len() > MAX_MLS_BYTES && bare.len() <= MAX_MLS_BYTES, "{} / {}", inline.len(), bare.len());
+    assert_eq!((dsip_mls::group_info_has_tree(&inline), dsip_mls::group_info_has_tree(&bare)), (Some(true), Some(false)));
+    assert_eq!(dsip_mls::group_info_conversation(&bare).unwrap()["kind"], "group", "the conversation is read without the tree");
+    assert!(dsip_mls::HubView::from_group_info(&bare).is_err());
+    assert!(dsip_mls::HubView::from_group_info_with_tree(&bare, Some(&other)).is_err(), "not this group's tree");
+    let view = dsip_mls::HubView::from_group_info_with_tree(&bare, Some(&tree2)).unwrap();
+    assert_eq!(view.epoch(), g.epoch().as_u64());
+    assert_eq!(view.ratchet_tree().unwrap(), tree2, "a hub that follows the group holds the same bytes");
+    assert_eq!(dsip_mls::HubView::from_group_info(&inline).unwrap().ratchet_tree().unwrap(), tree2);
+
+    // an external join (M§6.8) from the bare GroupInfo and the blob; the hub's view takes the commit
+    let (_, _, bob_laptop) = device("bob", "bob-laptop");
+    assert!(bob_laptop.external_join(&bare).is_err());
+    let (joined, commit) = bob_laptop.external_join_with_tree(&bare, Some(&tree2)).unwrap();
+    let mut view = view;
+    let seen = view.observe_commit(&commit.tls_serialize_detached().unwrap(), &ctx).unwrap();
+    assert_eq!((seen["valid"].as_bool(), seen["external"].as_bool()), (Some(true), Some(true)), "{seen}");
+    assert_eq!(joined.members().count(), g.members().count() + 1);
 }

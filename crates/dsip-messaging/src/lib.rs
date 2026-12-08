@@ -29,9 +29,20 @@ pub mod mailbox;
 pub mod mls_wire;
 pub mod schemas;
 pub mod verify;
+pub mod welcome_origin;
 pub mod wire;
 
 use serde_json::{json, Value};
+
+/// The MLS ciphersuite value this implementation writes into MLS messages and advertises in a mailbox's
+/// `capabilities.mailbox.ciphersuites`: `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`.
+///
+/// Spec: M§6.1, M§4.3 — the one suite of 2.0, which the profile gives the value `0x0020`
+/// (draft-ietf-mls-pq-ciphersuites-08).
+/// Impl: OpenMLS 0.9 gives the same suite `0x0052`, an earlier provisional code point of the draft; the workspace
+/// patches `openmls_traits` to the profile's value (`vendor/README.md`), so this is what is on the wire and what is
+/// advertised. A group cannot leave the value it was made under (M§6.1).
+pub const MLS_CIPHERSUITE: u16 = 0x0020;
 
 /// Run one `messaging/` vector and return the value to compare with its `expect`.
 ///
@@ -68,7 +79,9 @@ pub fn run_vector(v: &Value) -> Value {
         "blob-replicate" => mailbox::blob_replicate(inp),
         "blob-fetch" => client::blob_fetch(inp),
         "items-blobs" => mailbox::items_blobs(inp),
+        "tree-retain" => mailbox::tree_retain(inp),
         "items-pages" => mailbox::items_pages(v),
+        "welcome-origin" => welcome_origin::run_check(v),
         "blob-sources" => client::blob_sources(inp),
         "voicemail-offer" => client::voicemail_offer(inp),
         "call-event" => client::call_event_decision(inp),

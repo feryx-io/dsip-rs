@@ -24,7 +24,6 @@ changes.
 | 3478/udp, 3478/tcp | coturn: STUN and TURN | everyone |
 | 49160–49200/udp | coturn's relayed media | everyone |
 | 4610/tcp | hints node: the DSIP overlay (libp2p) | everyone |
-| 6881/udp | hints node: the Mainline DHT (Pkarr) | everyone |
 | 80/tcp | certbot's HTTP-01 challenge, while it runs | everyone, or closed between renewals |
 | 127.0.0.1:8080 | hints node HTTP API, reached through the relay | loopback |
 | 127.0.0.1:9101, :9102 | relay and mailbox `/status`, `/metrics` and `admin` | loopback |

@@ -18,14 +18,19 @@ use crate::envelope::{self, Context, Envelope};
 pub fn credential(env: &Envelope, ctx: &Context) -> Option<Value> {
     let ver = envelope::verify_raw(env, ctx, false).ok()?;
     let from = ver.payload.get("from")?.as_str()?;
-    if !crate::delegation::check_binding(from, &ver.signer_did, &ver.header.delegations, ctx).ok() {
+    // §7.2: the key records the grant presents also serve the delegations in its header
+    let carried = ver.header.key_records();
+    let candidates =
+        crate::delegation::Candidates { held: &[], header: &ver.header.delegations, beside: &[], carried: &carried, now: ctx.now };
+    if !crate::delegation::check_binding(from, &ver.signer_did, &candidates, ctx).ok() {
         return None;
     }
     let mut payload = ver.payload.clone();
     if from == ver.signer_did {
-        let identity = ver.header.delegations.iter().find_map(|d| {
+        let identity = ver.header.delegation_envelopes().iter().find_map(|d| {
             let (subject, device) = crate::delegation::names(d)?;
-            (device == ver.signer_did && crate::delegation::verify_delegation(d, &subject, &device, ctx).ok()).then_some(subject)
+            let v = crate::delegation::verify_delegation_at(d, &subject, &device, crate::delegation::SIGNALING_CAPABILITY, ctx, &carried, ctx.now);
+            (device == ver.signer_did && v.ok()).then_some(subject)
         });
         if let Some(id) = identity {
             payload["from"] = Value::String(id);
@@ -36,7 +41,5 @@ pub fn credential(env: &Envelope, ctx: &Context) -> Option<Value> {
 
 /// [`credential`] for a compact serialization (`protected.payload.signature`), as a grantee keeps its grants.
 pub fn credential_compact(compact: &str, ctx: &Context) -> Option<Value> {
-    let mut parts = compact.split('.');
-    let env = Envelope { protected: parts.next()?.to_string(), payload: parts.next()?.to_string(), signature: parts.next()?.to_string() };
-    credential(&env, ctx)
+    credential(&Envelope::from_compact(compact)?, ctx)
 }

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The root of the DSIP repository, which holds `v1.0/` and `impl/vectors`: `DSIP_SPEC` if set, else this
+/// The root of the DSIP repository, which holds `v2.0/` and `impl/vectors`: `DSIP_SPEC` if set, else this
 /// workspace's own (in DSIP, `impl/` sits in it) or its `spec/` submodule (in dsip-rs).
 fn spec_root() -> PathBuf {
     if let Ok(root) = std::env::var("DSIP_SPEC") {
@@ -19,14 +19,14 @@ fn spec_root() -> PathBuf {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     [manifest.join("../../.."), manifest.join("../../spec")]
         .into_iter()
-        .find(|root| root.join("v1.0").is_dir())
+        .find(|root| root.join("v2.0").is_dir())
         .expect("the DSIP spec: set DSIP_SPEC, or check out the spec/ submodule")
         .canonicalize()
         .expect("spec root")
 }
 
 fn schema_dir(root: &Path) -> PathBuf {
-    root.join("v1.0/dsip-schemas-v1.0/dsip-schemas")
+    root.join("v2.0/dsip-schemas-v2.0/dsip-schemas")
 }
 
 fn main() {
@@ -65,7 +65,7 @@ fn compare(committed: &Path, regenerated: &Path) {
     if !drift.is_empty() {
         panic!(
             "schema drift: committed schemas differ from generate_schemas.py output for {:?}. \
-             Regenerate with `python3 v1.0/dsip-schemas-v1.0/dsip-schemas/generate_schemas.py schemas`.",
+             Regenerate with `python3 v2.0/dsip-schemas-v2.0/dsip-schemas/generate_schemas.py schemas`.",
             drift
         );
     }

@@ -12,6 +12,10 @@ pub enum Error {
     /// A publish of a hint that does not verify (§8.3): the node never stores what it would refuse from a peer.
     #[error("refusing to publish an unverifiable hint: {0}")]
     Unverifiable(String),
+    /// A publish of a hint that names a credential bundle this node does not hold (DHT Hints Profile §4 step 1): the
+    /// publisher gives the bundle, then the hint again (§10, `424`).
+    #[error("the node does not hold the credential bundle the hint names")]
+    CredentialsMissing,
     /// A publish superseded by a newer record already held (§8.3).
     #[error("refusing to publish: superseded by a record already held ({0})")]
     Superseded(String),

@@ -52,7 +52,7 @@ mailbox() {
 
 echo "=== the mailbox: no configured owner, one place, idle expiry after ${RETENTION} s"
 mailbox
-wait_for "$DIR/mbx.log" "mailbox did:key" 20
+wait_for "$DIR/mbx.log" "mailbox did:dsip" 20
 MBX_DID=$(cat "$DIR/mbx/service.did")
 cp "$DIR/mbx/cert.pem" "$DIR/ca.pem"
 for who in bob carol; do

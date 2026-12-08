@@ -11,9 +11,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use libp2p::Multiaddr;
 
-use dsip_core::envelope::Envelope;
 use dsip_dht::node::{start, Handle, NodeConfig};
-use dsip_dht::record::{hint_payload, sign_hint, Endpoint, Hint};
+use dsip_dht::record::{Endpoint, Hint};
 use dsip_transport::identity::Identity;
 use dsip_transport::now_s;
 
@@ -54,21 +53,17 @@ pub async fn discover(handle: &Handle, did: &str) -> Result<Option<Hint>> {
     Ok(out.winner.clone())
 }
 
-/// Sign and publish a reachability hint for this identity at `relay_uri`.
+/// Sign and publish a reachability hint for this identity at `relay_uri`, the credential bundle it names first
+/// (DHT Hints Profile §3: a publisher puts the bundle before the first hint that names it), with the identity's key
+/// agreement delegation when it has one.
 ///
 /// `seq` is the issue time, which is monotonic per publisher clock; `ttl` bounds the record's life.
 pub async fn publish(handle: &Handle, id: &Identity, relay_uri: &str, ttl_s: i64) -> Result<()> {
     let now = now_s();
-    let payload = hint_payload(
-        &id.meta.identity,
-        &id.meta.identity,
-        &[Endpoint::signaling(relay_uri)],
-        now,
-        now,
-        ttl_s,
-    );
-    let env: Envelope = sign_hint(&payload, &id.device, vec![id.delegation.clone()]);
-    let out = handle.publish(env.frame()).await?;
+    let ka = id.key_agreement.as_ref().map(|k| &k.delegation);
+    let signed = dsip_transport::hints::reachability_with(&id.meta.identity, &id.device, &id.delegation, &[Endpoint::signaling(relay_uri)], now, now, ttl_s, ka);
+    handle.publish_bundle(signed.credentials.text.clone().into_bytes()).await?;
+    let out = handle.publish(signed.frame()).await?;
     println!("hint       published {} → {relay_uri}  seq {now}  ttl {ttl_s} s  acknowledged by {} peer(s)   §8.3 signed, expiring",
              &out.key[..16], out.acknowledged);
     Ok(())

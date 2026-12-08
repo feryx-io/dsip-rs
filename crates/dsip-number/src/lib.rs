@@ -1224,8 +1224,11 @@ mod tests {
     #[test]
     fn asserted_passport_verifies_at_the_far_end() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let file = [manifest.join("../../vectors"), manifest.join("../../spec/impl/vectors")] // DSIP, or dsip-rs's submodule
+        // `DSIP_VECTORS` when set (the suite this build is measured on), else DSIP's, or dsip-rs's submodule
+        let file = std::env::var_os("DSIP_VECTORS")
+            .map(std::path::PathBuf::from)
             .into_iter()
+            .chain([manifest.join("../../vectors"), manifest.join("../../spec/impl/vectors")])
             .map(|d| d.join("tn-binding/assert-signed.json"))
             .find(|f| f.is_file())
             .expect("the suite");

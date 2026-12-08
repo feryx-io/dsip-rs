@@ -22,7 +22,6 @@ pub mod envelope;
 pub mod grant;
 pub mod hpke;
 pub mod keys;
-pub mod pkarr;
 pub mod presence_seal;
 pub mod profile_card;
 pub mod registry;
@@ -75,12 +74,12 @@ pub fn is_presence_audience(a: &str) -> bool {
     a.len() <= 64 && a.starts_with(|c: char| c.is_ascii_lowercase()) && a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Maximum encoded envelope size on `ws/1.0`, a fixed binding constant.
+/// Maximum encoded envelope size on `ws/2.0`, a fixed binding constant.
 ///
 /// Spec: §13.2.
-pub const WS_MAX_ENVELOPE_BYTES: usize = 65_536;
+pub const WS_MAX_ENVELOPE_BYTES: usize = 524_288;
 
 /// Maximum encoded size of an `introduction` envelope.
 ///
 /// Spec: §19.4 — a core constant, deliberately far below the transport cap.
-pub const INTRODUCTION_MAX_BYTES: usize = 4_096;
+pub const INTRODUCTION_MAX_BYTES: usize = 32_768;

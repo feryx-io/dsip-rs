@@ -11,6 +11,16 @@
 //! republishing restores. Measured on a disk: about 580 stores a second with a sync per store, far below what a node
 //! holding a million records re-announces (about 830 a second over 20 minutes).
 //!
+//! Credential bundles (DHT Hints Profile §2.1, §3) are records of the same store: a bundle is the value whose
+//! `sha2-256` multihash is its key, and a hint's key is its subject's, so the two cannot be mistaken. A hint is
+//! verified with the bundle the store holds under the name the hint gives. Spec: DHT Hints Profile §4 — a node keeps
+//! a bundle for as long as it holds an unexpired hint that names it, and holds at most [`MAX_BUNDLES_PER_SUBJECT`]
+//! for one subject, dropping the one named by the oldest hint.
+//! Impl: the `bundles` table keeps, per subject and bundle, the time until which the bundle is wanted: the latest
+//! `expires_at` of a stored hint that named it, and at least [`BUNDLE_GRACE_S`] after it was last stored, since a
+//! publisher puts a bundle before the first hint that names it (§3) and a waker's next scheduled hint may follow the
+//! last one's expiry (spec-gap 205 leaves that time open). The paced pass deletes a bundle past that time.
+//!
 //! Values are the hint's frame and nothing else, stored deflated behind a one-byte format tag: a
 //! browser's device-signed hint is about 2.2 KB, which redb's 4 KB pages hold one to a page; deflated (about 1.4 KB)
 //! two fit, and the store takes half the disk (measured: `examples/store_stress.rs`). libp2p's `publisher` and `expires` are not kept: a hint carries
@@ -33,7 +43,7 @@ use libp2p::kad::{ProviderRecord, Record, RecordKey};
 use libp2p::PeerId;
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 
-use crate::record::evaluate;
+use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, evaluate_with, key_for, Evaluation};
 
 /// (key, frame) pairs read from the store.
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -42,6 +52,31 @@ type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
 /// keys of the records this node publishes itself (posted to it, re-announced on its republish interval).
 const HELD: TableDefinition<&[u8], ()> = TableDefinition::new("held");
+
+/// (subject's key ‖ bundle's key) → the time until which the bundle is wanted.
+const BUNDLES: TableDefinition<&[u8], i64> = TableDefinition::new("bundles");
+
+/// The most credential bundles a node holds for one subject.
+///
+/// Spec: DHT Hints Profile §4.
+pub const MAX_BUNDLES_PER_SUBJECT: usize = 4;
+
+/// How long a bundle is kept after it was last stored, when no unexpired hint names it: one hint lifetime.
+///
+/// Impl: see the module documentation (spec-gap 205 leaves the time open).
+pub const BUNDLE_GRACE_S: i64 = dsip_core::HINT_MAX_VALIDITY_S;
+
+/// The subject a bundle's bytes name, unchecked.
+fn bundle_subject(bundle: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(bundle).ok()?.get("subject")?.as_str().map(String::from)
+}
+
+/// `(subject, credentials, expires_at)` of a hint's frame, unchecked: the node verified it before storing it.
+fn hint_names(frame: &[u8]) -> Option<(String, String, i64)> {
+    let env = dsip_core::envelope::Envelope::from_frame(std::str::from_utf8(frame).ok()?).ok()?;
+    let p: serde_json::Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
+    Some((p["subject"].as_str()?.to_string(), p["credentials"].as_str()?.to_string(), p["expires_at"].as_i64()?))
+}
 
 /// Records read per batch when walking the store.
 const BATCH: usize = 512;
@@ -52,7 +87,8 @@ pub const DEFAULT_MAX_RECORDS: usize = 1_000_000;
 /// Default memory for the store's page cache (`[overlay] store_cache_mb`): what bounds a node's memory, whatever it holds.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Largest value accepted, as libp2p's own store: a hint frame is a few kilobytes.
+/// Largest value accepted, as libp2p's own store: a hint frame is at most 8,192 bytes and a credential bundle
+/// 32,768 (DHT Hints Profile §2, §2.1).
 pub const MAX_VALUE_BYTES: usize = 65 * 1024;
 
 /// Stored value format: a tag byte, then the frame (0: as is; 1: deflated).
@@ -119,6 +155,7 @@ impl DiskStore {
             let count = {
                 let t = w.open_table(RECORDS).map_err(db_err)?;
                 w.open_table(HELD).map_err(db_err)?;
+                w.open_table(BUNDLES).map_err(db_err)?;
                 t.len().map_err(db_err)? as usize
             };
             w.commit().map_err(db_err)?;
@@ -175,6 +212,115 @@ impl DiskStore {
         let r = self.db.begin_read().ok()?;
         let t = r.open_table(RECORDS).ok()?;
         t.get(key).ok().flatten().and_then(|v| decode(v.value()))
+    }
+
+    /// The credential bundle named `name` (a hint's `credentials`), if held: bytes that hash to that name.
+    ///
+    /// Spec: DHT Hints Profile §2.1, §4 step 1.
+    pub fn bundle(&self, name: &str) -> Option<Vec<u8>> {
+        let key = bundle_key_of_name(name)?;
+        self.raw(&key).filter(|b| bundle_key(b) == key)
+    }
+
+    /// Verify a hint frame with the bundles this store holds, against `existing` (§8.3).
+    ///
+    /// Spec: DHT Hints Profile §4.
+    pub fn evaluate(&self, frame: &str, ctx: &Context, existing: Option<&dsip_core::envelope::Envelope>) -> Evaluation {
+        evaluate_with(frame, ctx, existing, &|name| self.bundle(name))
+    }
+
+    /// Whether the value held under `key` still verifies at `ctx.now`: a hint with its bundle, unexpired; a bundle
+    /// by its hash and its §2.1 check, while it is wanted (see the module documentation).
+    ///
+    /// Spec: DHT Hints Profile §4.
+    pub fn verifies(&self, key: &[u8], value: &[u8], ctx: &Context) -> bool {
+        if bundle_key(value) == key {
+            return check_bundle_alone(value, ctx).is_ok() && self.bundle_wanted(key, value, ctx.now);
+        }
+        std::str::from_utf8(value).is_ok_and(|frame| self.evaluate(frame, ctx, None).hint.is_some_and(|h| key_for(&h.subject) == key))
+    }
+
+    /// Whether `value` under `key` is a bundle that the unexpired hint held for its subject does not name: such a
+    /// bundle is kept while it is wanted, and not re-announced.
+    ///
+    /// Impl: a node that re-announced every bundle it holds would renew it at its peers, and they at it, for ever;
+    /// a bundle travels with the hints that name it (DHT Hints Profile §3: a publisher puts it again as it does its
+    /// hints).
+    pub fn is_idle_bundle(&self, key: &[u8], value: &[u8], now: i64) -> bool {
+        if bundle_key(value) != key {
+            return false;
+        }
+        let named = bundle_subject(value)
+            .and_then(|subject| self.raw(&key_for(&subject)))
+            .and_then(|hint| hint_names(&hint))
+            .is_some_and(|(_, name, expires_at)| expires_at > now && bundle_key_of_name(&name).as_deref() == Some(key));
+        !named
+    }
+
+    /// Whether the bundle `value` under `key` is still wanted at `now`.
+    fn bundle_wanted(&self, key: &[u8], value: &[u8], now: i64) -> bool {
+        let Some(subject) = bundle_subject(value) else { return false };
+        let index = [key_for(&subject).as_slice(), key].concat();
+        let read = || -> std::result::Result<Option<i64>, redb::Error> {
+            let r = self.db.begin_read()?;
+            Ok(r.open_table(BUNDLES)?.get(index.as_slice())?.map(|v| v.value()))
+        };
+        read().ok().flatten().is_some_and(|until| until > now)
+    }
+
+    /// Note in the bundle index what storing `value` under `key` means: a bundle is wanted for [`BUNDLE_GRACE_S`]
+    /// more, and the bundle a hint names until that hint expires. The bundles a subject has past
+    /// [`MAX_BUNDLES_PER_SUBJECT`] are dropped, the one wanted least long first (the one named by the oldest hint).
+    ///
+    /// Spec: DHT Hints Profile §4.
+    fn note_bundle(&mut self, key: &[u8], value: &[u8]) {
+        let (subject, bundle, until) = if bundle_key(value) == key {
+            let Some(subject) = bundle_subject(value) else { return };
+            (subject, key.to_vec(), crate::node::now_s() + BUNDLE_GRACE_S)
+        } else {
+            let Some((subject, name, expires_at)) = hint_names(value) else { return };
+            let Some(bundle) = bundle_key_of_name(&name) else { return };
+            (subject, bundle, expires_at)
+        };
+        let prefix = key_for(&subject);
+        let index = [prefix.as_slice(), bundle.as_slice()].concat();
+        let write = |db: &Database| -> std::result::Result<Vec<Vec<u8>>, redb::Error> {
+            let mut w = db.begin_write()?;
+            w.set_durability(Durability::None);
+            let mut dropped = vec![];
+            {
+                let mut t = w.open_table(BUNDLES)?;
+                let held = t.get(index.as_slice())?.map(|v| v.value());
+                t.insert(index.as_slice(), held.map_or(until, |h| h.max(until)))?;
+                let mut of: Vec<(i64, Vec<u8>)> = vec![];
+                for item in t.range::<&[u8]>(prefix.as_slice()..)? {
+                    let (k, v) = item?;
+                    if !k.value().starts_with(&prefix) {
+                        break;
+                    }
+                    // the one being noted stays: it is the newest, whatever its time says
+                    if k.value() != index.as_slice() {
+                        of.push((v.value(), k.value().to_vec()));
+                    }
+                }
+                of.sort();
+                while of.len() >= MAX_BUNDLES_PER_SUBJECT {
+                    let (_, k) = of.remove(0);
+                    t.remove(k.as_slice())?;
+                    dropped.push(k[prefix.len()..].to_vec());
+                }
+            }
+            w.commit()?;
+            Ok(dropped)
+        };
+        match write(&self.db) {
+            Ok(dropped) => {
+                for k in dropped {
+                    self.remove(&RecordKey::new(&k));
+                }
+            }
+            Err(e) => tracing::warn!("record store: noting a bundle failed: {e}"),
+        }
     }
 
     /// Mark (or unmark) `key` as one this node publishes itself.
@@ -237,12 +383,16 @@ impl RecordStore for DiskStore {
     type RecordsIter<'a> = Records<'a>;
     type ProvidedIter<'a> = <MemoryStore as RecordStore>::ProvidedIter<'a>;
 
-    /// Spec: DHT Hints Profile §4 — verified on the way out; one that no longer verifies is not returned.
+    /// Spec: DHT Hints Profile §4 — verified on the way out; one that no longer verifies is not returned. §3 — a
+    /// bundle is returned when it hashes to its key and passes §2.1's check.
     fn get(&self, k: &RecordKey) -> Option<Cow<'_, Record>> {
         let value = self.raw(k.as_ref())?;
-        let frame = String::from_utf8_lossy(&value);
         let ctx = Context::new(crate::node::now_s(), &self.resolver);
-        evaluate(&frame, &ctx, None).hint?;
+        if bundle_key(&value) == k.as_ref() {
+            check_bundle_alone(&value, &ctx).ok()?;
+        } else {
+            self.evaluate(&String::from_utf8_lossy(&value), &ctx, None).hint?;
+        }
         Some(Cow::Owned(Record { key: k.clone(), value, publisher: None, expires: None }))
     }
 
@@ -269,6 +419,7 @@ impl RecordStore for DiskStore {
         match write(&self.db, true, self.count >= self.max_records) {
             Ok(Ok(new)) => {
                 self.count += usize::from(new);
+                self.note_bundle(key, &r.value);
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -285,9 +436,14 @@ impl RecordStore for DiskStore {
             w.set_durability(Durability::None);
             let gone = {
                 let mut t = w.open_table(RECORDS)?;
-                let gone = t.remove(k.as_ref())?.is_some();
+                let removed = t.remove(k.as_ref())?.map(|v| decode(v.value()));
                 w.open_table(HELD)?.remove(k.as_ref())?;
-                gone
+                // a bundle leaves the index with its record
+                let value = removed.as_ref().and_then(|v| v.as_deref());
+                if let Some(subject) = value.filter(|v| bundle_key(v) == k.as_ref()).and_then(bundle_subject) {
+                    w.open_table(BUNDLES)?.remove([key_for(&subject).as_slice(), k.as_ref()].concat().as_slice())?;
+                }
+                removed.is_some()
             };
             w.commit()?;
             Ok(gone)
@@ -346,18 +502,26 @@ impl<'a> Iterator for Records<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{hint_payload, key_for, sign_hint, Endpoint};
+    use crate::record::{bundle_bytes, bundle_name, hint_payload, key_for, sign_hint, Endpoint};
     use dsip_core::keys::KeyPair;
 
-    /// A self-signed `did:key` hint, live for `ttl` seconds from `issued_at`.
-    fn hint(issued_at: i64, ttl: i64) -> (Vec<u8>, Vec<u8>) {
+    /// A self-signed `did:dsip` hint, live for `ttl` seconds from `issued_at`, and the credential bundle it names
+    /// (its key record): `(key, frame, bundle)`.
+    fn hint(issued_at: i64, ttl: i64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let kp = KeyPair::generate();
-        let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], issued_at, issued_at, ttl);
-        (key_for(&kp.did()), sign_hint(&p, &kp, vec![]).frame().into_bytes())
+        let bundle = bundle_bytes(&kp.did(), &[kp.record_b64()], None, None);
+        let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], issued_at, issued_at, ttl, Some(&bundle_name(&bundle)));
+        (key_for(&kp.did()), sign_hint(&p, &kp).frame().into_bytes(), bundle)
     }
 
     fn rec(k: &[u8], v: &[u8]) -> Record {
         Record { key: RecordKey::new(&k), value: v.to_vec(), publisher: None, expires: None }
+    }
+
+    /// Store a hint's bundle under its own key (DHT Hints Profile §3), then the hint.
+    fn put(s: &mut DiskStore, k: &[u8], v: &[u8], bundle: &[u8]) {
+        s.put(rec(&bundle_key(bundle), bundle)).unwrap();
+        s.put(rec(k, v)).unwrap();
     }
 
     fn open(path: Option<&Path>, max: usize) -> DiskStore {
@@ -368,29 +532,83 @@ mod tests {
     fn a_held_hint_is_returned_verified_and_one_that_no_longer_verifies_is_not() {
         let now = crate::node::now_s();
         let mut s = open(None, 10);
-        let (k, v) = hint(now, 600);
-        s.put(rec(&k, &v)).unwrap();
+        let (k, v, b) = hint(now, 600);
+        put(&mut s, &k, &v, &b);
         assert_eq!(s.get(&RecordKey::new(&k)).unwrap().value, v);
+        // its bundle is a record of its own, returned as its bytes
+        assert_eq!(s.get(&RecordKey::new(&bundle_key(&b))).unwrap().value, b);
         // expired: held, but not served
-        let (k2, v2) = hint(now - 3600, 600);
-        s.put(rec(&k2, &v2)).unwrap();
+        let (k2, v2, b2) = hint(now - 3600, 600);
+        put(&mut s, &k2, &v2, &b2);
         assert!(s.get(&RecordKey::new(&k2)).is_none());
         // changed on disk (a flipped byte in the signature): not served
-        let (k3, mut v3) = hint(now, 600);
+        let (k3, mut v3, b3) = hint(now, 600);
         let last = v3.len() - 3;
         v3[last] = if v3[last] == b'A' { b'B' } else { b'A' };
-        s.put(rec(&k3, &v3)).unwrap();
+        put(&mut s, &k3, &v3, &b3);
         assert!(s.get(&RecordKey::new(&k3)).is_none());
-        assert_eq!(s.len(), 3, "held until the paced pass deletes them");
+        assert_eq!(s.len(), 6, "held until the paced pass deletes them: three hints and their bundles");
+    }
+
+    #[test]
+    fn a_hint_is_not_served_without_the_bundle_it_names_and_a_bundle_only_under_its_hash() {
+        // DHT Hints Profile §4 step 1, §3
+        let now = crate::node::now_s();
+        let mut s = open(None, 10);
+        let (k, v, b) = hint(now, 600);
+        s.put(rec(&k, &v)).unwrap();
+        let ctx = Context::new(now, &s.resolver);
+        assert_eq!(s.evaluate(&String::from_utf8_lossy(&v), &ctx, None).verdict.code, Some(dsip_core::RejectCode::CredentialsMissing));
+        assert!(s.get(&RecordKey::new(&k)).is_none(), "no bundle: not served");
+        s.put(rec(&bundle_key(&b), &b)).unwrap();
+        assert!(s.get(&RecordKey::new(&k)).is_some(), "with its bundle it verifies");
+        assert_eq!(s.bundle(&bundle_name(&b)), Some(b.clone()));
+        // bytes under a key they do not hash to are no bundle, and are read as a hint that does not verify
+        let other = bundle_key(b"another");
+        s.put(rec(&other, &b)).unwrap();
+        assert!(s.get(&RecordKey::new(&other)).is_none());
+        // a bundle is wanted while a stored hint names it, and for a grace after it was stored
+        let ctx = Context::new(now, &s.resolver);
+        assert!(s.verifies(&bundle_key(&b), &b, &ctx));
+        assert!(!s.is_idle_bundle(&bundle_key(&b), &b, now), "the held hint names it");
+        let later = Context::new(now + BUNDLE_GRACE_S + 1, &s.resolver);
+        assert!(!s.verifies(&bundle_key(&b), &b, &later), "no longer wanted once its hint has expired and the grace has passed");
+    }
+
+    #[test]
+    fn a_subject_holds_at_most_four_bundles() {
+        // DHT Hints Profile §4: the one named by the oldest hint is dropped
+        let mut s = open(None, 100);
+        let kp = KeyPair::generate();
+        let now = crate::node::now_s();
+        let ka = |n: i64| {
+            let p = serde_json::json!({"type": "KeyAgreementDelegation", "subject": kp.did(),
+                "key": dsip_core::b64::encode(&dsip_core::hpke::xwing_public(&[n as u8; 32])), "issued_at": now - 60, "expires_at": now + 86_400});
+            serde_json::to_value(dsip_core::envelope::sign_presenting(&dsip_core::envelope::encode_payload(&p), &kp, &kp.kid(), vec![], vec![])).unwrap()
+        };
+        let mut bundles = vec![];
+        for n in 0..5i64 {
+            // five bundles of one subject, each named by a hint that expires later than the one before
+            let b = bundle_bytes(&kp.did(), &[kp.record_b64()], None, Some(&ka(n)));
+            let at = now + n;
+            let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], at, at, 3600, Some(&bundle_name(&b)));
+            put(&mut s, &key_for(&kp.did()), sign_hint(&p, &kp).frame().as_bytes(), &b);
+            bundles.push(b);
+        }
+        assert!(s.bundle(&bundle_name(&bundles[0])).is_none(), "the bundle of the oldest hint went");
+        for b in &bundles[1..] {
+            assert!(s.bundle(&bundle_name(b)).is_some());
+        }
+        assert_eq!(s.len(), 5, "one hint and four bundles");
     }
 
     #[test]
     fn at_the_bound_a_new_key_is_refused_and_a_held_one_still_replaced() {
         let now = crate::node::now_s();
         let mut s = open(None, 2);
-        let (a, va) = hint(now, 600);
-        let (b, vb) = hint(now, 600);
-        let (c, vc) = hint(now, 600);
+        let (a, va, _) = hint(now, 600);
+        let (b, vb, _) = hint(now, 600);
+        let (c, vc, _) = hint(now, 600);
         s.put(rec(&a, &va)).unwrap();
         s.put(rec(&b, &vb)).unwrap();
         assert!(matches!(s.put(rec(&c, &vc)), Err(Error::MaxRecords)));
@@ -412,16 +630,17 @@ mod tests {
         let keys: Vec<Vec<u8>> = {
             let mut s = open(Some(&path), 2000);
             let mut keys = vec![];
-            for _ in 0..1100 {
-                let (k, v) = hint(now, 600);
-                s.put(rec(&k, &v)).unwrap();
+            for _ in 0..550 {
+                let (k, v, b) = hint(now, 600);
+                put(&mut s, &k, &v, &b);
                 keys.push(k);
+                keys.push(bundle_key(&b));
             }
             s.set_held(&keys[0], true);
             keys
         };
         let s = open(Some(&path), 5000);
-        assert_eq!(s.len(), 1100, "counted again at open");
+        assert_eq!(s.len(), 1100, "counted again at open: 550 hints and their bundles");
         assert_eq!(s.held_keys(), vec![keys[0].clone()]);
         // the iterator reads BATCH at a time and sees every record once, in key order
         let walked: Vec<Vec<u8>> = s.records().map(|r| r.key.to_vec()).collect();

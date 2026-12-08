@@ -1,10 +1,10 @@
-//! The blob endpoint on the mailbox's TLS port, beside `ws/1.0`.
+//! The blob endpoint on the mailbox's TLS port, beside `ws/2.0`.
 //!
 //! Spec: M§5.6 (`PUT {blob_endpoint}/{sha256}` with `Authorization: DSIP <compact envelope>`, answered
 //! with a signed `accepted` as the JSON body), M§8.4 (`GET {blob_endpoint}/{sha256}` as a capability URL).
 //!
 //! Impl: one listener serves both. A connection's request head is read first: a WebSocket upgrade is
-//! handed to the `ws/1.0` acceptor with the bytes replayed ([`Prefixed`]); anything else is one HTTP/1.1
+//! handed to the `ws/2.0` acceptor with the bytes replayed ([`Prefixed`]); anything else is one HTTP/1.1
 //! request, answered and closed. Decisions come from `dsip_messaging::mailbox::{blob_put, blob_get}`.
 
 use std::pin::Pin;
@@ -70,7 +70,7 @@ impl<S> Request<S> {
 
 /// What the first request on a connection is.
 pub enum First<S> {
-    /// A WebSocket upgrade, to hand to the `ws/1.0` acceptor.
+    /// A WebSocket upgrade, to hand to the `ws/2.0` acceptor.
     WebSocket(Prefixed<S>),
     /// A plain HTTP request.
     Http(Request<S>),

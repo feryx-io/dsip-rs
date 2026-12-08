@@ -52,7 +52,7 @@ fn item(cursor: &str, class: &str, seq: i64, mls: &[u8]) -> Value {
 /// A real MLS application message, so that its header parses (epoch 0).
 fn application_bytes() -> Vec<u8> {
     let (i, d) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"]);
+    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let dev = Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature));
     let conv = serde_json::to_vec(&json!({"conversation": "c", "kind": "personal"})).unwrap();

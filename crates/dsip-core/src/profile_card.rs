@@ -18,7 +18,7 @@ pub const PROFILE_CARD_EXT: &str = "profile-card/1.0";
 /// Maximum encoded size of an `introduction` that carries `sealed` and lists `profile-card/1.0`.
 ///
 /// Spec: §19.4.
-pub const INTRODUCTION_CARD_MAX_BYTES: usize = 16_384;
+pub const INTRODUCTION_CARD_MAX_BYTES: usize = 45_056;
 
 /// `display_name` bound of a card, in Unicode code points.
 ///
@@ -108,7 +108,7 @@ pub fn take_card(card: &Value) -> Option<Value> {
 /// The sealing algorithm of a card, the sealed purpose's.
 ///
 /// Spec: §19.4, M§6.9.
-pub const CARD_SEALED_ALG: &str = "hpke-base-x25519-sha256-aes128gcm";
+pub const CARD_SEALED_ALG: &str = crate::hpke::ALG;
 
 /// HPKE `info` for a grant's profile card.
 ///
@@ -166,19 +166,22 @@ pub fn list_profile_card(p: &mut Value) {
     }
 }
 
-/// Seal the grantor's `card` into a grant payload as `profile`, for the grantee identity's X25519 key, and list
+/// Seal the grantor's `card` into a grant payload as `profile`, for the grantee identity's X-Wing key, and list
 /// `profile-card/1.0`. Only for a grantee known to support the extension. The grant's `id`, `from` and `to` must be
-/// final: they bind the card.
+/// final: they bind the card. `false`, and the grant unchanged, when `pk_r` is not an X-Wing key.
 ///
 /// Spec: §19.4.
-pub fn seal_grant_profile(g: &mut Value, card: &Value, pk_r: &[u8; 32], sk_e: &[u8; 32]) {
-    list_profile_card(g);
+pub fn seal_grant_profile(g: &mut Value, card: &Value, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
+    let mut sealed = g.clone();
+    list_profile_card(&mut sealed);
     let pt = serde_json::to_vec(&json!({"profile": card})).expect("json");
-    let (enc, ct) = hpke_seal(pk_r, PROFILE_INFO, &grant_aad(g), &pt, sk_e);
-    g["profile"] = json!({"alg": CARD_SEALED_ALG, "enc": crate::b64::encode(&enc), "ct": crate::b64::encode(&ct)});
+    let Some((enc, ct)) = hpke_seal(pk_r, PROFILE_INFO, &grant_aad(&sealed), &pt, eseed) else { return false };
+    sealed["profile"] = json!({"alg": CARD_SEALED_ALG, "enc": crate::b64::encode(&enc), "ct": crate::b64::encode(&ct)});
+    *g = sealed;
+    true
 }
 
-/// The card a grant's `profile` carries, opened with the grantee's X25519 key agreement secret: the card as taken,
+/// The card a grant's `profile` carries, opened with the grantee's X-Wing seed: the card as taken,
 /// `None` for a grant without `profile`, or why it is ignored.
 ///
 /// Spec: §19.4.

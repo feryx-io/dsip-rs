@@ -6,7 +6,7 @@
 //!
 //! let me = dsip_phone::Identity::load(std::path::Path::new("alice"))?;
 //! let phone = Phone::builder().identity(me).relay("wss://relay.example:8443/dsip").build().await?;
-//! let mut call = phone.call("did:key:z6Mk…").await?;
+//! let mut call = phone.call("did:dsip:…").await?;
 //! match call.outcome().await {
 //!     Outcome::Answered { answered_by } => {
 //!         println!("answered ({answered_by}): media is flowing");
@@ -181,6 +181,7 @@ enum Cmd {
     Grant { request: GrantRequest, reply: oneshot::Sender<Result<Option<String>>> },
     HoldGrant { grant: String, reply: oneshot::Sender<Result<bool>> },
     HoldKeyAgreement(serde_json::Value),
+    HoldKeyRecords(Vec<String>),
     Revoke { identity: String, reply: oneshot::Sender<Result<usize>> },
     Granted { reply: oneshot::Sender<Vec<String>> },
     SendCard { identity: String, card: serde_json::Value, reply: oneshot::Sender<Result<Vec<String>>> },
@@ -190,10 +191,10 @@ enum Cmd {
 
 /// What a device asks of its relay about waking it (W§4.2).
 enum WakeAsk {
-    Register { registration: serde_json::Value, seal_key: Option<[u8; 32]>, kinds: Option<Vec<String>> },
+    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>> },
     Remove,
     /// One `hint-schedule` message: its hints (envelope objects), and whether it replaces the schedule held.
-    Schedule { hints: Vec<serde_json::Value>, replace: bool },
+    Schedule { hints: Vec<serde_json::Value>, replace: bool, credentials: Option<String> },
 }
 
 /// How long the relay has to answer a request.
@@ -228,6 +229,7 @@ pub struct Phone {
     identity: String,
     device: String,
     relay_did: String,
+    key_records: Vec<String>,
     relay_wake: Option<serde_json::Value>,
     /// Whether the phone's media has a video section, for [`Phone::video_call`].
     video: bool,
@@ -264,7 +266,7 @@ impl Phone {
 
     /// Call `to` with what the host adds to the invite (claims, the PSTN number asked of a gateway).
     ///
-    /// With [`PhoneBuilder::hints`], a callee that has no DID document (a `did:key`) is looked up on the hints tier
+    /// With [`PhoneBuilder::hints`], a callee that has no DID document (a `did:dsip`) is looked up on the hints tier
     /// first (§8.1: discovery before the invite; a hint is used only for an identity with no document, rule 6): when
     /// its hint names another relay, the call goes through that relay ([`Call::via`]).
     pub async fn call_with(&self, to: &str, invite: Invite) -> Result<Call> {
@@ -279,11 +281,13 @@ impl Phone {
     /// The relay a callee's hint names, when it is not ours (§8.1).
     async fn relay_for(&self, to: &str) -> Option<String> {
         let hints = self.hints.as_ref()?;
-        if !to.starts_with("did:key:") {
+        if !to.starts_with(dsip_core::did::DID_DSIP) {
             return None; // §8.1 rule 6: an identity with a document is reached as its document says, never by a hint
         }
         let hint = hints.lookup(to, &dsip_core::did::StaticResolver::default(), dsip_transport::now_s()).await?;
-        // the key agreement delegation it carries: what we seal to `to` goes to that key (§7.3, spec-gap 179)
+        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
+        // are taken from; what we seal to `to` goes to that key (§7.3, spec-gap 179), else to its record's `#ka`
+        self.line.send(Cmd::HoldKeyRecords(hint.keys.clone()));
         if let Some(ka) = hint.key_agreement.clone() {
             self.line.send(Cmd::HoldKeyAgreement(ka));
         }
@@ -300,7 +304,7 @@ impl Phone {
     }
 
     /// Follow `identity`'s presence, shown in [`Phone::presence`] once its relay admits us: it subscribes at the relay
-    /// that answers for it (with [`PhoneBuilder::hints`], the one a `did:key`'s hint names, §8.1), presenting the
+    /// that answers for it (with [`PhoneBuilder::hints`], the one a `did:dsip`'s hint names, §8.1), presenting the
     /// grants held from it (P§6), and renews before the subscription lapses. A refusal is tried again later.
     /// Spec: §9.3, P§6.
     pub async fn watch(&self, identity: &str) {
@@ -328,6 +332,20 @@ impl Phone {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// The key records this phone presents with what it signs (§7.2), unpadded base64url: its identity's and its
+    /// device's. An introduction it sends carries them, wherever it travels.
+    pub fn key_records(&self) -> Vec<String> {
+        self.key_records.clone()
+    }
+
+    /// Hold key records that reached us some other way than the relay: those an introduction at our mailbox presented
+    /// (M§14.1), or a hint's credential bundle. What their `did:dsip`s sign then verifies here, and what a grant seals
+    /// for one of them (a profile card, presence keys) goes to its key agreement key. A record counts only for the DID
+    /// it hashes to. Spec: §7.2, §7.3.
+    pub fn hold_key_records(&self, records: Vec<String>) {
+        self.line.send(Cmd::HoldKeyRecords(records));
     }
 
     /// Hold a grant that reached us some other way than the relay (at our mailbox, M§14.1), so it is presented where a
@@ -398,11 +416,11 @@ impl Phone {
     }
 
     /// Register this device with our relay to be woken for calls (W§4.2): `registration` is the device's signed
-    /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X25519 public key
+    /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X-Wing public key (1,216 bytes)
     /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind). Returns the relay's answer:
     /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
-    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<[u8; 32]>, kinds: Option<Vec<String>>)
+    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>)
         -> Result<dsip_transport::wake::Answer> {
         self.wake(WakeAsk::Register { registration, seal_key, kinds }).await
     }
@@ -420,12 +438,18 @@ impl Phone {
 
     /// Leave `hints` with our relay, to be published at their times while this device sleeps (W§4.5): scheduled hints
     /// in the order of their times ([`dsip_transport::hints::schedule`]). They go in as many messages as the frame cap
-    /// needs, the first with `replace`, so what the relay held for this device before is dropped. No hints ends the
-    /// schedule. Returns the relay's answer to the last message, or the first refusal. Spec: W§4.5.
-    pub async fn hint_schedule(&self, hints: &[dsip_core::envelope::Envelope]) -> Result<dsip_transport::wake::Answer> {
+    /// needs, the first with `replace`, so what the relay held for this device before is dropped, and with
+    /// `credentials`, the credential bundle the hints name ([`dsip_transport::hints::credentials`]), which the relay
+    /// keeps and publishes with them. No hints ends the schedule. Returns the relay's answer to the last message, or
+    /// the first refusal. Spec: W§4.5 (2.0, spec-gap 205).
+    pub async fn hint_schedule(&self, hints: &[dsip_core::envelope::Envelope], credentials: Option<&dsip_transport::hints::Credentials>)
+        -> Result<dsip_transport::wake::Answer> {
         let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
-        for (i, batch) in dsip_wake::schedule_batches(hints).into_iter().enumerate() {
-            answer = self.wake(WakeAsk::Schedule { hints: batch, replace: i == 0 }).await?;
+        let bundle = credentials.map(|c| c.text.as_str());
+        for (i, batch) in dsip_wake::schedule_batches(hints, bundle).into_iter().enumerate() {
+            // Impl: the first message carries the bundle; the relay holds it for the ones that follow
+            let credentials = if i == 0 { bundle.map(String::from) } else { None };
+            answer = self.wake(WakeAsk::Schedule { hints: batch, replace: i == 0, credentials }).await?;
             if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
                 break;
             }
@@ -600,6 +624,7 @@ impl PhoneBuilder {
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();
+        let key_records = agent.key_records();
         let (cmds, cmds_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let (issued_tx, issued) = mpsc::unbounded_channel();
@@ -608,7 +633,7 @@ impl PhoneBuilder {
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer() };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx), (self.media, self.turn)).run());
         Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, identity, device,
-                   relay_did, relay_wake, video, task: Mutex::new(Some(task)) })
+                   relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }
 

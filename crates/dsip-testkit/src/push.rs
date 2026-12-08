@@ -66,7 +66,7 @@ impl PushGateway {
 
 /// 32 random bytes: the gateway's key for its handles.
 fn rand_key() -> [u8; 32] {
-    KeyPair::generate().seed()
+    dsip_core::keys::random()
 }
 
 mod tempdir {

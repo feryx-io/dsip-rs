@@ -26,7 +26,7 @@ async fn a_device_binds_to_an_embedded_mailbox() {
     });
     let (controller, device) = (KeyPair::generate(), KeyPair::generate());
     let now = now_s();
-    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 3600, &["dsip.signaling", "dsip.messaging"]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 3600, &["dsip.signaling", "dsip.messaging"], Some(&device.mls_public()));
     let params = ConnectParams {
         url: "wss://mailbox.invalid/dsip".into(),
         tls: None,

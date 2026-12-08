@@ -67,8 +67,17 @@ pub enum RejectCode {
     GrantUnknownIntroduction,
     HelloInReplyToMismatch,
     HintSubjectMismatch,
-    /// A hint whose `key_agreement` member is not a key agreement delegation of its subject (DHT Hints Profile §4; §7.3,
-    /// spec-gap 179).
+    /// A hint whose protected header carries `delegations` or `dsip_keys` (DHT Hints Profile §2; 2.0, spec-gap 205).
+    HintHeader,
+    /// A hint whose encoded envelope is over 8,192 bytes (DHT Hints Profile §2).
+    HintTooLarge,
+    /// A hint names a credential bundle the verifier does not hold (DHT Hints Profile §4).
+    CredentialsMissing,
+    /// A credential bundle that is too large, does not parse or match its schema, is another subject's, or holds a
+    /// key record of neither its subject nor its delegated device (DHT Hints Profile §2.1).
+    CredentialsInvalid,
+    /// A credential bundle whose `key_agreement` is not a key agreement delegation of its subject (DHT Hints Profile
+    /// §2.1; §7.3, spec-gap 179).
     KeyAgreementInvalid,
     PublisherMismatch,
     StreamIdNamespace,

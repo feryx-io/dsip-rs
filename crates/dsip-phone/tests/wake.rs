@@ -132,12 +132,17 @@ async fn a_sleeping_phone_stays_findable_through_the_hints_its_relay_publishes_f
         .into_iter()
         .map(|at| dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, at, at, 3600))
         .collect();
-    assert_eq!(bob.hint_schedule(&scheduled).await.expect("an answer"), Answer::Accepted { handle: None });
+    // the schedule carries the credential bundle its hints name (W§4.5): without it the relay, which holds none for
+    // this device, refuses the hints
+    let hints: Vec<_> = scheduled.iter().map(|s| s.hint.clone()).collect();
+    let bare = bob.hint_schedule(&hints, None).await.expect("an answer");
+    assert!(matches!(&bare, Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{bare:?}");
+    assert_eq!(bob.hint_schedule(&hints, Some(&scheduled[0].credentials)).await.expect("an answer"), Answer::Accepted { handle: None });
 
     // another identity's hint in Bob's schedule: refused (W§4.5 check 1), and what he left stays
     let eve = net.identity("Eve");
     let hers = dsip_transport::hints::reachability(&eve.meta.identity, &eve.device, &eve.delegation, &advertised, now + 9, now + 9, 3600);
-    let refused = bob.hint_schedule(&[hers]).await.expect("an answer");
+    let refused = bob.hint_schedule(std::slice::from_ref(&hers.hint), Some(&hers.credentials)).await.expect("an answer");
     assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
 
     // Bob sleeps; nothing of his is on the node until the first hint's time
@@ -168,6 +173,6 @@ async fn a_relay_with_no_hints_node_keeps_no_schedules_and_says_so() {
     let now = dsip_transport::now_s();
     let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
     let hint = dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, now + 60, now + 60, 3600);
-    let refused = bob.hint_schedule(&[hint]).await.expect("an answer");
+    let refused = bob.hint_schedule(std::slice::from_ref(&hint.hint), Some(&hint.credentials)).await.expect("an answer");
     assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "transport.routing-refused"), "{refused:?}");
 }

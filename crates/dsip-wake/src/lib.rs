@@ -131,11 +131,12 @@ impl ScheduledHint {
 
 /// Verify one scheduled hint: its payload parses as stage 6 parses a payload to an object with an integer
 /// `issued_at`, and the envelope is then accepted as a hint (Hints Profile §4 steps 1–2) with the clock at that
-/// `issued_at`, nothing seen and no existing record. `ctx` gives the documents, delegations and revocations; its clock
-/// is not used. Returns the hint and its subject.
+/// `issued_at`, nothing seen and no existing record, against `bundles`: the credential bundles the waker holds for
+/// the device and the one the message carries. `ctx` gives the documents, key records, delegations and revocations;
+/// its clock is not used. Returns the hint and its subject.
 ///
 /// Spec: W§4.5 check 1.
-pub fn scheduled_hint(hint: &Value, ctx: &Context) -> Option<(ScheduledHint, String)> {
+pub fn scheduled_hint(hint: &Value, ctx: &Context, bundles: &[Vec<u8>]) -> Option<(ScheduledHint, String)> {
     let env = Envelope::from_value(hint).ok()?;
     let raw = b64::decode(&env.payload)?;
     let p = wire::parse_payload(&raw, false).ok()?;
@@ -148,9 +149,11 @@ pub fn scheduled_hint(hint: &Value, ctx: &Context) -> Option<(ScheduledHint, Str
         seen_ids: Default::default(),
         supported: ctx.supported.clone(),
         revocations: ctx.revocations.clone(),
+        key_records: ctx.key_records.clone(),
     };
+    let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b) == name).cloned();
     let frame = env.frame();
-    let h = dsip_dht::record::evaluate(&frame, &then, None).hint?;
+    let h = dsip_dht::record::evaluate_with(&frame, &then, None, &held).hint?;
     Some((
         ScheduledHint {
             seq: h.seq,
@@ -171,12 +174,17 @@ pub struct Schedule {
     pub replace: bool,
     /// The hints to keep, in the message's order.
     pub entries: Vec<ScheduledHint>,
+    /// The credential bundle the message carried, checked: the waker keeps it with the schedule and publishes it
+    /// with the hints that name it (2.0, spec-gap 205).
+    pub credentials: Option<Vec<u8>>,
 }
 
 /// A waker's checks on a verified `hint-schedule`, in the order W§4.5 gives: every hint verifies at its own
 /// `issued_at` and is `identity`'s (the identity the device is bound for), the hints are in rising `seq` and
 /// `issued_at` order, none is more than [`W_SCHEDULE_S`] after `ctx.now`, and with `held` (what the device holds
-/// already, not counted with `replace`) the device holds at most [`SCHEDULE_MAX`].
+/// already, not counted with `replace`) the device holds at most [`SCHEDULE_MAX`]. A bundle the message carries in
+/// `credentials` is checked first, as the Hints Profile §2.1 requires, for `identity`; a hint that names a bundle
+/// neither held (`bundles`) nor carried does not verify.
 ///
 /// Spec: W§4.5.
 pub fn check_schedule(
@@ -184,14 +192,21 @@ pub fn check_schedule(
     identity: &str,
     held: usize,
     ctx: &Context,
+    bundles: &[Vec<u8>],
 ) -> Result<Schedule, Refusal> {
     if !schema_ok("hint-schedule", schedule) {
         return Err(SCHEDULE_SCHEMA_INVALID);
     }
+    let mut bundles = bundles.to_vec();
+    let credentials = schedule.get("credentials").and_then(Value::as_str).map(|c| c.as_bytes().to_vec());
+    if let Some(c) = &credentials {
+        dsip_dht::record::check_bundle(c, identity, ctx).map_err(|_| SCHEDULE_INVALID)?;
+        bundles.push(c.clone());
+    }
     let mut entries: Vec<ScheduledHint> = vec![];
     for hint in schedule["hints"].as_array().into_iter().flatten() {
         // W§4.5 checks 1 and 2, a hint at a time
-        let (h, subject) = scheduled_hint(hint, ctx).ok_or(SCHEDULE_INVALID)?;
+        let (h, subject) = scheduled_hint(hint, ctx, &bundles).ok_or(SCHEDULE_INVALID)?;
         if subject != identity {
             return Err(SCHEDULE_INVALID);
         }
@@ -210,7 +225,7 @@ pub fn check_schedule(
     {
         return Err(SCHEDULE_TOO_LONG);
     }
-    Ok(Schedule { replace, entries })
+    Ok(Schedule { replace, entries, credentials })
 }
 
 const SCHEDULE_SCHEMA_INVALID: Refusal = SCHEMA_INVALID;
@@ -282,6 +297,12 @@ impl Schedules {
         self.held.iter().map(|(d, of)| (d.clone(), of.len())).collect()
     }
 
+    /// Every held hint's frame with its device, in no particular order: for a waker to see which credential bundles
+    /// its hints still name. Spec: W§4.5
+    pub fn frames(&self) -> Vec<(&str, &str)> {
+        self.held.iter().flat_map(|(d, of)| of.values().map(move |e| (d.as_str(), e.frame.as_str()))).collect()
+    }
+
     /// When the next hint is due, if any is held.
     pub fn next_due(&self) -> Option<i64> {
         self.held
@@ -340,10 +361,15 @@ impl Schedules {
 
 /// A `hint-schedule` payload: `hints` (envelope objects) for `waker` to publish at their times, dropping what it holds
 /// for the device first with `replace`. At most [`SCHEDULE_MESSAGE_MAX`] hints, and the §13.2 frame cap, a message.
+/// `credentials` is the credential bundle the hints name, as its bytes' text (Hints Profile §2.1): the waker keeps
+/// it with the schedule, so a message whose hints name a bundle the waker already holds for the device needs none.
 ///
 /// Spec: W§4.5.
-pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: bool, now: i64) -> Value {
+pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: bool, credentials: Option<&str>, now: i64) -> Value {
     let mut fields = json!({"hints": hints});
+    if let Some(c) = credentials {
+        fields["credentials"] = json!(c);
+    }
     if replace {
         fields["replace"] = json!(true);
     }
@@ -351,14 +377,19 @@ pub fn schedule_message(device: &str, waker: &str, hints: &[Value], replace: boo
 }
 
 /// `hints` (scheduled hints in the order of their times) as the `hints` of as many `hint-schedule` messages as they
-/// need: at most [`SCHEDULE_MESSAGE_MAX`] a message, and a frame well inside the §13.2 cap (the envelope's own base64
-/// and header add to the payload). No hints is one empty message: with `replace`, it ends the schedule.
+/// need: at most [`SCHEDULE_MESSAGE_MAX`] a message, and a frame inside the §13.2 cap (the envelope's own base64,
+/// its signature and its header, which presents the device's delegation and key record, add to the payload). No
+/// hints is one empty message: with `replace`, it ends the schedule. `credentials` is the bundle the first message
+/// carries ([`schedule_message`]), whose size counts against that message.
 ///
-/// Spec: W§4.5.
-pub fn schedule_batches(hints: &[Envelope]) -> Vec<Vec<Value>> {
-    const BUDGET: usize = 40_000;
+/// Spec: W§4.5 — about 26 hints fit a message with their bundle and 30 without.
+/// Impl: a payload budget of 150,000 bytes a message: base64 makes it 200,000 of the 524,288, and beside it is the
+/// header (about 24,000 with a delegation that names an `mls_key` and two key records) and the signature.
+pub fn schedule_batches(hints: &[Envelope], credentials: Option<&str>) -> Vec<Vec<Value>> {
+    const BUDGET: usize = 150_000;
     let mut batches: Vec<Vec<Value>> = vec![vec![]];
-    let mut size = 0;
+    // a JSON string of the bundle's text: its quotes are escaped
+    let mut size = credentials.map_or(0, |c| json!(c).to_string().len());
     for h in hints {
         let v = json!({"protected": h.protected, "payload": h.payload, "signature": h.signature});
         let n = v.to_string().len();
@@ -461,7 +492,7 @@ pub fn check_register(
 /// What a gateway knows of a handle it issued. Spec: W§3
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handle {
-    /// The wake key's `did:key`.
+    /// The wake key's `did:dsip`.
     pub key: String,
     /// `apns` or `fcm`.
     pub provider: String,
@@ -521,16 +552,17 @@ pub fn check_wake(
     Ok(out)
 }
 
-/// Seal a `call` wake's hint to a registration's `seal_key`: `{alg, enc, ct}`, or `None` when the hint would exceed
-/// 256 bytes (it is then not sent). `ephemeral` is the HPKE ephemeral secret, fresh for every hint.
+/// Seal a `call` wake's hint to a registration's `seal_key` (an X-Wing key): `{alg, enc, ct}`, or `None` when the
+/// hint would exceed 256 bytes or `seal_key` is not an X-Wing key (it is then not sent). `ephemeral` is the HPKE
+/// encapsulation randomness, fresh for every hint.
 ///
 /// Spec: W§6.
 pub fn seal_hint(
-    seal_key: &[u8; 32],
+    seal_key: &[u8],
     session: &str,
     from: &str,
     on_behalf_of: Option<&str>,
-    ephemeral: &[u8; 32],
+    ephemeral: &[u8; 64],
 ) -> Option<Value> {
     let mut hint = Map::new();
     hint.insert("from".into(), json!(from));
@@ -542,7 +574,7 @@ pub fn seal_hint(
         return None;
     }
     pt.resize(HINT_BYTES, b' ');
-    let (enc, ct) = hpke::hpke_seal(seal_key, HINT_INFO, session.as_bytes(), &pt, ephemeral);
+    let (enc, ct) = hpke::hpke_seal(seal_key, HINT_INFO, session.as_bytes(), &pt, ephemeral)?;
     Some(json!({"alg": HINT_ALG, "enc": b64::encode(&enc), "ct": b64::encode(&ct)}))
 }
 
@@ -571,7 +603,7 @@ pub fn open_hint(sealed: &Value, session: &str, secret: &[u8; 32]) -> Result<Val
 
 /// The `dsip` version block every message of this profile carries. Spec: W§2
 pub fn version() -> Value {
-    json!({"core": "1.0", "min_core": "1.0", "profiles": [PROFILE], "extensions": [], "critical": []})
+    json!({"core": "2.0", "min_core": "2.0", "profiles": [PROFILE], "extensions": [], "critical": []})
 }
 
 fn message(msg_type: &str, from: &str, to: &str, now: i64, fields: Value) -> Value {
@@ -586,7 +618,7 @@ fn message(msg_type: &str, from: &str, to: &str, now: i64, fields: Value) -> Val
     p
 }
 
-/// A `wake-enrol` payload from the wake key `from` (its `did:key`) to `gateway`. Spec: W§3
+/// A `wake-enrol` payload from the wake key `from` (its `did:dsip`) to `gateway`. Spec: W§3
 pub fn enrol_message(from: &str, gateway: &str, provider: &str, app: &str, token: &str, environment: Option<&str>, now: i64) -> Value {
     let mut f = json!({"provider": provider, "app": app, "token": token});
     if let Some(e) = environment {
@@ -620,16 +652,15 @@ pub fn registration(wake_key: &dsip_core::keys::KeyPair, waker: &str, gateway: &
     serde_json::to_value(envelope::sign(&p, wake_key, &wake_key.kid())).expect("an envelope is JSON")
 }
 
-/// A fresh seal secret for a device (W§6) and its X25519 public key, the `seal_key` it registers with a relay; the
-/// secret opens the hints sealed to it ([`open_hint`]). Spec: W§4.2, W§6. Impl: the secret's 32 bytes are a fresh
-/// Ed25519 seed (the system's random number generator, as every key here).
-pub fn seal_keys() -> ([u8; 32], [u8; 32]) {
-    let secret = dsip_core::keys::KeyPair::generate().seed();
-    (secret, hpke::x25519_public(&secret))
+/// A fresh seal secret for a device (W§6), an X-Wing seed, and its 1,216-byte public key, the `seal_key` it
+/// registers with a relay; the secret opens the hints sealed to it ([`open_hint`]). Spec: W§4.2, W§6.
+pub fn seal_keys() -> ([u8; 32], Vec<u8>) {
+    let secret: [u8; 32] = hpke::fresh_eseed()[..32].try_into().expect("32");
+    (secret, hpke::xwing_public(&secret))
 }
 
 /// A `wake-register` payload from `device` to `waker`, carrying a signed registration. Spec: W§4.2
-pub fn register_message(device: &str, waker: &str, registration: &Value, seal_key: Option<&[u8; 32]>, kinds: Option<&[&str]>, now: i64) -> Value {
+pub fn register_message(device: &str, waker: &str, registration: &Value, seal_key: Option<&[u8]>, kinds: Option<&[&str]>, now: i64) -> Value {
     let mut f = json!({"registration": registration});
     if let Some(k) = seal_key {
         f["seal_key"] = json!(b64::encode(k));
@@ -1086,9 +1117,17 @@ pub fn run_vector(v: &Value) -> Value {
             let resolver = Context::resolver_from_vector(c);
             let ctx = Context::from_vector(c, &resolver);
             let held = c["held"].as_u64().unwrap_or(0) as usize;
-            match check_schedule(&i["schedule"], str_of(c, "identity"), held, &ctx) {
-                Ok(s) => json!({"verdict": "accept", "schedule": {"device": i["device"], "replace": s.replace,
-                    "entries": s.entries.iter().map(ScheduledHint::to_json).collect::<Vec<_>>()}}),
+            let bundles: Vec<Vec<u8>> =
+                c["bundles"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(|b| b.as_bytes().to_vec())).collect();
+            match check_schedule(&i["schedule"], str_of(c, "identity"), held, &ctx, &bundles) {
+                Ok(s) => {
+                    let mut out = json!({"device": i["device"], "replace": s.replace,
+                        "entries": s.entries.iter().map(ScheduledHint::to_json).collect::<Vec<_>>()});
+                    if let Some(b) = &s.credentials {
+                        out["credentials"] = json!(dsip_dht::record::bundle_name(b));
+                    }
+                    json!({"verdict": "accept", "schedule": out})
+                }
                 Err(e) => e.to_json(),
             }
         }
@@ -1113,7 +1152,7 @@ pub fn run_vector(v: &Value) -> Value {
                                     frame: String::new(),
                                 })
                                 .collect();
-                            s.keep(str_of(x, "device"), Schedule { replace: x["replace"] == json!(true), entries });
+                            s.keep(str_of(x, "device"), Schedule { replace: x["replace"] == json!(true), entries, credentials: None });
                         } else if let Some(d) = ev.get("revoke").or(ev.get("forget")).and_then(Value::as_str) {
                             s.drop_device(d);
                         }
@@ -1168,19 +1207,19 @@ mod tests {
     #[test]
     fn a_sealed_hint_opens() {
         let secret = [7u8; 32];
-        let pk = hpke::x25519_public(&secret);
+        let pk = hpke::xwing_public(&secret);
         let s = seal_hint(
             &pk,
             "01K8S0E8M3000000000000000A",
-            "did:key:z6MkCaller",
+            "did:dsip:caller",
             Some("did:web:alice.example"),
-            &[9u8; 32],
+            &[9u8; 64],
         )
         .unwrap();
         let h = open_hint(&s, "01K8S0E8M3000000000000000A", &secret).unwrap();
         assert_eq!(
             h,
-            json!({"from": "did:key:z6MkCaller", "on_behalf_of": "did:web:alice.example"})
+            json!({"from": "did:dsip:caller", "on_behalf_of": "did:web:alice.example"})
         );
         assert_eq!(
             open_hint(&s, "01K8S0E8M3000000000000000B", &secret),
@@ -1191,6 +1230,8 @@ mod tests {
     #[test]
     fn a_hint_too_long_is_not_sealed() {
         let long = format!("did:web:{}", "a".repeat(250));
-        assert!(seal_hint(&[1u8; 32], "s", &long, None, &[2u8; 32]).is_none());
+        assert!(seal_hint(&hpke::xwing_public(&[1u8; 32]), "s", &long, None, &[2u8; 64]).is_none());
+        // a key that is not an X-Wing key seals nothing either
+        assert!(seal_hint(&[1u8; 32], "s", "did:dsip:caller", None, &[2u8; 64]).is_none());
     }
 }

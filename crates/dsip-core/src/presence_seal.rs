@@ -1,7 +1,7 @@
 //! Sealed presence records (`presence/0.2`): the keys an identity derives for its records, sealing and opening a
 //! record's state, and the keys a grant carries to its grantee.
 //!
-//! Spec: P§12.1 (audience tags and keys derived from the identity's X25519 key agreement secret with HKDF-SHA256),
+//! Spec: P§12.1 (audience tags and keys derived from the identity's X-Wing key agreement secret, its 32-byte seed, with HKDF-SHA256),
 //! P§12.2 (the record: `{"state": S}` padded to 128 bytes, AES-256-GCM, the AAD), P§12.3 (`presence_keys` in a grant:
 //! HPKE to the grantee identity), P§12.4 (when a record is unreadable, in order).
 //!
@@ -43,18 +43,6 @@ pub const SEALED_LEN: usize = 12 + PLAINTEXT_LEN + 16;
 /// Spec: P§12.3.
 pub const KEYS_INFO: &[u8] = b"dsip presence keys v1";
 
-/// RFC 7748 `decodeScalar25519`: P§12.1 derives from the key agreement secret as clamped, so every encoding of one
-/// key derives the same keys.
-///
-/// Spec: P§12.1.
-pub fn clamp(sk: &[u8; 32]) -> [u8; 32] {
-    let mut b = *sk;
-    b[0] &= 248;
-    b[31] &= 127;
-    b[31] |= 64;
-    b
-}
-
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
     for p in parts {
@@ -63,9 +51,9 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// HKDF-SHA256 (RFC 5869), empty salt, IKM the clamped secret.
+/// HKDF-SHA256 (RFC 5869), empty salt, IKM the secret: the identity's X-Wing seed, as it is (P§12.1).
 fn hkdf(secret: &[u8; 32], info: &[&[u8]], n: usize) -> Vec<u8> {
-    let prk = hmac(&[0u8; 32], &[&clamp(secret)]);
+    let prk = hmac(&[0u8; 32], &[secret]);
     let info = info.concat();
     let (mut out, mut t, mut i) = (Vec::new(), Vec::new(), 1u8);
     while out.len() < n {
@@ -241,15 +229,16 @@ fn grant_aad(grant: &Value) -> Vec<u8> {
     [s("id"), s("from"), s("to")].join(&0u8)
 }
 
-/// A grant's `presence_keys` carrying `keys` (`kid` → key), sealed to the grantee's X25519 public key `pk_r`.
+/// A grant's `presence_keys` carrying `keys` (`kid` → key), sealed to the grantee's X-Wing key `pk_r`; `None` when
+/// `pk_r` is not one.
 ///
-/// Spec: P§12.3. Impl: callers pass a fresh random `sk_e`; the plaintext is written in `kid` order.
-pub fn seal_grant_keys(grant: &Value, keys: &BTreeMap<String, [u8; 32]>, pk_r: &[u8; 32], sk_e: &[u8; 32]) -> Value {
+/// Spec: P§12.3. Impl: callers pass a fresh random `eseed`; the plaintext is written in `kid` order.
+pub fn seal_grant_keys(grant: &Value, keys: &BTreeMap<String, [u8; 32]>, pk_r: &[u8], eseed: &[u8; 64]) -> Option<Value> {
     let entries: Vec<Value> = keys.iter().map(|(kid, k)| json!({"kid": kid, "key": b64::encode(k)})).collect();
     let mut pt = json!({"keys": entries}).to_string().into_bytes();
     pt.resize(pt.len().div_ceil(256).max(1) * 256, b' ');
-    let (enc, ct) = hpke::hpke_seal(pk_r, KEYS_INFO, &grant_aad(grant), &pt, sk_e);
-    json!({"alg": hpke::ALG, "enc": b64::encode(&enc), "ct": b64::encode(&ct)})
+    let (enc, ct) = hpke::hpke_seal(pk_r, KEYS_INFO, &grant_aad(grant), &pt, eseed)?;
+    Some(json!({"alg": hpke::ALG, "enc": b64::encode(&enc), "ct": b64::encode(&ct)}))
 }
 
 /// Why a grant's `presence_keys` could not be read.
@@ -283,7 +272,7 @@ pub fn open_grant_keys(grant: &Value, secret: &[u8; 32]) -> Result<BTreeMap<Stri
         return Err(GrantKeysError::AlgUnsupported);
     }
     let field = |k: &str| pk[k].as_str().and_then(b64::decode).ok_or(GrantKeysError::OpenFailed);
-    let pt = hpke::hpke_open(&field("enc")?, &clamp(secret), KEYS_INFO, &grant_aad(grant), &field("ct")?).ok_or(GrantKeysError::OpenFailed)?;
+    let pt = hpke::hpke_open(&field("enc")?, secret, KEYS_INFO, &grant_aad(grant), &field("ct")?).ok_or(GrantKeysError::OpenFailed)?;
     let bad = GrantKeysError::PlaintextInvalid;
     if pt.is_empty() || pt.len() % 256 != 0 {
         return Err(bad);
@@ -314,10 +303,10 @@ mod tests {
 
     #[test]
     fn grant_keys_round_trip() {
-        let (sk, sk_e) = ([3u8; 32], [9u8; 32]);
+        let (sk, sk_e) = ([3u8; 32], [9u8; 64]);
         let grant = json!({"id": "01K742SG0000000000GRANT001", "from": "did:key:zA", "to": "did:key:zB", "presence_audience": "k-abc"});
         let keys = BTreeMap::from([("main.0".to_string(), [1u8; 32]), ("k-abc.2".to_string(), [2u8; 32])]);
-        let sealed = seal_grant_keys(&grant, &keys, &hpke::x25519_public(&clamp(&sk)), &sk_e);
+        let sealed = seal_grant_keys(&grant, &keys, &hpke::xwing_public(&sk), &sk_e).expect("an X-Wing key");
         let mut g = grant.clone();
         g["presence_keys"] = sealed;
         assert_eq!(open_grant_keys(&g, &sk), Ok(keys));
