@@ -80,6 +80,40 @@ async fn a_grant_carries_the_profile_card_the_host_gave() {
 }
 
 #[tokio::test]
+async fn a_grants_card_goes_to_the_key_agreement_key_the_requester_delegated() {
+    // §7.3 (spec-gap 179), §10.4 rule 3: Alice's identity delegated an X-Wing key, as her hint's bundle carries it.
+    // Once Bob holds it his grant's card is sealed to that key, which every device of hers has; before, to her key
+    // record's own, which only the device with her identity key opens.
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    let own = id.identity_key().unwrap().ka_seed();
+    let delegated = id.derived_key_agreement_secret(0).unwrap();
+    id.issue_key_agreement(delegated, dsip_transport::now_s()).unwrap();
+    let credential: serde_json::Value = serde_json::from_str(&id.key_agreement.as_ref().unwrap().delegation.frame()).unwrap();
+    let alice = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    let bob = phone(&net, "Bob").await;
+    bob.hold_key_records(alice.key_records());
+    let card = serde_json::json!({"display_name": "Bob"});
+    let issue = || GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(),
+        requester: alice.identity().into(),
+        scope: vec!["dsip.message".into()],
+        valid_until: dsip_transport::now_s() + 3600,
+        profile: Some(card.clone()),
+    };
+    let payload = |compact: String| -> serde_json::Value {
+        let part = compact.split('.').nth(1).expect("compact").to_string();
+        serde_json::from_slice(&dsip_core::b64::decode(&part).expect("base64url")).expect("json")
+    };
+    let opens = |g: &serde_json::Value, sk: &[u8; 32]| matches!(dsip_core::profile_card::open_grant_profile(g, sk), Ok(Some(_)));
+    let before = payload(bob.grant_request(issue()).await.unwrap().expect("a grant"));
+    assert!(opens(&before, &own) && !opens(&before, &delegated), "to the key record's own key: {before}");
+    bob.hold_key_agreement(credential);
+    let after = payload(bob.grant_request(issue()).await.unwrap().expect("a grant"));
+    assert!(opens(&after, &delegated) && !opens(&after, &own), "to the delegated key: {after}");
+}
+
+#[tokio::test]
 async fn a_granted_watcher_sees_the_relays_claim_then_the_record_the_device_signed() {
     let net = Network::new();
     let alice = phone(&net, "Alice").await;
