@@ -348,6 +348,15 @@ impl Phone {
         self.line.send(Cmd::HoldKeyRecords(records));
     }
 
+    /// Hold another identity's key agreement delegation that reached us some other way than the relay: the one in the
+    /// credential bundle of its hint (DHT Hints Profile §5), where a host found its mailbox. When it verifies as the
+    /// identity's own, what a grant seals for that identity goes to the key it names and no longer to its key record's
+    /// `#ka`, so each of its devices opens it, not only the one holding the identity key. Its key record is held
+    /// first ([`Phone::hold_key_records`]): the delegation verifies against it. Spec: §7.3 (spec-gap 179), §10.4 rule 3.
+    pub fn hold_key_agreement(&self, credential: serde_json::Value) {
+        self.line.send(Cmd::HoldKeyAgreement(credential));
+    }
+
     /// Hold a grant that reached us some other way than the relay (at our mailbox, M§14.1), so it is presented where a
     /// grant admits: watching its granter's presence (P§6), whose sealed records the keys it carries open (P§12.3). One
     /// that follows a grant held replaces it. Returns whether it verified (§7.4) and is held.

@@ -7,6 +7,52 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-08.1] — workspace release
+
+One addition for hosts of `dsip-phone`: a grant's sealed parts can go to the key agreement key the requester's
+identity delegated, so every device of the requester opens them. Services and the wire are unchanged from
+`v2026.12.08`. DSIP spec: `poc-v2.0` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.0 |
+| `dsip-core` | 0.5.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.7.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.0 |
+| `dsip-kt` | 0.1.0 |
+| `dsip-mailbox` | 0.8.0 |
+| `dsip-media` | 0.3.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.9.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.11.0 (was 0.10.0) |
+| `dsip-push` | 0.2.0 |
+| `dsip-recording` | 0.1.0 |
+| `dsip-relay` | 0.6.0 |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.4.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.15.0 |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.4.0 |
+| `dsip-webrtc-binding` | 0.2.0 |
+
+**Breaking changes:** none.
+
+### Added
+
+- **dsip-phone** — `Phone::hold_key_agreement`: a host hands the phone the key agreement delegation of another
+  identity, as that identity's hint carries it (§7.3, DHT Hints Profile §5). A grant issued afterwards seals its
+  profile card and presence keys to the delegated key, which every device of the requester holds. Before, a host that
+  answered an introduction at a mailbox could give the phone only the requester's key records, so those parts went
+  to the key record's own key and only the device holding the identity key could open them.
+
 ## [2026-12-08] — workspace release
 
 DSIP 2.0 (draft): post-quantum cryptography. Identities and devices are `did:dsip`, signatures are ML-DSA-65 with
