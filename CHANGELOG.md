@@ -7,6 +7,45 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-11] — workspace release
+
+Renewing a grant: a host of `dsip-phone` keeps an accepted contact past its grant's `valid_until` without ending
+what the grant admitted. Services and the wire are unchanged from `v2026.12.08.1`: a renewal is a grant like any
+other to a relay and a mailbox. DSIP spec: `poc-v2.0.1` (was `poc-v2.0`; 2,736 vectors, 0 failures).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.0 |
+| `dsip-core` | 0.5.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.8.0 (was 0.7.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.0 |
+| `dsip-kt` | 0.1.0 |
+| `dsip-mailbox` | 0.8.0 |
+| `dsip-media` | 0.3.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.9.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.12.0 (was 0.11.0) |
+| `dsip-push` | 0.2.0 |
+| `dsip-recording` | 0.1.0 |
+| `dsip-relay` | 0.6.0 |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.5.0 (was 0.4.0) |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.16.0 (was 0.15.0) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 (was 0.4.0) |
+| `dsip-webrtc-binding` | 0.2.0 |
+
+**Breaking changes:** none. `dsip-session`'s `LocalEvent` gains the variant `RenewGrant`; a host that
+matches it exhaustively adds an arm (#99).
+
 ### Added
 
 - Renewing a grant (DSIP §19.4 "Renewing a grant", spec-gap 213): a grant that follows a live grant with the same
