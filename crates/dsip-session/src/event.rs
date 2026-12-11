@@ -155,6 +155,16 @@ pub enum LocalEvent {
         /// The new grant's id.
         id: String,
     },
+    /// Issue a grant that follows the live grant `grant` we issued only to last longer: the followed grant's scope and
+    /// audience, a later `valid_until`, and no revocation (§19.4 "Renewing a grant", spec-gap 213).
+    RenewGrant {
+        /// The grant this one follows.
+        grant: String,
+        /// The new grant's id.
+        id: String,
+        /// The new grant's lifetime: later than the followed grant's.
+        valid_until: i64,
+    },
     /// Decline a pending introduction.
     RejectIntroduction {
         /// Introduction id.
@@ -185,6 +195,7 @@ impl LocalEvent {
             | LocalEvent::Grant { .. }
             | LocalEvent::Regrant { .. }
             | LocalEvent::RegrantCard { .. }
+            | LocalEvent::RenewGrant { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
             | LocalEvent::IssueToken { .. } => "",
@@ -447,6 +458,8 @@ pub enum Refusal {
     InvalidAudience,
     /// No such grant.
     UnknownGrant,
+    /// A renewal's `valid_until` is not later than the followed grant's (§19.4, spec-gap 213).
+    NotARenewal,
     /// §12.8 rule 2: an update is already outstanding, in either direction.
     UpdatePending,
     /// No update to answer.
@@ -462,6 +475,7 @@ impl Refusal {
             Refusal::UnknownIntroduction => "unknown-introduction",
             Refusal::InvalidAudience => "invalid-audience",
             Refusal::UnknownGrant => "unknown-grant",
+            Refusal::NotARenewal => "not-a-renewal",
             Refusal::UpdatePending => "update-pending",
             Refusal::NoPendingUpdate => "no-pending-update",
         }

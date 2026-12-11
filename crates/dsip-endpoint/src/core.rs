@@ -905,14 +905,34 @@ impl Core {
     /// key, or with a card a receiver would not take, the grant goes without the card, as a first grant does; the
     /// grant is not sent through the relay.
     pub fn regrant_card(&mut self, grant: &str, id: String, card: Value, now: i64) -> Result<(Option<String>, Vec<CoreEvent>)> {
-        self.pending_profile = dsip_core::profile_card::take_card(&card).is_some().then_some(card);
-        let out = self.local(LocalEvent::RegrantCard { grant: grant.to_string(), id: id.clone() }, now);
+        self.follow_without_revoking(LocalEvent::RegrantCard { grant: grant.to_string(), id: id.clone() }, &id, Some(card), now)
+    }
+
+    /// Renew the live grant `grant` this device issued with grant `id` that lasts until `valid_until`
+    /// ([`LocalEvent::RenewGrant`]): the followed grant's scope and audience, and no revocation, so what the followed
+    /// grant admitted at the authority goes on. With `card`, the renewal carries this identity's profile card sealed
+    /// to the grantee, as a first grant may (the host's rule for giving one is [`Core::regrant_card`]'s). Returns the
+    /// signed grant as a compact serialization for the host to deliver (a deposit at the grantee's mailbox, M§14.1),
+    /// and the rest of what issuing it emitted; no grant when the engine refused it (no live grant `grant` issued
+    /// here, or a `valid_until` not later than its own).
+    ///
+    /// Spec: §19.4 "Renewing a grant" (spec-gap 213), P§7 "Renewing a share". Impl: the grant is not sent through
+    /// the relay, as [`Core::regrant_card`]'s is not.
+    pub fn renew_grant(&mut self, grant: &str, id: String, valid_until: i64, card: Option<Value>, now: i64) -> Result<(Option<String>, Vec<CoreEvent>)> {
+        self.follow_without_revoking(LocalEvent::RenewGrant { grant: grant.to_string(), id: id.clone(), valid_until }, &id, card, now)
+    }
+
+    /// Run `ev`, which issues grant `id` following a grant without revoking it, and take the signed grant out of what
+    /// it emitted (the host delivers it); `card`, when a receiver would take it, goes on the grant.
+    fn follow_without_revoking(&mut self, ev: LocalEvent, id: &str, card: Option<Value>, now: i64) -> Result<(Option<String>, Vec<CoreEvent>)> {
+        self.pending_profile = card.filter(|c| dsip_core::profile_card::take_card(c).is_some());
+        let out = self.local(ev, now);
         self.pending_profile = None;
         let mut compact = None;
         let rest = out?
             .into_iter()
             .filter_map(|e| match e {
-                CoreEvent::Send { frame, msg_type, .. } if msg_type == "grant" && compact.is_none() && frame_id(&frame).as_deref() == Some(id.as_str()) => {
+                CoreEvent::Send { frame, msg_type, .. } if msg_type == "grant" && compact.is_none() && frame_id(&frame).as_deref() == Some(id) => {
                     compact = Envelope::from_frame(&frame).ok().map(|e| format!("{}.{}.{}", e.protected, e.payload, e.signature));
                     None
                 }

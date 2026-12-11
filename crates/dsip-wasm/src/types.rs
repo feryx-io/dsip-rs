@@ -31,7 +31,7 @@ export type Emission =
     | UiEmission
     | { queue: { to: string; type: string } }
     | { info: { about: string } }
-    | { refused: "invalid-state" | "unknown-session" | "unknown-introduction" | "invalid-audience" | "unknown-grant" | "update-pending" | "no-pending-update" }
+    | { refused: "invalid-state" | "unknown-session" | "unknown-introduction" | "invalid-audience" | "unknown-grant" | "not-a-renewal" | "update-pending" | "no-pending-update" }
     | { revoke: string[] }
     | { keys: "rotated" | "seen"; scope: string; epoch: number }
     | { drop: "ended-session" | "duplicate-introduction" | "unknown-introduction" | "stale-update-reply" | "unknown-about" | "leg-terminated" | "not-attempt-scoped" }

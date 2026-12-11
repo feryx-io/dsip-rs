@@ -185,6 +185,8 @@ enum Cmd {
     Revoke { identity: String, reply: oneshot::Sender<Result<usize>> },
     Granted { reply: oneshot::Sender<Vec<String>> },
     SendCard { identity: String, card: serde_json::Value, reply: oneshot::Sender<Result<Vec<String>>> },
+    GrantsUntil { reply: oneshot::Sender<Vec<(String, i64)>> },
+    Renew { identity: String, valid_until: i64, card: Option<serde_json::Value>, reply: oneshot::Sender<Result<Vec<String>>> },
     Wake { ask: WakeAsk, reply: oneshot::Sender<Result<dsip_transport::wake::Answer>> },
     Close,
 }
@@ -397,6 +399,34 @@ impl Phone {
     pub async fn send_card(&self, identity: &str, card: serde_json::Value) -> Result<Vec<String>> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::SendCard { identity: identity.into(), card, reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// The identities that hold a live grant this device issued, each with the `valid_until` of the one that ends
+    /// last, in order: what a host reads to renew in time ([`Phone::renew_grants_to`]).
+    pub async fn grants_until(&self) -> Result<Vec<(String, i64)>> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::GrantsUntil { reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)
+    }
+
+    /// Renew what `identity` was granted: each live grant this device issued to it that ends before `valid_until` is
+    /// followed by one with the same scope and audience that lasts until `valid_until`, and nothing is revoked, so
+    /// its calls and its watch of our presence go on (§19.4 "Renewing a grant", spec-gap 213). With `card` the
+    /// renewals carry our profile card sealed to it: give one only by the user's standing choice and only for an
+    /// identity that supports `profile-card/1.0`, as for [`Phone::send_card`]. Returns the signed grants (compact
+    /// envelopes) for the host to deposit at its mailbox (M§14.1); none when it holds no live grant from this device
+    /// that ends sooner. A grant whose `valid_until` has passed is not renewed: that contact introduces itself again.
+    ///
+    /// Impl: when to renew is the host's policy; the spec asks only that the renewal reach the grantee before the
+    /// followed grant ends.
+    pub async fn renew_grants_to(&self, identity: &str, valid_until: i64, card: Option<serde_json::Value>) -> Result<Vec<String>> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::Renew { identity: identity.into(), valid_until, card, reply }) {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?

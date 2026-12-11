@@ -368,6 +368,19 @@ impl Agent {
         Ok(new)
     }
 
+    /// Renew the live grant `grant` we issued until `valid_until`, with our profile card sealed to the grantee when
+    /// `card` is given, and save it ([`Core::renew_grant`]): nothing is revoked, so what the followed grant admitted
+    /// at our relay goes on. Returns the signed grant for the host to deposit at the grantee's mailbox, or `None` when
+    /// we issued no live grant `grant` or `valid_until` is not later than its own. Spec: §19.4 "Renewing a grant"
+    /// (spec-gap 213).
+    pub async fn renew_grant(&mut self, grant: &str, valid_until: i64, card: Option<serde_json::Value>) -> Result<Option<String>> {
+        let id = self.core.new_id(now_s());
+        let (new, rest) = self.core.renew_grant(grant, id, valid_until, card, now_s())?;
+        self.dispatch(rest).await?;
+        self.save_contacts()?;
+        Ok(new)
+    }
+
     /// Hold a grant that reached us at our mailbox (M§14.1), as one received through the relay is, and save it:
     /// presented when watching the granter's presence ([`Agent::presence_claims`]), its presence keys opened. Returns
     /// whether it verified and is held ([`Core::hold_grant`]). Spec: §19.4, P§6, P§12.3.
