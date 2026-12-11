@@ -128,7 +128,7 @@ impl Apns {
         let rng = ring::rand::SystemRandom::new();
         let key = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng)
             .map_err(|e| anyhow::anyhow!("the APNs key is not a PKCS#8 P-256 key: {e}"))?;
-        let http = reqwest::Client::builder().https_only(true).timeout(std::time::Duration::from_secs(10)).build()?;
+        let http = dsip_transport::tls::https().https_only(true).timeout(std::time::Duration::from_secs(10)).build()?;
         Ok(Apns {
             team_id: team_id.into(),
             key_id: key_id.into(),
@@ -230,7 +230,7 @@ impl Fcm {
         let field = |k: &str| service_account[k].as_str().map(String::from).ok_or_else(|| anyhow::anyhow!("the service account has no {k}"));
         let der = pem_der(&field("private_key")?).ok_or_else(|| anyhow::anyhow!("the service account key is not PEM"))?;
         let key = ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|e| anyhow::anyhow!("the service account key is not PKCS#8 RSA: {e}"))?;
-        let http = reqwest::Client::builder().https_only(true).timeout(std::time::Duration::from_secs(10)).build()?;
+        let http = dsip_transport::tls::https().https_only(true).timeout(std::time::Duration::from_secs(10)).build()?;
         Ok(Fcm {
             client_email: field("client_email")?,
             token_uri: field("token_uri").unwrap_or_else(|_| "https://oauth2.googleapis.com/token".into()),

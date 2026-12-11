@@ -64,7 +64,7 @@ impl TurnClient {
     /// The credentials endpoint at `url` itself, trusting `ca_pem` besides the platform's roots.
     pub fn new(url: &str, ca_pem: Option<&[u8]>) -> Result<TurnClient> {
         let bad = |what: &str, e: reqwest::Error| Error::Io(std::io::Error::other(format!("turn {what}: {e}")));
-        let mut b = reqwest::Client::builder().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
+        let mut b = crate::tls::https().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
         if let Some(pem) = ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(|e| bad("CA", e))? {
                 b = b.add_root_certificate(cert);

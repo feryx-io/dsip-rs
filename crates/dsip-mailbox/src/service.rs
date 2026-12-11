@@ -1553,7 +1553,7 @@ async fn blob_request<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<
 
 /// HTTPS trusting the service's `--ca`, read when used (it may be written after startup, as for peer connections).
 fn https_client(ca: Option<&std::path::Path>) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().use_rustls_tls().https_only(true);
+    let mut b = dsip_transport::tls::https().use_rustls_tls().https_only(true);
     if let Some(ca) = ca {
         for cert in reqwest::Certificate::from_pem_bundle(&std::fs::read(ca)?)? {
             b = b.add_root_certificate(cert);
@@ -2511,7 +2511,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
             // may be plain http (a local node, or one proxied elsewhere): the records are signed, the transport is not
             // what is trusted (§8.1 rule 6).
             let http = {
-                let mut b = reqwest::Client::builder().use_rustls_tls();
+                let mut b = dsip_transport::tls::https().use_rustls_tls();
                 if let Some(ca) = ca.as_deref() {
                     for cert in std::fs::read(ca).ok().and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok()).into_iter().flatten() {
                         b = b.add_root_certificate(cert);

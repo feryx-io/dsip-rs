@@ -79,14 +79,14 @@ impl WakeClient {
 
     /// A client resolving gateway documents with `resolver`.
     pub fn new(resolver: Arc<dyn DidResolver>) -> WakeClient {
-        let http = reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S)).build().unwrap_or_default();
+        let http = crate::tls::https().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S)).build().unwrap_or_default();
         WakeClient { http, resolver }
     }
 
     /// This client, also trusting the certificates in `pem` for gateway hosts (a private CA, a test's self-signed one).
     pub fn with_ca(mut self, pem: &[u8]) -> Result<WakeClient, WakeError> {
         let bad = |e: reqwest::Error| WakeError::Http { url: String::new(), detail: e.to_string() };
-        let mut builder = reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S));
+        let mut builder = crate::tls::https().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S));
         for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(bad)? {
             builder = builder.add_root_certificate(cert);
         }

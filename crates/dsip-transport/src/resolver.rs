@@ -35,7 +35,7 @@ pub fn did_web_url(did: &str) -> Result<String> {
 
 /// Fetch and parse a `did:web` document. Verifies that the document `id` matches the DID.
 pub async fn fetch_did_web(did: &str) -> Result<DidDocument> {
-    let client = reqwest::Client::builder().https_only(true).build().map_err(|source| Error::Fetch { url: String::new(), source })?;
+    let client = crate::tls::https().https_only(true).build().map_err(|source| Error::Fetch { url: String::new(), source })?;
     fetch_with(&client, did).await
 }
 
@@ -121,7 +121,7 @@ impl DidWebResolver {
     pub fn with(ttl: Duration, timeout: Duration) -> DidWebResolver {
         // A client that cannot be built falls back to reqwest's default; https_only is then checked by did_web_url,
         // which only ever builds https URLs.
-        let client = reqwest::Client::builder().https_only(true).timeout(timeout).build().unwrap_or_default();
+        let client = crate::tls::https().https_only(true).timeout(timeout).build().unwrap_or_default();
         DidWebResolver { client, ttl, timeout, cache: Mutex::new(HashMap::new()) }
     }
 
@@ -129,7 +129,7 @@ impl DidWebResolver {
     /// under a private CA, or a test's self-signed one. The public web PKI roots stay trusted.
     pub fn with_ca(mut self, pem: &[u8]) -> Result<DidWebResolver> {
         let bad = |source| Error::Fetch { url: String::new(), source };
-        let mut builder = reqwest::Client::builder().https_only(true).timeout(self.timeout);
+        let mut builder = crate::tls::https().https_only(true).timeout(self.timeout);
         for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(bad)? {
             builder = builder.add_root_certificate(cert);
         }

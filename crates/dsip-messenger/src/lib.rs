@@ -360,7 +360,7 @@ pub fn engine_identity_with(
 
 /// HTTPS for blobs, trusting the same anchors as the `wss` connections (M§5.6: TLS as in §13.2).
 pub fn http_client(ca: Option<&std::path::Path>) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().use_rustls_tls().https_only(true);
+    let mut b = dsip_transport::tls::https().use_rustls_tls().https_only(true);
     if let Some(ca) = ca {
         for cert in reqwest::Certificate::from_pem_bundle(&std::fs::read(ca)?)? {
             b = b.add_root_certificate(cert);

@@ -133,7 +133,7 @@ impl TnContext {
     async fn lookup(&self, tn: &str, nodes: &[String], authorities: &[String]) -> Result<String> {
         anyhow::ensure!(!nodes.is_empty() || !authorities.is_empty(),
                         "calling a number needs --tn-node (a dsip-node serving /dsip/v1/tn/) or --tn-authority (a carrier's .well-known/dsip/tn/)");
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
+        let http = dsip_transport::tls::https().timeout(std::time::Duration::from_secs(10)).build()?;
         let mut bindings: Vec<serde_json::Value> = vec![];
         for n in nodes {
             let url = format!("{}/dsip/v1/tn/{}", n.trim_end_matches('/'), tn.replace('+', "%2B"));
