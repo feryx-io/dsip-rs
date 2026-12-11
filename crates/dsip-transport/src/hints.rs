@@ -135,7 +135,7 @@ impl HintsClient {
     /// The nodes at `nodes` (`https://host:port`, or `http://` for one on this host), trusting `ca_pem` besides the
     /// platform's roots.
     pub fn new(nodes: Vec<String>, ca_pem: Option<&[u8]>) -> Result<HintsClient> {
-        let mut b = reqwest::Client::builder().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
+        let mut b = crate::tls::https().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
         if let Some(pem) = ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(|e| Error::Io(std::io::Error::other(format!("hints CA: {e}"))))? {
                 b = b.add_root_certificate(cert);

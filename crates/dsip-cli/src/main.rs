@@ -608,7 +608,7 @@ async fn main() -> Result<()> {
             let text = std::fs::read_to_string(&binding)?.trim().to_string();
             let b = dsip_number::parse_binding(&text).map_err(|r| anyhow::anyhow!("{}: {}", binding.display(), r.0))?;
             let tn = b.payload["tn"].as_str().unwrap_or_default().to_string();
-            let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
+            let http = dsip_transport::tls::https().timeout(std::time::Duration::from_secs(10)).build()?;
             let mut stored = 0;
             for n in &nodes {
                 let url = format!("{}/dsip/v1/tn/{}", n.trim_end_matches('/'), tn.replace('+', "%2B"));

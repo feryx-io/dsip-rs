@@ -7,6 +7,55 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-11.1] — workspace release
+
+TLS key exchange is post-quantum hybrid. A connection between two of these (an endpoint, a relay, a mailbox, the
+push gateway) agrees on X25519MLKEM768, so one recorded today does not open once X25519 falls (DSIP §20.9 leaves
+TLS to the stack). It is negotiated: a peer without the group connects as before, so a service and its clients are
+upgraded in any order. Certificates are unchanged. Media (DTLS-SRTP) is not covered: its key exchange is the DTLS
+stack's, which has no hybrid group. DSIP spec: `poc-v2.0.1` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 (was 0.4.0) |
+| `dsip-core` | 0.5.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.8.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 (was 0.2.0) |
+| `dsip-kt` | 0.1.0 |
+| `dsip-mailbox` | 0.8.1 (was 0.8.0) |
+| `dsip-media` | 0.3.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.9.1 (was 0.9.0) |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.12.0 |
+| `dsip-push` | 0.2.1 (was 0.2.0) |
+| `dsip-recording` | 0.1.0 |
+| `dsip-relay` | 0.6.1 (was 0.6.0) |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.5.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.17.0 (was 0.16.0) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.2.0 |
+
+**Breaking changes:** none.
+
+### Changed
+
+- **dsip-transport** — rustls's crypto provider is aws-lc-rs, not ring, named on every configuration `tls` builds
+  (`acceptor`, `Certificates::acceptor`, `client_config`), whatever default a host installed. `tls::install_provider`
+  makes it the process's default, and `tls::https` is a `reqwest::ClientBuilder` made after that; every HTTPS client
+  of the workspace is built from it (hints, TURN credentials, wake, `did:web` documents, mailbox peers and blobs,
+  APNs and FCM, the gateway's number lookups, the CLI).
+- **dsip-relay**, **dsip-mailbox**, **dsip-push** — serve and dial with the above; no change of their own.
+
 ## [2026-12-11] — workspace release
 
 Renewing a grant: a host of `dsip-phone` keeps an accepted contact past its grant's `valid_until` without ending

@@ -62,7 +62,7 @@ impl Numbers {
                 }
             }
         }
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build()?;
+        let http = dsip_transport::tls::https().timeout(std::time::Duration::from_secs(3)).build()?;
         Ok(Numbers { policy, gateway, configured: Value::Object(configured), nodes, documents: docs, http })
     }
 
