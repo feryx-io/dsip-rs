@@ -7,6 +7,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- Renewing a grant (DSIP §19.4 "Renewing a grant", spec-gap 213): a grant that follows a live grant with the same
+  scope and audience and a later `valid_until`, without revoking the followed one, so its grantee's calls and watch
+  go on. `dsip-session` `LocalEvent::RenewGrant` and `Refusal::NotARenewal`; `dsip-endpoint` `Core::renew_grant`;
+  `dsip-transport` `Agent::renew_grant`; `dsip-phone` `Phone::renew_grants_to` and `Phone::grants_until`, for a
+  host to renew in time and deposit the renewals at the grantee's mailbox.
+
 ## [2026-12-08.1] — workspace release
 
 One addition for hosts of `dsip-phone`: a grant's sealed parts can go to the key agreement key the requester's

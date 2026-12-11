@@ -799,6 +799,26 @@ impl Endpoint {
                 self.issue_grant_in_chain(id, &old.identity, old.scope.clone(), old.valid_until, grant, old.presence_audience.as_deref(), chain);
                 return;
             }
+            LocalEvent::RenewGrant { grant, id, valid_until } => {
+                // §19.4 "Renewing a grant" (spec-gap 213): a grant that follows a live grant we issued only to last
+                // longer permits what the followed grant did
+                let Some(old) = self.contacts.grants_issued.get(grant).filter(|g| g.valid_until > self.now).cloned() else {
+                    self.emit(Emission::Refused(Refusal::UnknownGrant));
+                    return;
+                };
+                if *valid_until <= old.valid_until {
+                    // one that ends no later renews nothing, and one that ends sooner is a changed share (spec-gap
+                    // 150): the followed grant would go on admitting at the authority past the new one
+                    self.emit(Emission::Refused(Refusal::NotARenewal));
+                    return;
+                }
+                // so the followed grant is not revoked at the authority (P§7 "Renewing a share"); withdrawn here, it
+                // heads the new grant's chain (P§12.5, spec-gap 159), whose valid_until is now the renewal's
+                self.contacts.grants_issued.remove(grant);
+                let chain = std::iter::once(grant.clone()).chain(old.chain.iter().cloned()).collect();
+                self.issue_grant_in_chain(id, &old.identity, old.scope.clone(), *valid_until, grant, old.presence_audience.as_deref(), chain);
+                return;
+            }
             LocalEvent::RejectIntroduction { introduction, reason } => {
                 let Some((identity, _)) = self.contacts.requests.remove(introduction) else {
                     self.emit(Emission::Refused(Refusal::UnknownIntroduction));
@@ -839,6 +859,7 @@ impl Endpoint {
             | LocalEvent::Grant { .. }
             | LocalEvent::Regrant { .. }
             | LocalEvent::RegrantCard { .. }
+            | LocalEvent::RenewGrant { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
             // handled before the session lookup, which returned for each of them

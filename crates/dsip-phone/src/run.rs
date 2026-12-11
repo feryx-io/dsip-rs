@@ -216,6 +216,34 @@ impl Runner {
                     self.agent.endpoint().contacts.grants_issued.values().filter(|g| g.valid_until > now).map(|g| g.identity.clone()).collect();
                 let _ = reply.send(to.into_iter().collect());
             }
+            Cmd::GrantsUntil { reply } => {
+                let now = dsip_transport::now_s();
+                let mut until = std::collections::BTreeMap::<String, i64>::new();
+                for g in self.agent.endpoint().contacts.grants_issued.values().filter(|g| g.valid_until > now) {
+                    let u = until.entry(g.identity.clone()).or_insert(g.valid_until);
+                    *u = (*u).max(g.valid_until);
+                }
+                let _ = reply.send(until.into_iter().collect());
+            }
+            Cmd::Renew { identity, valid_until, card, reply } => {
+                // §19.4 "Renewing a grant" (spec-gap 213): only a live grant that ends sooner is renewed
+                let now = dsip_transport::now_s();
+                let ids: Vec<String> = self.agent.endpoint().contacts.grants_issued.iter()
+                    .filter(|(_, g)| g.identity == identity && g.valid_until > now && g.valid_until < valid_until)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let mut grants = vec![];
+                for id in ids {
+                    match self.agent.renew_grant(&id, valid_until, card.clone()).await {
+                        Ok(grant) => grants.extend(grant),
+                        Err(e) => {
+                            let _ = reply.send(Err(e.into()));
+                            return Ok(());
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(grants));
+            }
             Cmd::SendCard { identity, card, reply } => {
                 let now = dsip_transport::now_s();
                 let ids: Vec<String> = self.agent.endpoint().contacts.grants_issued.iter()

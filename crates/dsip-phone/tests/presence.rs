@@ -356,3 +356,62 @@ async fn a_changed_card_follows_the_grant_and_the_watch_goes_on() {
     assert_eq!(bob.send_card(alice.identity(), serde_json::json!({"display_name": "Robert"})).await.unwrap().len(), 1);
     assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn a_renewed_grant_admits_past_the_first_ones_end_and_the_watch_goes_on() {
+    // §19.4 "Renewing a grant" (spec-gap 213): the grant that follows lasts longer, permits the same and revokes
+    // nothing, so the grantee's watch is not ended early (which it would take for the share ending, spec-gap 190),
+    // and what the grant admitted goes on after the followed grant's own valid_until: a call, and the watch
+    let net = Network::new();
+    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+        .configure(|c| c.first_contact_required = true).build().await.expect("phone");
+    let alice = phone(&net, "Alice").await;
+    bob.hold_key_records(alice.key_records());
+    let ends = dsip_transport::now_s() + 8;
+    let request = GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(),
+        requester: alice.identity().into(),
+        scope: vec!["dsip.invite".into(), "dsip.subscribe".into()],
+        valid_until: ends,
+        profile: None,
+    };
+    let payload = |compact: &str| -> serde_json::Value {
+        let part = compact.split('.').nth(1).expect("compact").to_string();
+        serde_json::from_slice(&dsip_core::b64::decode(&part).expect("base64url")).expect("json")
+    };
+    let first = bob.grant_request(request).await.unwrap().expect("a grant");
+    assert!(alice.hold_grant(&first).await.unwrap());
+    alice.watch(bob.identity()).await;
+    bob.set_presence(Some("busy"));
+    until(&alice, bob.identity(), "Bob busy", |p| p.state == "busy" && p.unreadable == 0).await;
+    assert_eq!(bob.grants_until().await.unwrap(), vec![(alice.identity().to_string(), ends)]);
+
+    // a renewal that ends no later renews nothing; nor is there one for an identity that holds no grant
+    let later = ends + 86_400;
+    assert_eq!(bob.renew_grants_to(alice.identity(), ends, None).await.unwrap(), Vec::<String>::new());
+    assert_eq!(bob.renew_grants_to("did:dsip:nobody", later, None).await.unwrap(), Vec::<String>::new());
+    let sent = bob.renew_grants_to(alice.identity(), later, Some(serde_json::json!({"display_name": "Bob"}))).await.unwrap();
+    assert_eq!(sent.len(), 1, "one grant issued to Alice, one that renews it");
+    let (old, new) = (payload(&first), payload(&sent[0]));
+    assert_eq!(new["session"], old["id"], "it follows the grant issued: {new}");
+    assert_eq!((&new["scope"], &new["to"]), (&old["scope"], &old["to"]));
+    assert_eq!(new["valid_until"], later);
+    assert_eq!(new["profile"]["alg"], dsip_core::hpke::ALG, "the renewal carries the card the host gave: {new}");
+    assert_eq!(bob.grants_until().await.unwrap(), vec![(alice.identity().to_string(), later)]);
+    assert_eq!(bob.renew_grants_to(alice.identity(), later, None).await.unwrap(), Vec::<String>::new(), "renewed once");
+    // the grantee holds it and subscribes again presenting it (P§7 "Renewing a share")
+    assert!(alice.hold_grant(&sent[0]).await.unwrap(), "the grantee holds the grant that follows");
+    alice.watch(bob.identity()).await;
+
+    // past the first grant's end: no share ended for Alice, Bob's next record reaches her, and her call rings
+    let wait = (ends + 2 - dsip_transport::now_s()).max(0) as u64;
+    assert!(tokio::time::timeout(Duration::from_secs(wait), alice.share_ended()).await.is_err(), "the share did not end");
+    bob.set_presence(Some("away"));
+    let p = until(&alice, bob.identity(), "Bob away, after the first grant's end", |p| p.state == "away").await;
+    assert_eq!(p.unreadable, 0);
+    let _call = alice.call(bob.identity()).await.unwrap();
+    let incoming = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.incoming()).await.expect("Alice's call").expect("the phone runs");
+    assert_eq!(incoming.from, alice.identity());
+    assert!(matches!(incoming.call.state(), dsip_phone::CallState::Ringing), "admitted by the renewal: {:?}", incoming.call.state());
+    assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 1);
+}
