@@ -1889,7 +1889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2044,7 +2044,7 @@ dependencies = [
 [[package]]
 name = "forge-core"
 version = "0.2.2"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=d303335#d303335686f2514f8069517be233708922e5d413"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12.1#3c3cd0700b9039a0073598a1d14dc46b362b1f15"
 dependencies = [
  "chrono",
  "serde",
@@ -2081,7 +2081,7 @@ dependencies = [
 [[package]]
 name = "forge-ice"
 version = "0.3.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=d303335#d303335686f2514f8069517be233708922e5d413"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12.1#3c3cd0700b9039a0073598a1d14dc46b362b1f15"
 dependencies = [
  "bytes",
  "forge-core 0.2.2",
@@ -2128,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "forge-rtp"
 version = "0.9.1"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=d303335#d303335686f2514f8069517be233708922e5d413"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12.1#3c3cd0700b9039a0073598a1d14dc46b362b1f15"
 dependencies = [
  "aes 0.9.2",
  "aes-gcm 0.11.0",
@@ -2169,7 +2169,7 @@ dependencies = [
 [[package]]
 name = "forge-sdp"
 version = "0.3.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=d303335#d303335686f2514f8069517be233708922e5d413"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12.1#3c3cd0700b9039a0073598a1d14dc46b362b1f15"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2205,7 +2205,7 @@ dependencies = [
 [[package]]
 name = "forge-webrtc"
 version = "0.12.1"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=d303335#d303335686f2514f8069517be233708922e5d413"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12.1#3c3cd0700b9039a0073598a1d14dc46b362b1f15"
 dependencies = [
  "bytes",
  "dashmap 6.2.1",
@@ -2915,7 +2915,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -5117,7 +5117,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -5156,9 +5156,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5627,7 +5627,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6538,10 +6538,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7489,7 +7489,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
