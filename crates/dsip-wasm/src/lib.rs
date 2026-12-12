@@ -392,6 +392,8 @@ impl Endpoint {
             t_ring_local: cfgv.t_ring_local,
             first_contact_required: cfgv.first_contact_required.unwrap_or(false),
             seal: cfgv.seal.unwrap_or(false),
+            // B§7.1: a browser's WebRTC stack does not let a page replace SRTP keys: no contribution is offered
+            pq_media: false,
             resolve_on_demand: true,
             unseal_keys: unseal,
             presence,

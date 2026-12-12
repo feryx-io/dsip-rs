@@ -94,6 +94,8 @@ fn forge_video(v: &VideoConfig) -> forge_webrtc::VideoConfig {
         h264_profile_level_id: "42e01f".into(),
         max_kbps: v.max_kbps,
         content: false,
+        // one camera stream, one encoding, no transport-wide feedback: as before forge had them
+        ..forge_webrtc::VideoConfig::default()
     }
 }
 
@@ -140,6 +142,8 @@ impl ForgeLeg {
                     .iter()
                     .map(|t| TurnServer::new(t.uri.clone(), t.username.clone(), t.password.clone()))
                     .collect(),
+                // B§7.1: the SRTP keys wait for the host's word on how they are derived ([`ForgeLeg::set_keys`])
+                await_keying_transform: cfg.await_keys,
                 ..TransportConfig::default()
             },
         })
@@ -216,7 +220,8 @@ impl ForgeLeg {
                         }
                     }
                     // no shared-screen section is offered or accepted
-                    PeerEvent::ContentRtp(_) => {}
+                    // a second camera stream or a screen share: this leg asked for neither
+                    PeerEvent::ContentRtp(_) | PeerEvent::StreamRtp(..) => {}
                     PeerEvent::Closed => {
                         let _ = tx.send(MediaEvent::State("closed".into()));
                         break;
@@ -316,6 +321,11 @@ impl ForgeLeg {
     /// Apply the remote answer.
     pub async fn set_answer(&self, sdp: &str) -> Result<()> {
         self.pc.lock().await.set_remote_answer(sdp).await.at("set_remote_answer")
+    }
+
+    /// B§7.1: how the SRTP keys are derived from what DTLS exports ([`crate::MediaLeg::set_keys`]).
+    pub async fn set_keys(&self, mix: Option<crate::leg::KeyMix>) -> Result<()> {
+        self.pc.lock().await.set_srtp_keying_transform(mix).at("SRTP keys")
     }
 
     /// Add a remote candidate (from a verified `info`).

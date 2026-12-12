@@ -23,6 +23,9 @@ struct Track {
     heard: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     video: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// B§7.1: the leg's SRTP keys were derived with both sides' sealed contributions.
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    pq: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -134,6 +137,7 @@ impl Runner {
                 tracing::warn!("media events: {e}");
                 vec![]
             });
+            #[cfg(feature = "media")]
             for session in heard {
                 if let Some(t) = self.calls.get(&session) {
                     t.heard.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -295,9 +299,11 @@ impl Runner {
         let (error, heard) = (std::sync::Arc::default(), std::sync::Arc::<std::sync::atomic::AtomicBool>::default());
         let video = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let asked = std::sync::Arc::<std::sync::atomic::AtomicU8>::default();
+        let pq = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
-                                                   video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked) });
-        Call { session, via: None, state: rx, error, heard, video, asked, line: self.line.clone() }
+                                                   video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked),
+                                                   pq: std::sync::Arc::clone(&pq) });
+        Call { session, via: None, state: rx, error, heard, video, asked, pq, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -358,6 +364,17 @@ impl Runner {
                 AgentEvent::Call(dsip_endpoint::CallEvent::UpdateOffered { session, .. }) => {
                     if let Err(e) = self.agent.call(CallCommand::AnswerUpdate { session }).await {
                         tracing::warn!("answering an update: {e}");
+                    }
+                }
+                // B§7.1: asked for only with native media ([`crate::PhoneBuilder::post_quantum_media`])
+                #[cfg(not(feature = "media"))]
+                AgentEvent::MediaKeys(_) => {}
+                #[cfg(feature = "media")]
+                AgentEvent::MediaKeys(keys) => {
+                    if self.legs.set_keys(&keys).await {
+                        if let Some(t) = self.calls.get(&keys.session) {
+                            t.pq.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
                 AgentEvent::Media(req) => {
@@ -558,6 +575,32 @@ mod legs {
             };
             let (tx, rx) = mpsc::unbounded_channel();
             Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), tx, rx, wake }
+        }
+
+        /// B§7.1: tell `keys.session`'s leg how its SRTP keys are derived; a leg that waits for this
+        /// (`MediaConfig::await_keys`) carries media from then on.
+        ///
+        /// Impl: a refusal is logged and left: the keys were installed already (the answer to an `update` on the
+        /// same association says them again, B§5.1), or the leg is gone.
+        ///
+        /// Returns whether the leg now derives its keys with both contributions.
+        pub(super) async fn set_keys(&mut self, keys: &dsip_transport::agent::MediaKeys) -> bool {
+            let Some(leg) = self.legs.get(&keys.session) else { return false };
+            let mixed = keys.contributions.is_some();
+            match leg.leg.set_keys(keys.mix()).await {
+                Ok(()) if mixed => {
+                    tracing::info!("media for {}: SRTP keys derived from DTLS and both sealed contributions (B§7.1)", keys.session);
+                    true
+                }
+                Ok(()) => {
+                    tracing::info!("media for {}: SRTP keys from DTLS alone (the other side sent no contribution)", keys.session);
+                    false
+                }
+                Err(e) => {
+                    tracing::debug!("media for {}: keys not set again: {e}", keys.session);
+                    false
+                }
+            }
         }
 
         /// Whether the phone's media has a video section, for the legs it makes.

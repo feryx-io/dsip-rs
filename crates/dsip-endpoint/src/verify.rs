@@ -66,6 +66,8 @@ pub struct Inbound {
     pub verified: Verified,
     /// Stage 12–14 verdict (accept; carries `effective`/`warnings`).
     pub semantic: Verdict,
+    /// The fields of the payload that arrived sealed and were opened here (§10.4); empty for a payload in clear.
+    pub sealed: Vec<String>,
 }
 
 /// Verify one text frame end to end.
@@ -109,16 +111,18 @@ pub fn verify_frame_with(
         return Err(semantic);
     }
     // §10.4: the addressee works on the opened body (stage 12b already accepted it; the signature covered `sealed`)
+    let mut sealed = vec![];
     if let (Some(sk), false, true) = (sem.unseal_key, sem.router, verified.payload.get("sealed").is_some()) {
-        if let Ok((opened, _)) = dsip_schema::sealed::open(&verified.payload, &sk) {
+        if let Ok((opened, fields)) = dsip_schema::sealed::open(&verified.payload, &sk) {
             verified.payload = opened;
+            sealed = fields;
         }
     }
     let p = &verified.payload;
     // Impl (spec-gap 31): held introductions stay replay-tracked until they expire.
     let track_until = if verified.msg_type() == "introduction" { p["expires_at"].as_i64().unwrap_or(now) } else { now };
     seen.insert(p["id"].as_str().unwrap_or(""), now, track_until);
-    Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic })
+    Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic, sealed })
 }
 
 /// Verify a frame carrying a companion profile's message, which the core schemas do not know: stages 1–11 (envelope,
@@ -140,7 +144,7 @@ pub fn verify_profile_frame(
     ctx.seen_ids = seen.set();
     let verified = envelope::verify(&envelope, &ctx, Some(frame))?;
     seen.insert(verified.payload["id"].as_str().unwrap_or(""), now, now);
-    Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic: Verdict::accept() })
+    Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic: Verdict::accept(), sealed: vec![] })
 }
 
 #[cfg(test)]

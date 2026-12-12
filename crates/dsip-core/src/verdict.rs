@@ -102,6 +102,12 @@ pub enum RejectCode {
     BindingFingerprintMissing,
     BindingIceCredentialsMissing,
     BindingSetupInvalid,
+    /// A webrtc descriptor's `pq` is not the base64url of 32 octets (B§7.1; spec-gap 214).
+    BindingPqInvalid,
+    /// `pq` in a `transports` that did not arrive sealed (B§7.1).
+    BindingPqInClear,
+    /// An answer carries `pq`, the offer none (B§7.1).
+    BindingPqUnsolicited,
     BindingIceRestart,
 }
 

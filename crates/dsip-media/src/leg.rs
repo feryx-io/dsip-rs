@@ -40,6 +40,12 @@ impl Backend {
         }
     }
 
+    /// Whether a leg on this backend can derive its SRTP keys as B§7.1 has it ([`MediaLeg::set_keys`]): the host
+    /// offers a `pq` only then.
+    pub fn replaces_keys(&self) -> bool {
+        matches!(self, Backend::Forge)
+    }
+
     /// Canonical name.
     pub fn name(&self) -> &'static str {
         match self {
@@ -100,6 +106,12 @@ pub struct TurnConfig {
     pub password: String,
 }
 
+/// Derives the SRTP keying material from what DTLS exports (RFC 5764 §4.2), returning as many octets
+/// ([`MediaLeg::set_keys`]).
+///
+/// Spec: B§7.1 — the host builds one from the offer's and the answer's `pq` (`dsip_webrtc_binding::pq::mix`).
+pub type KeyMix = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
+
 /// Leg configuration.
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
@@ -122,13 +134,17 @@ pub struct MediaConfig {
     /// A video section as well as the audio one (B§3.4); `None` offers audio only and refuses offered video (its
     /// section answered with port 0).
     pub video: Option<crate::video::VideoConfig>,
+    /// B§7.1: carry no media until the host has said how the SRTP keys are derived ([`MediaLeg::set_keys`]), which
+    /// it knows once offer and answer are both in hand. Only a backend that [`Backend::replaces_keys`]; `false`
+    /// keys the leg by DTLS alone, as soon as its handshake completes.
+    pub await_keys: bool,
 }
 
 impl Default for MediaConfig {
     /// Sends nothing, records nothing, no STUN or TURN, the default backend.
     fn default() -> MediaConfig {
         MediaConfig { source: Source::None, record: None, stun: vec![], turn: vec![], backend: Backend::default(), send_only: false,
-                      tap_in: None, tap_out: None, video: None }
+                      tap_in: None, tap_out: None, video: None, await_keys: false }
     }
 }
 
@@ -247,6 +263,26 @@ impl MediaLeg {
             MediaLeg::WebRtcRs(_) => {}
             #[cfg(feature = "forge")]
             MediaLeg::Forge(l) => l.rollback().await,
+        }
+    }
+
+    /// Say how this leg's SRTP keys are derived, once offer and answer are in hand: `Some(mix)` when both carried a
+    /// `pq` (the keying material DTLS exports goes through `mix`), `None` when the keys are DTLS's alone. A leg made
+    /// with [`MediaConfig::await_keys`] carries no media until this is called.
+    ///
+    /// Spec: B§7.1 "The keys". Impl: forge only. A webrtc-rs leg derives its keys inside the stack: `None` is
+    /// nothing to do there, and `Some` is refused, since its host must not have offered a `pq`
+    /// ([`Backend::replaces_keys`]). Called again once the keys are installed (an `update` answered on the same
+    /// association, B§5.1) it is refused too, which a host ignores.
+    pub async fn set_keys(&self, mix: Option<KeyMix>) -> Result<()> {
+        match self {
+            #[cfg(feature = "webrtc-rs")]
+            MediaLeg::WebRtcRs(_) => match mix {
+                None => Ok(()),
+                Some(_) => Err(Error::Unsupported("the webrtc-rs backend does not replace SRTP keys (B§7.1)")),
+            },
+            #[cfg(feature = "forge")]
+            MediaLeg::Forge(l) => l.set_keys(mix).await,
         }
     }
 

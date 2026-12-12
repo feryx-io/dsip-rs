@@ -543,6 +543,7 @@ pub struct PhoneBuilder {
     hints: Option<dsip_transport::hints::HintsClient>,
     turn: Option<dsip_transport::turn::TurnClient>,
     seal_presence: bool,
+    pq_media: bool,
 }
 
 /// An adjustment to the agent configuration ([`PhoneBuilder::configure`]).
@@ -616,6 +617,20 @@ impl PhoneBuilder {
         self
     }
 
+    /// Make a call's media keys safe against a recorded call being opened once its DTLS key exchange falls: the
+    /// phone seals its offers and answers (§10.4, X-Wing) when the other side's key agreement key is known, each
+    /// carries a contribution to the SRTP keys, and with one from both sides the keys are derived from them and from
+    /// what DTLS exports (B§7.1, spec-gap 214). A peer that sends none (a browser, an older phone) is called as
+    /// before, keyed by DTLS alone.
+    ///
+    /// Impl: it takes native media on a backend that replaces SRTP keys (forge); with any other media this does
+    /// nothing, and the phone's offers stay in clear as before. A callee whose relay or app refuses a sealed invite
+    /// is called once more in clear (§10.4, §11.3).
+    pub fn post_quantum_media(mut self) -> PhoneBuilder {
+        self.pq_media = true;
+        self
+    }
+
     /// Adjust the agent configuration the builder made (timers, sealing, first contact) before it connects.
     pub fn configure(mut self, f: impl FnOnce(&mut AgentConfig) + Send + 'static) -> PhoneBuilder {
         self.configure = Some(Box::new(f));
@@ -623,7 +638,8 @@ impl PhoneBuilder {
     }
 
     /// Connect, bind, and start the phone's task. Call within a Tokio runtime.
-    pub async fn build(self) -> Result<Phone> {
+    #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+    pub async fn build(mut self) -> Result<Phone> {
         let id = self.identity.ok_or(Error::Missing("identity"))?;
         let relay_url = match (self.relay, &self.dialer) {
             (Some(u), _) => u,
@@ -631,6 +647,17 @@ impl PhoneBuilder {
             (None, None) => return Err(Error::Missing("relay")),
         };
         let home = relay_url.clone();
+        // B§7.1: only a leg that waits for its keys and derives them may have a contribution offered for it
+        #[cfg(feature = "media")]
+        let pq_media = match &mut self.media {
+            Media::Native(c) if self.pq_media && c.backend.replaces_keys() => {
+                c.await_keys = true;
+                true
+            }
+            _ => false,
+        };
+        #[cfg(not(feature = "media"))]
+        let pq_media = false;
         let has_media = !matches!(self.media, Media::None);
         let video = self.media.video();
         let mut calls = dsip_endpoint::CallsConfig { media: has_media, answer: self.answer, ..Default::default() };
@@ -648,7 +675,9 @@ impl PhoneBuilder {
             t_ring: None,
             t_ring_local: None,
             first_contact_required: false,
-            seal: false,
+            // §10.4: session bodies are sealed for the sake of B§7.1's contributions, which travel only sealed
+            seal: pq_media,
+            pq_media,
             did_resolver: None,
             calls: Some(calls),
             dialer: self.dialer,
@@ -685,6 +714,7 @@ pub struct Call {
     heard: Arc<std::sync::atomic::AtomicBool>,
     video: Arc<std::sync::atomic::AtomicBool>,
     asked: Arc<std::sync::atomic::AtomicU8>,
+    pq: Arc<std::sync::atomic::AtomicBool>,
     line: Line,
 }
 
@@ -721,6 +751,13 @@ impl Call {
     /// rule 6): the call still ends by its timers, T-Establish for one never answered (§12.9).
     pub fn error(&self) -> Option<String> {
         self.error.lock().map(|e| e.clone()).unwrap_or(None)
+    }
+
+    /// Whether this call's media keys hold against a recorded call being opened once its DTLS key exchange falls:
+    /// both sides sent a sealed contribution and the SRTP keys were derived with them (B§7.1, spec-gap 214;
+    /// [`PhoneBuilder::post_quantum_media`]). `false` until the answer, and for a call keyed by DTLS alone.
+    pub fn post_quantum_media(&self) -> bool {
+        self.pq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether media from the other side has arrived: the first RTP packet, decrypted (native media only).

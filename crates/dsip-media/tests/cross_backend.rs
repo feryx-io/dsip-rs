@@ -34,6 +34,7 @@ async fn run(a: Backend, b: Backend) {
         tap_in: None,
         tap_out: None,
         video: None,
+        await_keys: false,
     })
     .await
     .unwrap();
@@ -47,6 +48,7 @@ async fn run(a: Backend, b: Backend) {
         tap_in: None,
         tap_out: None,
         video: None,
+        await_keys: false,
     })
     .await
     .unwrap();

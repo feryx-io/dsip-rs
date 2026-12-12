@@ -7,6 +7,28 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **Post-quantum media keys** (WebRTC Media Binding §7.1, DSIP spec-gap 214). Two phones that both ask for it
+  (`PhoneBuilder::post_quantum_media`) seal their offer and answer (§10.4, X-Wing), each carries a 32-octet
+  contribution (`pq`) in its `transport:webrtc` descriptor, and the SRTP keys are derived from what DTLS exports and
+  both contributions: a call recorded today does not open once the DTLS key exchange falls. `Call::post_quantum_media`
+  says whether a call's keys were derived so. It needs the callee's key agreement key (a contact's, a hint's) and
+  native media on the forge backend; a peer that sends no contribution (a browser, an older phone, the webrtc-rs
+  backend) is called as before, keyed by DTLS alone.
+  - `dsip-webrtc-binding`: `pq` (the member, the derivation), `check_offer_sealed`, `check_answer_sealed`,
+    `one_answer_sealed`; refusals `binding-pq-invalid`, `binding-pq-in-clear`, `binding-pq-unsolicited`
+    (`dsip-core` `RejectCode`).
+  - `dsip-endpoint`: `CoreConfig::pq_media`, `CoreEvent::MediaKeys`; `Inbound::sealed` (the fields that arrived
+    sealed). `dsip-transport`: `AgentConfig::pq_media`, `AgentEvent::MediaKeys`, `MediaKeys::mix`.
+  - `dsip-media`: `MediaConfig::await_keys`, `MediaLeg::set_keys`, `Backend::replaces_keys`, `Error::Unsupported`.
+
+### Changed
+
+- forge-media moves to `v2026.12.12`, which has the SRTP keying hook (forge-webrtc 0.12.0, forge-rtp 0.9.0).
+- Breaking for hosts that write these out in full or match them exhaustively: `CoreConfig`, `AgentConfig` and
+  `MediaConfig` have a new field; `CoreEvent` and `AgentEvent` a new variant; `Inbound` a new field.
+
 ## [2026-12-11.1] — workspace release
 
 TLS key exchange is post-quantum hybrid. A connection between two of these (an endpoint, a relay, a mailbox, the

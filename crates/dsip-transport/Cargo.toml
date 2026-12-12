@@ -17,6 +17,7 @@ dsip-dht = { workspace = true, default-features = false }
 dsip-schema.workspace = true
 dsip-session.workspace = true
 dsip-endpoint.workspace = true
+dsip-webrtc-binding.workspace = true
 dsip-wake.workspace = true
 rand.workspace = true
 serde.workspace = true

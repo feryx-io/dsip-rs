@@ -147,6 +147,85 @@ async fn two_phones_with_native_audio_hear_each_other() {
     call.hang_up();
 }
 
+/// A phone with a tone for media, with or without B§7.1's contributions.
+async fn tone_phone(net: &Network, id: dsip_transport::identity::Identity, pq: bool, answer: AnswerPolicy) -> Phone {
+    let media = dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() });
+    let b = Phone::builder().identity(id).dialer(net.dialer()).media(media).answer(answer);
+    let b = if pq { b.post_quantum_media() } else { b };
+    b.build().await.unwrap()
+}
+
+/// Both sides hear the other within the test's patience.
+async fn hear_each_other(call: &dsip_phone::Call, theirs: &dsip_phone::Call) {
+    within("media both ways", async {
+        while !(call.media_received() && theirs.media_received()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
+/// B§7.1 (spec-gap 214): two phones that both ask for it seal their offer and answer, each carries a contribution,
+/// and the SRTP keys both derive from them and from what DTLS exports are the same keys: each hears the other.
+#[tokio::test]
+async fn two_phones_mix_sealed_contributions_into_their_media_keys() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let net = Network::new();
+    let (a, b) = (net.identity("Alice"), net.identity("Bob"));
+    let bobs = b.key_records();
+    let alice = tone_phone(&net, a, true, AnswerPolicy::Ring).await;
+    let bob = tone_phone(&net, b, true, AnswerPolicy::Accept).await;
+    // §10.4: Alice seals to the key in Bob's key record, which she holds before she calls (a contact's, or a hint's)
+    alice.hold_key_records(bobs);
+
+    let mut call = alice.call(bob.identity()).await.unwrap();
+    let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
+    assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+    hear_each_other(&call, &theirs).await;
+    assert!(call.post_quantum_media(), "the caller's keys take both contributions");
+    assert!(theirs.post_quantum_media(), "the callee's keys take both contributions");
+    call.hang_up();
+}
+
+/// B§7.1: a contribution is offered and none comes back (the callee's media stack does not derive keys so), or none
+/// is offered: the call is keyed by DTLS alone, on both sides, and is a call as before.
+#[tokio::test]
+async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    for (caller_pq, callee_pq) in [(true, false), (false, true)] {
+        let net = Network::new();
+        let (a, b) = (net.identity("Alice"), net.identity("Bob"));
+        let bobs = b.key_records();
+        let alice = tone_phone(&net, a, caller_pq, AnswerPolicy::Ring).await;
+        let bob = tone_phone(&net, b, callee_pq, AnswerPolicy::Accept).await;
+        alice.hold_key_records(bobs);
+
+        let mut call = alice.call(bob.identity()).await.unwrap();
+        let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
+        assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+        hear_each_other(&call, &theirs).await;
+        assert!(!call.post_quantum_media() && !theirs.post_quantum_media(), "caller {caller_pq}, callee {callee_pq}");
+        call.hang_up();
+    }
+}
+
+/// B§7.1: a caller that does not hold the callee's key agreement key cannot seal, so it offers no contribution
+/// (one in clear is refused): the call goes in clear and is keyed by DTLS alone.
+#[tokio::test]
+async fn without_the_callees_key_nothing_is_sealed_and_no_contribution_is_offered() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let net = Network::new();
+    let alice = tone_phone(&net, net.identity("Alice"), true, AnswerPolicy::Ring).await;
+    let bob = tone_phone(&net, net.identity("Bob"), true, AnswerPolicy::Accept).await;
+
+    let mut call = alice.call(bob.identity()).await.unwrap();
+    let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
+    assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+    hear_each_other(&call, &theirs).await;
+    assert!(!call.post_quantum_media() && !theirs.post_quantum_media());
+    call.hang_up();
+}
+
 /// A relay's `/turn` on a local port: what it answers, and how many times it was asked.
 async fn turn_endpoint(body: Option<&'static str>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
