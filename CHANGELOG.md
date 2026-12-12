@@ -25,7 +25,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
-- forge-media moves to the commit with the SRTP keying hook (forge-webrtc 0.12.0, forge-rtp 0.9.0).
+- forge-media moves to `v2026.12.12`, which has the SRTP keying hook (forge-webrtc 0.12.0, forge-rtp 0.9.0).
 - Breaking for hosts that write these out in full or match them exhaustively: `CoreConfig`, `AgentConfig` and
   `MediaConfig` have a new field; `CoreEvent` and `AgentEvent` a new variant; `Inbound` a new field.
 

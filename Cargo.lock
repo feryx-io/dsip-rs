@@ -2044,7 +2044,7 @@ dependencies = [
 [[package]]
 name = "forge-core"
 version = "0.2.2"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f#4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12#f4e9a71d15b626312c1a2b0a85896a3d8ccc840e"
 dependencies = [
  "chrono",
  "serde",
@@ -2081,7 +2081,7 @@ dependencies = [
 [[package]]
 name = "forge-ice"
 version = "0.3.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f#4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12#f4e9a71d15b626312c1a2b0a85896a3d8ccc840e"
 dependencies = [
  "bytes",
  "forge-core 0.2.2",
@@ -2128,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "forge-rtp"
 version = "0.9.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f#4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12#f4e9a71d15b626312c1a2b0a85896a3d8ccc840e"
 dependencies = [
  "aes 0.9.2",
  "aes-gcm 0.11.0",
@@ -2169,7 +2169,7 @@ dependencies = [
 [[package]]
 name = "forge-sdp"
 version = "0.3.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f#4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12#f4e9a71d15b626312c1a2b0a85896a3d8ccc840e"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2205,7 +2205,7 @@ dependencies = [
 [[package]]
 name = "forge-webrtc"
 version = "0.12.0"
-source = "git+https://github.com/thevoiceguy/forge-media?rev=4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f#4bc71d73bef0b8f3583fd4f2388ba4b93f111d0f"
+source = "git+https://github.com/thevoiceguy/forge-media?tag=v2026.12.12#f4e9a71d15b626312c1a2b0a85896a3d8ccc840e"
 dependencies = [
  "bytes",
  "dashmap 6.2.1",
