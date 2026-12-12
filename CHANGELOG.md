@@ -7,6 +7,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **A call says what protects its media.** `Call::media_security` (dsip-phone) returns a `MediaSecurity` once the
+  media path's keys are installed: the DTLS version and cipher suite and the SRTP protection profile the two media
+  stacks negotiated, and whether the keys took both sealed contributions (WebRTC Media Binding §7, §7.1). It is for an
+  application that shows its user how a call is encrypted. `MediaLeg::security` (dsip-media) is the same of one leg;
+  only the forge backend says. forge-media: the release that carries `PeerConnection::media_security`.
+
 ## [2026-12-12] — workspace release
 
 Media keys are post-quantum between two phones that ask for it: each seals a secret to the other under X-Wing and the

@@ -715,7 +715,26 @@ pub struct Call {
     video: Arc<std::sync::atomic::AtomicBool>,
     asked: Arc<std::sync::atomic::AtomicU8>,
     pq: Arc<std::sync::atomic::AtomicBool>,
+    security: Arc<std::sync::Mutex<Option<MediaSecurity>>>,
     line: Line,
+}
+
+/// What protects a call's media, as its DTLS handshake negotiated it ([`Call::media_security`]): for an application
+/// that shows its user how a call is encrypted.
+///
+/// Spec: B§7 — media is DTLS-SRTP; B§7.1 — the SRTP keys may be derived with both sides' sealed contributions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSecurity {
+    /// The DTLS version, as the media stack names it (`DTLSv1.2`).
+    pub dtls_version: String,
+    /// The DTLS cipher suite, as the media stack names it (`ECDHE-ECDSA-AES256-GCM-SHA384`): how the handshake's
+    /// keys were agreed and authenticated.
+    pub dtls_cipher: String,
+    /// The SRTP protection profile, by its registered name (`SRTP_AEAD_AES_256_GCM`): what encrypts the packets.
+    pub srtp_profile: String,
+    /// B§7.1: the SRTP keys were derived from the DTLS export and both sides' sealed contributions
+    /// ([`Call::post_quantum_media`] says the same once the answer is in).
+    pub post_quantum: bool,
 }
 
 /// Where this side's asking for video in a call under way is ([`Call::add_video`]).
@@ -758,6 +777,13 @@ impl Call {
     /// [`PhoneBuilder::post_quantum_media`]). `false` until the answer, and for a call keyed by DTLS alone.
     pub fn post_quantum_media(&self) -> bool {
         self.pq.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What protects this call's media: the DTLS version and cipher suite and the SRTP profile the two media stacks
+    /// negotiated, and whether the keys took both sealed contributions (B§7, B§7.1). `None` until the media path's
+    /// keys are installed, for a call whose media the host carries itself, and from a media stack that does not say.
+    pub fn media_security(&self) -> Option<MediaSecurity> {
+        self.security.lock().map(|s| s.clone()).unwrap_or(None)
     }
 
     /// Whether media from the other side has arrived: the first RTP packet, decrypted (native media only).

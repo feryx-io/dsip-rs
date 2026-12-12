@@ -165,6 +165,20 @@ async fn hear_each_other(call: &dsip_phone::Call, theirs: &dsip_phone::Call) {
     .await;
 }
 
+/// What both sides say protects the call's media (B§7), once both know: the same.
+async fn negotiated(call: &dsip_phone::Call, theirs: &dsip_phone::Call) -> dsip_phone::MediaSecurity {
+    within("what the media stacks negotiated", async {
+        loop {
+            if let (Some(ours), Some(theirs)) = (call.media_security(), theirs.media_security()) {
+                assert_eq!(ours, theirs);
+                return ours;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
 /// B§7.1 (spec-gap 214): two phones that both ask for it seal their offer and answer, each carries a contribution,
 /// and the SRTP keys both derive from them and from what DTLS exports are the same keys: each hears the other.
 #[tokio::test]
@@ -184,6 +198,11 @@ async fn two_phones_mix_sealed_contributions_into_their_media_keys() {
     hear_each_other(&call, &theirs).await;
     assert!(call.post_quantum_media(), "the caller's keys take both contributions");
     assert!(theirs.post_quantum_media(), "the callee's keys take both contributions");
+    // B§7: both say what their media stacks negotiated, and say the same
+    let security = negotiated(&call, &theirs).await;
+    assert_eq!((security.dtls_version.as_str(), security.srtp_profile.as_str()), ("DTLSv1.2", "SRTP_AEAD_AES_256_GCM"));
+    assert!(security.dtls_cipher.starts_with("ECDHE-"), "{security:?}");
+    assert!(security.post_quantum);
     call.hang_up();
 }
 
@@ -205,6 +224,7 @@ async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
         assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
         hear_each_other(&call, &theirs).await;
         assert!(!call.post_quantum_media() && !theirs.post_quantum_media(), "caller {caller_pq}, callee {callee_pq}");
+        assert!(!negotiated(&call, &theirs).await.post_quantum);
         call.hang_up();
     }
 }
