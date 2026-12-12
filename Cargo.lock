@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-media"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
