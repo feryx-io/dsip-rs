@@ -132,7 +132,7 @@ impl Network {
             t_ring: None,
             t_ring_local: None,
             first_contact_required: false,
-            seal: false,
+            seal: false, pq_media: false,
             did_resolver: Some(Arc::new(StaticResolver::default())),
             calls: Some(CallsConfig { media: false, answer: AnswerPolicy::Ring, ..CallsConfig::default() }),
             dialer: Some(self.dialer()),

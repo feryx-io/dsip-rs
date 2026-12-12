@@ -26,6 +26,9 @@ pub enum Error {
         /// The backend.
         backend: &'static str,
     },
+    /// The backend cannot do what was asked.
+    #[error("{0}")]
+    Unsupported(&'static str),
     /// A media source that does not parse.
     #[error("unknown media source {0} (none | tone[:hz] | file:<path.ogg>)")]
     UnknownSource(String),

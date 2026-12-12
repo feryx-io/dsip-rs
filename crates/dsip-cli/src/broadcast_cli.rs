@@ -53,7 +53,7 @@ async fn connect_with(c: &Conn, presence: Option<dsip_transport::PresenceSealing
         t_ring: None,
         t_ring_local: None,
         first_contact_required: false,
-        seal: false,
+        seal: false, pq_media: false,
         did_resolver: None,
         calls: None,
         presence,

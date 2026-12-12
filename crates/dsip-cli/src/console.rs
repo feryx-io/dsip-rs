@@ -229,7 +229,9 @@ async fn new_leg(opts: &ConsoleOpts, screening: bool) -> Result<Media> {
     let backend = dsip_media::Backend::parse(&opts.media_backend)?;
     let leg = MediaLeg::new(MediaConfig { source, record: opts.record.clone(), stun: opts.stun.clone(), turn: opts.turn.clone(), backend,
                                          send_only: false, tap_in: opts.fork_taps.as_ref().map(|t| t.0.clone()),
-                                         tap_out: opts.fork_taps.as_ref().map(|t| t.1.clone()), video: None }).await?;
+                                         tap_out: opts.fork_taps.as_ref().map(|t| t.1.clone()), video: None,
+        await_keys: false,
+    }).await?;
     Ok(Media { leg, screening })
 }
 
@@ -510,7 +512,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         t_ring: opts.t_ring,
         t_ring_local: opts.t_ring_local,
         first_contact_required: matches!(&mode, Mode::Answer { first_contact: true, .. }),
-        seal: opts.seal,
+        seal: opts.seal, pq_media: false,
         presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), t_rotate: None }),
         peer_dialer: None,
         dialer: None,
@@ -710,6 +712,8 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                             }
                             other => println!("  ☎  {other:?}"),
                         },
+                        // B§7.1: this console offers no contribution (pq_media is off), so none is said
+                        AgentEvent::MediaKeys(_) => {}
                         AgentEvent::Rejected(code, detail) => println!("✗ inbound rejected: {code} {detail}"),
                         AgentEvent::Reconnected { attempts } => println!("↻ reconnected after {attempts} attempt(s)           §13.2"),
                     }

@@ -67,6 +67,10 @@ pub struct CoreConfig {
     pub first_contact_required: bool,
     /// §10.4: seal outbound session bodies to the addressee's key agreement key when it can be resolved.
     pub seal: bool,
+    /// B§7.1 (spec-gap 214): put a contribution to the SRTP keys (`pq`) in each `transport:webrtc` offer this
+    /// endpoint seals, and in its sealed answer to an offer that carried one. Only for a host whose media stack
+    /// derives its keys as [`CoreEvent::MediaKeys`] says; contributions received are checked either way.
+    pub pq_media: bool,
     /// §10.4: X-Wing seeds this endpoint opens sealed bodies with, by the DID they belong to (its identity and
     /// its device); the one matching an inbound payload's `to` is used.
     pub unseal_keys: Vec<(String, [u8; 32])>,
@@ -193,6 +197,25 @@ pub enum CoreEvent {
         code: String,
         /// Human detail.
         detail: String,
+    },
+    /// B§7.1 (spec-gap 214): how the SRTP keys of the DTLS association made under this offer and answer are derived.
+    /// With both contributions, the keying material DTLS exports goes through
+    /// `dsip_webrtc_binding::pq::mix(ekm, pq_offer, pq_answer, offer_id, answer_id)`; with neither, it is used as RFC
+    /// 5764 has it. Emitted once per offer, only with [`CoreConfig::pq_media`]: when this endpoint sends its answer,
+    /// and when the answer to its offer passes the binding's checks.
+    MediaKeys {
+        /// The session.
+        session: String,
+        /// The `id` of the message that carried the offer.
+        offer_id: String,
+        /// The `id` of the answer.
+        answer_id: String,
+        /// The offer's contribution (the descriptor's `pq`), when offer and answer both carried one.
+        #[cfg_attr(feature = "ts", tsify(type = "string | null"))]
+        pq_offer: Option<String>,
+        /// The answer's.
+        #[cfg_attr(feature = "ts", tsify(type = "string | null"))]
+        pq_answer: Option<String>,
     },
     /// Fetch the DID document of `did` (a `did:web`) and pass the outcome to [`Core::resolved`]. Emitted only with
     /// [`CoreConfig::resolve_on_demand`]; the frame that needs it is held meanwhile.
@@ -339,6 +362,11 @@ pub struct Core {
     /// `delegation-revocation` records this endpoint holds (§7.4, v0.8): applied to every verification.
     revocations: Vec<Envelope>,
     pending_sdp: Option<String>,
+    /// B§7.1: [`CoreEvent::MediaKeys`] made while a message was built, sent on after it.
+    media_keys: Vec<CoreEvent>,
+    /// B§7.1: the offers whose keys were said (one association, one derivation: a later answer of a fork changes
+    /// nothing).
+    media_keyed: BTreeSet<String>,
     /// Video codec ids the next offer lists (B§3.4 registry ids); a host sets them from the SDP it will supply.
     video_codecs: Vec<String>,
     /// This side's recording declaration (Recording Profile C§3), carried on every invite, answer and update.
@@ -413,6 +441,8 @@ impl Core {
             peer_delegations: vec![],
             revocations: vec![],
             pending_sdp: None,
+            media_keys: vec![],
+            media_keyed: BTreeSet::new(),
             video_codecs: vec!["codec:video/h264".into()],
             recording: None,
             invite_patch: None,
@@ -1189,9 +1219,16 @@ impl Core {
         // WebRTC Media Binding B§2.1: descriptors and SDP must agree. Checked only when SDP is
         // present — Impl: a signalling-only endpoint (no media stack) sends the descriptor without
         // `sdp`; a media-enabled host treats that absence as `media.offer-required` itself.
-        let binding_failure = self.binding_check(&p);
+        let binding_failure = self.binding_check(&p, &inbound.sealed);
         if p["type"] == "invite" || p["type"] == "update" {
-            self.offers.insert(p["id"].as_str().unwrap_or("").to_string(), json!({"media": p["media"], "transports": p["transports"]}));
+            self.offers.insert(p["id"].as_str().unwrap_or("").to_string(), json!({"media": p["media"], "transports": p["transports"], "offer_id": p["id"]}));
+        }
+        if p["type"] == "answer" && binding_failure.is_none() {
+            // B§7.1: the answer to our offer passed; its contribution and ours say how the keys are derived
+            let key = p.get("in_reply_to").and_then(Value::as_str).or(p.get("session").and_then(Value::as_str)).unwrap_or("").to_string();
+            if let Some(ev) = self.media_keys_for(&key, &p) {
+                out.push(ev);
+            }
         }
         let mut msg = Message::from_payload(&p).ok_or(Error::PayloadShape("not a session message"))?;
         // P§12.3: a grant's presence keys, opened with the identity's secret; the engine learns their ids
@@ -1243,18 +1280,45 @@ impl Core {
 
     /// WebRTC Media Binding checks on an inbound offer or answer that carries SDP:
     /// `(code, reason token, detail)` on failure.
-    fn binding_check(&self, p: &Value) -> Option<(String, String, String)> {
+    /// B§7.1: [`CoreEvent::MediaKeys`] for the offer kept under `key` and the answer `answer` (ours as it is sent, or
+    /// the peer's once it passed the binding's checks), the first time; `None` without [`CoreConfig::pq_media`],
+    /// without SDP on the answer, or when this offer's keys were said already.
+    fn media_keys_for(&mut self, key: &str, answer: &Value) -> Option<CoreEvent> {
+        if !self.cfg.pq_media || answer.pointer("/transports/0/sdp").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return None;
+        }
+        let offer = self.offers.get(key)?;
+        let pq = |v: &Value| v.pointer("/transports/0/pq").filter(|pq| dsip_webrtc_binding::pq::octets(pq).is_some()).and_then(Value::as_str).map(String::from);
+        let (pq_offer, pq_answer) = match (pq(offer), pq(answer)) {
+            (Some(o), Some(a)) => (Some(o), Some(a)),
+            _ => (None, None),
+        };
+        let offer_id = offer["offer_id"].as_str().unwrap_or(key).to_string();
+        if !self.media_keyed.insert(key.to_string()) {
+            return None;
+        }
+        Some(CoreEvent::MediaKeys {
+            session: answer["session"].as_str().unwrap_or(key).to_string(),
+            offer_id,
+            answer_id: answer["id"].as_str().unwrap_or("").to_string(),
+            pq_offer,
+            pq_answer,
+        })
+    }
+
+    fn binding_check(&self, p: &Value, sealed: &[String]) -> Option<(String, String, String)> {
+        let sealed: Vec<&str> = sealed.iter().map(String::as_str).collect();
         let has_sdp = p.pointer("/transports/0/sdp").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
         if !has_sdp {
             return None;
         }
         let verdict = match p["type"].as_str() {
-            Some("invite") | Some("update") => dsip_webrtc_binding::check_offer(p),
+            Some("invite") | Some("update") => dsip_webrtc_binding::check_offer_sealed(p, &sealed),
             Some("answer") => {
                 let key = p.get("in_reply_to").and_then(Value::as_str).or(p.get("session").and_then(Value::as_str)).unwrap_or("");
                 let offer = self.offers.get(key)?;
                 offer.pointer("/transports/0/sdp")?;
-                dsip_webrtc_binding::check_answer(offer, p)
+                dsip_webrtc_binding::check_answer_sealed(offer, p, &sealed)
             }
             _ => return None,
         };
@@ -1277,6 +1341,7 @@ impl Core {
                         session: m.session.clone().or_else(|| m.id.clone()).unwrap_or_default(),
                         to: m.to.clone(),
                     });
+                    out.append(&mut self.media_keys); // B§7.1: said with the answer that settles them
                 }
                 Emission::Revoke(ids) => {
                     // P§7, P§12.5 (spec-gap 159): the grant and its chain, at our authority, before what follows
@@ -1479,14 +1544,56 @@ impl Core {
         }
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
-        if self.cfg.seal {
-            // §10.4: seal to the DID in `to` when its key agreement key resolves (a document's, a delegation's, or a held key record's); else clear
-            if let Some(pk) = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now)) {
-                dsip_schema::sealed::seal(&mut p, &pk, &dsip_core::hpke::fresh_eseed());
-            }
+        // §10.4: seal to the DID in `to` when its key agreement key resolves (a document's, a delegation's, or a held key record's); else clear
+        let seal_to = if self.cfg.seal { p["to"].as_str().and_then(|to| self.key_agreement_of(to, now)) } else { None };
+        if matches!(m.msg_type.as_str(), "invite" | "update" | "answer") {
+            self.pq_media(&mut p, &m.msg_type, &session, m.in_reply_to.as_deref(), seal_to.is_some());
+        }
+        if let Some(pk) = seal_to {
+            dsip_schema::sealed::seal(&mut p, &pk, &dsip_core::hpke::fresh_eseed());
         }
         // The device signs; its delegation rides in the header so peers can learn and verify the identity (spec-gap 8).
         Ok(sign_presenting(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys()))
+    }
+}
+
+impl Core {
+    /// B§7.1 (spec-gap 214), on an offer or answer about to be signed: a contribution to the SRTP keys in its
+    /// `transport:webrtc` descriptor when the message will be sealed (`sealed`), [`CoreConfig::pq_media`] is on and
+    /// it carries SDP; an answer only when its offer carried one. An answer then says the keys
+    /// ([`CoreEvent::MediaKeys`]), with or without contributions.
+    fn pq_media(&mut self, p: &mut Value, msg_type: &str, session: &str, in_reply_to: Option<&str>, sealed: bool) {
+        if !self.cfg.pq_media || p.pointer("/transports/0/id").and_then(Value::as_str) != Some("transport:webrtc") {
+            return;
+        }
+        let has_sdp = p.pointer("/transports/0/sdp").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let fresh = || {
+            let random = dsip_core::hpke::fresh_eseed();
+            dsip_webrtc_binding::pq::member(random[..32].try_into().expect("32 of 64 octets"))
+        };
+        if msg_type == "answer" {
+            let key = in_reply_to.unwrap_or(session).to_string();
+            let offered = self.offers.get(&key).and_then(|o| o.pointer("/transports/0/pq")).is_some_and(|pq| dsip_webrtc_binding::pq::octets(pq).is_some());
+            if sealed && has_sdp && offered {
+                p["transports"][0]["pq"] = fresh().into();
+            }
+            if let Some(ev) = self.media_keys_for(&key, p) {
+                self.media_keys.push(ev);
+            }
+            return;
+        }
+        // an offer: the invite is kept under its session, an update under its id
+        let key = if msg_type == "invite" { session.to_string() } else { id.clone() };
+        if let Some(kept) = self.offers.get_mut(&key) {
+            kept["offer_id"] = id.into();
+            // an `update` on the association in place needs none (B§7.1); the invite's are the ones used
+            if sealed && has_sdp && msg_type == "invite" {
+                let pq = fresh();
+                kept["transports"][0]["pq"] = pq.clone().into();
+                p["transports"][0]["pq"] = pq.into();
+            }
+        }
     }
 }
 

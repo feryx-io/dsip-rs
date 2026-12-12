@@ -8,7 +8,8 @@
 //! `actpass`, answer `active`/`passive`), B§3.4 (codec identifier ↔ `a=rtpmap`),
 //! B§4.2–B§4.4 (candidate carriage in `info`, ACTIVE-only buffering, attribution),
 //! B§5 (re-offer on the same transport; rollback; ICE restart refused), B§6.1 (exactly
-//! one answer applied per offer), B§7 (encryption floor), B§8 (reason tokens).
+//! one answer applied per offer), B§7 (encryption floor), B§7.1 (post-quantum media keys:
+//! the `pq` member and the SRTP keying material, [`pq`]), B§8 (reason tokens).
 //!
 //! Impl: the media backends (`dsip-media`) produce and consume real SDP; this crate is
 //! what the endpoint runs *between* the signalling layer and the backend so that the
@@ -19,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod candidates;
+pub mod pq;
 pub mod renegotiation;
 pub mod sdp;
 
@@ -42,7 +44,7 @@ pub const CODEC_ENCODING: &[(&str, &str)] = &[
 /// B§7 — transport profiles that satisfy the encryption floor (DTLS-SRTP or SRTP).
 pub const SECURE_PROTOCOLS: &[&str] = &["UDP/TLS/RTP/SAVPF", "UDP/TLS/RTP/SAVP", "TCP/TLS/RTP/SAVPF", "RTP/SAVPF", "RTP/SAVP"];
 
-fn transport0(payload: &Value) -> &Value {
+pub(crate) fn transport0(payload: &Value) -> &Value {
     payload.get("transports").and_then(Value::as_array).and_then(|a| a.first()).unwrap_or(&Value::Null)
 }
 
@@ -55,6 +57,12 @@ fn reject(code: RejectCode, reason: &'static str, detail: String) -> Verdict {
 /// `media.encryption-required` for plain RTP); answers fail with `media.failed` (the
 /// accepted leg is ended with `bye`).
 pub fn check_description(payload: &Value, is_answer: bool, offer_sdp: Option<&Sdp>) -> Verdict {
+    check_description_sealed(payload, is_answer, offer_sdp, &[], None)
+}
+
+/// [`check_description`], and after it B§7.1's checks of the descriptor's `pq`: `sealed` names the fields of
+/// `payload` that arrived sealed (§10.4), and `offer` is the offer an answer answers.
+pub fn check_description_sealed(payload: &Value, is_answer: bool, offer_sdp: Option<&Sdp>, sealed: &[&str], offer: Option<&Value>) -> Verdict {
     let bad: &'static str = if is_answer { "media.failed" } else { "media.unsupported" };
     let t = transport0(payload);
     if t.get("id").and_then(Value::as_str) != Some("transport:webrtc") {
@@ -128,18 +136,29 @@ pub fn check_description(payload: &Value, is_answer: bool, offer_sdp: Option<&Sd
             return reject(RejectCode::BindingSetupInvalid, bad, format!("section {i}: offer a=setup:{} (must be actpass)", setup.unwrap_or("none")));
         }
     }
-    Verdict::accept()
+    // B§7.1 "Refusing": the descriptor's `pq`, after every other check
+    pq::check(t, bad, sealed, offer.filter(|_| is_answer)).unwrap_or_else(Verdict::accept)
 }
 
 /// B§2: an `invite`/`update` offer.
 pub fn check_offer(payload: &Value) -> Verdict {
-    check_description(payload, false, None)
+    check_offer_sealed(payload, &[])
+}
+
+/// B§2, B§7.1: an offer whose fields `sealed` arrived sealed (§10.4).
+pub fn check_offer_sealed(payload: &Value, sealed: &[&str]) -> Verdict {
+    check_description_sealed(payload, false, None, sealed, None)
 }
 
 /// B§2/B§3.1: an `answer` against the offer it selects from.
 pub fn check_answer(offer: &Value, answer: &Value) -> Verdict {
+    check_answer_sealed(offer, answer, &[])
+}
+
+/// B§2/B§3.1, B§7.1: an `answer` whose fields `sealed` arrived sealed (§10.4), against its offer.
+pub fn check_answer_sealed(offer: &Value, answer: &Value, sealed: &[&str]) -> Verdict {
     let osdp = transport0(offer).get("sdp").and_then(Value::as_str).and_then(parse_sdp);
-    check_description(answer, true, osdp.as_ref())
+    check_description_sealed(answer, true, osdp.as_ref(), sealed, Some(offer))
 }
 
 /// B§3.3: who is the DTLS client. Offer MUST be `actpass`; answer MUST be `active` or `passive`.
@@ -168,15 +187,21 @@ pub fn ice_credentials(payload: &Value) -> Option<(String, String)> {
 /// B§6.1 / Core §12.7 rule 4: exactly one answer is applied — the first valid one; earlier
 /// invalid ones end their leg with `bye media.failed`, later ones with `bye session.already-answered`.
 pub fn one_answer(offer: &Value, answers: &[Value]) -> Value {
+    one_answer_sealed(offer, answers, &[])
+}
+
+/// [`one_answer`] where `sealed[n]` names the fields of `answers[n]` that arrived sealed (§10.4), for B§7.1; an
+/// answer past the end of `sealed` arrived in clear.
+pub fn one_answer_sealed(offer: &Value, answers: &[Value], sealed: &[Vec<&str>]) -> Value {
     let mut applied: Option<String> = None;
     let mut legs = vec![];
-    for a in answers {
+    for (n, a) in answers.iter().enumerate() {
         let from = a.get("from").cloned().unwrap_or(Value::Null);
         if applied.is_some() {
             legs.push(json!({"from": from, "bye": "session.already-answered"}));
             continue;
         }
-        let v = check_answer(offer, a);
+        let v = check_answer_sealed(offer, a, sealed.get(n).map(Vec::as_slice).unwrap_or(&[]));
         if v.ok() {
             applied = from.as_str().map(String::from);
             legs.push(json!({"from": from, "applied": true}));
@@ -192,10 +217,18 @@ pub fn run_vector(v: &Value) -> Value {
     let inp = &v["input"];
     let ctx = &v["context"];
     match inp["check"].as_str().unwrap_or("") {
-        "offer" => check_offer(&inp["payload"]).to_expect(),
-        "answer" => check_answer(&inp["offer"], &inp["payload"]).to_expect(),
+        "offer" => check_offer_sealed(&inp["payload"], &sealed(inp)).to_expect(),
+        "answer" => check_answer_sealed(&inp["offer"], &inp["payload"], &sealed(inp)).to_expect(),
+        "pq-keys" => {
+            let ekm = hex::decode(inp["ekm"].as_str().unwrap_or("")).unwrap_or_default();
+            let keys = pq::keys(&ekm, &inp["pq_offer"], &inp["pq_answer"], inp["offer_id"].as_str().unwrap_or(""), inp["answer_id"].as_str().unwrap_or(""));
+            json!({"keys": hex::encode(&keys)})
+        }
         "role" => dtls_roles(inp["offer_setup"].as_str().unwrap_or(""), inp["answer_setup"].as_str().unwrap_or("")),
-        "one-answer" => one_answer(&inp["offer"], inp["answers"].as_array().map(Vec::as_slice).unwrap_or(&[])),
+        "one-answer" => {
+            let sealed: Vec<Vec<&str>> = inp["sealed"].as_array().into_iter().flatten().map(|l| l.as_array().into_iter().flatten().filter_map(Value::as_str).collect()).collect();
+            one_answer_sealed(&inp["offer"], inp["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]), &sealed)
+        }
         "candidates" => {
             let mut m = candidates::CandidateExchange::new(ctx.get("peer").and_then(Value::as_str));
             trace(inp, |e| m.step(e))
@@ -206,6 +239,11 @@ pub fn run_vector(v: &Value) -> Value {
         }
         other => json!({"error": format!("unknown media-binding check {other}")}),
     }
+}
+
+/// `input.sealed`: the names of the payload's fields that arrived sealed.
+fn sealed(inp: &Value) -> Vec<&str> {
+    inp["sealed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
 fn trace(inp: &Value, mut step: impl FnMut(&Value) -> Vec<Value>) -> Value {

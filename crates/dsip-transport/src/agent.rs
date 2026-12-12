@@ -72,6 +72,10 @@ pub enum AgentEvent {
     },
     /// An inbound frame was rejected (code, detail).
     Rejected(String, String),
+    /// B§7.1: how the SRTP keys of `session`'s media are derived, now that its offer and answer are both in hand:
+    /// through [`MediaKeys::mix`] when both carried a contribution, as DTLS exports them otherwise. Only with
+    /// [`AgentConfig::pq_media`].
+    MediaKeys(MediaKeys),
     /// Connection dropped and was re-established after `attempts` tries.
     Reconnected {
         /// Attempts.
@@ -102,6 +106,11 @@ pub struct AgentConfig {
     pub first_contact_required: bool,
     /// §10.4: seal outbound session bodies (`sealed-body/1.0`). Inbound sealed bodies are opened either way.
     pub seal: bool,
+    /// B§7.1 (spec-gap 214): add a contribution to the SRTP keys to the offers and answers this agent seals
+    /// ([`AgentConfig::seal`]), and say how each call's keys are derived ([`AgentEvent::MediaKeys`]). Only for a host
+    /// whose media legs wait for that and apply it (`dsip_media::MediaConfig::await_keys`,
+    /// `dsip_media::MediaLeg::set_keys`).
+    pub pq_media: bool,
     /// §8.1: how to fetch a `did:web` document an inbound frame needs and the agent does not hold. `None` fetches
     /// over HTTPS ([`DidWebResolver`]).
     pub did_resolver: Option<Arc<dyn DidResolver>>,
@@ -138,6 +147,34 @@ pub fn audience_tag(id: &Identity, label: &str) -> String {
     match id.key_agreement_secret() {
         Some(s) => dsip_core::presence_seal::audience_tag(&s, &id.meta.identity, label),
         None => label.to_string(),
+    }
+}
+
+/// Derives SRTP keying material from what DTLS exports, returning as many octets ([`MediaKeys::mix`]).
+pub type KeyMix = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
+
+/// How one call's SRTP keys are derived ([`AgentEvent::MediaKeys`]).
+///
+/// Spec: B§7.1 (spec-gap 214).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaKeys {
+    /// The session.
+    pub session: String,
+    /// The `id` of the message that carried the offer.
+    pub offer_id: String,
+    /// The `id` of the answer.
+    pub answer_id: String,
+    /// The offer's and the answer's contributions, when both carried one.
+    pub contributions: Option<([u8; 32], [u8; 32])>,
+}
+
+impl MediaKeys {
+    /// What a media leg does to the keying material DTLS exports (`dsip_media::MediaLeg::set_keys`): B§7.1's
+    /// derivation when offer and answer both carried a contribution, `None` when the keys are DTLS's alone.
+    pub fn mix(&self) -> Option<KeyMix> {
+        let (offer, answer) = self.contributions?;
+        let (offer_id, answer_id) = (self.offer_id.clone(), self.answer_id.clone());
+        Some(Box::new(move |ekm| dsip_webrtc_binding::pq::mix(&ekm, &offer, &answer, &offer_id, &answer_id)))
     }
 }
 
@@ -198,6 +235,7 @@ impl Agent {
             t_ring_local: cfg.t_ring_local,
             first_contact_required: cfg.first_contact_required,
             seal: cfg.seal,
+            pq_media: cfg.pq_media,
             resolve_on_demand: true,
             presence: cfg.presence.clone(),
             // the identity's key agreement secrets, the delegated one first (P§12.1's `s`, §7.3), then the device's
@@ -702,6 +740,11 @@ impl Agent {
                     self.events.push(AgentEvent::Received { message, identity, display_name, payload })
                 }
                 CoreEvent::Rejected { code, detail } => self.events.push(AgentEvent::Rejected(code, detail)),
+                CoreEvent::MediaKeys { session, offer_id, answer_id, pq_offer, pq_answer } => {
+                    let octets = |pq: Option<String>| pq.and_then(|pq| dsip_webrtc_binding::pq::octets(&pq.into()));
+                    let contributions = octets(pq_offer).zip(octets(pq_answer));
+                    self.events.push(AgentEvent::MediaKeys(MediaKeys { session, offer_id, answer_id, contributions }));
+                }
                 CoreEvent::Resolve { did } => {
                     // Fetched off the loop; the outcome comes back through `next`.
                     let (r, tx) = (Arc::clone(&self.did_resolver), self.resolved_tx.clone());

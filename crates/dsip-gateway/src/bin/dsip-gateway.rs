@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
         t_ring: None,
         t_ring_local: None,
         first_contact_required: false,
-        seal: false,
+        seal: false, pq_media: false,
         did_resolver: None,
         // The call glue answers nothing by itself: the controller decides when the DSIP leg rings and answers (G§3).
         // A recording the DSIP side declares (C§3) is accepted on the PSTN party's behalf, and the crossing is

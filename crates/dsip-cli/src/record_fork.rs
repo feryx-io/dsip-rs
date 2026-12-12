@@ -63,7 +63,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
         t_ring: None,
         t_ring_local: None,
         first_contact_required: false,
-        seal: false,
+        seal: false, pq_media: false,
         did_resolver: None,
         calls: None,
         presence: None,
@@ -76,7 +76,9 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
     let mut legs: HashMap<String, Leg> = HashMap::new();
     for (participant, feed) in f.feeds {
         let leg = MediaLeg::new(MediaConfig { source: Source::Feed(feed), record: None, stun: vec![], turn: vec![], backend,
-                                              send_only: true, tap_in: None, tap_out: None, video: None }).await?;
+                                              send_only: true, tap_in: None, tap_out: None, video: None,
+        await_keys: false,
+    }).await?;
         let rs = json!({"of": f.of, "participants": participants, "streams": [{"media": 0, "participant": participant}]});
         let invite = Invite {
             sdp: Some(leg.create_offer().await?),
