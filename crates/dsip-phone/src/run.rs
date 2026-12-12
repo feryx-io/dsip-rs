@@ -26,6 +26,9 @@ struct Track {
     /// B§7.1: the leg's SRTP keys were derived with both sides' sealed contributions.
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pq: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the leg's DTLS handshake negotiated, once its SRTP keys are installed ([`crate::Call::media_security`]).
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    security: std::sync::Arc<std::sync::Mutex<Option<crate::MediaSecurity>>>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -132,15 +135,29 @@ impl Runner {
                 }
             }
             #[cfg(feature = "media")]
-            let heard = self.legs.events(&mut self.agent).await.unwrap_or_else(|e| {
+            let (heard, keyed) = self.legs.events(&mut self.agent).await.unwrap_or_else(|e| {
                 // a candidate that could not be handed on: the call's ICE goes with the others, or its timers end it
                 tracing::warn!("media events: {e}");
-                vec![]
+                (vec![], vec![])
             });
             #[cfg(feature = "media")]
-            for session in heard {
-                if let Some(t) = self.calls.get(&session) {
+            for session in &heard {
+                if let Some(t) = self.calls.get(session) {
                     t.heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // the leg's keys are in (it connected, or a packet was opened): what its handshake negotiated is known
+            #[cfg(feature = "media")]
+            for session in keyed.iter().chain(&heard) {
+                let Some(t) = self.calls.get(session) else { continue };
+                if t.security.lock().map(|s| s.is_some()).unwrap_or(true) {
+                    continue;
+                }
+                if let Some(s) = self.legs.security(session).await {
+                    tracing::info!("media for {session}: {} {}, {}", s.dtls_version, s.dtls_cipher, s.srtp_profile);
+                    if let Ok(mut held) = t.security.lock() {
+                        *held = Some(s);
+                    }
                 }
             }
         }
@@ -300,10 +317,11 @@ impl Runner {
         let video = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let asked = std::sync::Arc::<std::sync::atomic::AtomicU8>::default();
         let pq = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let security = std::sync::Arc::<std::sync::Mutex<Option<crate::MediaSecurity>>>::default();
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
                                                    video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked),
-                                                   pq: std::sync::Arc::clone(&pq) });
-        Call { session, via: None, state: rx, error, heard, video, asked, pq, line: self.line.clone() }
+                                                   pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
+        Call { session, via: None, state: rx, error, heard, video, asked, pq, security, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -762,9 +780,22 @@ mod legs {
             Ok(())
         }
 
-        /// Hand the call glue the local candidates the legs gathered; the sessions whose first packet arrived.
-        pub(super) async fn events(&mut self, agent: &mut Agent) -> Result<Vec<String>> {
-            let mut heard = vec![];
+        /// What `session`'s leg negotiated for its media ([`crate::Call::media_security`]); `None` until its SRTP keys
+        /// are installed, and from a media stack that does not say.
+        pub(super) async fn security(&self, session: &str) -> Option<crate::MediaSecurity> {
+            let s = self.legs.get(session)?.leg.security().await?;
+            Some(crate::MediaSecurity {
+                dtls_version: s.dtls_version,
+                dtls_cipher: s.dtls_cipher,
+                srtp_profile: s.srtp_profile,
+                post_quantum: s.keys_mixed,
+            })
+        }
+
+        /// Hand the call glue the local candidates the legs gathered; the sessions whose first packet arrived, and
+        /// those whose leg connected.
+        pub(super) async fn events(&mut self, agent: &mut Agent) -> Result<(Vec<String>, Vec<String>)> {
+            let (mut heard, mut keyed) = (vec![], vec![]);
             while let Ok((session, e)) = self.rx.try_recv() {
                 match e {
                     MediaEvent::Candidate(c) if self.legs.contains_key(&session) => {
@@ -772,10 +803,11 @@ mod legs {
                         agent.media(MediaResult::Candidate { session, candidate }).await?;
                     }
                     MediaEvent::FirstPacket => heard.push(session),
+                    MediaEvent::State(s) if s == "connected" => keyed.push(session),
                     _ => {}
                 }
             }
-            Ok(heard)
+            Ok((heard, keyed))
         }
     }
 }

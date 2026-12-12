@@ -38,7 +38,7 @@ pub mod video;
 
 pub use error::{Error, Result};
 
-pub use leg::{Backend, Candidate, MediaConfig, MediaEvent, MediaLeg, Stats, TurnConfig};
+pub use leg::{Backend, Candidate, MediaConfig, MediaEvent, MediaLeg, MediaSecurity, Stats, TurnConfig};
 pub use source::{Feed, Source};
 pub use video::{VideoConfig, VideoFeed, VideoFrame, VideoRequest};
 /// Opus frames as the taps and feeds carry them.

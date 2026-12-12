@@ -159,6 +159,22 @@ pub enum MediaEvent {
     FirstPacket,
 }
 
+/// What protects a leg's media, as its DTLS handshake negotiated it ([`MediaLeg::security`]).
+///
+/// Spec: B§7 — media is DTLS-SRTP; B§7.1 — the SRTP keys may be derived with both sides' sealed contributions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaSecurity {
+    /// The DTLS version, as the stack names it (`DTLSv1.2`).
+    pub dtls_version: String,
+    /// The DTLS cipher suite, as the stack names it (`ECDHE-ECDSA-AES256-GCM-SHA384`): how the handshake's keys were
+    /// agreed and authenticated.
+    pub dtls_cipher: String,
+    /// The SRTP protection profile, by its registered name (`SRTP_AEAD_AES_256_GCM`): what encrypts the packets.
+    pub srtp_profile: String,
+    /// B§7.1: the SRTP keys were derived through the host's [`KeyMix`], not taken from the DTLS export as it is.
+    pub keys_mixed: bool,
+}
+
 /// Counters.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Stats {
@@ -331,6 +347,19 @@ impl MediaLeg {
     /// Counters.
     pub fn stats(&self) -> Stats {
         dispatch!(self, l => l.stats())
+    }
+
+    /// What protects the leg's media: the DTLS version and cipher suite and the SRTP profile its handshake negotiated,
+    /// and whether the keys were derived through a [`KeyMix`] (B§7.1). `None` until the SRTP keys are installed.
+    ///
+    /// Impl: only the forge backend says; a webrtc-rs leg answers `None` (its stack does not tell what it chose).
+    pub async fn security(&self) -> Option<MediaSecurity> {
+        match self {
+            #[cfg(feature = "webrtc-rs")]
+            MediaLeg::WebRtcRs(_) => None,
+            #[cfg(feature = "forge")]
+            MediaLeg::Forge(l) => l.security().await,
+        }
     }
 
     /// Stop sending and close the peer connection.

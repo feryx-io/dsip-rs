@@ -333,6 +333,17 @@ impl ForgeLeg {
         self.pc.lock().await.add_ice_candidate_str(&c.candidate).await.at("add candidate")
     }
 
+    /// What the DTLS handshake negotiated ([`crate::MediaLeg::security`]); `None` until the SRTP keys are installed.
+    pub async fn security(&self) -> Option<crate::leg::MediaSecurity> {
+        let s = self.pc.lock().await.media_security()?;
+        Some(crate::leg::MediaSecurity {
+            dtls_version: s.dtls_version,
+            dtls_cipher: s.dtls_cipher,
+            srtp_profile: s.srtp_profile.to_string(),
+            keys_mixed: s.keys_transformed,
+        })
+    }
+
     /// Next leg event.
     pub async fn next_event(&mut self) -> Option<MediaEvent> {
         self.events.recv().await
