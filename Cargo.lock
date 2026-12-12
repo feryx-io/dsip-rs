@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-endpoint"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "dsip-core",
  "dsip-recording",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-media"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-transport"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-webrtc-binding"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dsip-core",
  "hex",

@@ -1,7 +1,7 @@
 [package]
 name = "dsip-webrtc-binding"
 description = "WebRTC Media Binding 1.0 (DSIP v0.7 companion): descriptor/SDP authority rule, DTLS role mapping, candidate exchange and renegotiation semantics, one answer per offer — pure, no media stack"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
