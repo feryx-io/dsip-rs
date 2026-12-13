@@ -7,6 +7,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **dsip-transport**, **dsip-phone**, **dsip-messenger**: a host can say the network is back. A phone's system takes
+  the network from an application in the background and gives it back when the application is in front or is woken;
+  the redial of a lost connection could then be waiting out up to 60 seconds of backoff (§13.2). `Agent::hurry`
+  (`Hurry::now`) and `Phone::reconnect_now` dial the relay at once and begin the backoff again;
+  `Messenger::reconnect_now` makes a waiting mailbox redial due now. Nothing happens to a connection that is up.
+
 ### Fixed
 
 - **dsip-web**: a browser that ran the client under DSIP 1.0 could not bind again. It kept a 1.0 identity (`did:key`

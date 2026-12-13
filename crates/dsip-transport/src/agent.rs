@@ -201,6 +201,8 @@ pub struct Agent {
     wake: Arc<tokio::sync::Notify>,
     /// Set once the host is closing the agent ([`Agent::closer`]): a lost connection is no longer redialled.
     stop: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The host's word that the network is back ([`Hurry`]): the redial task dials now.
+    hurry: Arc<tokio::sync::Notify>,
     /// The connection to our relay is lost and this task redials it (§13.2); `None` while connected.
     redial: Option<Redial>,
     /// What was to be sent to our relay while the connection was lost, in order; sent on the new one.
@@ -257,7 +259,7 @@ impl Agent {
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
         Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events: vec![], did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
-                   wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), redial: None, held: Default::default(), peers: Default::default(), routes: Default::default(),
+                   wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), routes: Default::default(),
                    kept: Default::default(), awaiting: Default::default() })
     }
 
@@ -775,6 +777,12 @@ impl Agent {
         Closer { stop: Arc::clone(&self.stop), wake: Arc::clone(&self.wake) }
     }
 
+    /// A handle by which the host says the network is back ([`Hurry::now`]): a redial that is waiting out its
+    /// backoff dials at once.
+    pub fn hurry(&self) -> Hurry {
+        Hurry { now: Arc::clone(&self.hurry) }
+    }
+
     /// Wait for the next thing to happen (inbound frame, timer, connection loss, or a [`Agent::waker`] wake) and
     /// return the accumulated application events.
     ///
@@ -947,13 +955,20 @@ impl Agent {
         // the documents held now (the relay's, from its first `hello`)
         let (supported, resolver) = (self.supported.clone(), self.resolver.clone());
         let mut stop = self.stop.subscribe();
+        let hurry = Arc::clone(&self.hurry);
         tokio::spawn(async move {
             let (mut delay, factor, max) = BACKOFF;
             let mut attempts = 0u32;
             let mut seen = SeenIds::default();
+            // whether the host said the network is back: no wait before the next dial
+            let mut hurried = false;
             loop {
                 attempts += 1;
-                let jitter = Duration::from_millis((now_s() as u64 * 7919 + attempts as u64 * 104_729) % (delay * 1000));
+                let jitter = match hurried {
+                    true => Duration::ZERO,
+                    false => Duration::from_millis((now_s() as u64 * 7919 + attempts as u64 * 104_729) % (delay * 1000)),
+                };
+                hurried = false;
                 let dial = async {
                     tokio::time::sleep(jitter).await;
                     let params = ConnectParams {
@@ -967,9 +982,18 @@ impl Agent {
                     Connection::dial(dialer.as_deref(), &params, &resolver, &mut seen).await
                 };
                 // Impl: a host that is closing waits on neither the backoff nor a dial that may never be answered
+                // Impl: §13.2's backoff (SHOULD) spaces the dials of an endpoint that cannot know when its relay can be
+                // reached again. A host that knows (its system took the network away and has given it back) says so,
+                // and the wait, or a dial begun when there was no network, is left for a dial now, the backoff begun
+                // again; what the relay sees is one `hello`, as after any loss.
                 let dialled = tokio::select! {
                     biased;
                     _ = async { let _ = stop.wait_for(|closing| *closing).await; } => return None,
+                    _ = hurry.notified() => {
+                        (delay, hurried) = (BACKOFF.0, true);
+                        attempts -= 1;
+                        continue;
+                    }
                     dialled = dial => dialled,
                 };
                 match dialled {
@@ -997,6 +1021,23 @@ pub const HELD_MAX: usize = 64;
 pub struct Closer {
     stop: Arc<tokio::sync::watch::Sender<bool>>,
     wake: Arc<tokio::sync::Notify>,
+}
+
+/// The host's word that the network is back ([`Agent::hurry`]).
+///
+/// Spec: §13.2 (reconnection; the backoff is a SHOULD)
+#[derive(Clone)]
+pub struct Hurry {
+    now: Arc<tokio::sync::Notify>,
+}
+
+impl Hurry {
+    /// The network is back: a lost connection to our relay that is being redialled is dialled now, without the rest
+    /// of its backoff, which begins again. Nothing happens to a connection that is up; said then, it is kept for the
+    /// next loss, whose first dial does not wait.
+    pub fn now(&self) {
+        self.now.notify_one();
+    }
 }
 
 impl Closer {

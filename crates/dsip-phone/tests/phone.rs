@@ -580,3 +580,28 @@ async fn a_call_is_hung_up_while_the_relay_is_away() {
     assert!(matches!(within("answer", again.outcome()).await, Outcome::Answered { .. }));
     again.hang_up();
 }
+
+/// The host says the network is back (`Phone::reconnect_now`): the relay is dialled at once, not after what is left
+/// of a backoff that had grown while there was no network (§13.2).
+#[tokio::test]
+async fn a_phone_told_the_network_is_back_dials_its_relay_at_once() {
+    let net = Network::new();
+    let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let dialer = Cut { to: net.dialer(), down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
+    let alice = Phone::builder().identity(net.identity("Alice")).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
+    let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
+    // said while the relay is connected: nothing happens
+    alice.reconnect_now();
+
+    // no network for long enough that the backoff has grown to many seconds
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
+    cut.notify_waiters();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+
+    down.store(false, std::sync::atomic::Ordering::Relaxed);
+    alice.reconnect_now();
+    let mut call = alice.call(bob.identity()).await.unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(1), call.outcome()).await.expect("bound again within a second of the word");
+    assert!(matches!(answered, Outcome::Answered { .. }));
+    call.hang_up();
+}

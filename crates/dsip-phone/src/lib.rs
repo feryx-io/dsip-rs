@@ -209,6 +209,8 @@ struct Line {
     wake: Arc<Notify>,
     /// Ends the agent's redialling of a lost connection, which a wake does not.
     closer: dsip_transport::agent::Closer,
+    /// Makes the agent's redialling dial now.
+    hurry: dsip_transport::agent::Hurry,
 }
 
 impl Line {
@@ -512,6 +514,13 @@ impl Phone {
         self.incoming.lock().await.recv().await
     }
 
+    /// The network is back (the system took it from the application and has given it back, or the application was
+    /// woken): a lost connection to our relay is dialled now, without the rest of its backoff (§13.2). Nothing
+    /// happens while the relay is connected.
+    pub fn reconnect_now(&self) {
+        self.line.hurry.now();
+    }
+
     /// Unbind and stop. Calls still up end `transport.closed` on this side. A phone whose relay is away stops
     /// redialling it (§13.2) and closes as promptly.
     pub async fn close(&self) -> Result<()> {
@@ -698,7 +707,7 @@ impl PhoneBuilder {
         let (issued_tx, issued) = mpsc::unbounded_channel();
         let (ended_tx, ended) = mpsc::unbounded_channel();
         let (presence_tx, presence) = watch::channel(Default::default());
-        let line = Line { cmds, wake: agent.waker(), closer: agent.closer() };
+        let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx), (self.media, self.turn)).run());
         Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
