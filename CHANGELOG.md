@@ -7,6 +7,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- **dsip-relay**: a relay that starts again from its queue store admits a presence watcher whose grant admits it (P§6)
+  while the watched identity's devices are not bound again yet, and says the identity is offline. It refused such a
+  watcher `policy.blocked`, as for an identity it had never seen (§9.3), until one of those devices bound again: for a
+  phone in the background, until its next wake.
+
 ## [2026-12-13] — workspace release
 
 A host can say the network is back, and a lost connection is dialled at once instead of after what is left of its

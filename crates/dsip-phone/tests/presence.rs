@@ -140,6 +140,27 @@ async fn a_granted_watcher_sees_the_relays_claim_then_the_record_the_device_sign
 }
 
 #[tokio::test]
+async fn a_granted_watcher_is_admitted_after_the_relay_restarts_before_the_watched_device_is_back() {
+    // §9.3 (spec-gap 149 (a)), §13.3: the relay that starts again from its store has seen Bob, whose device is not
+    // bound at it yet; Alice's grant admits her (P§6) and the relay says what it knows: he is not there
+    let dir = std::env::temp_dir().join(format!("dsip-presence-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let store = std::sync::Arc::new(dsip_relay::store::QueueStore::open(&dir.join("queue.redb")).expect("a store"));
+    let with_store = || dsip_relay::RelayConfig { queue_store: Some(store.clone()), ..Default::default() };
+    let before = Network::with(with_store());
+    let bob = phone(&before, "Bob").await;
+    let after = Network::with(with_store());
+    let alice = phone(&after, "Alice").await;
+    grant(&bob, &alice).await;
+
+    alice.watch(bob.identity()).await;
+    let p = until(&alice, bob.identity(), "Bob's relay says he is not there", |_| true).await;
+    assert_eq!(p.state, "offline");
+    drop((alice, bob, after, before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn presence_is_private_unless_granted() {
     let net = Network::new();
     let alice = phone(&net, "Alice").await;
