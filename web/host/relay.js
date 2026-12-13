@@ -18,6 +18,13 @@
  * @property {(frame: string) => void} [dropped]
  */
 
+/** The refusals of our hello (§13.2) that the same hello meets again however often it is sent: they are about the key
+ *  that signed it and the delegation it carries (§7.4, §10.2), which this connection cannot change. A relay refusing
+ *  for another reason (the clock, a replayed id, its own state) may accept the next hello.
+ *  Impl: which refusals end the reconnecting is this client's choice; nothing on the wire shows it. */
+export const FINAL_REJECTIONS = new Set(['signer-mismatch', 'signature-invalid', 'alg-unsupported', 'delegation-invalid',
+  'delegation-capability', 'delegation-expired', 'delegation-revoked']);
+
 export class Relay {
   /** `engine` is the wasm Endpoint or Messenger: each signs our hello and verifies the relay's.
    *  @param {string} url
@@ -57,9 +64,10 @@ export class Relay {
     ws.onclose = (ev) => {
       const was = this.bound; this.bound = false; this.ws = null;
       // The relay refuses a hello by closing with the reason in the close frame (`transport.hello-rejected: <code>`).
-      // A revoked delegation (§7.4) will not verify next time either: stop reconnecting and tell the app.
+      // A hello refused for who signed it (FINAL_REJECTIONS) will not verify next time either: stop reconnecting and
+      // tell the app.
       const rejected = /^transport\.hello-rejected: (.*)$/.exec(ev.reason || '');
-      if (rejected) { this.rejected = rejected[1]; this.on.rejected?.(rejected[1]); if (rejected[1] === 'delegation-revoked') this.closedByUs = true; }
+      if (rejected) { this.rejected = rejected[1]; this.on.rejected?.(rejected[1]); if (FINAL_REJECTIONS.has(rejected[1])) this.closedByUs = true; }
       this.on.closed?.(was);
       // a close() between now and the retry cancels it: a replaced connection must not come back
       if (!this.closedByUs) { this.retry = setTimeout(() => { this.retry = null; if (!this.closedByUs) this.connect(); }, this.backoff); this.backoff = Math.min(this.backoff * 2, 15000); }
