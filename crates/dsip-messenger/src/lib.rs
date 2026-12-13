@@ -706,6 +706,19 @@ impl<S: Store> Messenger<S> {
         self.schedule_reconnect();
     }
 
+    /// The host's word that the network is back: a redial that is waiting (§13.2's backoff) is due now, and the
+    /// backoff begins again. Nothing changes while connected, or while held offline. [`Messenger::check_reconnect`]
+    /// then dials.
+    ///
+    /// Impl: as `dsip_transport::agent::Hurry` for a relay: the backoff is for an endpoint that cannot know when its
+    /// mailbox can be reached again.
+    pub fn reconnect_now(&mut self) {
+        if self.conn.is_none() && !self.held_offline && self.reconnect_at.is_some() {
+            self.reconnect_at = Some(now_s());
+            self.reconnect_ceiling = 1;
+        }
+    }
+
     fn schedule_reconnect(&mut self) -> i64 {
         let wait = (rand::random::<u64>() % (self.reconnect_ceiling as u64 + 1)) as i64;
         self.reconnect_at = Some(now_s() + wait);
