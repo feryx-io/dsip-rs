@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-messenger"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "dsip-core",
  "dsip-messaging",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-transport"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "clap",

@@ -7,6 +7,45 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-13] — workspace release
+
+A host can say the network is back, and a lost connection is dialled at once instead of after what is left of its
+backoff: for a phone whose system takes the network from an application in the background. The browser client carries
+an identity it kept from DSIP 1.0 over to 2.0, and stops sending a hello that cannot be accepted. Nothing changes on
+the wire; the services are unchanged. DSIP spec: `poc-v2.0.2` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 |
+| `dsip-core` | 0.6.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.9.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.8.1 |
+| `dsip-media` | 0.5.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.10.0 (was 0.9.1) |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.15.0 (was 0.14.0) |
+| `dsip-push` | 0.2.1 |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.6.1 |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.5.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.19.0 (was 0.18.0) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes:** none.
+
 ### Added
 
 - **dsip-transport**, **dsip-phone**, **dsip-messenger**: a host can say the network is back. A phone's system takes
