@@ -150,6 +150,14 @@ impl RelayServer {
                 Ok(held) => {
                     let n: usize = held.inbox.values().map(Vec::len).sum();
                     tracing::info!("queue store: {n} envelopes held for {} recipients, {} recipients known", held.inbox.len(), held.known.len());
+                    // §9.3 (spec-gap 149 (a)): a target the authority has seen stays one across a restart, as the
+                    // recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
+                    // `policy.blocked`, as for a target that does not exist, until a device of the target binds again.
+                    for k in &held.known {
+                        if let Some(identity) = &k.identity {
+                            authority.learn_identity(&k.who, identity);
+                        }
+                    }
                     tracker.restore(held.inbox, held.known);
                     frames = held.frames;
                 }

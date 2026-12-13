@@ -1584,6 +1584,7 @@ dependencies = [
  "dsip-core",
  "dsip-endpoint",
  "dsip-media",
+ "dsip-relay",
  "dsip-session",
  "dsip-testkit",
  "dsip-transport",

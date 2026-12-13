@@ -28,6 +28,7 @@ default = ["media"]
 media = ["dep:dsip-media"]
 
 [dev-dependencies]
+dsip-relay.workspace = true
 dsip-testkit.workspace = true
 dsip-media.workspace = true
 rustls = { workspace = true, features = ["ring"] }
