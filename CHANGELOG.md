@@ -7,6 +7,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- **dsip-web**: a browser that ran the client under DSIP 1.0 could not bind again. It kept a 1.0 identity (`did:key`
+  names, 32-byte seeds, a 1.0 delegation); the engine made 2.0 keys from the seeds and sent a hello carrying the 1.0
+  delegation, which a relay and a mailbox refuse `signer-mismatch`. The client now makes the identity again from the
+  1.0 identity seed (a new device key and delegation), sets aside what it kept for 1.0 (`dsip-1.0.<key>` in its
+  storage), and drops a mailbox named by a 1.0 DID from the settings; a browser that was a device without the
+  identity's key is asked to set up again.
+- **dsip-web**: a hello refused for the key that signed it or the delegation it carries (`signer-mismatch`,
+  `signature-invalid`, `alg-unsupported`, `delegation-*`) is not sent again every 15 seconds: the connection stops and
+  the page says so, as it did for a revoked delegation only.
+
 ## [2026-12-12.1] — workspace release
 
 A call says what protects its media: the DTLS version and cipher suite and the SRTP profile its media stack negotiated

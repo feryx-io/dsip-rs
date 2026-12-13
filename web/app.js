@@ -21,7 +21,7 @@
 import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
 import { Engine } from './host/engine.js';
-import { Relay } from './host/relay.js';
+import { Relay, FINAL_REJECTIONS } from './host/relay.js';
 import { Media } from './host/media.js';
 import { exportIdentity, importIdentity } from './host/identity-file.js';
 
@@ -1423,6 +1423,46 @@ async function exportToFile() {
   } catch (err) { alert(err.message); }
 }
 
+/** What a browser that ran this client under DSIP 1.0 keeps under `k`, set aside by [upgradeFrom1]. */
+const aside1 = (k) => key(`dsip-1.0.${k}`);
+
+/** Everything kept that names 1.0 identities (`did:key`) or was made with 1.0 keys: none of it means anything to 2.0. */
+const KEPT_OF_1 = ['identity', 'devices', 'revoked', 'messenger', 'engine.contacts', 'peer-keys', 'contacts', 'purposes',
+  'grant-audiences', 'links', 'documents', 'hint_seq'];
+
+/** A browser that ran this client under DSIP 1.0 holds a 1.0 identity: `did:key` names, 32-byte seeds, a delegation
+ *  between the 1.0 keys. 2.0 does not negotiate with 1.0 (§11.4) and names a key by its record (`did:dsip`, §7.2), so
+ *  that delegation binds nothing now: a hello under the seeds' 2.0 keys carrying it is refused `signer-mismatch`.
+ *  What is kept is set aside (`dsip-1.0.<key>`; the settings and the name stay), and the identity is made again from
+ *  the 1.0 identity seed, with a new device key and delegation. A browser that was a device without the identity's
+ *  key cannot: it is left with no identity, to be enrolled again from the identity's file. Returns what to tell the
+ *  person on the welcome screen in that case, and null otherwise.
+ *
+ *  Spec: none (infrastructure). Impl: deriving the 2.0 identity key from the 1.0 seed is this client's choice, the
+ *  same one dsip-app makes for its installs (2026-12-08); nothing on the wire shows it. */
+async function upgradeFrom1() {
+  if (!identity || !/^did:key:/.test(identity.device || '')) return null;
+  const was = identity;
+  for (const k of KEPT_OF_1) {
+    const v = await store.get(key(k));
+    if (v !== undefined && v !== null) await store.set(aside1(k), v);
+    await store.del(key(k));
+  }
+  contacts = []; purposes = {}; grantAudiences = {}; links = []; devices = []; revoked = []; documents = {}; hintSeq = 0;
+  identity = null;
+  if (!/^[0-9a-f]{64}$/i.test(was.controller_seed_hex || '')) {
+    log(`this browser was a device of ${was.identity} under DSIP 1.0, without the identity's key: it is enrolled again`, '§7.4');
+    return 'This browser had joined your identity in an earlier version of DSIP, and that could not be carried over to this one. Use your identity\'s file to make it a device again, or create a new identity.';
+  }
+  let now2 = JSON.parse(create_identity(was.controller_seed_hex, null, was.display_name || '', now()));
+  // §7.2: a did:web name is the person's own; the document it is served from must now carry the 2.0 key
+  if (/^did:web:/.test(was.identity || '')) now2 = JSON.parse(rehome(JSON.stringify(now2), was.identity, now()));
+  identity = now2;
+  await store.set(key('identity'), identity);
+  log(`the DSIP 1.0 identity ${was.identity} is now ${identity.identity} (the same identity key, in 2.0's form); what was kept for 1.0 is set aside`, '§7.2');
+  return null;
+}
+
 async function importFromText(text) {
   const pass = prompt('Passphrase of the identity file:');
   if (pass === null) return;
@@ -1499,8 +1539,11 @@ function connect() {
     refused: (r) => { renderRelay(`relay hello refused: ${r.code}`, 'bad'); log(`✗ relay hello rejected: ${r.code} (anti-splicing)`, '§20.5'); },
     rejected: (code) => {
       const revokedHere = code === 'delegation-revoked';
-      renderRelay(revokedHere ? 'this device was revoked: its delegation no longer verifies (§7.4)' : `relay refused our hello: ${code}`, 'bad');
-      log(`✗ relay refused our hello: ${code}${revokedHere ? '; this device is revoked, not reconnecting' : ''}`, '§13.2 · §7.4');
+      // a refusal of the key or the delegation is met again by every hello: the connection has stopped (relay.js)
+      const final = FINAL_REJECTIONS.has(code);
+      renderRelay(revokedHere ? 'this device was revoked: its delegation no longer verifies (§7.4)'
+        : `relay refused our hello: ${code}${final ? ' (not reconnecting: this browser\'s key or delegation is not accepted)' : ''}`, 'bad');
+      log(`✗ relay refused our hello: ${code}${revokedHere ? '; this device is revoked, not reconnecting' : final ? '; not reconnecting' : ''}`, '§13.2 · §7.4');
       if (revokedHere) notify('This device was revoked by your identity. If that was a mistake, enrol it again from the identity file (a new delegation).');
     },
     frame: (text) => engine.inbound(text),
@@ -1834,7 +1877,7 @@ async function startMessagingNow() {
       reconcileDevices();                                                  // M§12.3: siblings this browser knows of join the groups
     },
     refused: (x) => { if (mine()) log(`✗ mailbox hello rejected: ${x.code}`, '§20.5'); },
-    rejected: (code) => { if (mine()) { log(`✗ mailbox refused our hello: ${code}`, 'M§4.3'); renderMessages(); } },
+    rejected: (code) => { if (mine()) { log(`✗ mailbox refused our hello: ${code}${FINAL_REJECTIONS.has(code) ? '; not reconnecting' : ''}`, 'M§4.3'); renderMessages(); } },
     frame: async (text) => { if (mine()) await driveMailbox(m.inbound(text, now())); },
     closed: (was) => { if (was && mine()) { mailboxInfo = null; log(`mailbox ${mb.uri} dropped the connection; reconnecting`, '§13.2'); renderMessages(); } },
     dropped: (f) => { if (mine()) log(`✗ mailbox not connected: a ${payloadOf(f).type || 'frame'} was not sent`); },
@@ -2474,8 +2517,16 @@ function renderMessages() {
   documents = (await store.get(key('documents'))) || {};
   hintSeq = (await store.get(key('hint_seq'))) || 0;
 
+  const left = await upgradeFrom1();
+  // a mailbox the person set under 1.0 is named by its 1.0 DID, which no mailbox answers to now (M§4.2): the
+  // operator's serves until they set one again
+  if (/^did:key:/.test(settings.mailbox?.did || '')) {
+    log(`the mailbox set under DSIP 1.0 (${settings.mailbox.uri}, ${short(settings.mailbox.did)}) is dropped: its DID is a 1.0 name`, 'M§4.2');
+    delete settings.mailbox; await saveSettings();
+  }
   const fresh = !identity;
   if (fresh) {
+    if (left) { $('welcome-note').textContent = left; $('welcome-note').classList.remove('hidden'); }
     // §7.3: no key is made until the person chooses: a new identity here, or an existing one from its file
     show('welcome');
     await new Promise((resolve) => {
