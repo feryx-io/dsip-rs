@@ -156,6 +156,20 @@ pub struct ContactFile {
     /// that was changed gains nothing by it. Only identities are kept: a device's record comes with what it signs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_records: Vec<String>,
+    /// The key agreement delegations held of other identities (§7.3, spec-gap 179), as [`Core::hold_key_agreement`]
+    /// took them.
+    ///
+    /// Spec: §7.3, §10.4 rule 3, P§12.5. Impl: kept for the reason the key records are: a re-grant made after a
+    /// restart is sealed to the grantee's key agreement key, and without its delegation that would be its key record's
+    /// own `#ka`, which only a device holding the grantee's identity key opens. Each is verified again when it is used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_agreements: Vec<Value>,
+    /// A mark of the identity secret this device's presence keys were last derived from (P§12.1's `s`): a key derived
+    /// from it under a name no key id has, unpadded base64url. Never the secret, nor a key any record is sealed with.
+    ///
+    /// Spec: P§12.1, P§12.5. Impl: see [`Core::load_contacts`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_secret: Option<String>,
 }
 
 /// What the core hands back to its host.
@@ -349,6 +363,8 @@ pub struct Core {
     /// Verified key agreement delegations of other identities (§7.3, spec-gap 179), from their hints: what is sealed
     /// to them goes to the key the current one names.
     key_agreements: Vec<Value>,
+    /// [`ContactFile::presence_secret`] as loaded: a run that seals nothing derives no keys, and leaves it as it was.
+    presence_secret: Option<String>,
     ep: Endpoint,
     seen: SeenIds,
     /// Offers by session id (invite) or update id, ours and theirs.
@@ -431,6 +447,7 @@ impl Core {
             keys,
             cfg,
             key_agreements: vec![],
+            presence_secret: None,
             supported: Supported::all_known(),
             resolver,
             ep,
@@ -685,6 +702,26 @@ impl Core {
                 self.ep.keys.epochs.entry(sc).or_insert(0);
             }
         }
+        // P§12.1: every key is derived from the identity's key agreement secret, so with another secret every `kid`
+        // names another key, and the keys our grants carried open nothing we seal now.
+        // Impl: the secret changes when the identity is given a delegated key agreement key (§7.3) or that key is
+        // replaced. Nothing in P§12.5 rotates for it, so it is treated as what it is to the grantees, a change of
+        // keys: every scope rotates at once, and the live grants carrying them are followed by ones with the new
+        // keys. A state saved before the mark was kept cannot say whether the secret changed: it rotates once too.
+        self.presence_secret = file.presence_secret.clone();
+        if self.ep.presence_keys_config().is_some() {
+            let mark = self.presence_secret_mark();
+            let keyed = self.ep.contacts.grants_issued.values().any(|g| !g.keys.is_empty() && !g.ended);
+            if keyed && mark.is_some() && file.presence_secret != mark {
+                let now = self.ep.now;
+                let scopes: Vec<String> = self.ep.keys.epochs.keys().cloned().collect();
+                for sc in scopes {
+                    let at = self.ep.keys.due.entry(sc).or_insert(now);
+                    *at = (*at).min(now);
+                }
+            }
+        }
+        self.key_agreements = file.key_agreements.clone();
         self.held_keys = file
             .presence_held
             .iter()
@@ -722,6 +759,11 @@ impl Core {
                 let c = &self.ep.contacts;
                 let named: std::collections::BTreeSet<&str> = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.as_str()).collect();
                 named.into_iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
+            },
+            key_agreements: self.key_agreements.clone(),
+            presence_secret: match self.ep.presence_keys_config() {
+                Some(_) => self.presence_secret_mark(),
+                None => self.presence_secret.clone(),
             },
         }
     }
@@ -1001,7 +1043,7 @@ impl Core {
         let opened = (p.get("presence_keys").is_some())
             .then(|| compact.split('.').nth(1).and_then(dsip_core::b64::decode).and_then(|b| serde_json::from_slice::<Value>(&b).ok()))
             .flatten()
-            .and_then(|raw| presence_seal::open_grant_keys(&raw, &self.identity_secret()?).ok());
+            .and_then(|raw| self.open_grant_keys(&raw));
         msg.presence_keys = opened.as_ref().map(|k| k.keys().cloned().collect());
         let session = msg.session.clone().unwrap_or_default();
         if !self.ep.contacts.grants_held.contains_key(&session) {
@@ -1055,7 +1097,27 @@ impl Core {
     ///
     /// Spec: P§12.1.
     fn identity_secret(&self) -> Option<[u8; 32]> {
-        self.cfg.unseal_keys.iter().find(|(did, _)| *did == self.keys.identity).map(|(_, sk)| *sk)
+        self.identity_secrets().next()
+    }
+
+    /// Every key agreement secret of the identity this device holds, the current one first: its delegated key's, and
+    /// its key record's own `#ka` (§7.3).
+    fn identity_secrets(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.cfg.unseal_keys.iter().filter(|(did, _)| *did == self.keys.identity).map(|(_, sk)| *sk)
+    }
+
+    /// The keys a grant to this identity carries, opened with whichever of the identity's secrets opens them.
+    ///
+    /// Spec: P§12.3, §10.4 rule 3. Impl: a grantor that does not hold our key agreement delegation seals to our key
+    /// record's `#ka` (§7.3), so the current secret alone would leave such a grant's keys shut.
+    fn open_grant_keys(&self, grant: &Value) -> Option<BTreeMap<String, [u8; 32]>> {
+        self.identity_secrets().find_map(|sk| presence_seal::open_grant_keys(grant, &sk).ok())
+    }
+
+    /// [`ContactFile::presence_secret`] for the secret held now.
+    fn presence_secret_mark(&self) -> Option<String> {
+        let sk = self.identity_secret()?;
+        Some(dsip_core::b64::encode(&presence_seal::key(&sk, &self.keys.identity, "secret-mark")))
     }
 
     /// The wire tag of the audience this identity labels `label`, or `None` without the identity's secret.
@@ -1235,7 +1297,7 @@ impl Core {
         let mut opened = None;
         if msg.msg_type == "grant" && p.get("presence_keys").is_some() {
             // Impl (spec-gap 162): keys that do not open are ignored; the grant still admits, its records stay unreadable
-            if let Some(keys) = self.identity_secret().and_then(|sk| presence_seal::open_grant_keys(&p, &sk).ok()) {
+            if let Some(keys) = self.open_grant_keys(&p) {
                 msg.presence_keys = Some(keys.keys().cloned().collect());
                 opened = Some(keys);
             }

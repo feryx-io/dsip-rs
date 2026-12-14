@@ -724,13 +724,15 @@ impl Agent {
                     let env = dsip_core::envelope::Envelope::from_frame(&frame)?;
                     // a session placed through another relay goes over our connection there (§8.1)
                     let via = self.routes.get(&session).map(|(u, _, _)| u.clone()).filter(|u| self.peers.contains_key(u));
-                    match via {
-                        Some(url) => self.send_via(&url, &env).await,
-                        None => self.send_home(&env).await?,
-                    }
+                    // told before it is sent: a grant is issued once (P§12.5), and with no connection just now the
+                    // host still has it to deliver at the grantee's mailbox
                     if msg_type == "grant" {
                         let grant = format!("{}.{}.{}", env.protected, env.payload, env.signature);
                         self.events.push(AgentEvent::GrantIssued { to: to.clone(), grant });
+                    }
+                    match via {
+                        Some(url) => self.send_via(&url, &env).await,
+                        None => self.send_home(&env).await?,
                     }
                     self.events.push(AgentEvent::Sent { msg_type, session, to });
                 }
