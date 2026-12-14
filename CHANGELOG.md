@@ -18,6 +18,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - `dsip-endpoint`: the presence keys a grant carries are opened with whichever of the identity's key agreement secrets
   opens them, not the current one only: a grantor that holds no delegation of the grantee seals to its key record's
   own `#ka` (§7.3).
+- `dsip-transport`: a grant the core issued is handed to the host (`AgentEvent::GrantIssued`) before it is sent to
+  the relay: with the connection down just then, the grant, made once, was not handed over at all.
 - `dsip-endpoint`: the key agreement delegations held of other identities are kept with the contacts
   (`ContactFile::key_agreements`), so a grant that follows a rotation after a restart is sealed to the grantee's
   delegated key, which all its devices hold, and not to its key record's.
