@@ -363,6 +363,8 @@ pub struct Core {
     /// Verified key agreement delegations of other identities (§7.3, spec-gap 179), from their hints: what is sealed
     /// to them goes to the key the current one names.
     key_agreements: Vec<Value>,
+    /// [`ContactFile::presence_secret`] as loaded: a run that seals nothing derives no keys, and leaves it as it was.
+    presence_secret: Option<String>,
     ep: Endpoint,
     seen: SeenIds,
     /// Offers by session id (invite) or update id, ours and theirs.
@@ -445,6 +447,7 @@ impl Core {
             keys,
             cfg,
             key_agreements: vec![],
+            presence_secret: None,
             supported: Supported::all_known(),
             resolver,
             ep,
@@ -705,6 +708,7 @@ impl Core {
         // replaced. Nothing in P§12.5 rotates for it, so it is treated as what it is to the grantees, a change of
         // keys: every scope rotates at once, and the live grants carrying them are followed by ones with the new
         // keys. A state saved before the mark was kept cannot say whether the secret changed: it rotates once too.
+        self.presence_secret = file.presence_secret.clone();
         if self.ep.presence_keys_config().is_some() {
             let mark = self.presence_secret_mark();
             let keyed = self.ep.contacts.grants_issued.values().any(|g| !g.keys.is_empty() && !g.ended);
@@ -757,7 +761,10 @@ impl Core {
                 named.into_iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
             },
             key_agreements: self.key_agreements.clone(),
-            presence_secret: self.ep.presence_keys_config().and_then(|_| self.presence_secret_mark()),
+            presence_secret: match self.ep.presence_keys_config() {
+                Some(_) => self.presence_secret_mark(),
+                None => self.presence_secret.clone(),
+            },
         }
     }
 

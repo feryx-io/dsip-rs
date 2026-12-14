@@ -210,6 +210,15 @@ fn another_identity_secret_rotates_and_re_grants() {
     assert!(ev.iter().all(|e| !matches!(e, CoreEvent::Emission(Emission::Keys { .. }) | CoreEvent::Send { .. })), "{ev:?}");
     assert_eq!(read(&bob, &record(&mut same, "busy", NOW + 6, NOW + 6), NOW + 6), Ok("busy".into()));
 
+    // a run that seals nothing derives no keys: it leaves the mark as it found it, and the next sealing run is quiet
+    let mut plain = core(1, 101, "Alice", false);
+    plain.load_contacts(&saved);
+    let after: ContactFile = serde_json::from_str(&serde_json::to_string(&plain.contacts()).unwrap()).unwrap();
+    assert_eq!(after.presence_secret, saved.presence_secret);
+    let mut same = core(1, 101, "Alice", true);
+    same.load_contacts(&after);
+    assert!(same.tick(NOW + 5).unwrap().iter().all(|e| !matches!(e, CoreEvent::Emission(Emission::Keys { .. }))));
+
     // Alice's identity now has a delegated key: main.0 names another key, which Bob does not hold
     let mut alice = core_with(1, 101, "Alice", true, Some([77; 32]));
     alice.load_contacts(&saved);
