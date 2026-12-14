@@ -7,6 +7,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- `dsip-endpoint`: an identity whose key agreement secret changed (it was given a delegated key, §7.3, or that key
+  was replaced) derived every presence key from the new secret at the same epochs (P§12.1), so the keys its grants had
+  carried opened nothing it sealed from then on, and its watchers saw it as sealed to others for as long as their
+  grants lasted. The state now carries a mark of the secret its keys came from (`ContactFile::presence_secret`); when
+  the secret held is another, every scope rotates at once and the live grants are followed by ones carrying the keys in
+  use (P§12.5). A state saved before the mark was kept rotates once.
+- `dsip-endpoint`: the presence keys a grant carries are opened with whichever of the identity's key agreement secrets
+  opens them, not the current one only: a grantor that holds no delegation of the grantee seals to its key record's
+  own `#ka` (§7.3).
+- `dsip-endpoint`: the key agreement delegations held of other identities are kept with the contacts
+  (`ContactFile::key_agreements`), so a grant that follows a rotation after a restart is sealed to the grantee's
+  delegated key, which all its devices hold, and not to its key record's.
+
 ## [2026-12-13.2] — workspace release
 
 A phone back from having no network asks a contact's relay for their presence at once, not after up to a minute; and a

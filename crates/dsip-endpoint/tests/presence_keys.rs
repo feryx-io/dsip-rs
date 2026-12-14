@@ -18,12 +18,18 @@ const RELAY: &str = "did:key:z6MkhzX9qTeXBWkucyMVric1E9JrqUD5LPAkD2BNavakAptf";
 
 /// A device `device_seed` of the identity `seed`, sealing `main` when `sealing`.
 fn core(seed: u8, device_seed: u8, name: &str, sealing: bool) -> Core {
+    core_with(seed, device_seed, name, sealing, None)
+}
+
+/// [`core`], its identity given the delegated key agreement secret `delegated` (§7.3): held before the key record's
+/// own, as a device holding both holds them.
+fn core_with(seed: u8, device_seed: u8, name: &str, sealing: bool, delegated: Option<[u8; 32]>) -> Core {
     let controller = KeyPair::from_seed([seed; 32]);
     let device = KeyPair::from_seed([device_seed; 32]);
     let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
     let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() };
     let cfg = CoreConfig {
-        unseal_keys: vec![(controller.did(), controller.ka_seed())],
+        unseal_keys: delegated.into_iter().chain([controller.ka_seed()]).map(|sk| (controller.did(), sk)).collect(),
         presence: sealing.then(|| PresenceSealing { sealed: BTreeSet::from(["main".to_string()]), t_rotate: None }),
         ..Default::default()
     };
@@ -184,4 +190,62 @@ fn key_state_survives_a_restart() {
     let mut bob_again = core(2, 102, "Bob", false);
     bob_again.load_contacts(&saved);
     assert_eq!(bob_again.presence_key(&id(&alice), "main.0"), alice.presence_key(&id(&alice), "main.0"), "held keys are kept");
+}
+
+/// Found on devices: an identity that came to hold a delegated key agreement key (§7.3) derived every presence key
+/// from another secret from then on (P§12.1), at the same epochs, so the keys its grants had carried opened nothing
+/// and its watchers saw it sealed to others for as long as their grants lasted. A changed secret now rotates, and
+/// the grants are followed by ones carrying the keys in use.
+#[test]
+fn another_identity_secret_rotates_and_re_grants() {
+    let (mut alice, mut bob) = (core(1, 101, "Alice", true), core(2, 102, "Bob", false));
+    grant(&mut alice, &mut bob, &ulid("NTR01"), &ulid("GRNT01"), NOW);
+    let saved: ContactFile = serde_json::from_str(&serde_json::to_string(&alice.contacts()).unwrap()).unwrap();
+    assert!(saved.presence_secret.is_some(), "the secret the keys came from is marked");
+
+    // the same secret after a restart: nothing rotates
+    let mut same = core(1, 101, "Alice", true);
+    same.load_contacts(&saved);
+    let ev = same.tick(NOW + 5).unwrap();
+    assert!(ev.iter().all(|e| !matches!(e, CoreEvent::Emission(Emission::Keys { .. }) | CoreEvent::Send { .. })), "{ev:?}");
+    assert_eq!(read(&bob, &record(&mut same, "busy", NOW + 6, NOW + 6), NOW + 6), Ok("busy".into()));
+
+    // Alice's identity now has a delegated key: main.0 names another key, which Bob does not hold
+    let mut alice = core_with(1, 101, "Alice", true, Some([77; 32]));
+    alice.load_contacts(&saved);
+    assert_ne!(alice.presence_key(&id(&alice), "main.0"), bob.presence_key(&id(&alice), "main.0"));
+    let ev = alice.tick(NOW + 10).unwrap();
+    assert!(ev.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Keys { action: KeysAction::Rotated, scope, epoch: 1 }) if scope == "main")), "{ev:?}");
+    let regrant = frames(&ev, "grant").pop().expect("Bob's grant is followed");
+    assert_eq!(payload(&regrant)["session"], ulid("GRNT01").as_str());
+    let rec = record(&mut alice, "away", NOW + 20, NOW + 20);
+    assert_eq!(payload(&rec)["kid"], "main.1");
+    assert_eq!(read(&bob, &rec, NOW + 20), Err("presence-key-unknown"), "until the grant that follows reaches him");
+    bob.inbound(&regrant, NOW + 20).unwrap();
+    assert_eq!(read(&bob, &rec, NOW + 20), Ok("away".into()));
+
+    // once: the state saved now carries the new secret's mark
+    let saved: ContactFile = serde_json::from_str(&serde_json::to_string(&alice.contacts()).unwrap()).unwrap();
+    let mut again = core_with(1, 101, "Alice", true, Some([77; 32]));
+    again.load_contacts(&saved);
+    let ev = again.tick(NOW + 30).unwrap();
+    assert!(ev.iter().all(|e| !matches!(e, CoreEvent::Emission(Emission::Keys { .. }))), "{ev:?}");
+
+    // a state saved before the mark was kept cannot say: it rotates once
+    let mut old = saved.clone();
+    old.presence_secret = None;
+    let mut again = core_with(1, 101, "Alice", true, Some([77; 32]));
+    again.load_contacts(&old);
+    let ev = again.tick(NOW + 40).unwrap();
+    assert!(ev.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Keys { action: KeysAction::Rotated, epoch: 2, .. }))), "{ev:?}");
+}
+
+/// A grantor that does not hold the grantee's key agreement delegation seals the keys to its key record's `#ka`
+/// (§7.3, §10.4 rule 3). A grantee holding a delegated key too opens them with the one that fits, not the first only.
+#[test]
+fn keys_sealed_to_the_key_record_s_own_key_open_for_an_identity_with_a_delegated_one() {
+    let (mut alice, mut bob) = (core(1, 101, "Alice", true), core_with(2, 102, "Bob", false, Some([88; 32])));
+    let frame = grant(&mut alice, &mut bob, &ulid("NTR01"), &ulid("GRNT01"), NOW);
+    assert!(payload(&frame).get("presence_keys").is_some());
+    assert_eq!(read(&bob, &record(&mut alice, "dnd", 1, NOW), NOW), Ok("dnd".into()));
 }
