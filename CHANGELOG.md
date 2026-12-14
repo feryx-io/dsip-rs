@@ -13,6 +13,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `/status` and `dsip_relay_refused_total`, by reason, with the detail `subscribe` or `presence`. Until now neither
   appeared anywhere on the relay. What the subscriber is told does not change.
 
+### Fixed
+
+- **dsip-phone**: a contact watched through another relay is asked for again as soon as the phone's own relay binds it
+  again. A phone that came back from having no network waited up to a minute before it asked, and showed nothing for
+  the contact until then.
+
 ## [2026-12-13.1] — workspace release
 
 A relay that starts again still knows the identities it has seen, so a presence watcher its grant admits is not refused

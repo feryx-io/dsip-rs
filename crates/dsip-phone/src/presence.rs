@@ -8,7 +8,8 @@
 //! (watches list `presence/0.2`; sealed records open with the keys our grants carried), P§12.5 (a sealing device
 //! watches its own identity for its siblings' epochs, and sends its record again under a new key).
 //!
-//! Impl: a watch whose subscription is refused, or whose relay drops us, is tried again after [`RETRY_S`]. The own
+//! Impl: a watch whose subscription is refused, or whose relay drops us, is tried again after [`RETRY_S`], or as soon
+//! as our own relay binds us again: that is when the network came back, and a contact is not shown until then. The own
 //! watch is not shown unless the host watches its own identity too. An authority that keeps one subscription per
 //! subscriber identity (spec-gap 177) lets only the last of an identity's devices to subscribe hold it, so a sibling's
 //! epoch reaches that device alone.
@@ -80,7 +81,7 @@ impl Presence {
     }
 
     /// Bound (again) to our relay, the authority (P§3): our record goes to it, and the watches there are asked again
-    /// (a relay that dropped us forgot them).
+    /// (a relay that dropped us forgot them), as are those waiting to ask another relay again.
     pub(crate) async fn bound(&mut self, agent: &mut Agent) {
         let now = now_s();
         let authority = agent.relay().did.clone();
@@ -101,7 +102,9 @@ impl Presence {
             let me = agent.identity_did().to_string();
             self.watched.entry(me.clone()).or_insert_with(|| Watched { via: None, sub: None, watch: Watch::new(&me), due: 0, shown: false, presented_until: None });
         }
-        for w in self.watched.values_mut().filter(|w| w.via.is_none()) {
+        // a watch through another relay that holds no subscription lost it with the network, or was refused: it is
+        // asked now, not at the end of its wait (once for each time we bind)
+        for w in self.watched.values_mut().filter(|w| w.via.is_none() || w.sub.is_none()) {
             w.due = 0;
         }
     }
