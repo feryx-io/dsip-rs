@@ -7,6 +7,46 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-14] — workspace release
+
+An identity whose key agreement secret changed rotates its presence keys and sends its contacts the new ones: before,
+its watchers went on holding keys that opened nothing, and saw it as sealed to others. Nothing changes on the wire.
+DSIP spec: `poc-v2.0.2` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 |
+| `dsip-core` | 0.6.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.10.0 (was 0.9.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.8.1 |
+| `dsip-media` | 0.5.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.10.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.15.1 |
+| `dsip-push` | 0.2.1 |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.6.3 |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.5.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.19.1 (was 0.19.0) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes:** `dsip-endpoint`: `ContactFile` has two more public fields, `key_agreements` and
+`presence_secret` (#115). Code that builds one field by field names them or ends with `..Default::default()`; a
+file saved before reads as before.
+
 ### Fixed
 
 - `dsip-endpoint`: an identity whose key agreement secret changed (it was given a delegated key, §7.3, or that key
