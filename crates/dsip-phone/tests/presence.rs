@@ -237,6 +237,88 @@ async fn a_did_key_bound_elsewhere_is_watched_at_the_relay_its_hint_names() {
     assert_eq!(p.state, "dnd");
 }
 
+/// A dialer whose relay can go away: the streams it gave are cut, and it refuses to dial.
+struct Cut {
+    to: std::sync::Arc<dyn dsip_transport::conn::Dialer>,
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cut: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl dsip_transport::conn::Dialer for Cut {
+    fn dial(&self) -> dsip_transport::conn::DialFuture {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)) });
+        }
+        let (dial, cut) = (self.to.dial(), std::sync::Arc::clone(&self.cut));
+        Box::pin(async move {
+            let mut far = dial.await?;
+            let (ours, mut near) = tokio::io::duplex(1 << 17);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut far, &mut near) => {}
+                    _ = cut.notified() => {}
+                }
+            });
+            Ok(Box::new(ours) as Box<dyn dsip_transport::conn::Io>)
+        })
+    }
+}
+
+/// The one other relay a phone reaches, through a [`Cut`].
+struct CutPeer(String, Cut);
+
+impl dsip_transport::agent::PeerDialer for CutPeer {
+    fn dial(&self, url: &str) -> Option<dsip_transport::conn::DialFuture> {
+        (url == self.0).then(|| dsip_transport::conn::Dialer::dial(&self.1))
+    }
+}
+
+/// A phone that lost the network waits a minute before it asks a contact's relay again; told the network is back
+/// (`Phone::reconnect_now`), it binds at its own relay and asks the contact's then (§13.2, §9.3).
+#[tokio::test]
+async fn a_watch_through_another_relay_is_asked_again_when_the_network_is_back() {
+    let (mine, theirs) = (Network::new(), Network::new());
+    let node = dsip_testkit::hints_node().await;
+    let hints = dsip_transport::hints::HintsClient::new(vec![node], None).unwrap();
+    let bob_id = theirs.identity("Bob");
+    let now = dsip_transport::now_s();
+    let endpoints = dsip_transport::hints::endpoints(Some(theirs.url()), None);
+    hints.publish(&dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, now, 3600)).await;
+    let bob = Phone::builder().identity(bob_id).relay(theirs.url()).dialer(theirs.dialer()).build().await.unwrap();
+    let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let through = |to| Cut { to, down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
+    let peer = std::sync::Arc::new(CutPeer(theirs.url().to_string(), through(theirs.dialer())));
+    let alice = Phone::builder()
+        .identity(mine.identity("Alice"))
+        .relay(mine.url())
+        .dialer(std::sync::Arc::new(through(mine.dialer())))
+        .hints(hints)
+        .configure(move |c| c.peer_dialer = Some(peer))
+        .build()
+        .await
+        .unwrap();
+    grant(&bob, &alice).await;
+    bob.set_presence(Some("dnd"));
+    alice.watch(bob.identity()).await;
+    until(&alice, bob.identity(), "Bob's record, through his relay", |p| p.state == "dnd").await;
+
+    // no network: both connections go, and the watch is asked again in vain, so it waits its minute
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
+    cut.notify_waiters();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    bob.set_presence(Some("away"));
+
+    down.store(false, std::sync::atomic::Ordering::Relaxed);
+    alice.reconnect_now();
+    let mut rx = alice.presence();
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        while rx.borrow_and_update().get(bob.identity()).map(|p| p.state.as_str()) != Some("away") {
+            rx.changed().await.expect("the phone runs");
+        }
+    });
+    seen.await.expect("Bob's new record within seconds of the network coming back");
+}
+
 #[tokio::test]
 async fn sealed_records_are_read_with_the_keys_a_grant_carried() {
     let net = Network::new();
