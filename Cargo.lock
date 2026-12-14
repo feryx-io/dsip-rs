@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-relay"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
