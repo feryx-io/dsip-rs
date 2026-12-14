@@ -95,6 +95,8 @@ try {
   await until(alice.page, () => /◇ unprocessable /.test(document.getElementById('log').textContent), null, 20000);
   check('Alice: the message could not be processed (MLS keeps one past epoch, M§6.5 rule 3)', !(await texts(alice, aConv.group)).includes('from an old epoch'));
   check('Alice: rolled back and committed as handled, not an error (spec-gaps 44, 138)', !/✗ messaging error/.test(await logOf(alice)), (await logOf(alice)).split('\n').filter((l) => /✗/.test(l)).join(' // '));
+  // the page logs the item before the state that handled it is in storage: a reload in between would get it again
+  await alice.page.evaluate(() => window.dsip.saved());
   await alice.page.reload();
   await ready(alice.page);
   await mailboxBound(alice, MAILBOX_A_DID);

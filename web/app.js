@@ -483,6 +483,8 @@ function renderRelay(text, state) {
 // ---------------------------------------------------------------- persistence
 
 let lastPersist = Promise.resolve();
+/** The latest write of the Messenger's state after a step (for tests: `window.dsip.saved`). */
+let lastMessengerSave = Promise.resolve();
 /** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. */
 function persist() {
   lastPersist = store.set(key('engine.contacts'), engine.contactsFile());
@@ -1920,7 +1922,7 @@ async function driveMailbox(list) {
     for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i].pred(e)) waiters.splice(i, 1)[0].resolve(e);
   }
   // a messenger stopped meanwhile (messaging restarted, or the device became a recorder) is not saved over its successor
-  if (m && m === messenger) await store.set(key('messenger'), JSON.parse(m.save()));
+  if (m && m === messenger) { lastMessengerSave = store.set(key('messenger'), JSON.parse(m.save())); await lastMessengerSave; }
   // M§6.4: a welcome or a GroupInfo that named its ratchet tree waits for it
   if (m && m === messenger) for (const f of m.tree_fetches()) if (!treeFetching.has(f.sha256)) fetchTree(f);
   renderMessages();
@@ -2698,7 +2700,8 @@ function renderMessages() {
     setSealPresence: async (on) => { settings.seal_presence = !!on; await saveSettings(); },   // applies at the next load
     contactStatus: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.status').textContent || null,
     requests: () => engine.requests(),
-    saved: () => lastPersist,   // resolves once the latest contact-file write is in storage
+    // resolves once the latest contact-file write and the Messenger's latest state are in storage
+    saved: () => Promise.all([lastPersist, lastMessengerSave]).then(() => {}),
     links: () => links.map((l) => l.url),
     note: () => $('call-note').textContent,
     mode: () => $('call-mode').textContent,
