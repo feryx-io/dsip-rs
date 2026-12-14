@@ -386,6 +386,14 @@ impl State {
                     p["session"] = send["session"].clone();
                     p["reason"] = send["reason"].clone();
                 }
+                // Impl: what the authority refuses is counted and logged with the relay's own refusals, so an operator
+                // sees it. §9.3's anti-enumeration is about what the subscriber is told, which this does not change.
+                if matches!(send["type"].as_str(), Some("reject" | "error")) {
+                    let reason = send["reason"].as_str().unwrap_or("");
+                    let what = if send["type"] == "reject" { "subscribe" } else { "presence" };
+                    self.stats.refused(reason, Some(what));
+                    tracing::info!("{what} from {to} refused: {reason}");
+                }
                 let f = sign(&p, &self.key, &self.key.kid()).frame();
                 self.deliver(&to, &f);
             } else {

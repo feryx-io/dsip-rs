@@ -7,6 +7,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **dsip-relay**: a presence subscription or a presence record the relay's authority refuses is logged and counted in
+  `/status` and `dsip_relay_refused_total`, by reason, with the detail `subscribe` or `presence`. Until now neither
+  appeared anywhere on the relay. What the subscriber is told does not change.
+
 ## [2026-12-13.1] — workspace release
 
 A relay that starts again still knows the identities it has seen, so a presence watcher its grant admits is not refused

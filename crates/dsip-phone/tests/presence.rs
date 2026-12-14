@@ -170,6 +170,26 @@ async fn presence_is_private_unless_granted() {
     alice.watch(bob.identity()).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(alice.presence().borrow().clone(), BTreeMap::new());
+    // the relay's operator sees the refusal in its status, by reason
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its address");
+    let serving = net.relay().spawn_status(addr);
+    let mut page = String::new();
+    for _ in 0..50 {
+        if let Ok(mut s) = tokio::net::TcpStream::connect(addr).await {
+            s.write_all(b"GET /status HTTP/1.0\r\n\r\n").await.expect("a request");
+            s.read_to_string(&mut page).await.expect("a page");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    serving.abort();
+    let status: serde_json::Value = serde_json::from_str(page.split("\r\n\r\n").nth(1).expect("a body")).expect("json");
+    let refused = &status["totals"]["refused"];
+    assert!(
+        refused.as_array().is_some_and(|r| r.iter().any(|e| e["reason"] == "policy.blocked" && e["detail"] == "subscribe")),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
