@@ -7,6 +7,43 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-13.1] — workspace release
+
+A relay that starts again still knows the identities it has seen, so a presence watcher its grant admits is not refused
+until the watched device comes back. Nothing changes on the wire. DSIP spec: `poc-v2.0.2` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 |
+| `dsip-core` | 0.6.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.9.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.8.1 |
+| `dsip-media` | 0.5.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.10.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.15.0 |
+| `dsip-push` | 0.2.1 |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.6.2 (was 0.6.1) |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.5.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.19.0 |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes:** none.
+
 ### Fixed
 
 - **dsip-relay**: a relay that starts again from its queue store admits a presence watcher whose grant admits it (P§6)
