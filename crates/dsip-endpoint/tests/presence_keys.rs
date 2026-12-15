@@ -257,4 +257,16 @@ fn keys_sealed_to_the_key_record_s_own_key_open_for_an_identity_with_a_delegated
     let frame = grant(&mut alice, &mut bob, &ulid("NTR01"), &ulid("GRNT01"), NOW);
     assert!(payload(&frame).get("presence_keys").is_some());
     assert_eq!(read(&bob, &record(&mut alice, "dnd", 1, NOW), NOW), Ok("dnd".into()));
+
+    // found on devices: a build that tried one secret only held this grant as if it carried no keys (spec-gap 162),
+    // and the grant is delivered once. The state it left, loaded by this one, has the keys: the held grant is opened
+    let mut saved: ContactFile = serde_json::from_str(&serde_json::to_string(&bob.contacts()).unwrap()).unwrap();
+    assert!(!saved.presence_held.is_empty() && saved.presence_keys.as_ref().is_some_and(|k| !k.held.is_empty()));
+    saved.presence_held.clear();
+    saved.presence_keys.as_mut().unwrap().held.clear();
+    let mut bob = core_with(2, 102, "Bob", false, Some([88; 32]));
+    bob.load_contacts(&saved);
+    assert_eq!(read(&bob, &record(&mut alice, "busy", 2, NOW), NOW), Ok("busy".into()));
+    let again: ContactFile = serde_json::from_str(&serde_json::to_string(&bob.contacts()).unwrap()).unwrap();
+    assert!(!again.presence_held.is_empty(), "and kept");
 }

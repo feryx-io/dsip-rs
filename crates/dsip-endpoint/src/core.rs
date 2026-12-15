@@ -730,6 +730,32 @@ impl Core {
                 (by.clone(), keys)
             })
             .collect();
+        // Impl (spec-gap 162, 215): a held grant whose keys did not open when it came (they were sealed to a key
+        // agreement key this device did not then try, or hold) is tried again with the secrets held now, so what it
+        // carries is not lost with the one delivery of the grant.
+        let unopened: Vec<(String, BTreeMap<String, [u8; 32]>)> = self
+            .ep
+            .contacts
+            .grants_held
+            .iter()
+            .filter_map(|(id, g)| {
+                let raw: Value = serde_json::from_slice(&dsip_core::b64::decode(self.grant_frames.get(id)?.split('.').nth(1)?)?).ok()?;
+                raw.get("presence_keys")?;
+                Some((g.identity.clone(), self.open_grant_keys(&raw)?))
+            })
+            .collect();
+        for (by, keys) in unopened {
+            for (kid, key) in keys {
+                let Some((scope, epoch)) = kid.rsplit_once('.').and_then(|(s, e)| Some((s, e.parse::<i64>().ok()?))) else { continue };
+                // P§12.4: per scope, the keys of the two highest epochs
+                let epochs = self.ep.keys.held.entry(by.clone()).or_default().entry(scope.into()).or_default();
+                epochs.insert(epoch);
+                while epochs.len() > 2 {
+                    epochs.pop_first();
+                }
+                self.held_keys.entry(by.clone()).or_default().insert(kid, key);
+            }
+        }
         self.prune_held_keys();
         for r in &file.key_records {
             if let Some(raw) = dsip_core::b64::decode(r) {
