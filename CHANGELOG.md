@@ -7,6 +7,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- `dsip-endpoint`: a held grant whose presence keys did not open when it came (sealed to a key agreement key the
+  device did not then try, as before 2026-12-14) is opened when the state is loaded, with the secrets held now. The
+  grant is delivered once, so its keys were otherwise lost until the grantor's next rotation or renewal.
+
 ## [2026-12-14] — workspace release
 
 An identity whose key agreement secret changed rotates its presence keys and sends its contacts the new ones: before,
