@@ -246,6 +246,18 @@ pub struct Grant {
     pub ended: bool,
 }
 
+/// What a device keeps of a grant it revoked, so that a grant may follow it.
+///
+/// Spec: §19.4 "Granting again after a revocation" (spec-gap 216): the `id` (the key it is kept under), the grantee
+/// and the `valid_until`, until that `valid_until`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RevokedGrant {
+    /// The grantee identity.
+    pub identity: String,
+    /// The revoked grant's lifetime: it can be followed until then.
+    pub valid_until: i64,
+}
+
 /// This device's presence key state: epochs per scope, rotations waiting, keys held from grantors.
 ///
 /// Spec: P§12.4, P§12.5.
@@ -298,6 +310,9 @@ pub struct Contacts {
     pub grants_issued: BTreeMap<String, Grant>,
     /// Grants we hold, by id.
     pub grants_held: BTreeMap<String, Grant>,
+    /// Grants we revoked, by id: each may be followed once by a new grant until its `valid_until` (§19.4 "Granting
+    /// again after a revocation", spec-gap 216). In no snapshot.
+    pub grants_revoked: BTreeMap<String, RevokedGrant>,
     /// Pending introductions received: id → (identity, device).
     pub requests: BTreeMap<String, (String, String)>,
     /// Introductions we sent: id → recipient.
@@ -764,10 +779,29 @@ impl Endpoint {
             }
             LocalEvent::Regrant { grant, id, scope, valid_until, presence_audience } => {
                 // §19.4 (spec-gap 150): a grant may follow a live grant we issued, without an introduction
-                let Some(old) = self.contacts.grants_issued.get(grant).filter(|g| g.valid_until > self.now).cloned() else {
-                    self.emit(Emission::Refused(Refusal::UnknownGrant));
+                let Some(old) = self.contacts.grants_issued.get(grant) else {
+                    // §19.4 "Granting again after a revocation" (spec-gap 216): or a grant we revoked, until its
+                    // valid_until; a grant we issued, live or not, is never looked up among the revoked
+                    let Some(revoked) = self.contacts.grants_revoked.get(grant).filter(|g| g.valid_until > self.now).cloned() else {
+                        self.emit(Emission::Refused(Refusal::UnknownGrant));
+                        return;
+                    };
+                    if presence_audience.as_deref().is_some_and(|a| !dsip_core::is_presence_audience(a)) {
+                        self.emit(Emission::Refused(Refusal::InvalidAudience)); // P§6: it can still be followed
+                        return;
+                    }
+                    // the revocation stands and nothing more is revoked; that grant ended when it was revoked, so
+                    // nothing is due, and it is followed once
+                    self.contacts.grants_revoked.remove(grant);
+                    let scope = if scope.is_empty() { vec!["dsip.invite".to_string()] } else { scope.clone() };
+                    self.issue_grant(id, &revoked.identity, scope, *valid_until, grant, presence_audience.as_deref());
                     return;
                 };
+                if old.valid_until <= self.now {
+                    self.emit(Emission::Refused(Refusal::UnknownGrant));
+                    return;
+                }
+                let old = old.clone();
                 if presence_audience.as_deref().is_some_and(|a| !dsip_core::is_presence_audience(a)) {
                     self.emit(Emission::Refused(Refusal::InvalidAudience)); // P§6, as for a grant: the old grant is kept
                     return;
@@ -836,6 +870,8 @@ impl Endpoint {
                 };
                 // P§7 (spec-gap 159): with its rotation chain
                 self.emit(Emission::Revoke(std::iter::once(grant.clone()).chain(g.chain.iter().cloned()).collect()));
+                // §19.4 (spec-gap 216): the grant named, not its chain, can be followed until its valid_until
+                self.contacts.grants_revoked.insert(grant.clone(), RevokedGrant { identity: g.identity.clone(), valid_until: g.valid_until });
                 if !g.ended {
                     self.make_due(g.keys.iter());
                 }

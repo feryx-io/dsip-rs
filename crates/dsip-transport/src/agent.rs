@@ -421,6 +421,20 @@ impl Agent {
         Ok(new)
     }
 
+    /// Follow the grant `grant` we revoked with a new one of `scope` until `valid_until`, with our profile card sealed
+    /// to the grantee when `card` is given, and save it ([`Core::grant_again`]): the grantee still holds the revoked
+    /// grant and takes this one in its place; nothing is revoked. Returns the signed grant for the host to deposit at
+    /// the grantee's mailbox, or `None` when we did not revoke `grant`, it was followed already, or its `valid_until`
+    /// has passed. Spec: §19.4 "Granting again after a revocation" (spec-gap 216).
+    pub async fn grant_again(&mut self, grant: &str, scope: Vec<String>, valid_until: i64, presence_audience: Option<String>,
+                             card: Option<serde_json::Value>) -> Result<Option<String>> {
+        let id = self.core.new_id(now_s());
+        let (new, rest) = self.core.grant_again(grant, id, scope, valid_until, presence_audience, card, now_s())?;
+        self.dispatch(rest).await?;
+        self.save_contacts()?;
+        Ok(new)
+    }
+
     /// Hold a grant that reached us at our mailbox (M§14.1), as one received through the relay is, and save it:
     /// presented when watching the granter's presence ([`Agent::presence_claims`]), its presence keys opened. Returns
     /// whether it verified and is held ([`Core::hold_grant`]). Spec: §19.4, P§6, P§12.3.

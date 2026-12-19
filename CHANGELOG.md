@@ -7,6 +7,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- `dsip-session`, `dsip-endpoint`, `dsip-transport`, `dsip-phone`: a grant may follow a grant this device revoked,
+  until the revoked grant's `valid_until` (§19.4 "Granting again after a revocation", DSIP spec-gap 216):
+  `Contacts::grants_revoked`, `Core::grant_again`, `Agent::grant_again`, `Phone::revoked` and `Phone::grant_again`.
+  `ContactFile` gains `grants_revoked`. Needs the DSIP vectors of spec-gap 216 (`spec/` moved with it).
+
 ## [2026-12-15] — workspace release
 
 Presence keys a grant brought that did not open when it came are opened when the state is loaded: a device that
