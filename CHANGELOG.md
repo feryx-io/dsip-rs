@@ -7,6 +7,46 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-19] — workspace release
+
+A device that revoked a grant can give its contact a new one without the contact introducing itself again, until the
+revoked grant would have ended (§19.4 "Granting again after a revocation", DSIP spec-gap 216). Nothing changes on the
+wire; the services are unchanged. DSIP spec: `poc-v2.0.3` (was `poc-v2.0.2`; 2,764 vectors, 0 failures).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 |
+| `dsip-core` | 0.6.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.11.0 (was 0.10.1) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.8.1 |
+| `dsip-media` | 0.5.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.10.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.16.0 (was 0.15.1) |
+| `dsip-push` | 0.2.1 |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.6.3 |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.6.0 (was 0.5.0) |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.20.0 (was 0.19.1) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes:** `dsip_session::endpoint::Contacts` and `dsip_endpoint::ContactFile` gain the public field
+`grants_revoked` (#119): code that builds either with a struct literal names it. A `ContactFile` saved before reads
+as before.
+
 ### Added
 
 - `dsip-session`, `dsip-endpoint`, `dsip-transport`, `dsip-phone`: a grant may follow a grant this device revoked,
