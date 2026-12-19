@@ -265,6 +265,31 @@ impl Runner {
                 }
                 let _ = reply.send(Ok(grants));
             }
+            Cmd::Revoked { reply } => {
+                // §19.4 (spec-gap 216): a revoked grant is followed only until its valid_until
+                let now = dsip_transport::now_s();
+                let c = &self.agent.endpoint().contacts;
+                let to: std::collections::BTreeSet<String> = c.grants_revoked.iter()
+                    .filter(|(id, g)| g.valid_until > now && !c.grants_issued.contains_key(*id))
+                    .map(|(_, g)| g.identity.clone())
+                    .filter(|i| !c.grants_issued.values().any(|g| &g.identity == i && g.valid_until > now))
+                    .collect();
+                let _ = reply.send(to.into_iter().collect());
+            }
+            Cmd::GrantAgain { again, reply } => {
+                let now = dsip_transport::now_s();
+                let c = &self.agent.endpoint().contacts;
+                // Impl: the revoked grant that ends last is the one followed
+                let id = c.grants_revoked.iter()
+                    .filter(|(id, g)| g.identity == again.identity && g.valid_until > now && !c.grants_issued.contains_key(*id))
+                    .max_by_key(|(_, g)| g.valid_until)
+                    .map(|(id, _)| id.clone());
+                let granted = match id {
+                    Some(id) => self.agent.grant_again(&id, again.scope, again.valid_until, None, again.profile).await.map_err(Into::into),
+                    None => Ok(None),
+                };
+                let _ = reply.send(granted);
+            }
             Cmd::SendCard { identity, card, reply } => {
                 let now = dsip_transport::now_s();
                 let ids: Vec<String> = self.agent.endpoint().contacts.grants_issued.iter()

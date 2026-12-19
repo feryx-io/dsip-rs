@@ -146,6 +146,20 @@ pub struct GrantRequest {
     pub profile: Option<serde_json::Value>,
 }
 
+/// A grant to issue to an identity whose grant this device revoked ([`Phone::grant_again`]).
+#[derive(Debug, Clone)]
+pub struct GrantAgain {
+    /// The identity to let back in.
+    pub identity: String,
+    /// What it lets that identity do: `dsip.invite`, `dsip.message`, `dsip.subscribe` (presence, P§6).
+    pub scope: Vec<String>,
+    /// Until when (Unix seconds).
+    pub valid_until: i64,
+    /// Our profile card for the grant to carry, sealed to that identity (§19.4, `profile-card/1.0`). Give one only by
+    /// the user's standing choice and only for an identity that supports the extension; `None` sends none.
+    pub profile: Option<serde_json::Value>,
+}
+
 /// A grant the phone issued that the host delivers: one following a grant it issued earlier, with new presence keys
 /// (P§12.5). It went through the relay too; a grantee reached at its mailbox (M§14.1) needs it deposited there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +201,8 @@ enum Cmd {
     SendCard { identity: String, card: serde_json::Value, reply: oneshot::Sender<Result<Vec<String>>> },
     GrantsUntil { reply: oneshot::Sender<Vec<(String, i64)>> },
     Renew { identity: String, valid_until: i64, card: Option<serde_json::Value>, reply: oneshot::Sender<Result<Vec<String>>> },
+    Revoked { reply: oneshot::Sender<Vec<String>> },
+    GrantAgain { again: GrantAgain, reply: oneshot::Sender<Result<Option<String>>> },
     Wake { ask: WakeAsk, reply: oneshot::Sender<Result<dsip_transport::wake::Answer>> },
     Close,
 }
@@ -429,6 +445,33 @@ impl Phone {
     pub async fn renew_grants_to(&self, identity: &str, valid_until: i64, card: Option<serde_json::Value>) -> Result<Vec<String>> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::Renew { identity: identity.into(), valid_until, card, reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// The identities this device can grant again without a new introduction ([`Phone::grant_again`]), in order: each
+    /// had a grant from this device that it revoked ([`Phone::revoke_grants_to`]) and whose `valid_until` has not
+    /// passed, and holds no live grant from it now.
+    pub async fn revoked(&self) -> Result<Vec<String>> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::Revoked { reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)
+    }
+
+    /// Let back in an identity whose grant this device revoked, without a new introduction: a grant that follows the
+    /// revoked one, which that identity still holds (it was sent no revocation) and replaces by this one (§19.4
+    /// "Granting again after a revocation", spec-gap 216). Nothing is revoked, and the grant carries the presence
+    /// keys in use now. Returns the signed grant (a compact envelope) for the host to deposit at that identity's
+    /// mailbox (M§14.1); `None` when this device revoked no grant to it whose `valid_until` has not passed, or one
+    /// followed it already: that contact introduces itself again.
+    ///
+    /// Impl: of several revoked grants to one identity, the one that ends last is followed; the others stay revoked.
+    pub async fn grant_again(&self, again: GrantAgain) -> Result<Option<String>> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::GrantAgain { again, reply }) {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?
