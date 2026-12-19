@@ -538,3 +538,63 @@ async fn a_renewed_grant_admits_past_the_first_ones_end_and_the_watch_goes_on() 
     assert!(matches!(incoming.call.state(), dsip_phone::CallState::Ringing), "admitted by the renewal: {:?}", incoming.call.state());
     assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_grant_is_followed_by_a_new_one_without_an_introduction() {
+    // §19.4 "Granting again after a revocation" (spec-gap 216): the grantee was sent no revocation and still holds
+    // the revoked grant, so a grant that follows it is held in its place; it carries the keys the revocation
+    // rotated to, and admits the watch and the calls again
+    let net = Network::new();
+    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+        .configure(|c| c.first_contact_required = true).build().await.expect("phone");
+    let alice = phone(&net, "Alice").await;
+    bob.hold_key_records(alice.key_records());
+    let ends = dsip_transport::now_s() + 86_400;
+    let scope = vec!["dsip.invite".to_string(), "dsip.subscribe".to_string()];
+    let request = GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(),
+        requester: alice.identity().into(),
+        scope: scope.clone(),
+        valid_until: ends,
+        profile: None,
+    };
+    let payload = |compact: &str| -> serde_json::Value {
+        let part = compact.split('.').nth(1).expect("compact").to_string();
+        serde_json::from_slice(&dsip_core::b64::decode(&part).expect("base64url")).expect("json")
+    };
+    let first = bob.grant_request(request).await.unwrap().expect("a grant");
+    assert!(alice.hold_grant(&first).await.unwrap());
+    alice.watch(bob.identity()).await;
+    bob.set_presence(Some("busy"));
+    until(&alice, bob.identity(), "Bob busy", |p| p.state == "busy" && p.unreadable == 0).await;
+
+    // nothing to grant again while the grant is live
+    let again = |valid_until| dsip_phone::GrantAgain { identity: alice.identity().into(), scope: scope.clone(), valid_until, profile: None };
+    assert_eq!(bob.revoked().await.unwrap(), Vec::<String>::new());
+    assert_eq!(bob.grant_again(again(ends)).await.unwrap(), None, "a live grant is not granted again");
+    assert_eq!(bob.granted().await.unwrap(), vec![alice.identity().to_string()], "and is not replaced by the attempt");
+
+    assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 1);
+    let ended = tokio::time::timeout(dsip_testkit::TIMEOUT, alice.share_ended()).await.expect("the share ends").expect("the phone runs");
+    assert_eq!(ended.identity, bob.identity());
+    assert_eq!(bob.revoked().await.unwrap(), vec![alice.identity().to_string()]);
+
+    let later = ends + 86_400;
+    let sent = bob.grant_again(again(later)).await.unwrap().expect("a grant that follows the revoked one");
+    let (old, new) = (payload(&first), payload(&sent));
+    assert_eq!(new["session"], old["id"], "it follows the revoked grant: {new}");
+    assert_eq!((&new["scope"], &new["to"], &new["valid_until"]), (&old["scope"], &old["to"], &serde_json::json!(later)));
+    assert_eq!(bob.revoked().await.unwrap(), Vec::<String>::new(), "followed once");
+    assert_eq!(bob.grant_again(again(later)).await.unwrap(), None);
+    assert_eq!(bob.granted().await.unwrap(), vec![alice.identity().to_string()]);
+
+    // the grantee holds it in the revoked grant's place, reads Bob's records with the keys it brought, and rings him
+    assert!(alice.hold_grant(&sent).await.unwrap(), "the grantee holds the grant that follows");
+    alice.watch(bob.identity()).await;
+    bob.set_presence(Some("away"));
+    let p = until(&alice, bob.identity(), "Bob away, granted again", |p| p.state == "away").await;
+    assert_eq!(p.unreadable, 0, "the new grant's keys open the records sealed after the rotation");
+    let _call = alice.call(bob.identity()).await.unwrap();
+    let incoming = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.incoming()).await.expect("Alice's call").expect("the phone runs");
+    assert!(matches!(incoming.call.state(), dsip_phone::CallState::Ringing), "admitted by the new grant: {:?}", incoming.call.state());
+}

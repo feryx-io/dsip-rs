@@ -122,6 +122,10 @@ pub struct ContactFile {
     /// Grants we hold.
     #[serde(default)]
     pub grants_held: std::collections::BTreeMap<String, Grant>,
+    /// Grants we revoked whose `valid_until` has not passed: a grant may follow each (§19.4 "Granting again after a
+    /// revocation", spec-gap 216).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub grants_revoked: std::collections::BTreeMap<String, dsip_session::endpoint::RevokedGrant>,
     /// Learned device → identity mapping.
     #[serde(default)]
     pub identities: std::collections::BTreeMap<String, String>,
@@ -687,6 +691,7 @@ impl Core {
         }
         self.ep.contacts.grants_issued = file.grants_issued.clone();
         self.ep.contacts.grants_held = file.grants_held.clone();
+        self.ep.contacts.grants_revoked = file.grants_revoked.clone();
         for (d, i) in &file.identities {
             self.ep.learn_identity(d, i);
         }
@@ -770,6 +775,8 @@ impl Core {
             allow: self.ep.contacts.allow.iter().cloned().collect(),
             grants_issued: self.ep.contacts.grants_issued.clone(),
             grants_held: self.ep.contacts.grants_held.clone(),
+            // §19.4 (spec-gap 216): kept until the revoked grant's valid_until
+            grants_revoked: self.ep.contacts.grants_revoked.iter().filter(|(_, g)| g.valid_until > self.ep.now).map(|(k, g)| (k.clone(), g.clone())).collect(),
             identities: self.ep.identities().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             requests: self.ep.contacts.requests.clone(),
             pending_sent: self.ep.contacts.pending_sent.clone(),
@@ -1018,6 +1025,28 @@ impl Core {
     /// the relay, as [`Core::regrant_card`]'s is not.
     pub fn renew_grant(&mut self, grant: &str, id: String, valid_until: i64, card: Option<Value>, now: i64) -> Result<(Option<String>, Vec<CoreEvent>)> {
         self.follow_without_revoking(LocalEvent::RenewGrant { grant: grant.to_string(), id: id.clone(), valid_until }, &id, card, now)
+    }
+
+    /// Follow the grant `grant` this device revoked with grant `id`, of `scope` until `valid_until`, without a new
+    /// introduction ([`LocalEvent::Regrant`] of a revoked grant): the grantee was sent no revocation and still holds
+    /// the revoked grant, so it takes this one in its place. Nothing is revoked, the revocation stands, and the new
+    /// grant carries the presence keys in use now. With `card` it carries this identity's profile card sealed to the
+    /// grantee (the host's rule for giving one is [`Core::regrant_card`]'s). Returns the signed grant as a compact
+    /// serialization for the host to deliver (a deposit at the grantee's mailbox, M§14.1), and the rest of what
+    /// issuing it emitted; no grant when this device did not revoke `grant`, another grant followed it already, its
+    /// `valid_until` has passed, or `presence_audience` is not a P§6 token.
+    ///
+    /// Spec: §19.4 "Granting again after a revocation" (spec-gap 216), P§7 "Sharing again". Impl: a `grant` that is
+    /// still issued is refused here, since the same event would replace and revoke it ([`LocalEvent::Regrant`],
+    /// spec-gap 150); the grant is not sent through the relay, as [`Core::regrant_card`]'s is not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_again(&mut self, grant: &str, id: String, scope: Vec<String>, valid_until: i64, presence_audience: Option<String>,
+                       card: Option<Value>, now: i64) -> Result<(Option<String>, Vec<CoreEvent>)> {
+        if self.ep.contacts.grants_issued.contains_key(grant) {
+            return Ok((None, vec![]));
+        }
+        let ev = LocalEvent::Regrant { grant: grant.to_string(), id: id.clone(), scope, valid_until, presence_audience };
+        self.follow_without_revoking(ev, &id, card, now)
     }
 
     /// Run `ev`, which issues grant `id` following a grant without revoking it, and take the signed grant out of what
