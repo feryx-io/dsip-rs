@@ -214,15 +214,18 @@ impl Runner {
             }
             Cmd::Revoke { identity, reply } => {
                 let now = dsip_transport::now_s();
-                let ids: Vec<String> = self.agent.endpoint().contacts.grants_issued.iter()
-                    .filter(|(_, g)| g.identity == identity && g.valid_until > now)
-                    .map(|(id, _)| id.clone())
-                    .collect();
                 let mut n = 0;
-                for id in ids {
+                // One at a time, reading the grants again after each: revoking a grant that carries presence keys
+                // rotates them (P§12.5) and re-issues every other grant that carries them under a new id, another
+                // grant to this identity among them. Bounded, in case a grant cannot be withdrawn.
+                for _ in 0..64 {
+                    let next = self.agent.endpoint().contacts.grants_issued.iter()
+                        .find(|(_, g)| g.identity == identity && g.valid_until > now)
+                        .map(|(id, _)| id.clone());
+                    let Some(id) = next else { break };
                     match self.agent.revoke_grant(&id).await {
                         Ok(true) => n += 1,
-                        Ok(false) => {}
+                        Ok(false) => break,
                         Err(e) => {
                             let _ = reply.send(Err(e.into()));
                             return Ok(());

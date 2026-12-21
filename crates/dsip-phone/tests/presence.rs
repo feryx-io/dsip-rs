@@ -598,3 +598,27 @@ async fn a_revoked_grant_is_followed_by_a_new_one_without_an_introduction() {
     let incoming = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.incoming()).await.expect("Alice's call").expect("the phone runs");
     assert!(matches!(incoming.call.state(), dsip_phone::CallState::Ringing), "admitted by the new grant: {:?}", incoming.call.state());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_withdraws_every_grant_to_the_identity() {
+    // P§12.5: revoking a grant that carries presence keys rotates them and re-issues the other grants that carry
+    // them, under new ids. A second grant to the identity being revoked is one of those: it is withdrawn too.
+    let net = Network::new();
+    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+        .configure(|c| c.first_contact_required = true).build().await.expect("phone");
+    let alice = phone(&net, "Alice").await;
+    bob.hold_key_records(alice.key_records());
+    let request = || GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(),
+        requester: alice.identity().into(),
+        scope: vec!["dsip.invite".to_string(), "dsip.subscribe".to_string()],
+        valid_until: dsip_transport::now_s() + 86_400,
+        profile: None,
+    };
+    bob.grant_request(request()).await.unwrap().expect("a grant");
+    bob.grant_request(request()).await.unwrap().expect("a second grant");
+    assert_eq!(bob.granted().await.unwrap(), vec![alice.identity().to_string()]);
+
+    assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 2);
+    assert_eq!(bob.granted().await.unwrap(), Vec::<String>::new(), "no grant to Alice is left");
+}

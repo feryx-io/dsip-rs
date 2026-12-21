@@ -103,15 +103,22 @@ pub enum First<S> {
 pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: &Routes, client: std::net::IpAddr) -> std::io::Result<First<S>> {
     let mut head = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
-    loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed before request head"));
+    // The whole request head has ten seconds: a connection that sends none, or sends it a byte at a time, is closed.
+    let read = async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed before request head"));
+            }
+            head.extend_from_slice(&chunk[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16_384 {
+                return Ok(());
+            }
         }
-        head.extend_from_slice(&chunk[..n]);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16_384 {
-            break;
-        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(10), read).await {
+        Ok(r) => r?,
+        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no request head in time")),
     }
     let text = String::from_utf8_lossy(&head).to_string();
     let is_ws = text.lines().any(|l| {

@@ -96,3 +96,39 @@ async fn a_call_through_an_embedded_relay() {
     alice.act(out).await;
     bob.until(&sid, SessionState::Ended).await;
 }
+
+/// A `delegation-revocation` signed by the identity whose seed is `seed`, naming `device`.
+fn revocation(seed: u8, device: &str) -> Envelope {
+    let controller = KeyPair::from_seed([seed; 32]);
+    let now = now_s();
+    let dsip = dsip_core::version::version_block(&Supported::all_known(), &[]);
+    let id = dsip_core::ulid::Ulid::generate().to_string();
+    let p = dsip_core::delegation::revocation_payload(dsip, &id, &controller.did(), device, now, "superseded", now);
+    sign(&p, &controller, &controller.kid())
+}
+
+#[tokio::test]
+async fn a_revocation_ends_only_its_subjects_own_binding() {
+    // §7.4: a revocation withdraws a delegation of its subject. One that names a device acting for another identity
+    // leaves that device bound: Alice still reaches Bob. Bob's own identity revoking the device ends its binding.
+    let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig::default());
+    relay.spawn_clock();
+    let mut alice = Device::bind(&relay, keys(1, "Alice"), AnswerPolicy::Ring).await;
+    let mut bob = Device::bind(&relay, keys(2, "Bob"), AnswerPolicy::Accept).await;
+    let mut mallory = Device::bind(&relay, keys(3, "Mallory"), AnswerPolicy::Ring).await;
+    let bobs_device = bob.core.keys().device.did();
+
+    mallory.conn.send(&revocation(3, &bobs_device)).await.unwrap();
+    let to = bob.core.keys().identity.clone();
+    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite::default(), now_s()).unwrap();
+    alice.act(out).await;
+    bob.until(&sid, SessionState::Active).await;
+    alice.until(&sid, SessionState::Active).await;
+
+    bob.conn.send(&revocation(2, &bobs_device)).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = bob.conn.recv().await {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the binding of a device its own identity revoked is closed");
+}
