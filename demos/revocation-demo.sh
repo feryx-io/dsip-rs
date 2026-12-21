@@ -6,8 +6,9 @@
 # published in Bob's DID document and sent to Bob's mailbox. The mailbox closes the laptop's live
 # connection at once and refuses its next hello; Alice's mailbox, reading Bob's document, refuses it too.
 # Before the revocation Alice may not remove the laptop's leaf (only Bob may); after it, its delegation no
-# longer verifies and she may (M§7.3), and Bob's phone removes it from his personal group and rotates the
-# archive key (M§12.4). Nothing sent afterwards reaches the laptop. Self-verifying.
+# longer verifies, and the members' devices remove the leaf themselves (M§6.2, spec-gap 222; M§7.3): one of them
+# from the conversation, Bob's phone from his personal group, rotating the archive key (M§12.4). Nothing sent
+# afterwards reaches the laptop. Self-verifying.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -82,6 +83,7 @@ echo "offline" >&3; wait_for "$DIR/a.log" "OK offline" 10
 echo "send Sent just before the revocation" >&5; wait_for "$DIR/bl.log" "^OK sent" 15
 
 echo "=== the laptop is lost: Bob's phone revokes its delegation (spec-gap 57)"
+KEYS=$(seen "$DIR/bp.log" "^OK archive-key")
 echo "revoke-device $LAPTOP" >&4
 wait_for "$DIR/bp.log" "^OK revoked $LAPTOP published=.*bob.json mailbox=accepted" 15
 grep -q dsipDelegationRevocations "$DIR/docs/bob.json" || { echo "FAIL: the revocation is not in Bob's document"; exit 1; }
@@ -103,12 +105,18 @@ for _ in $(seq 50); do [ "$(grep -c '^ERR hello refused: transport.hello-rejecte
   || { echo "FAIL: Alice's mailbox did not refuse the revoked laptop"; exit 1; }
 wait_for "$DIR/mbx-a.log" "hello rejected: delegation-revoked" 10
 
-echo "=== now any member may remove the lapsed leaf; Bob's phone removes it everywhere and rotates the key (M§12.4)"
-echo "remove-leaf $LAPTOP" >&3; wait_for "$DIR/a.log" "^OK removed lapsed leaf $LAPTOP" 30
-wait_for "$DIR/bp.log" "^EPOCH [0-9]+ kind=direct by=$ALICE added=\[\] removed=\[\"unverified#$LAPTOP\"\]" 30
-echo "remove-device $LAPTOP" >&4
-wait_for "$DIR/bp.log" "^OK removed device .* from personal" 30
-wait_for "$DIR/bp.log" "^OK archive-key" 30
+echo "=== the members' devices remove the revoked device's leaf themselves (M§6.2); Bob's phone rotates the key (M§12.4)"
+# from the conversation: whichever of Alice's device and Bob's phone the hub orders first; the other finds it done
+echo "sync" >&4
+REMOVED="^OK removed device $LAPTOP from direct epoch=|^EPOCH [0-9]+ kind=direct by=($ALICE|$BOB) added=\[\] removed=\[\"unverified#$LAPTOP\"\]"
+wait_for "$DIR/a.log" "$REMOVED" 30
+wait_for "$DIR/bp.log" "$REMOVED" 30
+[ "$(cat "$DIR/a.log" "$DIR/bp.log" | grep -cE "^OK removed device $LAPTOP from direct epoch=")" -eq 1 ] \
+  || { echo "FAIL: the laptop's leaf was not removed from the conversation by exactly one commit"; exit 1; }
+# no longer a leaf, it cannot be removed again
+echo "remove-leaf $LAPTOP" >&3; wait_for "$DIR/a.log" "^ERR no leaf for that device" 15
+wait_for "$DIR/bp.log" "^OK removed device $LAPTOP from personal" 30
+wait_more "$DIR/bp.log" "^OK archive-key" "$KEYS" 30
 echo "send Just your phone now" >&3
 wait_for "$DIR/bp.log" "^RECV $ALICE: Just your phone now" 30
 sleep 1
@@ -124,6 +132,6 @@ fi
 echo "=== laptop:"; grep -E "^(JOINED|RECV|DISCONNECTED|ERR)" "$DIR/bl.log" | sed 's/^/  /'
 echo "=== mailboxes:"; grep -hE "revoked|hello rejected|closed the binding" "$DIR"/mbx-*.log | sed 's/.*dsip_mailbox[^ ]* /  /'
 echo
-echo "PASS: a revoked device is disconnected, refused by its own and a foreign mailbox, removable by any member,"
-echo "      removed from its identity's groups with the archive key rotated, reads nothing afterwards, and what it sent"
+echo "PASS: a revoked device is disconnected, refused by its own and a foreign mailbox, removed by the members' devices"
+echo "      from every group with the archive key rotated, reads nothing afterwards, and what it sent"
 echo "      just before is unauthenticated to a member that processes it after the revocation (M§6.2)."

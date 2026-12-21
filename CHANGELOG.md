@@ -101,7 +101,38 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   is ordered.
 - The messaging device goes on with what waited for its `group-info` deposit when the hub answers
   `mailbox.stale-epoch` (another member's commit was ordered first; that member sends the newer GroupInfo).
-- `spec/` moves to the DSIP commit with the vectors (2,859).
+- **The leaves a commit brings, and the leaf it comes from** (M§6.2, M§7.3, DSIP spec-gap 222). The pinned checks
+  `commit-leaves` and `lapsed-leaf` (`dsip_messaging::checks::check_commit_leaves`, `lapsed_leaf`,
+  `LAPSED_LEAF_REMOVAL_S`). A hub (`dsip-mailbox`, `HubView::observe_commit`) orders a member's commit only when
+  every leaf it installs validates with a live delegation (each Add's, each Update's, and the commit's own new leaf
+  when it has an update path), each leaf that replaces one is of the same device and identity, and the committing
+  leaf's delegation is live; a commit from a leaf whose delegation has run out is ordered only when it does nothing
+  but replace that leaf with a live one (the renewal, late). Any other is refused `policy.blocked` and changes
+  nothing; the hub logs the rule's code. A leaf of a revoked device counts as one whose delegation has run out.
+- A member's device (`dsip-messaging-device`) does not merge a commit that brings a leaf whose delegation its
+  subject did not sign for that device and key, that replaces a leaf with another device's or identity's, or that
+  comes from such a leaf (`dropped`, `commit refused: <code>`; the group it holds is unchanged). It merges a commit
+  that brings, or comes from, a leaf whose delegation has run out: that leaf is in the group and listed with
+  `authenticated: false`, and its content is not rendered, as before. Such a commit is attributed to the leaf's
+  identity (`Outcome::Epoch::by`, the `epoch` event's `by`; it was empty), and a leaf it adds is listed in `added`.
+  `dsip_mls::roster_change` names an added leaf whose delegation has run out by its subject.
+- A member's device proposes and commits the removal of a leaf of a revoked device as soon as it holds the
+  revocation, and of a leaf whose delegation expired 7 days ago or more: when it processes a frame and on
+  `Messenger::tick`, once a sync has caught it up since it bound, one commit a group at a time, once an epoch. It
+  never removes its own leaf, and proposes nothing while its own leaf is not live. When another member's removal is
+  ordered first, the device's own is no longer needed after its sync (`no_longer_needed`). In the personal group a
+  new archive key follows the removal (M§12.4). `dsip-msg`'s `remove-leaf` and `remove-device` remain.
+- An Update commit (`Change::Update`, `Messenger::rekey`) puts the delegation the device holds now in its new leaf,
+  so a device started under a renewed delegation renews its leaves with it (M§6.2 "Renewal"). It is not committed
+  by itself: a host calls `rekey`. `Device::leaf_parameters` (`dsip-mls`).
+- New in `dsip-mls`: `commit_leaves` (a staged commit as `commit-leaves` takes it), `lapsed_leaves` (each leaf as
+  `lapsed-leaf` takes it: live, expired for how long, or revoked). A leaf whose delegation has run out counts as
+  `lapsed` for `external-join-from` only when that delegation names the leaf's own key.
+- `demos/revocation-demo.sh`: the members' devices remove the revoked device's leaf themselves.
+- `spec/` moves to the DSIP commit with the vectors (2,905).
+
+**Breaking:** no signature changes for spec-gap 222. A hub refuses commits it ordered before (above); a device
+commits removals without being asked; `HubView::observe_commit` may return `code` beside `valid: false`.
 
 **Breaking:** `client_hello` takes the dialled URL; `Messenger::hello_frame` and the wasm `Endpoint.hello_frame` /
 `Messenger.hello_frame` take the URL first (`hello_frame(url, now)`); `verify_profile_frame` takes the receiver's

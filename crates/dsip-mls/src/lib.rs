@@ -156,6 +156,14 @@ impl<P: OpenMlsProvider> Device<P> {
             .map_err(err("leaf extensions"))
     }
 
+    /// The parameters of a new leaf of this device in a group it is in: its capabilities and the delegation it holds
+    /// now, so an Update commit carries a renewed delegation.
+    ///
+    /// Spec: M§6.2 "Renewal" — a device commits an Update carrying a renewed delegation.
+    pub fn leaf_parameters(&self) -> Result<LeafNodeParameters, MlsError> {
+        Ok(LeafNodeParameters::builder().with_capabilities(capabilities()).with_extensions(self.leaf_extensions()?).build())
+    }
+
     /// A fresh KeyPackage for upload to the mailbox (M§5.5), TLS-serialized.
     pub fn key_package(&self) -> Result<Vec<u8>, MlsError> {
         let bundle = KeyPackage::builder()
@@ -408,6 +416,13 @@ pub fn leaf_subject(group: &MlsGroup, index: LeafNodeIndex) -> Option<String> {
 /// [`leaf_subject`] of a leaf node.
 fn leaf_node_subject(leaf: &LeafNode) -> Option<String> {
     let device = BasicCredential::try_from(leaf.credential().clone()).ok().map(|b| b.identity().to_vec())?;
+    let (subject, named) = dsip_core::delegation::names(&leaf_delegation(leaf)?)?;
+    (named.as_bytes() == device.as_slice()).then_some(subject)
+}
+
+/// The one delegation a leaf node carries in `dsip_delegation`, as an envelope, unverified; `None` when it carries
+/// none, several, or one that is not a compact envelope.
+fn leaf_delegation(leaf: &LeafNode) -> Option<dsip_core::envelope::Envelope> {
     let mut delegations = leaf.extensions().iter().filter_map(|e| match e {
         Extension::Unknown(t, UnknownExtension(d)) if *t == EXT_DSIP_DELEGATION => Some(d.clone()),
         _ => None,
@@ -415,9 +430,12 @@ fn leaf_node_subject(leaf: &LeafNode) -> Option<String> {
     let (Some(data), None) = (delegations.next(), delegations.next()) else { return None };
     let text = String::from_utf8(data).ok()?;
     let [protected, payload, signature] = text.split('.').collect::<Vec<_>>()[..] else { return None };
-    let deleg = dsip_core::envelope::Envelope { protected: protected.into(), payload: payload.into(), signature: signature.into() };
-    let (subject, named) = dsip_core::delegation::names(&deleg)?;
-    (named.as_bytes() == device.as_slice()).then_some(subject)
+    Some(dsip_core::envelope::Envelope { protected: protected.into(), payload: payload.into(), signature: signature.into() })
+}
+
+/// The device a leaf node's credential names, as text.
+fn leaf_node_device(leaf: &LeafNode) -> String {
+    String::from_utf8_lossy(&BasicCredential::try_from(leaf.credential().clone()).map(|b| b.identity().to_vec()).unwrap_or_default()).into_owned()
 }
 
 /// One stored MLS value, moved between stores as the JSON both encode it in.
@@ -506,13 +524,98 @@ fn delegation_state(leaf: &LeafNode, ctx: &Context, known: bool) -> (&'static st
     let device = BasicCredential::try_from(leaf.credential().clone()).ok().and_then(|b| String::from_utf8(b.identity().to_vec()).ok());
     match authenticate_leaf_node(leaf, ctx) {
         Ok(who) => ("valid", Some(who.identity)),
-        Err("delegation-expired" | "delegation-revoked") => ("lapsed", leaf_node_subject(leaf)),
+        // signed by its subject for this device and this key, and live no longer
+        Err("delegation-expired" | "delegation-revoked") if names_leaf_key(leaf) => ("lapsed", leaf_node_subject(leaf)),
         Err(_) if known && device.is_some() => match leaf_node_subject(leaf) {
             Some(subject) => ("lapsed", Some(subject)),
             None => ("invalid", None),
         },
         Err(_) => ("invalid", leaf_node_subject(leaf)),
     }
+}
+
+/// Whether a leaf's delegation names the leaf's own signature key in `mls_key` (M§6.2).
+fn names_leaf_key(leaf: &LeafNode) -> bool {
+    leaf_delegation(leaf).and_then(|d| dsip_core::delegation::mls_key(&d)).is_some_and(|k| k.as_slice() == leaf.signature_key().as_slice())
+}
+
+/// One leaf as the pinned check `commit-leaves` takes it: `{identity, device, delegation}`.
+fn described_leaf(leaf: &LeafNode, ctx: &Context, known: bool) -> Value {
+    let (delegation, identity) = delegation_state(leaf, ctx, known);
+    json!({"identity": identity, "device": leaf_node_device(leaf), "delegation": delegation})
+}
+
+/// Describe a member's staged commit the way [`dsip_messaging::checks::check_commit_leaves`] takes it, read before
+/// the commit is merged: `{at, sender, path?, updates, adds, removes}`. `group` is the group before the commit (a
+/// member's [`MlsGroup::public_group`], or the hub's view), `sender` the committing leaf and `at` `hub` or `member`.
+/// Each leaf's `delegation` is `valid`, `lapsed` or `invalid`.
+///
+/// Spec: M§6.2 "Leaves a commit brings, and the leaf it comes from" (2.0, spec-gap 222) — the leaf of each Add, the new
+/// leaf of each Update, and the committer's own new leaf when the commit has an update path.
+/// Impl: a leaf already in the tree (the sender's) was authenticated when it entered, so one whose delegation's
+/// signature no longer verifies (its subject's key rotated, M§6.2 "Validation") is `lapsed` as long as it names a
+/// subject for its device; a leaf the commit brings has no such history and is `invalid` then.
+pub fn commit_leaves(group: &PublicGroup, staged: &StagedCommit, sender: LeafNodeIndex, ctx: &Context, at: &str) -> Value {
+    let named = |leaf: &LeafNode| json!({"identity": leaf_node_subject(leaf), "device": leaf_node_device(leaf)});
+    let mut out = json!({"at": at, "sender": group.leaf(sender).map(|l| described_leaf(l, ctx, true)).unwrap_or(json!({"delegation": "invalid"}))});
+    if let Some(path) = staged.update_path_leaf_node() {
+        out["path"] = described_leaf(path, ctx, false);
+    }
+    let updates: Vec<Value> = staged
+        .update_proposals()
+        .map(|u| {
+            let before = match u.sender() {
+                Sender::Member(i) => group.leaf(*i).map(named),
+                _ => None,
+            };
+            json!({"before": before.unwrap_or(json!({})), "after": described_leaf(u.update_proposal().leaf_node(), ctx, false)})
+        })
+        .collect();
+    let adds: Vec<Value> = staged.add_proposals().map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, false)).collect();
+    let removes: Vec<Value> = staged.remove_proposals().filter_map(|r| group.leaf(r.remove_proposal().removed()).map(named)).collect();
+    out["updates"] = json!(updates);
+    out["adds"] = json!(adds);
+    out["removes"] = json!(removes);
+    out
+}
+
+/// Every leaf of a group as the pinned check `lapsed-leaf` takes it, with whose it is: `{identity, device, state,
+/// expired_for_s?}`, in leaf order. `state` is `live` when the leaf authenticates, `revoked` when a revocation covers
+/// its delegation (whether or not that delegation has also run out), `expired` with `expired_for_s` when its
+/// delegation ran out that long ago, and `unverified` for a leaf that fails any other way.
+///
+/// Spec: M§6.2 (2.0, spec-gap 222) — a leaf of a revoked device (§7.5) is removed at once, one whose delegation
+/// expired 7 days ago or more SHOULD be.
+pub fn lapsed_leaves(group: &MlsGroup, ctx: &Context) -> Vec<Value> {
+    group
+        .members()
+        .filter_map(|m| {
+            let leaf = group.public_group().leaf(m.index)?;
+            let (identity, device) = (leaf_node_subject(leaf), leaf_node_device(leaf));
+            let mut out = json!({"identity": identity, "device": device, "state": "unverified"});
+            match authenticate_leaf_node(leaf, ctx) {
+                Ok(_) => out["state"] = json!("live"),
+                Err("delegation-revoked") => out["state"] = json!("revoked"),
+                Err("delegation-expired") => {
+                    let deleg = leaf_delegation(leaf)?;
+                    let p = dsip_core::b64::decode(&deleg.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+                    let subject = identity.unwrap_or_default();
+                    // a revocation covers a delegation by when it was issued, run out or not (§7.5)
+                    let revoked = p["issued_at"].as_i64().is_some_and(|issued| {
+                        dsip_core::delegation::revocations_for(&subject, ctx)
+                            .iter()
+                            .any(|r| dsip_core::delegation::revokes(r, &subject, &device, issued, ctx, &dsip_core::did::KeyRecords::new()))
+                    });
+                    out["state"] = json!(if revoked { "revoked" } else { "expired" });
+                    if let Some(expired) = p["expires_at"].as_i64().filter(|e| !revoked && *e <= ctx.now) {
+                        out["expired_for_s"] = json!(ctx.now - expired);
+                    }
+                }
+                Err(_) => {}
+            }
+            Some(out)
+        })
+        .collect()
 }
 
 /// A TLS-serialized GroupInfo as the pinned check `external-join-from` takes it, without joining:
@@ -613,8 +716,9 @@ pub fn external_commit(group: &MlsGroup, staged: &StagedCommit, ctx: &Context) -
 
 /// Describe a staged commit the way [`dsip_messaging::checks::check_roster_change`] takes it: `{committer, roster,
 /// adds, removes}`, read before the commit is merged. `roster` holds the leaves that authenticate; a removed leaf that
-/// no longer does is `{identity: "", device: <its credential>, delegation_valid: false}`, and an added leaf that does
-/// not authenticate is left out (M§6.2 refuses it on its own).
+/// no longer does is `{identity: "", device: <its credential>, delegation_valid: false}`; an added leaf whose
+/// delegation has run out is named by its subject, and one its subject did not sign is left out (M§6.2 refuses it on
+/// its own, the pinned `commit-leaves`).
 ///
 /// Spec: M§7.3 — members enforce the roster rules themselves, the hub's check being defense in depth (spec-gap 126).
 pub fn roster_change(group: &MlsGroup, staged: &StagedCommit, ctx: &Context, committer: &str) -> Value {
@@ -623,10 +727,12 @@ pub fn roster_change(group: &MlsGroup, staged: &StagedCommit, ctx: &Context, com
         .filter_map(|m| member_identity(group, m.index, ctx).ok())
         .map(|w| json!({"identity": w.identity, "device": w.device}))
         .collect();
+    // an added leaf whose delegation has run out is its subject's all the same (M§6.2, spec-gap 222: a member merges it)
     let adds: Vec<Value> = staged
         .add_proposals()
-        .filter_map(|a| authenticate_leaf_node(a.add_proposal().key_package().leaf_node(), ctx).ok())
-        .map(|w| json!({"identity": w.identity, "device": w.device}))
+        .map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, false))
+        .filter(|l| l["delegation"] != "invalid")
+        .map(|l| json!({"identity": l["identity"], "device": l["device"]}))
         .collect();
     let removes: Vec<Value> = staged
         .remove_proposals()
@@ -817,7 +923,8 @@ impl HubView {
 
     /// Validate a commit and describe it as the hub state machine's `deposit.commit` (M§6.5, M§7.3, M§7.4):
     /// `{adds: [{identity, device}], removes: [{identity, device, delegation_valid}], valid, external, moves_to?}`.
-    /// A commit that fails MLS validation or leaf authentication is `valid: false`; a valid one is merged. A valid
+    /// A commit that fails MLS validation, leaf authentication or the pinned `commit-leaves` (then with its `code`) is
+    /// `valid: false`; a valid one is merged. A valid
     /// standalone proposal is stored for the commit that covers it and described as `{proposal: true, valid: true}`.
     pub fn observe_commit(&mut self, bytes: &[u8], ctx: &Context) -> Result<Value, MlsError> {
         let msg = MlsMessageIn::tls_deserialize(&mut &bytes[..]).map_err(err("commit bytes"))?;
@@ -827,6 +934,10 @@ impl HubView {
             Err(_) => return Ok(json!({"adds": [], "removes": [], "valid": false})),
         };
         let external = !matches!(processed.sender(), Sender::Member(_));
+        let committer = match processed.sender() {
+            Sender::Member(i) => Some(*i),
+            _ => None,
+        };
         let staged = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged) => staged,
             ProcessedMessageContent::ProposalMessage(qp) => {
@@ -845,6 +956,15 @@ impl HubView {
                 return Ok(json!({"adds": [], "removes": [], "valid": false}));
             }
             moves_to = update["effective"]["moves_to"].as_str().map(String::from);
+        }
+        if let Some(sender) = committer {
+            // M§6.2 (2.0, spec-gap 222): every leaf a member's commit brings validates, a leaf is replaced only by
+            // one of the same device and identity, and the commit comes from a leaf whose delegation is live, or
+            // does nothing but replace that leaf with a live one; a commit that fails is not ordered
+            let v = dsip_messaging::checks::check_commit_leaves(&commit_leaves(&self.group, &staged, sender, ctx, "hub"));
+            if v["verdict"] != "accept" {
+                return Ok(json!({"adds": [], "removes": [], "valid": false, "code": v["code"]}));
+            }
         }
         let mut adds = vec![];
         if external {

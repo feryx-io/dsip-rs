@@ -2477,6 +2477,10 @@ fn hub_deposit(
         let view = st.views.get_mut(&group);
         let commit = view.map(|v| v.observe_commit(&bytes, &ctx).unwrap_or(json!({"adds": [], "removes": [], "valid": false})));
         if let Some(c) = commit {
+            if let Some(code) = c["code"].as_str() {
+                // M§6.2 (2.0, spec-gap 222): the pinned `commit-leaves`; the hub machine refuses it `policy.blocked`
+                tracing::info!("commit from {identity} in {group} fails {code}");
+            }
             if c.get("adds").is_some() {
                 deposit["commit"] = c;
             }

@@ -2,7 +2,8 @@
 //! joined and its members authenticated; a commit's sender, adds, removes and conversation change checked, then
 //! merged; an application message's object checked; a proposal stored.
 //!
-//! Spec: M§6.2 (every leaf authenticated; a lapsed leaf's content is unauthenticated), M§6.5, M§6.8 and spec-gap 62
+//! Spec: M§6.2 (every leaf authenticated; a lapsed leaf's content is unauthenticated; the leaves a commit brings and
+//! the leaf it comes from, the pinned `commit-leaves`, spec-gap 222), M§6.5, M§6.8 and spec-gap 62
 //! (an external join checked as the hub checked it), M§7.3 and spec-gap 126 (a commit failing the roster rules is not
 //! merged), M§7.3 "Leaving" and spec-gap 125 (a member's own Remove proposals), M§7.4 and spec-gap 60 (a commit may
 //! change the hub and nothing else in `dsip_conversation`), M§8.1 (unknown objects are ignored), C§5, C§9.
@@ -146,6 +147,10 @@ pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mu
         Sender::Member(idx) if who.is_none() => Some(leaf_device(group, *idx)),
         _ => None,
     };
+    let committer = match processed.sender() {
+        Sender::Member(idx) => Some(*idx),
+        _ => None,
+    };
     let external = matches!(processed.sender(), Sender::NewMemberCommit);
     let from_recorder = who.as_ref().is_some_and(|w| w.is_recorder());
     let (mut sender, sender_device, sender_capabilities) = who.map(|w| (w.identity, w.device, w.capabilities)).unwrap_or_default();
@@ -201,6 +206,23 @@ pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mu
                 sender = described["joiner"]["identity"].as_str().unwrap_or("").to_string();
                 joined_externally.push(format!("{}#{}", sender, described["joiner"]["device"].as_str().unwrap_or("")));
             }
+            let mut brought = vec![];
+            if let Some(idx) = committer {
+                // M§6.2 (2.0, spec-gap 222): a member does not merge a commit that brings a leaf whose delegation its
+                // subject did not sign for that device and key, that replaces a leaf with another's, or that comes
+                // from such a leaf. A delegation that has run out is no reason: members share no clock, and the hub
+                // ordered the commit. Such a leaf is in the group, unauthenticated
+                let described = dsip_mls::commit_leaves(group.public_group(), &staged, idx, ctx, "member");
+                let v = dsip_messaging::checks::check_commit_leaves(&described);
+                if v["verdict"] != "accept" {
+                    return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
+                }
+                if sender.is_empty() {
+                    // a commit from a lapsed leaf is its identity's, at whatever time a member processes it
+                    sender = described["sender"]["identity"].as_str().unwrap_or("").to_string();
+                }
+                brought = described["adds"].as_array().cloned().unwrap_or_default();
+            }
             let rc = dsip_messaging::checks::check_roster_change(&dsip_mls::roster_change(group, &staged, ctx, &sender));
             if rc["verdict"] != "accept" {
                 // M§7.3 (spec-gap 126): every member enforces the roster rules itself; a commit failing them is not merged
@@ -208,12 +230,8 @@ pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mu
             }
             let added: Vec<String> = joined_externally
                 .into_iter()
-                .chain(
-                    staged
-                        .add_proposals()
-                        .filter_map(|a| dsip_mls::authenticate_leaf_node(a.add_proposal().key_package().leaf_node(), ctx).ok())
-                        .map(|w| format!("{}#{}", w.identity, w.device)),
-                )
+                // every leaf added, a lapsed one too: it is in the group (M§6.2)
+                .chain(brought.iter().map(|a| format!("{}#{}", a["identity"].as_str().unwrap_or(""), a["device"].as_str().unwrap_or(""))))
                 .collect();
             let removed_leaves: Vec<LeafNodeIndex> = staged.remove_proposals().map(|r| r.remove_proposal().removed()).collect();
             let left = left_identities(group, &staged, ctx);
