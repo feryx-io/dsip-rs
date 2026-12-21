@@ -7,6 +7,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- `dsip-relay`: a connection that cannot be accepted no longer ends the listener; the TLS handshake, the request
+  head and the WebSocket upgrade each have the ten seconds a `hello` has.
+- `dsip-relay`: a `delegation-revocation` ends a binding or a wake registration only of a device that acts for its
+  subject (§7.4, W§4.3). `Wakes::identity_of` (`dsip-transport`) says which identity a device registered for.
+- `dsip-phone`: `Phone::revoke_grants_to` withdraws every grant to the identity, including one the first
+  revocation's key rotation re-issued (P§12.5).
+
 ## [2026-12-19] — workspace release
 
 A device that revoked a grant can give its contact a new one without the contact introducing itself again, until the

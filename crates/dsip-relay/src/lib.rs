@@ -256,10 +256,24 @@ impl RelayServer {
     /// request answered from `routes` (the browser client, `/config.json`, `/turn`, the hints proxy).
     pub async fn serve_tls(&self, listener: TcpListener, acceptor: tokio_rustls::TlsAcceptor, routes: Arc<www::Routes>) -> Result<()> {
         loop {
-            let (tcp, peer) = listener.accept().await?;
+            // One connection that cannot be accepted (no descriptors left, a reset before accept) is not the
+            // listener's end: the relay goes on serving the connections it has, and tries again.
+            let (tcp, peer) = match listener.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("accepting a connection: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let (acceptor, relay, routes) = (acceptor.clone(), self.clone(), routes.clone());
             tokio::spawn(async move {
-                match acceptor.accept(tcp).await {
+                // The TLS handshake has the time a `hello` has (§13.2): a peer that opens and says nothing is closed.
+                let tls = match tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_S), acceptor.accept(tcp)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no TLS handshake in time")),
+                };
+                match tls {
                     Ok(tls_stream) => match www::dispatch(tls_stream, &routes, peer.ip()).await {
                         Ok(www::First::WebSocket(stream)) => {
                             if let Err(e) = relay.accept(stream, &peer.to_string()).await {
@@ -281,8 +295,11 @@ impl RelayServer {
     /// Serve one connection over `stream` (already through TLS, or an in-process pipe): the WebSocket upgrade, then
     /// [`RelayServer::connection`]. `peer` names it in log lines.
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, peer: &str) -> Result<()> {
-        let ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config())).await?;
-        self.connection(ws, peer).await
+        let upgrade = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()));
+        let Ok(ws) = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_S), upgrade).await else {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no WebSocket upgrade in time").into());
+        };
+        self.connection(ws?, peer).await
     }
 }
 
@@ -502,11 +519,14 @@ impl State {
         if !self.revocations.contains(&inb.envelope) {
             self.revocations.push(inb.envelope.clone());
         }
-        if self.devices.remove(&revoked).is_some() {
+        // §7.4: a revocation ends the subject's own delegation and nothing else. A record naming a device that acts
+        // for another identity is kept, and changes nothing here: that device's binding and registration are its
+        // own identity's to end.
+        if self.tracker.devices.get(&revoked) == Some(&subject) && self.devices.remove(&revoked).is_some() {
             tracing::info!("closed the binding of revoked device {revoked}");
         }
         let State { wakes, key, .. } = self;
-        if let Some(w) = wakes.as_mut() {
+        if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(&revoked) == Some(subject.as_str())) {
             w.revoked(&revoked, key, now_s()); // W§4.3
         }
     }

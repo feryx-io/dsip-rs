@@ -332,6 +332,11 @@ impl Wakes {
         }
     }
 
+    /// The identity `device` registered or left a schedule for, if it did either. Spec: W§4.2, W§4.5
+    pub fn identity_of(&self, device: &str) -> Option<&str> {
+        self.records.get(device).map(|r| r.identity.as_str()).or_else(|| self.schedule_of.get(device).map(String::as_str))
+    }
+
     /// `device`'s delegation was revoked (§7.4). Spec: W§4.3
     pub fn revoked(&mut self, device: &str, key: &KeyPair, now: i64) {
         self.drop_schedule(device); // W§4.5
