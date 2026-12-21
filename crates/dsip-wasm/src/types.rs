@@ -34,7 +34,7 @@ export type Emission =
     | { refused: "invalid-state" | "unknown-session" | "unknown-introduction" | "invalid-audience" | "unknown-grant" | "not-a-renewal" | "update-pending" | "no-pending-update" }
     | { revoke: string[] }
     | { keys: "rotated" | "seen"; scope: string; epoch: number }
-    | { drop: "ended-session" | "duplicate-introduction" | "unknown-introduction" | "stale-update-reply" | "unknown-about" | "leg-terminated" | "not-attempt-scoped" }
+    | { drop: "ended-session" | "not-a-party" | "duplicate-introduction" | "unknown-introduction" | "stale-update-reply" | "unknown-about" | "leg-terminated" | "not-attempt-scoped" }
     | { deliver: { leg: string; type: string; reason?: string; id?: string } }
     | { dequeue: { to: string; type: string; why: "expired" | "cancelled" } }
     | { forward: { type: string; status?: string; reason?: string; from: string } };

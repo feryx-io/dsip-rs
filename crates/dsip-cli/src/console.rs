@@ -610,7 +610,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                             println!("→ {msg_type:<8} to {}  session …{}", short(&to), sid8(&session));
                             print_state(&agent, &session);
                         }
-                        AgentEvent::Received { message, identity, display_name, payload } => {
+                        AgentEvent::Received { message, identity, display_name, payload, .. } => {
                             let name = display_name.map(|n| format!(" \"{n}\"")).unwrap_or_default();
                             let extra = match message.msg_type.as_str() {
                                 "progress" => format!(" status={}", message.status.clone().unwrap_or_default()),

@@ -494,6 +494,8 @@ impl std::fmt::Display for Refusal {
 pub enum DropReason {
     /// The session has ended.
     EndedSession,
+    /// §12.2: an `error` about a session from a sender that is no party to it.
+    NotAParty,
     /// The introduction was already received.
     DuplicateIntroduction,
     /// No such introduction.
@@ -513,6 +515,7 @@ impl DropReason {
     pub fn as_str(self) -> &'static str {
         match self {
             DropReason::EndedSession => "ended-session",
+            DropReason::NotAParty => "not-a-party",
             DropReason::DuplicateIntroduction => "duplicate-introduction",
             DropReason::UnknownIntroduction => "unknown-introduction",
             DropReason::StaleUpdateReply => "stale-update-reply",

@@ -584,3 +584,59 @@ fn candidates_gathered_together_ride_in_one_info() {
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0]["data"]["candidates"].as_array().map(Vec::len), Some(3));
 }
+
+fn deliver(a: &mut Side, frame: &str) {
+    let ev = a.core.inbound(frame, NOW).unwrap();
+    let out = a.calls.observe(&mut a.core, ev, NOW).unwrap();
+    a.take(out);
+}
+
+/// §12.2: an answer signed for an identity the invite did not name changes nothing: the attempt is still the callee's
+/// to answer, and no description of it reaches the media host.
+#[test]
+fn an_answer_from_another_identity_is_not_the_calls() {
+    let template = {
+        let (mut a, mut b) = pair(AnswerPolicy::Accept);
+        let _ = place(&mut a, &b);
+        pump(&mut a, &mut b);
+        b.sent_of("answer")[0].clone()
+    };
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    let mut other = Side::new(9, "Carol", CallsConfig::default(), CoreConfig::default());
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!(a.state(&sid), Some(SessionState::Proceeding));
+    let media_before = a.media.len();
+
+    let mut t = template;
+    for k in ["id", "from", "issued_at", "expires_at"] {
+        t.as_object_mut().unwrap().remove(k);
+    }
+    t["session"] = sid.clone().into();
+    let frame = other.core.sign_payload(t, NOW, 30).unwrap();
+    deliver(&mut a, &frame);
+
+    assert_eq!(a.state(&sid), Some(SessionState::Proceeding), "still ringing at the callee");
+    assert_eq!(a.media.len(), media_before, "nothing of it reached the media host: {:?}", a.media);
+    assert_eq!(a.core.endpoint().session(&sid).unwrap().answered_device, None);
+    let (_, last) = a.sent.last().expect("an answer to it");
+    assert_eq!((last["type"].as_str(), last["reason"].as_str()), (Some("error"), Some("session.unknown-session")), "{last}");
+}
+
+/// §12.2: a bye signed for another identity ends the call at neither side.
+#[test]
+fn a_bye_from_another_identity_ends_nothing() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let mut other = Side::new(9, "Carol", CallsConfig::default(), CoreConfig::default());
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!((a.state(&sid), b.state(&sid)), (Some(SessionState::Active), Some(SessionState::Active)));
+    let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+    for side in [&mut a, &mut b] {
+        let to = side.core.keys().device.did();
+        let bye = json!({"dsip": dsip, "type": "bye", "to": to, "session": sid, "reason": "user.hangup"});
+        let frame = other.core.sign_payload(bye, NOW, 30).unwrap();
+        deliver(side, &frame);
+    }
+    assert_eq!((a.state(&sid), b.state(&sid)), (Some(SessionState::Active), Some(SessionState::Active)));
+}

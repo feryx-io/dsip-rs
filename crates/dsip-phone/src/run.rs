@@ -363,6 +363,8 @@ impl Runner {
                         let _ = reply.send(self.agent.read_reply(&in_reply_to, &frame).map_err(Into::into));
                     }
                 }
+                // §12.2: a message the engine refused says nothing about the call it names
+                AgentEvent::Received { refused: true, .. } => {}
                 AgentEvent::Received { message, identity, display_name, .. } => {
                     let sid = message.session_id().to_string();
                     if let Some(r) = &message.reason {

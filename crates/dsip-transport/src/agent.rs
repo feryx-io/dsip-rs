@@ -69,6 +69,8 @@ pub enum AgentEvent {
         display_name: Option<String>,
         /// Full decoded payload (SDP, candidates, policy live here).
         payload: serde_json::Value,
+        /// The engine refused the message (§12.2): a host applies nothing of it.
+        refused: bool,
     },
     /// An inbound frame was rejected (code, detail).
     Rejected(String, String),
@@ -534,6 +536,9 @@ impl Agent {
         if routed {
             tracing::info!("call {sid} to {to} through their relay {relay_url}");
             self.routes.insert(sid.clone(), (relay_url.to_string(), now_s(), false));
+            // §12.2: this session's invite goes through their relay, whose transport.* errors about it count
+            let did = self.peers[relay_url].relay.did.clone();
+            self.core.endpoint_mut().set_session_relay(&sid, &did);
         }
         self.act(out).await?;
         Ok(sid)
@@ -751,11 +756,11 @@ impl Agent {
                     self.events.push(AgentEvent::Sent { msg_type, session, to });
                 }
                 CoreEvent::Emission(em) => self.events.push(AgentEvent::Emission(em)),
-                CoreEvent::Received { message, identity, display_name, payload } => {
+                CoreEvent::Received { message, identity, display_name, payload, refused } => {
                     if payload["type"] == "error" && payload["reason"] == "transport.replaced" && identity == self.conn.relay.did {
                         self.replaced = true; // §13.2: our relay is about to close this connection
                     }
-                    self.events.push(AgentEvent::Received { message, identity, display_name, payload })
+                    self.events.push(AgentEvent::Received { message, identity, display_name, payload, refused })
                 }
                 CoreEvent::Rejected { code, detail } => self.events.push(AgentEvent::Rejected(code, detail)),
                 CoreEvent::MediaKeys { session, offer_id, answer_id, pq_offer, pq_answer } => {

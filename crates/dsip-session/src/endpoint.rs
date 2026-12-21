@@ -102,6 +102,8 @@ pub struct Session {
     pub invite_expires_at: Option<i64>,
     /// Initiator: the device whose answer was accepted.
     pub answered_device: Option<String>,
+    /// Initiator: the relay the invite went through, whose `transport.*` errors about the session count (§12.2).
+    pub relay: Option<String>,
     /// Outstanding update, if any.
     pub outstanding: Option<Outstanding>,
     /// The outstanding update's `expires_at`: unanswered then, it lapses (§12.8 rule 7).
@@ -122,6 +124,7 @@ impl Session {
             invite_to: None,
             invite_expires_at: None,
             answered_device: None,
+            relay: None,
             outstanding: None,
             update_expires_at: 0,
             cancelled: false,
@@ -162,8 +165,11 @@ pub struct EndpointConfig {
     pub device: String,
     /// The identity this device acts for.
     pub identity: String,
-    /// Known device→identity mapping (for glare detection, §12.6).
+    /// Known device→identity mapping (who may send in a session, §12.2; glare detection, §12.6).
     pub identities: HashMap<String, String>,
+    /// The relay this endpoint's invites go through, if any (§12.2). A host that places a call through another relay
+    /// says so with [`Endpoint::set_session_relay`].
+    pub relay: Option<String>,
     /// Clock at construction.
     pub start: i64,
     /// T-Establish (clamped to bounds).
@@ -204,6 +210,7 @@ impl EndpointConfig {
                 .and_then(Value::as_object)
                 .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
                 .unwrap_or_default(),
+            relay: ctx.get("relay").and_then(Value::as_str).map(String::from),
             start: ctx.get("start").and_then(Value::as_i64).unwrap_or(0),
             t_establish: t("t_establish", T_ESTABLISH),
             t_ring: t("t_ring", T_RING),
@@ -404,6 +411,17 @@ impl Endpoint {
     /// Record that `device` acts for `identity` (learned from a verified delegation). Spec: §7.4, §12.6.
     pub fn learn_identity(&mut self, device: &str, identity: &str) {
         self.cfg.identities.insert(device.into(), identity.into());
+    }
+
+    /// The relay this endpoint's invites go through from now on, or none (§12.2): the sessions placed afterwards take
+    /// its `transport.*` errors.
+    pub fn set_relay(&mut self, relay: Option<String>) {
+        self.cfg.relay = relay;
+    }
+
+    /// Session `id` was placed through `relay`, not the endpoint's own (§12.2). Returns whether the session is held.
+    pub fn set_session_relay(&mut self, id: &str, relay: &str) -> bool {
+        self.sessions.get_mut(id).map(|s| s.relay = Some(relay.into())).is_some()
     }
 
     /// Known device → identity mapping.
@@ -735,6 +753,7 @@ impl Endpoint {
                 }
                 let mut s = Session::new(session, Role::Initiator, SessionState::Inviting, to);
                 s.invite_to = Some(to.clone());
+                s.relay = self.cfg.relay.clone();
                 self.sessions.insert(session.clone(), s);
                 // §19.4: the grantee MAY reference a held grant in a future invite to aid stateless relays
                 let held = self.contacts.held_from(self.identity_of(to), self.now);
@@ -1059,11 +1078,20 @@ impl Endpoint {
         }
         if t == "error" {
             let r = m.reason.clone().unwrap_or_default();
+            let held = m.session.as_ref().and_then(|sid| self.sessions.get(sid));
+            if held.is_some_and(|s| !self.error_sender(s, m)) {
+                // §12.2 (spec-gap 217): an error about a session from neither its other party nor the relay its
+                // invite went through (a relay's only with a transport.* reason) is dropped, and never answered
+                self.emit(Emission::Drop(DropReason::NotAParty));
+                return;
+            }
             // §12.7 rule 6 (spec-gap 76): the relay's own `transport.no-response` is the attempt outcome when
             // every leg stayed silent; no cancel follows — the relay has closed every leg
             let attempt = m.session.as_ref().filter(|sid| {
                 self.sessions.get(*sid).is_some_and(|s| {
-                    s.role == Role::Initiator && matches!(s.state, SessionState::Inviting | SessionState::Proceeding)
+                    s.role == Role::Initiator
+                        && s.relay.as_deref() == Some(m.from.as_str())
+                        && matches!(s.state, SessionState::Inviting | SessionState::Proceeding)
                 })
             });
             if let (true, Some(sid)) = (r == "transport.no-response", attempt) {
@@ -1083,15 +1111,20 @@ impl Endpoint {
         if t == "presence" {
             return self.recv_own_record(m);
         }
-        if t == "reject" && m.session.as_ref().is_some_and(|sid| self.contacts.pending_sent.contains_key(sid)) {
-            // §19.4 outcome 2: rejection addressed to the introduction id
+        if t == "reject"
+            && m.session.as_ref().and_then(|sid| self.contacts.pending_sent.get(sid)).is_some_and(|to| self.identity_of(&m.from) == self.identity_of(to))
+        {
+            // §19.4 outcome 2: rejection addressed to the introduction id, from the identity it was sent to (§12.2,
+            // spec-gap 217); anyone else's names no session below
             self.contacts.pending_sent.remove(m.session.as_deref().unwrap_or(""));
             let reason = resolve_reason(m.reason.as_deref().unwrap_or(""), "reject").effective;
             self.ui(UiEvent::IntroductionRejected { reason: reason.clone() });
             return;
         }
-        let Some(s) = m.session.as_ref().and_then(|sid| self.sessions.get(sid)).cloned() else {
-            self.error(m, "session.unknown-session"); // §12.2
+        // §12.2: an unknown session; a held one named by a sender that is no party to it is answered the same way, and
+        // nothing of the session changes (spec-gap 217)
+        let Some(s) = m.session.as_ref().and_then(|sid| self.sessions.get(sid)).filter(|s| self.party(s, m)).cloned() else {
+            self.error(m, "session.unknown-session");
             return;
         };
         if s.state == SessionState::Ended {
@@ -1122,6 +1155,52 @@ impl Endpoint {
             "info" => self.recv_info(&s, m),
             "bye" => self.recv_bye(&s, m),
             _ => self.error(m, "session.invalid-state"),
+        }
+    }
+
+    /// Spec: §12.2 — `did` is on the invited side of a session this endpoint initiated: the device or identity the
+    /// invite named, or a device acting for the identity it named.
+    fn invited_side(&self, s: &Session, did: &str) -> bool {
+        let to = s.invite_to.as_deref().unwrap_or("");
+        if self.cfg.identities.contains_key(to) {
+            return did == to; // the invite named a device: that device only
+        }
+        did == to || self.identity_of(did) == to
+    }
+
+    /// Spec: §12.2 (spec-gap 217) — may the sender of `m` send it in session `s`? Before an answer is applied the
+    /// responder side is every device of the invited side (the legs, §12.7); `update`, `info`, `bye` and the replies to
+    /// an update pass only between the initiating device and the answering device; `cancel` is any device's of the
+    /// initiator (§12.11).
+    fn party(&self, s: &Session, m: &Message) -> bool {
+        let (from, t) = (m.from.as_str(), m.msg_type.as_str());
+        if s.role == Role::Responder {
+            if t == "cancel" {
+                return self.identity_of(from) == self.identity_of(&s.peer);
+            }
+            return from == s.peer;
+        }
+        if !self.invited_side(s, from) {
+            return false;
+        }
+        match &s.answered_device {
+            // a leg's message: the state decides what becomes of it (§12.7 rules 4, 5)
+            Some(_) if matches!(t, "progress" | "answer" | "reject") && m.in_reply_to.is_none() => true,
+            Some(d) => from == d,
+            None => true,
+        }
+    }
+
+    /// Spec: §12.2 — a session-scoped `error` is the other party's, or the relay's the invite went through with a
+    /// `transport.*` reason.
+    fn error_sender(&self, s: &Session, m: &Message) -> bool {
+        if s.relay.as_deref().or(self.cfg.relay.as_deref().filter(|_| s.role == Role::Responder)) == Some(m.from.as_str()) {
+            return m.reason.as_deref().is_some_and(|r| r.starts_with("transport."));
+        }
+        match (&s.role, &s.answered_device) {
+            (Role::Responder, _) => m.from == s.peer,
+            (_, Some(d)) => m.from == *d,
+            (_, None) => self.invited_side(s, &m.from),
         }
     }
 

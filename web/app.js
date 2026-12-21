@@ -523,6 +523,7 @@ async function saveContacts() { await store.set(key('contacts'), contacts); rend
 async function onReceived(r) {
   const m = r.message, p = r.payload;
   log(`← ${m.type.padEnd(12)} from ${short(r.identity)}${r.display_name ? ` "${r.display_name}"` : ''}  ✓ signature · delegation · replay · schema`, '§10.2');
+  if (r.refused) { log(`   refused: not this session's to send`, '§12.2'); return; }   // the engine applied nothing of it
   if (m.type === 'introduction') {
     // what the request will show: the stated purpose (a claim) and the introducer's §18.1 basis
     purposes[m.id] = { purpose: p.purpose || '', basis: verification_basis(r.identity, (p.identity && p.identity.claims) || []) };
