@@ -9,8 +9,8 @@
 //! comes back to a hub it left (spec-gap 128).
 //!
 //! Impl: MLS is abstracted — a deposit event carries the epoch, a digest of the MLS bytes, and for
-//! a commit its adds, removes, validity and whether it is external. Refusals without a
-//! profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
+//! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries.
+//! Refusals without a profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -192,6 +192,30 @@ impl Hub {
         view.get("group").is_some_and(|g| g.as_str() != self.group.as_deref())
     }
 
+    /// The roster as `commit` (`{adds, removes}`) would leave it: its removes, then its adds, applied to the hub's.
+    fn roster_with(&self, commit: &Value) -> BTreeMap<String, BTreeSet<String>> {
+        let mut after = self.roster.clone();
+        for r in commit["removes"].as_array().into_iter().flatten() {
+            if let Some(devs) = after.get_mut(&s(&r["identity"])) {
+                devs.remove(&s(&r["device"]));
+            }
+        }
+        for a in commit["adds"].as_array().into_iter().flatten() {
+            after.entry(s(&a["identity"])).or_default().insert(s(&a["device"]));
+        }
+        after.retain(|_, devs| !devs.is_empty());
+        after
+    }
+
+    /// The roster as `commit`, a deposit's `commit` (`{adds, removes}`), would leave it, `{identity: [device]}`: what
+    /// a host gives as the roster of a GroupInfo carried on that commit (`commit.group_info.roster`) when the
+    /// GroupInfo has the tree hash and the confirmed transcript hash of its view after the commit.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 221) — a carried GroupInfo is checked against the view as the commit leaves it.
+    pub fn roster_after(&self, commit: &Value) -> Value {
+        json!(self.roster_with(commit))
+    }
+
     /// Name the group this hub state is for: a host whose saved state predates the field sets it when it restores.
     pub fn set_group(&mut self, group: &str) {
         self.group = Some(group.to_string());
@@ -305,6 +329,19 @@ impl Hub {
         }
         let adds: Vec<&Value> = commit["adds"].as_array().into_iter().flatten().collect();
         let removes: Vec<&Value> = commit["removes"].as_array().into_iter().flatten().collect();
+        // M§6.5 rule 1 (2.0, spec-gap 221): a GroupInfo carried on a commit (`group_info` present; null is one that
+        // could not be read) is of the group as the commit leaves it, or the commit is refused; nothing has changed yet
+        let carried = commit.get("group_info");
+        if let Some(gi) = carried {
+            let after = self.roster_with(commit);
+            if self.names_another_group(gi)
+                || gi["epoch"].as_i64() != Some(self.epoch + 1)
+                || roster_of(&gi["roster"]) != after
+                || !after.get(&ident).is_some_and(|devs| devs.contains(&s(&d["device"])))
+            {
+                return Self::error(d, "policy.blocked");
+            }
+        }
         let mut out = self.sequence(d, &targets);
         let before = self.roster.clone();
         for r in &removes {
@@ -344,6 +381,12 @@ impl Hub {
                     out.push(json!({"fanout": {"to": i, "seq": seq, "class": "welcome"}}));
                 }
             }
+        }
+        if carried.is_some() {
+            // M§6.5 rule 1 (2.0, spec-gap 221): kept as the group's latest and handed on as a deposited one is, after
+            // the commit: to the group as it now is
+            self.group_info = true;
+            out.extend(self.roster.keys().map(|i| json!({"fanout": {"to": i, "class": "group-info"}})));
         }
         out
     }

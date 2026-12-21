@@ -90,14 +90,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   accepted GroupInfo (only when a group comes back, spec-gap 128), and a refused deposit is not kept for fan-out.
   The hub trace machine (`dsip_messaging::hub::Hub`) takes `context.group` and a `group-info` deposit's `view`
   (`Hub::set_group`, `Hub::is_moved`); `HubView::group_id`, `same_state`, `group_info_signer` (`dsip-mls`). A
-  `group_info` carried on a commit is compared with the view after the commit and logged when it differs; the hub
-  keeps and hands on only the GroupInfo of a `group-info` deposit, as before.
+  `group_info` carried on a commit is checked with the commit, by the same tests against the view as the commit
+  leaves it (its tree is its own, or the one the commit's `ratchet_tree_blob` names): when one fails, or the
+  GroupInfo cannot be read, the commit is refused `policy.blocked` and nothing changes. The carried GroupInfo of a
+  commit the hub orders is kept as the group's latest and forwarded to the members' mailboxes as a `group-info`
+  item, after the commit. The trace machine takes `commit.group_info` (`Hub::roster_after`). The messaging device
+  sends no `group_info` on its commits and deposits its `group-info` as before.
 - **A hub's view changes only by a commit it orders** (M§6.5 rule 2). A deposit the hub refuses, for any reason,
   leaves its epoch, tree, pending proposals and kept GroupInfo as they were, so the next valid commit for that epoch
   is ordered.
 - The messaging device goes on with what waited for its `group-info` deposit when the hub answers
   `mailbox.stale-epoch` (another member's commit was ordered first; that member sends the newer GroupInfo).
-- `spec/` moves to the DSIP commit with the vectors (2,853).
+- `spec/` moves to the DSIP commit with the vectors (2,859).
 
 **Breaking:** `client_hello` takes the dialled URL; `Messenger::hello_frame` and the wasm `Endpoint.hello_frame` /
 `Messenger.hello_frame` take the URL first (`hello_frame(url, now)`); `verify_profile_frame` takes the receiver's

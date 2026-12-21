@@ -1,6 +1,8 @@
 //! The GroupInfo a hub keeps, and what a refused commit leaves behind, on a real mailbox and real MLS: a member's
 //! `group-info` deposit is taken only when it describes the group as the hub has it, and a commit the hub refuses
-//! changes nothing in its view, so the next commit for that epoch is ordered.
+//! changes nothing in its view, so the next commit for that epoch is ordered. A GroupInfo carried on a commit is checked
+//! with the commit: one that is not of the group as the commit leaves it has the commit refused, and one that is
+//! becomes the GroupInfo the hub keeps and hands on.
 //!
 //! Spec: M§6.5 rule 1 and rule 2 (2.0, spec-gap 221), M§7.3.
 
@@ -284,6 +286,75 @@ async fn a_refused_commit_changes_nothing_and_the_next_commit_for_the_epoch_is_o
     let built = commits::build(&w.alice.mls, &mut w.a, Change::Update).unwrap();
     let third = deposit(&mut w.alice, &hub, &gid, "handshake", built.fields(&[])).await;
     assert_eq!((said(&third).as_str(), third["seq"].as_i64()), ("accepted", Some(3)), "{third}");
+    drop(w.server);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// The fields of `built`'s handshake deposit, with `group_info` carried on it.
+fn carrying(built: &commits::Built, group_info: &str) -> Value {
+    let mut fields = built.fields(&[]);
+    fields["group_info"] = json!(group_info);
+    fields
+}
+
+#[tokio::test]
+async fn a_commit_carrying_a_group_info_of_the_epoch_before_is_refused_and_ordered_without_it() {
+    let mut w = world("carried-stale").await;
+    let (hub, gid) = (w.hub.clone(), w.gid.clone());
+    let kept = handed_on(&mut w.alice, &hub, &gid).await;
+
+    // the phone's GroupInfo of this epoch, on its commit that leaves it
+    let of_this_epoch = group_info(&w.phone, &w.p);
+    let built = commits::build(&w.phone.mls, &mut w.p, Change::Update).unwrap();
+    let refused = deposit(&mut w.phone, &hub, &gid, "handshake", carrying(&built, &of_this_epoch)).await;
+    assert_eq!(said(&refused), "policy.blocked", "{refused}");
+    // bytes that are no GroupInfo, likewise
+    let refused = deposit(&mut w.phone, &hub, &gid, "handshake", carrying(&built, &b64(b"not a group info"))).await;
+    assert_eq!(said(&refused), "policy.blocked", "{refused}");
+    assert_eq!(handed_on(&mut w.alice, &hub, &gid).await, kept, "the GroupInfo of a refused commit was not kept");
+
+    // the hub is as it was: the same commit, without the GroupInfo, is ordered
+    let ordered = deposit(&mut w.phone, &hub, &gid, "handshake", built.fields(&[])).await;
+    assert_eq!((said(&ordered).as_str(), ordered["seq"].as_i64()), ("accepted", Some(2)), "{ordered}");
+    w.p.merge_pending_commit(w.phone.mls.provider()).unwrap();
+    assert_eq!(handed_on(&mut w.alice, &hub, &gid).await, kept);
+    // and its view is the group's after that commit: the phone's GroupInfo of the new epoch is taken
+    let of_now = group_info(&w.phone, &w.p);
+    assert_eq!(said(&deposit(&mut w.phone, &hub, &gid, "group-info", json!({"mls": of_now})).await), "accepted");
+    drop(w.server);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn a_commit_carrying_the_group_info_it_leaves_is_ordered_and_the_group_info_kept_and_handed_on() {
+    let mut w = world("carried").await;
+    let (hub, gid) = (w.hub.clone(), w.gid.clone());
+    let kept = handed_on(&mut w.alice, &hub, &gid).await;
+
+    // the phone commits and sends the GroupInfo of the epoch its commit leaves, signed by its leaf, on the commit
+    let built = commits::build(&w.phone.mls, &mut w.p, Change::Update).unwrap();
+    w.p.merge_pending_commit(w.phone.mls.provider()).unwrap();
+    let carried = group_info(&w.phone, &w.p);
+    assert_ne!(Some(&carried), kept.as_ref());
+    // carried by another member's device than the one whose leaf signed it, the commit is not ordered
+    follow(&w.laptop, &mut w.l, &built.commit);
+    let laptops = group_info(&w.laptop, &w.l);
+    let refused = deposit(&mut w.phone, &hub, &gid, "handshake", carrying(&built, &laptops)).await;
+    assert_eq!(said(&refused), "policy.blocked", "{refused}");
+    assert_eq!(handed_on(&mut w.alice, &hub, &gid).await, kept);
+
+    let ordered = deposit(&mut w.phone, &hub, &gid, "handshake", carrying(&built, &carried)).await;
+    assert_eq!((said(&ordered).as_str(), ordered["seq"].as_i64()), ("accepted", Some(2)), "{ordered}");
+    // the hub's latest GroupInfo is the carried one, and it reached a member's mailbox with no `group-info` deposit
+    assert!(hands_on(&mut w.alice, &hub, &gid, &carried).await, "the carried GroupInfo was handed on");
+
+    // the hub's view is the group's: the next commit is ordered
+    follow(&w.alice, &mut w.a, &built.commit);
+    let built = commits::build(&w.alice.mls, &mut w.a, Change::Update).unwrap();
+    let next = deposit(&mut w.alice, &hub, &gid, "handshake", built.fields(&[])).await;
+    assert_eq!((said(&next).as_str(), next["seq"].as_i64()), ("accepted", Some(3)), "{next}");
+    // a commit without a GroupInfo leaves the one the hub keeps as it was
+    assert_eq!(handed_on(&mut w.alice, &hub, &gid).await.as_deref(), Some(carried.as_str()));
     drop(w.server);
     let _ = std::fs::remove_dir_all(&w.dir);
 }

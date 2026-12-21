@@ -2357,10 +2357,13 @@ impl HubSnapshot {
             Some(c) => st.conversations.insert(g.clone(), c),
             None => st.conversations.remove(&g),
         };
-        match (seq, self.latest) {
-            (Some(s), _) => st.fanout.remove(&(g, s)),
-            (None, Some(l)) => st.fanout.insert((g, -1), l),
-            (None, None) => st.fanout.remove(&(g, -1)),
+        if let Some(s) = seq {
+            st.fanout.remove(&(g.clone(), s));
+        }
+        // the latest GroupInfo too: a commit that was ordered may have carried one (M§6.5 rule 1)
+        match self.latest {
+            Some(l) => st.fanout.insert((g, -1), l),
+            None => st.fanout.remove(&(g, -1)),
         };
     }
 }
@@ -2479,6 +2482,29 @@ fn hub_deposit(
             }
         }
     }
+    let mut carried = None;
+    if let Some(gi) = p.get("group_info").filter(|_| deposit.get("commit").is_some()) {
+        // M§6.5 rule 1 (2.0, spec-gap 221): a GroupInfo on a commit is checked with the commit, by the tests a
+        // deposited one meets, against the view as the commit leaves it (the commit, when valid, is merged into the
+        // view by now). Its tree is its own or the one the commit's `ratchet_tree_blob` names (M§6.4). The hub machine
+        // compares group and epoch, and is given the roster the commit leaves for the GroupInfo's when the tree hash
+        // and the confirmed transcript hash are the view's and the signer is the committing device's leaf,
+        // authenticating (M§6.2); no roster otherwise, and nothing for a GroupInfo that cannot be read
+        let gi_bytes = gi.as_str().and_then(dsip_core::b64::decode).unwrap_or_default();
+        let tree = deposited_tree(st, p, &group);
+        let read = HubView::from_group_info_with_tree(&gi_bytes, tree.as_deref()).ok().map(|of| {
+            let same = st.views.get(&group).is_some_and(|own| own.same_state(&of)) && of.group_info_signer(&gi_bytes, &ctx).as_deref() == Some(device);
+            let roster = if same { st.hubs[&group].roster_after(&deposit["commit"]) } else { json!({}) };
+            json!({"group": dsip_core::b64::encode(of.group_id()), "epoch": of.epoch(), "roster": roster})
+        });
+        if read.is_none() {
+            tracing::info!("the group_info on a commit from {identity} in {group} was not read");
+        }
+        deposit["commit"]["group_info"] = read.unwrap_or(Value::Null);
+        // what is kept and handed on if the commit is ordered: as a `group-info` deposit of it would be
+        let tree_blob = p.get("ratchet_tree_blob").filter(|_| dsip_mls::group_info_has_tree(&gi_bytes) == Some(false));
+        carried = Some(Item::from_deposit(&json!({"class": "group-info", "group": group, "mls": gi, "ratchet_tree_blob": tree_blob}), &item.source, now));
+    }
     let hub = st.hubs.get_mut(&group).expect("hub");
     let emissions = hub.step(&json!({"deposit": deposit}));
     for e in &emissions {
@@ -2500,21 +2526,6 @@ fn hub_deposit(
         st.conversations.insert(group.clone(), view.conversation().unwrap_or(Value::Null));
         st.views.insert(group.clone(), view);
     }
-    if let Some(gi) = p["group_info"].as_str().filter(|_| deposit.get("commit").is_some()) {
-        // M§6.5 rule 1 (2.0, spec-gap 221): a GroupInfo on a commit is checked with the commit, against the view
-        // after it.
-        // Impl: this hub keeps and hands on only the GroupInfo of a `group-info` deposit, so one on a commit that
-        // does not describe the view is not kept either; the commit is ordered on its own validity.
-        let tree = st.views.get(&group).and_then(|v| v.ratchet_tree().ok());
-        let described = HubView::from_group_info_with_tree(&dsip_core::b64::decode(gi).unwrap_or_default(), tree.as_deref()).ok().is_some_and(|of| {
-            of.group_id() == dsip_core::b64::decode(&group).unwrap_or_default().as_slice()
-                && st.views.get(&group).is_some_and(|own| own.epoch() == of.epoch() && own.same_state(&of))
-                && of.group_info_signer(&dsip_core::b64::decode(gi).unwrap_or_default(), &ctx).as_deref() == Some(device)
-        });
-        if !described {
-            tracing::info!("the group_info on a commit from {identity} in {group} does not describe the group after it");
-        }
-    }
     if let Some(c) = deposit.get("commit").filter(|c| c["moves_to"].is_string()) {
         if emissions.iter().any(|e| e.get("accepted").is_some()) {
             tracing::info!("group {group} moves to hub {}: ordered here, refused from now on", c["moves_to"]);
@@ -2526,6 +2537,12 @@ fn hub_deposit(
     // Remember the payload so the fan-out can carry it: by seq, or as the latest of its class.
     let seq = emissions.iter().find_map(|e| e.get("accepted").and_then(|a| a.get("seq")).and_then(Value::as_i64));
     st.fanout.insert((group.clone(), seq.unwrap_or(-1)), item);
+    if let Some(gi) = carried.filter(|_| seq.is_some()) {
+        // M§6.5 rule 1 (2.0, spec-gap 221): the carried GroupInfo of a commit the hub orders is the group's latest, and
+        // is handed on after the commit
+        tracing::info!("the group_info on the commit at seq {} in {group} is the group's latest", seq.unwrap_or(-1));
+        st.fanout.insert((group.clone(), -1), gi);
+    }
     // M§9.3 (spec-gap 99): a newly accepted item is durable before anyone hears of it — the depositor's `accepted`
     // and the fan-out both wait for the write. If it fails, the deposit is undone and refused, and the sender
     // retries it (M§9.3) as if the hub had been unreachable.
