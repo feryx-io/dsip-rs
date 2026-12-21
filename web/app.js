@@ -654,9 +654,10 @@ async function onMediaRequest(m) {
         } else if (wantVideo && !call.screening) { await call.media.addVideo(); $('local').srcObject = call.media.localStream; }
         const sdp = await call.media.answer(m.offer, m.screening || call.screening);
         await engine.media({ kind: 'answer', session: m.session, sdp });
+        legAnswerSdp(m.session, sdp);
         break;
       }
-      case 'apply_answer': await call.media?.acceptAnswer(m.sdp); break;
+      case 'apply_answer': await call.media?.acceptAnswer(m.sdp); legAnswerSdp(m.session ?? call.sid, m.sdp); break;
       case 'remote_candidates': for (const c of m.candidates) await call.media?.addRemoteCandidate(c); break;
       case 'start_sending': await call.media?.resume(); break;   // §14.1: once the signed answer made the call active
       case 'hold_sending': await call.media?.hold(); break;      // C§4: a recording waits on acceptance
@@ -1148,6 +1149,15 @@ function legFrame(text, dir) {
     leg.answered_at = p.issued_at;
     leg.media = (p.media || []).map((m) => m.type).filter(Boolean);
   }
+}
+
+/** The media of a leg's applied answer, from the answer's SDP: a sealed answer (§10.4) shows no `media` in the frame
+ *  the record's evidence keeps, so the kinds are read from the m-lines the answer accepted (port not 0, RFC 3264). */
+function legAnswerSdp(sid, sdp) {
+  const leg = legs.get(sid);
+  if (!leg || !sdp || leg.media?.length) return;
+  const kinds = [...String(sdp).matchAll(/^m=(\w+) (\d+) /gm)].filter((m) => m[2] !== '0').map((m) => m[1]);
+  leg.media = [...new Set(kinds)];
 }
 
 /** After each engine step: a leg whose session became active was answered here; one that ended is recorded. */
