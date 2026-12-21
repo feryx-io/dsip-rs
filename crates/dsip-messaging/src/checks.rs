@@ -540,6 +540,69 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
 }
 
+/// Seconds after its delegation expired at which a member's device proposes a leaf's removal.
+///
+/// Spec: M§6.2 (2.0, spec-gap 222) — 7 days.
+pub const LAPSED_LEAF_REMOVAL_S: i64 = 604_800;
+
+/// The leaves a member commit brings and the leaf it is sent from, checked by the hub before it orders the commit
+/// (`at: "hub"`) and by every member before it merges it (any other `at`): `sender {identity, device, delegation}` (the
+/// committing leaf before the commit), `path?` (its new leaf, when the commit has an update path), `updates?
+/// [{before {identity, device}, after {identity, device, delegation}}]`, `adds? [{identity, device, delegation}]` and
+/// `removes?`. A `delegation` is `valid`, `lapsed` (signed by its subject for this device and key, no longer live) or,
+/// for any other value, `invalid`.
+///
+/// Spec: M§6.2 "Leaves a commit brings, and the leaf it comes from" (2.0, spec-gap 222), M§7.3 — a leaf passes at the
+/// hub when `valid`, at a member when `valid` or `lapsed` (members share no clock). The first that applies, each rule
+/// over every leaf before the next: an add that does not pass (`commit-add-unauthenticated`); a path or an update of
+/// another identity or device than the leaf it replaces (`commit-leaf-replaced`); a path or an update that does not
+/// pass (`commit-leaf-unauthenticated`); an `invalid` sender (`commit-sender-unauthenticated`); at the hub, a `lapsed`
+/// sender unless the commit has a path and no adds, removes or updates (`commit-sender-lapsed`): the renewal, late.
+/// Not for an external commit, which has no sender leaf ([`check_external_join`]).
+pub fn check_commit_leaves(inp: &Value) -> Value {
+    let hub = inp["at"] == "hub";
+    let passes = |l: &Value| matches!(l["delegation"].as_str(), Some("valid")) || (!hub && l["delegation"] == "lapsed");
+    let list = |k: &str| inp[k].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let sender = &inp["sender"];
+    if list("adds").iter().any(|a| !passes(a)) {
+        return reject("commit-add-unauthenticated", None);
+    }
+    let path = inp.get("path").filter(|p| p.is_object());
+    // every leaf that replaces one: the committer's own, then each Update's
+    let replaced: Vec<(&Value, &Value)> =
+        path.map(|p| (sender, p)).into_iter().chain(list("updates").iter().map(|u| (&u["before"], &u["after"]))).collect();
+    if replaced.iter().any(|(before, after)| after["identity"] != before["identity"] || after["device"] != before["device"]) {
+        return reject("commit-leaf-replaced", None);
+    }
+    if replaced.iter().any(|(_, after)| !passes(after)) {
+        return reject("commit-leaf-unauthenticated", None);
+    }
+    if !matches!(sender["delegation"].as_str(), Some("valid" | "lapsed")) {
+        return reject("commit-sender-unauthenticated", None); // at the hub and at a member alike: no clock is involved
+    }
+    if hub && sender["delegation"] == "lapsed" {
+        let renewal = path.is_some() && ["adds", "removes", "updates"].iter().all(|k| list(k).is_empty());
+        if !renewal {
+            return reject("commit-sender-lapsed", None);
+        }
+    }
+    accept()
+}
+
+/// Whether a member's device proposes the removal of a leaf that is no longer live: `{propose}`, from `state` (`live`,
+/// `expired` or `revoked`) and, for an expired leaf, `expired_for_s`.
+///
+/// Spec: M§6.2 (2.0, spec-gap 222) — a leaf of a revoked device (§7.5) is removed at once; one whose delegation expired
+/// [`LAPSED_LEAF_REMOVAL_S`] ago or more SHOULD be. An expiry of unknown age is not yet that old.
+pub fn lapsed_leaf(inp: &Value) -> Value {
+    let propose = match inp["state"].as_str() {
+        Some("revoked") => true,
+        Some("expired") => inp["expired_for_s"].as_i64().unwrap_or(0) >= LAPSED_LEAF_REMOVAL_S,
+        _ => false,
+    };
+    json!({"propose": propose})
+}
+
 /// Schema plus kind fallback for the `dsip_conversation` GroupContext extension.
 ///
 /// Spec: M§6.3 — an unknown conversation kind is handled as `group`.

@@ -24,7 +24,8 @@ pub enum Change<'a> {
     Add(&'a [KeyPackage]),
     /// Remove these leaves (M§7.3).
     Remove(&'a [LeafNodeIndex]),
-    /// Refresh this device's own leaf key material (post-compromise security).
+    /// Refresh this device's own leaf key material (post-compromise security), with the delegation the device holds now
+    /// in the new leaf (M§6.2 "Renewal").
     Update,
     /// Move the group to another hub, `{did, uri}`: `dsip_conversation.hub` and nothing else (M§7.4).
     MoveHub(&'a Value),
@@ -82,7 +83,7 @@ pub fn build_within<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, c
     let b = match &change {
         Change::Add(kps) => b.propose_adds(kps.iter().cloned()).force_self_update(true),
         Change::Remove(leaves) => b.propose_removals(leaves.iter().cloned()),
-        Change::Update => b.leaf_node_parameters(LeafNodeParameters::default()),
+        Change::Update => b.leaf_node_parameters(mls.leaf_parameters().map_err(|x| x.0)?),
         Change::Proposals => b,
         // a commit that moves the hub carries no welcome ([`build_inline`])
         Change::MoveHub(_) => return Err("a hub move with a welcome".into()),
@@ -119,7 +120,8 @@ fn build_inline<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, chang
             (commit, welcome)
         }
         Change::Update => {
-            let (commit, welcome, _) = group.self_update(provider, &signer, LeafNodeParameters::default()).map_err(|x| e(&x))?.into_messages();
+            // M§6.2 "Renewal": the new leaf carries the delegation the device holds now
+            let (commit, welcome, _) = group.self_update(provider, &signer, mls.leaf_parameters().map_err(|x| x.0)?).map_err(|x| e(&x))?.into_messages();
             (commit, welcome)
         }
         Change::MoveHub(hub) => (mls.move_hub_commit(group, hub).map_err(|x| x.0)?, None),

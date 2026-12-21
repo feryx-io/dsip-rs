@@ -611,3 +611,158 @@ fn readd_after_removal_on_real_mls() {
     };
     assert_eq!(app.into_bytes(), b"welcome back");
 }
+
+#[test]
+fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls() {
+    // M§6.2 (2.0, spec-gap 222): the pinned `commit-leaves`, its inputs read from real staged commits. The hub's view
+    // answers with the rule's code; a member describes the same commit with `at: member`.
+    use dsip_messaging::checks::check_commit_leaves;
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(NOW, &resolver);
+    let later = Context::new(NOW + 8 * 86400, &resolver); // every delegation here has run out by then
+    let caps = ["dsip.signaling", "dsip.messaging"];
+    let (alice, alice_dev) = device("alice", "alice-phone", &caps);
+    let (bob, bob_dev) = device("bob", "bob-phone", &caps);
+    let (bob_id, bob_key) = (KeyPair::from_fixture_name("bob"), KeyPair::from_fixture_name("bob-phone"));
+    let gid = ulid(60).into_bytes();
+    let conv = json!({"conversation": ulid(61), "kind": "group", "hub": {"did": HUB, "uri": "wss://mbx.alice.example/dsip"}, "successor_of": null});
+    let mut ag = alice_dev.create_group(&gid, &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let kp = authenticate_key_package(&bob_dev.key_package().unwrap(), alice_dev.provider(), &ctx).unwrap().0;
+    let (_, welcome, _) = ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
+    ag.merge_pending_commit(alice_dev.provider()).unwrap();
+    let mut bg = bob_dev.join(&bytes(&welcome)).unwrap();
+    let info = ag.export_group_info(alice_dev.provider().crypto(), &alice_dev.signer(), true).unwrap();
+    let mut view = HubView::from_group_info(&bytes(&info)).unwrap();
+    let epoch = view.epoch();
+
+    // what the hub says of a commit at `at`, and what Alice's device says of it, neither merging it
+    let mut judged = |commit: &[u8], at: &Context| {
+        let saved = view.save();
+        let hub = view.observe_commit(commit, at).unwrap();
+        view = HubView::load(&saved).unwrap(); // as a hub leaves its view when it refuses (M§6.5 rule 2)
+        let pm = MlsMessageIn::tls_deserialize(&mut &commit[..]).unwrap().try_into_protocol_message().unwrap();
+        let processed = ag.process_message(alice_dev.provider(), pm).unwrap();
+        let Sender::Member(sender) = *processed.sender() else { panic!("a member's commit") };
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { panic!("not a commit") };
+        let described = dsip_mls::commit_leaves(ag.public_group(), &staged, sender, at, "member");
+        let member = check_commit_leaves(&described);
+        (if hub["valid"] == true { json!("accept") } else { hub["code"].clone() }, member.get("code").cloned().unwrap_or(json!("accept")), described)
+    };
+    let leaf = |deleg: &dsip_core::envelope::Envelope| {
+        let compact = format!("{}.{}.{}", deleg.protected, deleg.payload, deleg.signature);
+        LeafNodeParameters::builder().with_extensions(Extensions::single(Extension::Unknown(EXT_DSIP_DELEGATION, UnknownExtension(compact.into_bytes()))).unwrap()).build()
+    };
+    let delegate = |named: &str, signer: &KeyPair, expires_at: i64| {
+        sign(&delegation_payload(&bob_id.did(), named, NOW - 3600, expires_at, &caps, Some(&bob_key.mls_public())), signer, &signer.kid())
+    };
+    let bobs = |bg: &mut MlsGroup, params: LeafNodeParameters| {
+        let commit = bytes(bg.self_update(bob_dev.provider(), &bob_dev.signer(), params).unwrap().commit());
+        bg.clear_pending_commit(bob_dev.provider().storage()).unwrap();
+        commit
+    };
+
+    // a plain commit, and the same one a week later: the hub refuses the lapsed leaf it brings, a member does not
+    let plain = bobs(&mut bg, LeafNodeParameters::default());
+    let (hub, member, described) = judged(&plain, &ctx);
+    assert_eq!((hub, member), (json!("accept"), json!("accept")));
+    assert_eq!(described["sender"], json!({"identity": bob, "device": bob_dev.did(), "delegation": "valid"}));
+    assert_eq!(described["path"], described["sender"]);
+    let (hub, member, described) = judged(&plain, &later);
+    assert_eq!((hub, member), (json!("commit-leaf-unauthenticated"), json!("accept")));
+    assert_eq!((&described["sender"]["delegation"], &described["sender"]["identity"]), (&json!("lapsed"), &json!(bob)));
+
+    // a new leaf whose delegation the device signed for itself: refused by both, whatever the time
+    let unsigned = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_key, NOW + 30 * 86400)));
+    for at in [&ctx, &later] {
+        let (hub, member, _) = judged(&unsigned, at);
+        assert_eq!((hub, member), (json!("commit-leaf-unauthenticated"), json!("commit-leaf-unauthenticated")));
+    }
+
+    // the renewal, late: a live delegation in the new leaf of a leaf that has run out
+    let renewal = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 30 * 86400)));
+    let (hub, member, described) = judged(&renewal, &later);
+    assert_eq!((hub, member), (json!("accept"), json!("accept")));
+    assert_eq!((&described["sender"]["delegation"], &described["path"]["delegation"]), (&json!("lapsed"), &json!("valid")));
+
+    // from the leaf that has run out, a commit that removes someone, with a live new leaf or not
+    let alices = bg.members().find(|m| member_identity(&bg, m.index, &ctx).unwrap().identity == alice).unwrap().index;
+    let removing = bg.commit_builder().propose_removals([alices]).leaf_node_parameters(leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 30 * 86400)))
+        .load_psks(bob_dev.provider().storage()).unwrap()
+        .build(bob_dev.provider().rand(), bob_dev.provider().crypto(), &bob_dev.signer(), |_| true).unwrap()
+        .stage_commit(bob_dev.provider()).unwrap();
+    let removing = bytes(&removing.into_commit());
+    bg.clear_pending_commit(bob_dev.provider().storage()).unwrap();
+    let saved = view.save();
+    let hub = view.observe_commit(&removing, &later).unwrap();
+    view = HubView::load(&saved).unwrap();
+    assert_eq!((&hub["valid"], &hub["code"]), (&json!(false), &json!("commit-sender-lapsed")));
+    assert_eq!(view.epoch(), epoch, "a commit the hub refuses is not merged into its view");
+
+    // a new leaf that names another device, which Bob delegated to the same key: it authenticates, as another device
+    let other = KeyPair::from_fixture_name("bob-laptop").did();
+    let mut params = leaf(&delegate(&other, &bob_id, NOW + 30 * 86400));
+    params = LeafNodeParameters::builder()
+        .with_credential_with_key(CredentialWithKey { credential: BasicCredential::new(other.clone().into_bytes()).into(), signature_key: bob_key.mls_public().into() })
+        .with_extensions(params.extensions().cloned().unwrap())
+        .build();
+    let (proposal, _) = bg.propose_self_update(bob_dev.provider(), &bob_dev.signer(), params).unwrap();
+    let pm = MlsMessageIn::tls_deserialize(&mut &bytes(&proposal)[..]).unwrap().try_into_protocol_message().unwrap();
+    let ProcessedMessageContent::ProposalMessage(qp) = ag.process_message(alice_dev.provider(), pm).unwrap().into_content() else { panic!("a proposal") };
+    ag.store_pending_proposal(alice_dev.provider().storage(), *qp).unwrap();
+    assert_eq!(view.observe_commit(&bytes(&proposal), &ctx).unwrap(), json!({"proposal": true, "valid": true}));
+    let (commit, _, _) = ag.commit_to_pending_proposals(alice_dev.provider(), &alice_dev.signer()).unwrap();
+    let hub = view.observe_commit(&bytes(&commit), &ctx).unwrap();
+    assert_eq!((&hub["valid"], &hub["code"]), (&json!(false), &json!("commit-leaf-replaced")));
+    // and Bob's device, a member, says the same of Alice's commit
+    // (Bob made the proposal: it is in his store already)
+    let pm = MlsMessageIn::tls_deserialize(&mut &bytes(&commit)[..]).unwrap().try_into_protocol_message().unwrap();
+    let processed = bg.process_message(bob_dev.provider(), pm).unwrap();
+    let Sender::Member(sender) = *processed.sender() else { panic!("a member's commit") };
+    let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { panic!("not a commit") };
+    let described = dsip_mls::commit_leaves(bg.public_group(), &staged, sender, &ctx, "member");
+    assert_eq!(described["updates"][0]["before"], json!({"identity": bob, "device": bob_dev.did()}));
+    assert_eq!(described["updates"][0]["after"], json!({"identity": bob, "device": other, "delegation": "valid"}));
+    assert_eq!(check_commit_leaves(&described)["code"], "commit-leaf-replaced");
+}
+
+#[test]
+fn leaves_that_are_no_longer_live_are_told_apart_on_real_mls() {
+    // M§6.2 (2.0, spec-gap 222): the pinned `lapsed-leaf` takes a leaf as live, expired for some time, or revoked
+    use dsip_messaging::checks::lapsed_leaf;
+    let resolver = StaticResolver::default();
+    let caps = ["dsip.signaling", "dsip.messaging"];
+    let (_, alice_dev) = device("alice", "alice-phone", &caps);
+    let (bob, bob_dev) = device("bob", "bob-phone", &caps);
+    let gid = ulid(70).into_bytes();
+    let conv = json!({"conversation": ulid(71), "kind": "direct", "hub": {"did": HUB, "uri": "wss://mbx.alice.example/dsip"}, "successor_of": null});
+    let mut ag = alice_dev.create_group(&gid, &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let kp = authenticate_key_package(&bob_dev.key_package().unwrap(), alice_dev.provider(), &Context::new(NOW, &resolver)).unwrap().0;
+    ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
+    ag.merge_pending_commit(alice_dev.provider()).unwrap();
+    let bobs = |at: i64, resolver: &StaticResolver| {
+        dsip_mls::lapsed_leaves(&ag, &Context::new(at, resolver)).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap()
+    };
+    let expires = NOW + 7 * 86400;
+
+    let l = bobs(NOW, &resolver);
+    assert_eq!((&l["state"], &l["identity"]), (&json!("live"), &json!(bob)));
+    assert_eq!(lapsed_leaf(&l)["propose"], false);
+    let l = bobs(expires + 6 * 86400, &resolver);
+    assert_eq!((&l["state"], &l["expired_for_s"]), (&json!("expired"), &json!(6 * 86400)));
+    assert_eq!(lapsed_leaf(&l)["propose"], false);
+    let l = bobs(expires + 7 * 86400, &resolver);
+    assert_eq!(lapsed_leaf(&l)["propose"], true);
+
+    // Bob revokes the device: its leaf is revoked at once, and still is once the delegation has also run out
+    let bob_id = KeyPair::from_fixture_name("bob");
+    let revocation = sign(&dsip_core::delegation::revocation_payload(json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []}),
+        &ulid(72), &bob, &bob_dev.did(), NOW + 10, "lost", NOW + 10), &bob_id, &bob_id.kid());
+    let mut ctx = Context::new(NOW + 20, &resolver);
+    ctx.revocations = vec![revocation.clone()];
+    let of = |ctx: &Context| dsip_mls::lapsed_leaves(&ag, ctx).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap();
+    assert_eq!(of(&ctx)["state"], "revoked");
+    assert_eq!(lapsed_leaf(&of(&ctx))["propose"], true);
+    let mut ctx = Context::new(expires + 60, &resolver);
+    ctx.revocations = vec![revocation];
+    assert_eq!(of(&ctx)["state"], "revoked");
+}

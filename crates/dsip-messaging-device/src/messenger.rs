@@ -443,6 +443,13 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// The devices still to add to a group once the commit before them is accepted: what one commit could not carry
     /// (M§7.2 "What one commit can add"; 2.0, spec-gap 212).
     adds_waiting: BTreeMap<String, Op>,
+    /// The epoch at which this device last proposed the removal of a leaf that is no longer live, by group and device
+    /// (M§6.2, spec-gap 222): proposed once an epoch, so a removal the hub refuses is not made again until the group
+    /// has moved on. Not saved.
+    lapsed_proposed: BTreeMap<(String, String), u64>,
+    /// Whether a sync has caught this device up with its mailbox since it last bound: until then the groups it holds
+    /// may be behind, and it proposes no removal of a lapsed leaf. Not saved.
+    caught_up: bool,
 }
 
 impl Messenger<MemoryStore> {
@@ -569,6 +576,8 @@ impl<S: Store> Messenger<S> {
             group_info_tree: serde_json::from_value(st["group_info_tree"].clone()).unwrap_or_default(),
             adds_waiting: st["adds_waiting"].as_object().into_iter().flatten()
                 .filter_map(|(g, op)| Some((g.clone(), Op::from_json(op)?))).collect(),
+            lapsed_proposed: BTreeMap::new(),
+            caught_up: false,
         };
         if let Some(t) = st["hub_timeout"].as_i64() {
             m.outbox.hub_timeout = t;
@@ -739,7 +748,62 @@ impl<S: Store> Messenger<S> {
             self.rejoin_held.insert(gid.clone());
             out.extend(self.start_join(&gid, now_i));
         }
+        out.extend(self.remove_lapsed_leaves(now_i));
         out.extend(self.recording_changes(now_i));
+        out
+    }
+
+    /// Propose and commit the removal of leaves that are no longer live, one a group at a time: a leaf of a revoked
+    /// device at once, a leaf whose delegation expired 7 days ago or more (the pinned `lapsed-leaf`). Run whenever
+    /// the device processes a frame and on its tick, so a revocation it has just come to hold is acted on then.
+    ///
+    /// Spec: M§6.2 (2.0, spec-gap 222) — a leaf that cannot authenticate still holds the group's keys; M§7.3 — any
+    /// member may remove a leaf whose delegation no longer verifies. Several members may propose the same removal:
+    /// the hub orders the first, and the others' is no longer needed after their sync (M§6.5, spec-gap 58).
+    /// Impl: this device's own leaf is never removed this way, and nothing is proposed before a sync has caught the
+    /// device up since it bound (what it holds may be behind: items of the leaf still wait at its mailbox, and
+    /// another member may have removed it), while its own leaf is not live (the hub would refuse the commit), while
+    /// a commit of its own is unanswered in the group, or in a group it is leaving, joining, or cannot reach. A
+    /// removal is proposed once an epoch.
+    fn remove_lapsed_leaves(&mut self, now: i64) -> Vec<Event> {
+        let mut out = vec![];
+        if self.recorder || !self.caught_up {
+            return out; // a recorder device is receive-only (C§5); a device not caught up waits
+        }
+        let me = self.keys.device.did();
+        self.lapsed_proposed.retain(|(g, _), _| self.convs.contains_key(g));
+        let mut due: Vec<(String, String)> = vec![];
+        for (gid, c) in &self.convs {
+            let busy = self.leaving.contains(gid) || self.joining.contains_key(gid) || self.retries.contains_key(gid) || self.adds_waiting.contains_key(gid)
+                || self.outbox.is_down(gid) || self.successors.successor(gid).is_some_and(|w| w != gid.as_str())
+                || self.pending.iter().any(|(_, p)| matches!(p, Pending::Commit { gid: g, .. } if g == gid));
+            if busy {
+                continue;
+            }
+            let ctx = Context::new(now, &self.resolver);
+            let epoch = c.group.epoch().as_u64();
+            let leaves = dsip_mls::lapsed_leaves(&c.group, &ctx);
+            if !leaves.iter().any(|l| l["device"] == json!(me) && l["state"] == "live") {
+                continue;
+            }
+            let lapsed = leaves.iter().filter(|l| l["device"] != json!(me)).find(|l| {
+                dsip_messaging::checks::lapsed_leaf(l)["propose"] == json!(true)
+                    && self.lapsed_proposed.get(&(gid.clone(), s_of(&l["device"]))) != Some(&epoch)
+            });
+            if let Some(l) = lapsed {
+                due.push((gid.clone(), s_of(&l["device"])));
+            }
+        }
+        for (gid, device) in due {
+            let epoch = self.convs.get(&gid).map(|c| c.group.epoch().as_u64()).unwrap_or_default();
+            self.lapsed_proposed.insert((gid.clone(), device.clone()), epoch);
+            // M§12.4: a device that leaves the personal group takes the archive key with it; a new one follows
+            let op = Op::RemoveDevice { device: device.clone(), rotate: self.personal.as_deref() == Some(gid.as_str()) };
+            match self.propose(&gid, &op, now) {
+                Ok(f) => out.push(Event::send(f)),
+                Err(e) => out.push(Event::refused(format!("remove {device} from {gid}: {}", e.0))),
+            }
+        }
         out
     }
 
@@ -1481,6 +1545,7 @@ impl<S: Store> Messenger<S> {
     /// ended binding took with it, and the outbox's pending items, again (M§9.3: the same bytes).
     pub fn rebind(&mut self, now: f64) -> Vec<String> {
         let mut frames = vec![];
+        self.caught_up = false; // until the next sync is answered through to its end
         let moved = self.moved_from.is_some();
         if let Some(old) = self.moved_from.take() {
             // spec-gap 122: a mailbox this identity moved to learns its groups, so hubs' fan-out is admitted (M§6.6)
@@ -1948,6 +2013,7 @@ impl<S: Store> Messenger<S> {
                     // caught up: membership changes refused for a conflict are re-proposed while still needed, and what a
                     // moved group's old hub refused goes to the new one (M§7.4). Only the answer to a sync says so: a live
                     // push (no in_reply_to, M§5.4) can arrive first, from before the winning commit or the move
+                    self.caught_up = true;
                     out.extend(self.after_sync(now_i));
                 }
             }
@@ -1962,6 +2028,8 @@ impl<S: Store> Messenger<S> {
             "key-packages" => out.push(Event::KeyPackages { key_packages: p }),
             other => out.push(Event::Drop { drop: format!("no handler for {other}") }),
         }
+        // M§6.2 (2.0, spec-gap 222): a leaf that is no longer live is removed, whatever this frame was
+        out.extend(self.remove_lapsed_leaves(now_i));
         out.extend(self.recording_changes(now_i));
         out
     }
