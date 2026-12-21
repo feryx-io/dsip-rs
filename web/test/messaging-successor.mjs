@@ -113,6 +113,7 @@ try {
   await say(bob, bNew.group, 'got it in the new group');
   await until(alice.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'got it in the new group'), aNew.group, 20000);
   check('Alice: Bob\'s reply arrives in the successor', true);
+  await alice.page.evaluate(() => window.dsip.saved());   // the reply is in storage before the page goes
   await alice.page.reload();
   await ready(alice.page);
   await mailboxBound(alice, MAILBOX_A_DID);
