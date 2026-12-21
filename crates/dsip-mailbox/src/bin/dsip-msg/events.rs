@@ -659,8 +659,11 @@ fn tls_server_config(flag: &str, cert: Option<&Path>, key: Option<&Path>, ca: Op
     for c in rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(ca)?)) {
         roots.add(c?)?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots)).build()?;
-    Ok(std::sync::Arc::new(rustls::ServerConfig::builder().with_client_cert_verifier(verifier).with_single_cert(certs, key)?))
+    // the provider named, as every TLS configuration of dsip-transport names it: not whatever the process's default is
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(std::sync::Arc::new(roots), provider.clone()).build()?;
+    let cfg = rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    Ok(std::sync::Arc::new(cfg.with_client_cert_verifier(verifier).with_single_cert(certs, key)?))
 }
 
 /// The certificate fields RFC 6353's name table reads (README `check: "tsm-name"`), from the presented chain.
