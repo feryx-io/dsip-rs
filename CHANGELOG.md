@@ -9,6 +9,23 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **An item is held to its class** (M§6.4, DSIP spec-gap 223). The pinned check `item-form`
+  (`dsip_messaging::checks::check_item_form`): a `handshake` item is a PublicMessage holding a proposal or a commit,
+  an `application` item a PrivateMessage, holding application content where a member reads it. `dsip-mailbox`, as a
+  hub, reads the MLS wire format and content type of a deposit (`dsip_mls::item_form`) and refuses any other
+  `policy.blocked`; a device drops such an item without processing it (`Ui::Dropped`). The MLS wire-format policy of a
+  group is plaintext handshake messages only (`dsip_mls::WIRE_FORMAT_POLICY`; it was mixed on receipt), for groups
+  created or joined from now on.
+- **Whose an application message of the epoch before is** (M§6.5 rule 3, DSIP spec-gap 223). The pinned check
+  `epoch-sender` (`dsip_messaging::checks::epoch_sender`). A device reads the sender index of such a message in the
+  tree of the message's own epoch: it keeps the leaves a merged commit replaced (`dsip_messaging_device::epoch_leaves`,
+  in its store under `previous-leaves/<group>`, written with the commit) and drops the message when it does not hold
+  them or when the sender's device has no leaf now. `process_in_epoch` takes the kept leaves; `process` and
+  `process_with_tree` hold none. The hub's membership test is of the depositing device, for every class and for a
+  GroupInfo that returns a group, and an application deposit of the epoch before is taken only from a device listed
+  in the roster the last commit replaced (`context.previous_roster` in a trace; kept across a restart, not in the
+  snapshot).
+- `spec/` moves to the DSIP commit with the spec-gap 223 vectors (2,937).
 - **Who may send a session's messages** (§12.2, DSIP spec-gap 217). `dsip-session`'s endpoint accepts a message that
   names a held session only from a party to it: `progress`, `answer` and `reject` from the invited side, `cancel`
   from the initiator's devices, `update`, `info`, `bye` and the replies to an update between the initiating and the

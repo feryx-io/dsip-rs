@@ -46,6 +46,12 @@ pub mod sqlite;
 /// value in every MLS message this crate makes ([`dsip_messaging::MLS_CIPHERSUITE`]).
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
+/// The MLS wire-format policy of every group: handshake messages are sent as PublicMessage, and one that arrives as a
+/// PrivateMessage is not processed.
+///
+/// Spec: M§6.4 (2.0, spec-gap 223) — plaintext handshake messages only.
+pub const WIRE_FORMAT_POLICY: WireFormatPolicy = PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
+
 /// Exporter label for the per-epoch activity key.
 ///
 /// Spec: M§11.1.
@@ -191,7 +197,7 @@ impl<P: OpenMlsProvider> Device<P> {
         MlsGroup::builder()
             .with_group_id(GroupId::from_slice(group_id))
             .ciphersuite(CIPHERSUITE)
-            .with_wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .with_wire_format_policy(WIRE_FORMAT_POLICY)
             .max_past_epochs(PAST_EPOCHS)
             .use_ratchet_tree_extension(true)
             .with_capabilities(capabilities())
@@ -246,7 +252,7 @@ impl<P: OpenMlsProvider> Device<P> {
         let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).map_err(err("group info bytes"))?;
         let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return Err(MlsError("not a group info".into())) };
         let config = MlsGroupJoinConfig::builder()
-            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .wire_format_policy(WIRE_FORMAT_POLICY)
             .max_past_epochs(PAST_EPOCHS)
             .use_ratchet_tree_extension(true)
             .build();
@@ -291,7 +297,7 @@ impl<P: OpenMlsProvider> Device<P> {
         let msg = MlsMessageIn::tls_deserialize(&mut &welcome[..]).map_err(err("welcome bytes"))?;
         let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(MlsError("not a welcome".into())) };
         let config = MlsGroupJoinConfig::builder()
-            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .wire_format_policy(WIRE_FORMAT_POLICY)
             .max_past_epochs(PAST_EPOCHS)
             .use_ratchet_tree_extension(true)
             .build();
@@ -783,6 +789,44 @@ pub fn message_header(bytes: &[u8]) -> Result<(Vec<u8>, u64, bool), MlsError> {
     let pm = msg.try_into_protocol_message().map_err(err("protocol message"))?;
     let handshake = matches!(pm, ProtocolMessage::PublicMessage(_));
     Ok((pm.group_id().as_slice().to_vec(), pm.epoch().as_u64(), handshake))
+}
+
+/// The form of a serialized MLS message, read from its cleartext framing: its wire format (`public` for a
+/// PublicMessage, `private` for a PrivateMessage) and what it holds (`proposal`, `commit` or `application`). `None` for
+/// bytes that are not one of the two (a Welcome, a GroupInfo, a KeyPackage, or nothing MLS). These are the `wire` and
+/// `content` of the pinned `item-form` ([`dsip_messaging::checks::check_item_form`]).
+///
+/// Spec: M§6.4 (2.0, spec-gap 223).
+pub fn item_form(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let msg = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
+    let pm = msg.try_into_protocol_message().ok()?;
+    let content = match pm.content_type() {
+        ContentType::Application => "application",
+        ContentType::Proposal => "proposal",
+        ContentType::Commit => "commit",
+    };
+    Some((if matches!(pm, ProtocolMessage::PublicMessage(_)) { "public" } else { "private" }, content))
+}
+
+/// The tree of a group by leaf index: `{identity, device}` per leaf, `null` for a blank one. `device` is the leaf's
+/// credential and `identity` its delegation's subject (`null` when the leaf names none), whether or not the delegation
+/// is still live. These are the `leaves` and `previous_leaves` of the pinned `epoch-sender`
+/// ([`dsip_messaging::checks::epoch_sender`]).
+///
+/// Spec: M§6.5 rule 3 (2.0, spec-gap 223) — a device keeps the leaves of the epoch before while it takes that epoch's
+/// application messages.
+pub fn tree_leaves(group: &MlsGroup) -> Vec<Value> {
+    let mut out = vec![];
+    for m in group.members() {
+        let i = m.index.usize();
+        if out.len() <= i {
+            out.resize(i + 1, Value::Null);
+        }
+        let Some(leaf) = group.public_group().leaf(m.index) else { continue };
+        let device = BasicCredential::try_from(leaf.credential().clone()).map(|b| String::from_utf8_lossy(b.identity()).into_owned()).unwrap_or_default();
+        out[i] = json!({"identity": leaf_node_subject(leaf), "device": device});
+    }
+    out
 }
 
 /// SHA-256 hex of MLS bytes: the digest the hub uses for idempotent re-deposit (M§9.3).

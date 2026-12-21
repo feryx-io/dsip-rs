@@ -540,6 +540,54 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
 }
 
+/// Whether an item is of the form its class has: `at` (`hub`, or anything else for a member's device), `class`, `wire`
+/// (`public` or `private`, the MLS wire format of the item's `mls`) and `content?` (`proposal`, `commit` or
+/// `application`: what it holds, when the checker can read it).
+///
+/// Spec: M§6.4 (2.0, spec-gap 223) — a `handshake` item is a PublicMessage (`item-wire-form`) holding a proposal or a
+/// commit (`item-content`); an `application` item is a PrivateMessage (`item-wire-form`) and, at a member, holds
+/// application content (`item-content`): a hub cannot open one. Any other class is not tested. The hub refuses
+/// `policy.blocked`; a member drops the item without processing it.
+pub fn check_item_form(inp: &Value) -> Value {
+    let (wire, content) = (inp["wire"].as_str(), inp["content"].as_str());
+    match inp["class"].as_str() {
+        Some("handshake") if wire != Some("public") => reject("item-wire-form", None),
+        Some("handshake") if !matches!(content, Some("proposal" | "commit")) => reject("item-content", None),
+        Some("application") if wire != Some("private") => reject("item-wire-form", None),
+        Some("application") if inp["at"] != "hub" && content != Some("application") => reject("item-content", None),
+        _ => accept(),
+    }
+}
+
+/// Whose an application message is: `epoch` (the device's), `message_epoch`, `sender_index`, `leaves` (the tree now,
+/// `{identity, device}` or `null` per index) and `previous_leaves?` (the tree of `epoch` − 1). Accepts with the
+/// sender's `identity` and `device`.
+///
+/// Spec: M§6.5 rule 3 (2.0, spec-gap 223) — the sender is the leaf at the sender index in the tree of the message's own
+/// epoch. A message of the epoch before is dropped when that tree is not held (`epoch-sender-tree-not-held`) and when
+/// its sender's device has no leaf now (`epoch-sender-removed`); one of any other epoch is `stale-epoch`; an index
+/// with no leaf is `epoch-sender-no-leaf`.
+pub fn epoch_sender(inp: &Value) -> Value {
+    let (Some(e), Some(me)) = (inp["epoch"].as_i64(), inp["message_epoch"].as_i64()) else { return reject("stale-epoch", None) };
+    let now = inp["leaves"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let tree = if me == e {
+        now
+    } else if Some(me) == e.checked_sub(1) {
+        match inp["previous_leaves"].as_array() {
+            Some(t) => t.as_slice(),
+            None => return reject("epoch-sender-tree-not-held", None),
+        }
+    } else {
+        return reject("stale-epoch", None);
+    };
+    let leaf = inp["sender_index"].as_u64().and_then(|i| tree.get(usize::try_from(i).ok()?)).filter(|l| l.is_object());
+    let Some(leaf) = leaf else { return reject("epoch-sender-no-leaf", None) };
+    if me != e && !now.iter().any(|l| l.is_object() && l["device"] == leaf["device"] && l["identity"] == leaf["identity"]) {
+        return reject("epoch-sender-removed", None);
+    }
+    json!({"verdict": "accept", "identity": leaf["identity"], "device": leaf["device"]})
+}
+
 /// Seconds after its delegation expired at which a member's device proposes a leaf's removal.
 ///
 /// Spec: M§6.2 (2.0, spec-gap 222) — 7 days.

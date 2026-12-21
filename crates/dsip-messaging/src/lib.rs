@@ -69,6 +69,8 @@ pub fn run_vector(v: &Value) -> Value {
         "conversation-ext" => checks::check_conversation_ext(&inp["extension"]),
         "external-join" => checks::check_external_join(inp),
         "external-join-from" => checks::check_external_join_from(inp),
+        "item-form" => checks::check_item_form(inp),
+        "epoch-sender" => checks::epoch_sender(inp),
         "commit-leaves" => checks::check_commit_leaves(inp),
         "lapsed-leaf" => checks::lapsed_leaf(inp),
         "leave-proposals" => checks::leave_proposals(inp),

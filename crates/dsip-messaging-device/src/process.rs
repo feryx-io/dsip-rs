@@ -6,7 +6,9 @@
 //! the leaf it comes from, the pinned `commit-leaves`, spec-gap 222), M§6.5, M§6.8 and spec-gap 62
 //! (an external join checked as the hub checked it), M§7.3 and spec-gap 126 (a commit failing the roster rules is not
 //! merged), M§7.3 "Leaving" and spec-gap 125 (a member's own Remove proposals), M§7.4 and spec-gap 60 (a commit may
-//! change the hub and nothing else in `dsip_conversation`), M§8.1 (unknown objects are ignored), C§5, C§9.
+//! change the hub and nothing else in `dsip_conversation`), M§8.1 (unknown objects are ignored), C§5, C§9, M§6.4 (an
+//! item is held to its class, the pinned `item-form`) and M§6.5 rule 3 (whose an application message of the epoch
+//! before is, the pinned `epoch-sender`; spec-gap 223).
 
 use dsip_core::envelope::Context;
 use dsip_messaging::checks::check_object;
@@ -116,12 +118,40 @@ pub fn process<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup
     process_with_tree(mls, group, class, bytes, None, ctx, me)
 }
 
+/// The leaves of a group as they are before a commit is merged, to be kept while the application messages of that
+/// epoch are taken: `{epoch, leaves}`, `leaves` as [`dsip_mls::tree_leaves`] gives them. A host takes it before it
+/// processes a handshake item or merges its own commit, keeps it when the epoch advanced, and hands the one it holds
+/// to [`process_in_epoch`].
+///
+/// Spec: M§6.5 rule 3 (2.0, spec-gap 223).
+/// Impl: the leaves are kept until the next commit replaces them; MLS keeps the secrets of one past epoch
+/// ([`dsip_mls::PAST_EPOCHS`]), so no older message is opened.
+pub fn epoch_leaves(group: &MlsGroup) -> Value {
+    json!({"epoch": group.epoch().as_u64(), "leaves": dsip_mls::tree_leaves(group)})
+}
+
 /// [`process()`], for a welcome made without the `ratchet_tree` extension: `tree` is the blob its item's
 /// `ratchet_tree_blob` names, already checked against that reference's `sha256` and `size`.
 ///
 /// Spec: M§6.4 (2.0, spec-gap 209).
+///
+/// It holds no leaves of the epoch before, so an application message of that epoch is dropped ([`process_in_epoch`]).
 pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8],
                                              tree: Option<&[u8]>, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
+    process_in_epoch(mls, group, class, bytes, tree, None, ctx, me)
+}
+
+/// [`process_with_tree()`], with the leaves of the epoch before when the host holds them: `previous` is what
+/// [`epoch_leaves`] gave before the last commit was merged.
+///
+/// Spec: M§6.4 (2.0, spec-gap 223) — a `handshake` item that is not a PublicMessage holding a proposal or a commit,
+/// and an `application` item that is not a PrivateMessage holding application content, is dropped without being
+/// processed. M§6.5 rule 3 — the sender of an application message is the leaf at its sender index in the tree of the
+/// message's own epoch; one of the epoch before is dropped when `previous` is not of that epoch, and when its sender's
+/// device has no leaf now.
+#[allow(clippy::too_many_arguments)] // one item, with everything it is judged against
+pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8],
+                                            tree: Option<&[u8]>, previous: Option<&Value>, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
     if class == "welcome" {
         let (joined, adder) = match mls.join_from_with_tree(bytes, tree) {
             Ok(g) => g,
@@ -135,18 +165,36 @@ pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mu
         return Ok(Outcome::Joined { members, group: dsip_core::b64::encode(joined.group_id().as_slice()), conv, epoch: joined.epoch().as_u64(), by });
     }
     let Some((group, conversation, kind)) = group else { return Ok(Outcome::Nothing) };
+    // M§6.4 (2.0, spec-gap 223): an item is held to its class before anything of it is processed
+    let form = dsip_mls::item_form(bytes);
+    let v = dsip_messaging::checks::check_item_form(&json!({"at": "member", "class": class, "wire": form.map(|f| f.0), "content": form.map(|f| f.1)}));
+    if v["verdict"] != "accept" {
+        return Ok(Outcome::Dropped(format!("{class} item refused: {}", v["code"])));
+    }
     let msg = MlsMessageIn::tls_deserialize_exact(bytes).map_err(mls_err("mls bytes"))?;
     let pm = msg.try_into_protocol_message().map_err(mls_err("protocol message"))?;
+    let (message_epoch, epoch) = (pm.epoch().as_u64(), group.epoch().as_u64());
     let processed = group.process_message(mls.provider(), pm).map_err(mls_err("undecryptable"))?;
-    let who = match processed.sender() {
-        Sender::Member(idx) => member_identity(group, *idx, ctx).ok(),
+    // the sender's leaf in the tree this device has now
+    let mut from = match processed.sender() {
+        Sender::Member(idx) => Some(*idx),
         _ => None,
     };
+    if message_epoch != epoch {
+        // M§6.5 rule 3 (2.0, spec-gap 223): the sender index of a message of the epoch before is read in that epoch's
+        // tree, never in this one's; the message counts only while that device still has a leaf
+        let now_leaves = dsip_mls::tree_leaves(group);
+        let held = previous.filter(|p| p["epoch"].as_u64() == Some(message_epoch)).map(|p| p["leaves"].clone());
+        let v = dsip_messaging::checks::epoch_sender(&json!({"epoch": epoch, "message_epoch": message_epoch, "sender_index": from.map(|i| i.u32()),
+            "leaves": now_leaves, "previous_leaves": held}));
+        if v["verdict"] != "accept" {
+            return Ok(Outcome::Dropped(format!("message of epoch {message_epoch} at epoch {epoch}: {}", v["code"])));
+        }
+        from = now_leaves.iter().position(|l| l.is_object() && l["device"] == v["device"] && l["identity"] == v["identity"]).map(|i| LeafNodeIndex::new(i as u32));
+    }
+    let who = from.and_then(|idx| member_identity(group, idx, ctx).ok());
     // M§6.2: a member leaf whose credential no longer authenticates (delegation revoked or expired)
-    let lapsed_leaf = match processed.sender() {
-        Sender::Member(idx) if who.is_none() => Some(leaf_device(group, *idx)),
-        _ => None,
-    };
+    let lapsed_leaf = from.filter(|_| who.is_none()).map(|idx| leaf_device(group, idx));
     let committer = match processed.sender() {
         Sender::Member(idx) => Some(*idx),
         _ => None,

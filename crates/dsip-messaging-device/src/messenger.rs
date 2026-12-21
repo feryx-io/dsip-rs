@@ -46,7 +46,7 @@ use crate::commits::{self, Answer, Change, Synced};
 use crate::history::{self, Decision, Restored};
 use crate::receipts::{self, Emission};
 use crate::successors::{self, Converge, Create, Successors};
-use crate::{archive, blob, calls, first_contact, key_packages, CallLog, process_with_tree, recording, Deposit, Deposits, History, Inbound, MemoryStore, Outbox, Outcome,
+use crate::{archive, blob, calls, first_contact, key_packages, CallLog, process_in_epoch, recording, Deposit, Deposits, History, Inbound, MemoryStore, Outbox, Outcome,
     Receipts, Retry, Route};
 use crate::Store;
 use crate::events::{Event, HandedOver, NewRecorder, OpInfo, Rejected, SuccessorDue, Ui};
@@ -68,6 +68,13 @@ fn b64(bytes: &[u8]) -> String {
 
 fn unb64(v: &Value) -> Vec<u8> {
     v.as_str().and_then(dsip_core::b64::decode).unwrap_or_default()
+}
+
+/// The store key of the leaves a group's last merged commit replaced ([`crate::epoch_leaves`]).
+///
+/// Spec: M§6.5 rule 3 (2.0, spec-gap 223).
+fn previous_leaves_key(gid: &str) -> String {
+    format!("previous-leaves/{gid}")
 }
 
 fn s_of(v: &Value) -> String {
@@ -2542,9 +2549,14 @@ impl<S: Store> Messenger<S> {
                     _ => vec![],
                 };
                 if let Some(c) = self.convs.get_mut(&gid) {
+                    let leaves = crate::epoch_leaves(&c.group);
                     if let Err(e) = c.group.merge_pending_commit(self.mls.provider()) {
                         out.push(Event::error(format!("merge commit: {e:?}")));
                         return out;
+                    }
+                    // M§6.5 rule 3 (2.0, spec-gap 223): the leaves this commit replaced, for the messages of that epoch
+                    if let Err(e) = self.mls.provider().put(&previous_leaves_key(&gid), &leaves) {
+                        out.push(Event::error(format!("keeping the leaves of epoch {}: {e}", leaves["epoch"])));
                     }
                     let epoch = c.group.epoch().as_u64();
                     let (added, device) = match &op { Some(Op::Add { peer, device, .. }) => (Some(peer.clone()), device.clone()), _ => (None, None) };
@@ -2920,12 +2932,24 @@ impl<S: Store> Messenger<S> {
         let result = {
             let ctx = Context::new(now, &self.resolver);
             let me = self.keys.identity.clone();
-            let target = self.convs.get_mut(&gid).filter(|_| class != "welcome").map(|c| (&mut c.group, c.conversation.as_str(), c.kind.as_str()));
             let mls = &self.mls;
+            // M§6.5 rule 3 (2.0, spec-gap 223): the leaves as a commit in this item would replace them, and, for a
+            // message of another epoch than the group's, the leaves kept of the epoch before
+            let held = self.convs.get(&gid).filter(|_| class != "welcome");
+            let leaves_now = held.filter(|_| class == "handshake").map(|c| crate::epoch_leaves(&c.group));
+            let other_epoch = held.is_some_and(|c| dsip_mls::message_header(&bytes).is_ok_and(|(_, e, _)| e != c.group.epoch().as_u64()));
+            let previous = if other_epoch { mls.provider().get(&previous_leaves_key(&gid)).ok().flatten() } else { None };
+            let target = self.convs.get_mut(&gid).filter(|_| class != "welcome").map(|c| (&mut c.group, c.conversation.as_str(), c.kind.as_str()));
             let mut delivery = Inbound { resume: &mut self.resume, own: &self.own, gaps: &mut self.gaps, held_items: &mut self.held_items,
                                          gap_timeout: self.gap_timeout };
             // committed: the delivery state records the item with its MLS effect (the host saves both together)
-            delivery.commit_processed(mls.provider(), item, || process_with_tree(mls, target, &class, &bytes, tree.as_deref(), &ctx, &me))
+            delivery.commit_processed(mls.provider(), item, || {
+                let outcome = process_in_epoch(mls, target, &class, &bytes, tree.as_deref(), previous.as_ref(), &ctx, &me)?;
+                if let (Outcome::Epoch { .. }, Some(leaves)) = (&outcome, &leaves_now) {
+                    mls.provider().put(&previous_leaves_key(&gid), leaves)?; // written with the commit's MLS effect
+                }
+                Ok(outcome)
+            })
         };
         let outcome = match result {
             Ok(o) => o,

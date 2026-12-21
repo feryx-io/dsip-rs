@@ -2459,6 +2459,18 @@ fn hub_deposit(
         let env = wire::error(&st.key, device, now, Some(&id), "mailbox.unknown-group", None);
         return vec![Out::Device(device.to_string(), env)];
     };
+    if matches!(class.as_str(), "handshake" | "application") && !st.hubs[&group].is_moved() {
+        // M§6.4 (2.0, spec-gap 223): a deposit is held to its class, the pinned `item-form`: a handshake is a
+        // PublicMessage holding a proposal or a commit, an application message a PrivateMessage.
+        // Impl: tested once the hub is known to host the group, before the hub machine's own refusals.
+        let form = dsip_mls::item_form(&bytes);
+        let v = dsip_messaging::checks::check_item_form(&json!({"at": "hub", "class": class, "wire": form.map(|f| f.0), "content": form.map(|f| f.1)}));
+        if v["verdict"] != "accept" {
+            tracing::info!("hub refused {class} from {identity} in {group}: {}", v["code"]);
+            let env = wire::error(&st.key, device, now, Some(&id), "policy.blocked", None);
+            return vec![Out::Device(device.to_string(), env)];
+        }
+    }
     let mut deposit = json!({"id": id, "device": device, "identity": identity, "class": class, "digest": digest(&bytes)});
     if class == "group-info" {
         deposit["view"] = read;
