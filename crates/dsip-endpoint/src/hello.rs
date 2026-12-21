@@ -1,6 +1,7 @@
 //! `hello` construction and relay-`hello` verification, shared by native and browser endpoints.
 //!
-//! Spec: §13.2 — the first envelope on a connection MUST be a client `hello`;
+//! Spec: §13.2 — the first envelope on a connection MUST be a client `hello`, which carries `uri`, the `wss` URI it is
+//! sent to (§20.5; 2.0, spec-gap 219);
 //! the relay's `hello` MUST echo the client id in `in_reply_to` (§20.5) and
 //! carry `capabilities.max_envelope_bytes = 524288`.
 
@@ -18,11 +19,15 @@ use crate::verify::{verify_frame, SeenIds};
 /// The binding identifier.
 pub const BINDING: &str = "ws/2.0";
 
-/// Build and sign a client `hello` (`on_behalf_of` = our identity, delegation inline). Returns (id, envelope).
-pub fn client_hello(keys: &IdentityKeys, supported: &Supported, id: &str, now: i64) -> Envelope {
+/// Build and sign a client `hello` (`on_behalf_of` = our identity, delegation inline) for the server dialled at `url`.
+///
+/// Spec: §13.2 — `uri` is the `wss` URI the `hello` is sent to, with no query and no fragment.
+/// Impl (DSIP spec-gap 219): a query or fragment in `url` is left out of `uri` (`dsip_core::hello_uri::dialled_uri`).
+pub fn client_hello(keys: &IdentityKeys, supported: &Supported, id: &str, url: &str, now: i64) -> Envelope {
     let hello = json!({
         "dsip": version_block(supported, &[]),
         "type": "hello", "id": id, "from": keys.device.did(), "on_behalf_of": keys.identity,
+        "uri": dsip_core::hello_uri::dialled_uri(url),
         "bindings": [BINDING], "issued_at": now, "expires_at": now + 30,
     });
     sign_bytes(&serde_json::to_vec(&hello).expect("json"), &keys.device, &keys.device.kid(), vec![keys.delegation.clone()])

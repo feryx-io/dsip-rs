@@ -621,6 +621,8 @@ impl PhoneBuilder {
     }
 
     /// Reach the relay through this instead of dialing `wss` (an embedded relay, `dsip-testkit`).
+    /// The phone's `hello` still names the relay's URL ([`PhoneBuilder::relay`]), which the relay compares with the URIs
+    /// it serves (§13.2): give the URL the relay is known by (`Network::url` in the testkit).
     pub fn dialer(mut self, dialer: Arc<dyn Dialer>) -> PhoneBuilder {
         self.dialer = Some(dialer);
         self

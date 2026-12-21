@@ -1283,6 +1283,11 @@ impl Core {
         let sem = dsip_schema::SemanticContext {
             supported: self.supported.clone(),
             unseal_key: self.unseal_key_for(frame),
+            // §10.2 (stage 7b; 2.0, spec-gap 219): an endpoint acts only on an envelope addressed to its device or to
+            // the identity the device acts for. One addressed to another receiver is dropped with no reply, as every
+            // frame that fails verification is here (reported as `Rejected` with code `misdirected`), and its id is
+            // not remembered.
+            addressed_as: Some(vec![self.keys.device.did(), self.keys.identity.clone()]),
             ..Default::default()
         };
         let inbound = match verify_frame_with(frame, now, &self.resolver, &self.peer_delegations, &self.revocations, &mut self.seen, &sem) {

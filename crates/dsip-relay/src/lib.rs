@@ -5,7 +5,10 @@
 //! Spec: §13.2 (connection binding — the first envelope MUST be a verified
 //! `hello`; the relay answers with its own signed `hello` echoing the client
 //! id; unbound connections receive no session traffic and close after 10 s;
-//! no silent drops on a live connection — refusals are signed `error`s),
+//! no silent drops on a live connection — refusals are signed `error`s; a client `hello` is accepted only at a URI
+//! this relay serves, [`RelayConfig::serve_uris`], and with no `to` but this relay's DID — 2.0, spec-gap 219),
+//! §10.2 ("Addressed to the receiver": what the relay acts on itself — [`ACTED_ON`], `wake-register`,
+//! `hint-schedule` — is refused `transport.misdirected` when its `to` is another's; what it routes is not its to test),
 //! §12.7 rules 3 and 6 (leg tracking, per-leg cancel, attempt outcome, legs
 //! added mid-attempt — all via `dsip_session::Relay`), §13.3 (store-and-forward:
 //! envelopes for known-but-offline recipients are held until
@@ -38,6 +41,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
+use dsip_core::hello_uri::{HelloUriMode, Served};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
@@ -99,6 +103,19 @@ pub struct RelayConfig {
     pub hints: Option<dsip_transport::hints::HintsClient>,
     /// How long a bound connection may be silent before it is pinged, and before it is closed as dead (§13.2).
     pub liveness: dsip_transport::liveness::LivenessConfig,
+    /// The `wss` URIs this relay serves, as it is advertised (a DID document's `serviceEndpoint.uri`, a hint, a
+    /// client's settings): a client `hello` is accepted only when its `uri` is one of them (§13.2, §20.5).
+    ///
+    /// Impl (DSIP spec-gap 219): empty, the relay cannot make the comparison: it logs a warning when it is made and
+    /// accepts any `uri`. That is for the deployment transition (servers are upgraded before clients, and before
+    /// every operator has named the URIs); a deployed relay names them.
+    pub serve_uris: Vec<String>,
+    /// Whether a client `hello` must carry `uri` (§13.2): `Required` by default.
+    ///
+    /// Impl (DSIP spec-gap 219): `Optional` accepts a `hello` with no `uri`, which is what clients released before
+    /// the rule send; a `uri` that is carried is checked all the same. It exists so that relays can be upgraded
+    /// before clients, and goes when the clients in use send `uri`.
+    pub hello_uri: HelloUriMode,
 }
 
 impl Default for RelayConfig {
@@ -117,9 +134,18 @@ impl Default for RelayConfig {
             wake: None,
             hints: None,
             liveness: dsip_transport::liveness::LivenessConfig::default(),
+            serve_uris: vec![],
+            hello_uri: HelloUriMode::Required,
         }
     }
 }
+
+/// The message types this relay acts on itself as an authority (§9.3, §22, P§3, P§7): it is their receiver, where
+/// everything else it is sent is routed (§13.3). `wake-register` and `hint-schedule` (W§4) are its own too, on their
+/// own path.
+///
+/// Spec: §10.2 ("Addressed to the receiver").
+pub const ACTED_ON: &[&str] = &["publish", "unpublish", "subscribe", "provenance", "presence", "grant-revocation"];
 
 /// A relay: the state every connection shares. Cheap to clone; clones share it.
 #[derive(Clone)]
@@ -138,6 +164,17 @@ impl RelayServer {
     pub fn new(key: KeyPair, resolver: StaticResolver, cfg: RelayConfig) -> RelayServer {
         let did = key.did();
         let liveness = cfg.liveness;
+        let hello_served = Served { uris: cfg.serve_uris, mode: cfg.hello_uri };
+        if hello_served.unconfigured() {
+            // Impl (DSIP spec-gap 219): nothing to compare a hello's `uri` with
+            tracing::warn!("no served URI is configured (--serve-uri): a hello is accepted whatever `uri` it names (§13.2)");
+        }
+        for u in hello_served.malformed() {
+            tracing::warn!("served URI {u} is not wss://host[:port][/path]: no hello can name it (§13.2)");
+        }
+        if hello_served.mode == HelloUriMode::Optional {
+            tracing::warn!("hello_uri is optional: a hello that names no `uri` is accepted (a transition setting, §13.2)");
+        }
         let mut authority = Authority::new(now_s(), HashMap::new());
         authority.presence_grace = cfg.presence_grace;
         for d in &cfg.presence_public {
@@ -174,6 +211,7 @@ impl RelayServer {
         let state = State {
             wakes,
             hints: cfg.hints,
+            hello_served,
             key,
             supported: Supported::all_known(),
             resolver,
@@ -310,6 +348,8 @@ struct State {
     wakes: Option<wake::Wakes>,
     /// Where scheduled hints are published (W§4.5); `None`: no schedules are kept.
     hints: Option<dsip_transport::hints::HintsClient>,
+    /// The URIs a client `hello` may name, and whether it must name one (§13.2).
+    hello_served: Served,
     key: KeyPair,
     supported: Supported,
     resolver: StaticResolver,
@@ -769,9 +809,11 @@ impl State {
         if t == "reject" && self.tracker.attempt_initiator(&sid).is_some_and(|i| i != sender) {
             self.reject_frames.insert((sid.clone(), sender.to_string()), inbound.frame.clone());
         }
-        if matches!(t.as_str(), "publish" | "unpublish" | "subscribe" | "provenance" | "presence" | "grant-revocation") {
+        if ACTED_ON.contains(&t.as_str()) {
             // §9.3/§22: addressed to this relay as the target's authority (publish/unpublish carry no `to`);
             // P§3: a device publishes its presence record to the relay it binds to; P§7: and revokes its grants there.
+            // §10.2: one that names another receiver was refused `transport.misdirected` at stage 7b, before it was
+            // remembered. What is left here names none.
             if matches!(t.as_str(), "subscribe" | "presence" | "grant-revocation") && to != self.key.did() {
                 let why = format!("{t} must address this relay");
                 let why = why.as_str();
@@ -831,14 +873,17 @@ impl State {
     fn wake_register(&mut self, device: &str, identity: &str, frame: &str) {
         let now = now_s();
         let verdict = {
-            let State { resolver, web, seen, revocations, .. } = &mut *self;
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen)
+            let State { resolver, web, seen, revocations, key, .. } = &mut *self;
+            let own = [key.did()];
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own))
         };
         let inb = match verdict {
             Ok(inb) => inb,
             Err(v) => {
                 let code = v.to_expect()["code"].as_str().unwrap_or("rejected").to_string();
-                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), None, None, Some(&code));
+                // §10.2: one addressed to another receiver is answered `transport.misdirected`, in reply to it
+                let answers = (v.code == Some(dsip_core::RejectCode::Misdirected)).then(|| claimed_id(frame)).flatten();
+                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&code));
                 self.deliver(device, &f);
                 return;
             }
@@ -874,14 +919,17 @@ impl State {
     fn hint_schedule(&mut self, device: &str, identity: &str, frame: &str) {
         let now = now_s();
         let verdict = {
-            let State { resolver, web, seen, revocations, .. } = &mut *self;
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen)
+            let State { resolver, web, seen, revocations, key, .. } = &mut *self;
+            let own = [key.did()];
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own))
         };
         let inb = match verdict {
             Ok(inb) => inb,
             Err(v) => {
                 let code = v.to_expect()["code"].as_str().unwrap_or("rejected").to_string();
-                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), None, None, Some(&code));
+                // §10.2: one addressed to another receiver is answered `transport.misdirected`, in reply to it
+                let answers = (v.code == Some(dsip_core::RejectCode::Misdirected)).then(|| claimed_id(frame)).flatten();
+                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&code));
                 self.deliver(device, &f);
                 return;
             }
@@ -922,6 +970,13 @@ fn claimed_type(frame: &str) -> Option<String> {
     let env = Envelope::from_frame(frame).ok()?;
     let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
     p["type"].as_str().map(String::from)
+}
+
+/// The `id` a frame's payload carries, for answering a frame whose signer was bound and which was then refused.
+fn claimed_id(frame: &str) -> Option<String> {
+    let env = Envelope::from_frame(frame).ok()?;
+    let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
+    p["id"].as_str().map(String::from)
 }
 
 /// The grants an unverified `subscribe` frame presents in `claims`, as frames; empty for anything else.
@@ -976,7 +1031,15 @@ impl RelayServer {
         self.fetch_documents(&first).await;
         let (device, identity, hello_id) = {
             let mut st = state.lock().await;
-            let sem = dsip_schema::SemanticContext { supported: st.supported.clone(), ..Default::default() };
+            // §13.2, §20.5 (spec-gap 219): the hello is for a URI this relay serves (stage 14), and names no server but
+            // this one in `to` (stage 7b). Either refusal is `transport.hello-rejected`, as for any hello.
+            let sem = dsip_schema::SemanticContext {
+                supported: st.supported.clone(),
+                hello_uris: st.hello_served.hello_uris(),
+                hello_uri_optional: st.hello_served.mode == HelloUriMode::Optional,
+                addressed_as: Some(vec![st.key.did()]),
+                ..Default::default()
+            };
             let State { resolver, web, seen, revocations, .. } = &mut *st;
             match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem) {
                 Ok(inb) if inb.verified.msg_type() == "hello" && inb.verified.payload.get("in_reply_to").is_none() => {
@@ -1093,7 +1156,14 @@ impl RelayServer {
                                 st.hint_schedule(&device, &identity, &t);
                                 continue;
                             }
-                            let sem = dsip_schema::SemanticContext { supported: st.supported.clone(), ..Default::default() };
+                            // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The
+                            // type is read before verification to choose, and it is the verified payload's own.
+                            let acted_on = claimed_type(&t).is_some_and(|c| ACTED_ON.contains(&c.as_str()));
+                            let sem = dsip_schema::SemanticContext {
+                                supported: st.supported.clone(),
+                                addressed_as: acted_on.then(|| vec![st.key.did()]),
+                                ..Default::default()
+                            };
                             let verdict = {
                                 let State { resolver, web, seen, revocations, .. } = &mut *st;
                                 verify_frame_with(&t, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem)
@@ -1124,7 +1194,10 @@ impl RelayServer {
                                         Some(d) if !d.is_empty() => format!("{code}: {d}"),
                                         _ => code,
                                     };
-                                    let f = st.error_frame(&device, v.reason.unwrap_or("transport.routing-refused"), None, None, Some(&detail));
+                                    // a refusal that follows the signer's binding (stage 7b) can name what it answers
+                                    let misdirected = v.code == Some(dsip_core::RejectCode::Misdirected);
+                                    let answers = misdirected.then(|| claimed_id(&t)).flatten();
+                                    let f = st.error_frame(&device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&detail));
                                     st.deliver(&device, &f);
                                 }
                             }

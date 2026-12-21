@@ -13,6 +13,12 @@ status_listen = "127.0.0.1:9102"                   # `dsip-mailbox admin --confi
 # key = "/var/lib/dsip-mailbox/tls/privkey.pem"
 # host = ["mailbox.example.com"]                   # the blob endpoint's host
 
+# The wss URI clients are given for this mailbox (its DID document, a hint, their settings). A hello is accepted only when
+# it names one of them (§13.2); unset, any is accepted and the mailbox says so at start. `hello_uri = "optional"` also
+# accepts a hello that names none, while clients released before that rule are in use.
+# serve_uri = ["wss://mailbox.example.com:9443/dsip"]
+# hello_uri = "required"
+
 # Whom it serves (M§4.1): the identities whose documents name this mailbox, and how many more may enrol. As
 # installed it serves no one: its service DID (/var/lib/dsip-mailbox/service.did) and certificate are made, and
 # enrolment is closed. List owners, or open enrolment, then `systemctl restart dsip-mailbox`.

@@ -211,6 +211,11 @@ pub struct Context<'a> {
     pub revocations: Vec<Envelope>,
     /// Key records the receiver holds: its own store (§7.2).
     pub key_records: KeyRecords,
+    /// The DIDs this receiver acts on envelopes for (§10.2, stage 7b; spec-gap 219): a service's own DID, an
+    /// endpoint's device and the identity it acts for. `None`: not stated, and the stage does not run.
+    pub addressed_as: Option<Vec<String>>,
+    /// This receiver routes what is not addressed to it (§13.3): stage 7b does not concern it (§10.2).
+    pub router: bool,
 }
 
 /// Credentials presented beside an envelope and not in its header: a reachability hint's credential bundle.
@@ -237,7 +242,21 @@ impl<'a> Context<'a> {
             supported: Supported::default(),
             revocations: vec![],
             key_records: KeyRecords::new(),
+            addressed_as: None,
+            router: false,
         }
+    }
+
+    /// The same context for a receiver that acts only on envelopes addressed to one of `dids` (stage 7b).
+    ///
+    /// Spec: §10.2 ("Addressed to the receiver").
+    pub fn addressed_as<I, S>(mut self, dids: I) -> Context<'a>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.addressed_as = Some(dids.into_iter().map(Into::into).collect());
+        self
     }
 
     /// Build the resolver and context from a vector's `context` object.
@@ -270,6 +289,11 @@ impl<'a> Context<'a> {
                 .map(|a| a.iter().filter_map(Envelope::from_either).collect())
                 .unwrap_or_default(),
             key_records: KeyRecords::from_b64(ctx.get("key_records").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)),
+            addressed_as: ctx
+                .get("addressed_as")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()),
+            router: ctx.get("router").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 }
@@ -393,6 +417,16 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         }
     }
 
+    // Stage 7b (§10.2, spec-gap 219): an envelope the receiver would act on is addressed to it. It follows the
+    // signer's binding and precedes the expiry and replay stages. A router passes on what is addressed elsewhere; a
+    // `to` that is absent or not a string is left for the schema (stage 13).
+    if let (Some(own), false, Some(to)) = (&ctx.addressed_as, ctx.router, p.get("to").and_then(Value::as_str)) {
+        if !own.iter().any(|d| d == to) {
+            // §13.2: a `hello` with another server's `to` is refused with the `hello`'s own token
+            return Err(Verdict::reject_with(RejectCode::Misdirected, if hello { "transport.hello-rejected" } else { "transport.misdirected" }));
+        }
+    }
+
     // Stages 8–9: expiry ordering, replay window, expiry
     let (ia, ea) = match (p["issued_at"].as_i64(), p["expires_at"].as_i64()) {
         (Some(ia), Some(ea)) => (ia, ea),
@@ -477,7 +511,7 @@ mod tests {
         let id = Ulid::from_parts(1_760_000_000_000, [0; 10]);
         let payload = serde_json::json!({
             "dsip": {"core":"2.0","min_core":"2.0","profiles":[],"extensions":[],"critical":[]},
-            "type": "hello", "id": id.as_str(), "from": k.did(), "bindings": ["ws/2.0"],
+            "type": "hello", "id": id.as_str(), "from": k.did(), "uri": "wss://relay.example.com/dsip", "bindings": ["ws/2.0"],
             "issued_at": 1_760_000_000, "expires_at": 1_760_000_030,
         });
         let env = sign_presenting(&encode_payload(&payload), &k, &k.kid(), vec![], vec![k.record_b64()]);

@@ -117,7 +117,8 @@ Without the `media` feature (it is on by default), a phone does signalling only.
 
 ### Other builder options
 
-- `.dialer(...)` replaces the `wss` connection. The testkit uses it (§7).
+- `.dialer(...)` replaces the `wss` connection. The testkit uses it (§7). Give `.relay(url)` too: the phone's `hello`
+  names the relay's URL, and a relay accepts it only at a URI it serves (spec §13.2).
 - `.recording(...)` sets the recording policy (Recording Profile, C§).
 - `.configure(|cfg| ...)` exposes the underlying `AgentConfig`.
 
@@ -253,7 +254,7 @@ alice.until(&sid, SessionState::Active).await;
 
 - **More parties:** `net.identity(name)` makes an identity without connecting it, and `net.device_of(&id, name)`
   makes a second device of that identity.
-- **Phones:** connect a `Phone` with `.dialer(net.dialer())` to put it on the testkit network.
+- **Phones:** connect a `Phone` with `.relay(net.url()).dialer(net.dialer())` to put it on the testkit network.
 - **Relay settings:** `Network::with(RelayConfig)` tests a relay configured your way.
 - **Timeouts:** every wait gives up after `TIMEOUT` (10 s) with a message naming what it waited for.
 

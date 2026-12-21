@@ -66,6 +66,7 @@ pub const REASONS: &[(&str, &[&str])] = &[
     ("transport.hello-rejected", &["error"]),
     ("transport.routing-refused", &["error"]),
     ("transport.unknown-recipient", &["error"]),
+    ("transport.misdirected", &["error"]), // §10.2 (2.0, spec-gap 219): addressed to another receiver
     ("transport.rate-limited", &["error"]),
     ("transport.no-response", &["error"]), // §12.7 rule 6 (spec-gap 76)
     ("transport.replaced", &["error"]), // §13.2: the connection a newer hello replaced (spec-gap 158)

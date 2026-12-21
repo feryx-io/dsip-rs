@@ -668,3 +668,37 @@ fn a_bye_from_another_identity_ends_nothing() {
     }
     assert_eq!((a.state(&sid), b.state(&sid)), (Some(SessionState::Active), Some(SessionState::Active)));
 }
+
+/// §10.2 (spec-gap 219): an endpoint acts only on what is addressed to its device or its identity. A bye from the
+/// other party that names another receiver in `to` ends nothing and is answered with nothing; one that names this
+/// device, or the identity it acts for, ends the call.
+#[test]
+fn a_bye_addressed_to_another_receiver_is_dropped() {
+    let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+    let elsewhere = keys(9, "Carol").device.did();
+    for to_identity in [false, true] {
+        let (mut a, mut b) = pair(AnswerPolicy::Accept);
+        let sid = place(&mut a, &b);
+        pump(&mut a, &mut b);
+        assert_eq!(a.state(&sid), Some(SessionState::Active));
+
+        let bye = json!({"dsip": dsip, "type": "bye", "to": elsewhere, "session": sid, "reason": "user.hangup"});
+        let frame = b.core.sign_payload(bye, NOW, 30).unwrap();
+        let sent_before = a.sent.len();
+        let events = a.core.inbound(&frame, NOW).unwrap();
+        assert!(
+            matches!(events.as_slice(), [CoreEvent::Rejected { code, .. }] if code == "misdirected"),
+            "reported as rejected, and nothing else: {events:?}"
+        );
+        let out = a.calls.observe(&mut a.core, events, NOW).unwrap();
+        a.take(out);
+        assert_eq!(a.state(&sid), Some(SessionState::Active), "the call goes on");
+        assert_eq!(a.sent.len(), sent_before, "no reply");
+
+        let to = if to_identity { a.did() } else { a.core.keys().device.did() };
+        let bye = json!({"dsip": dsip, "type": "bye", "to": to, "session": sid, "reason": "user.hangup"});
+        let frame = b.core.sign_payload(bye, NOW, 30).unwrap();
+        deliver(&mut a, &frame);
+        assert_eq!(a.state(&sid), Some(SessionState::Ended), "addressed to {}", if to_identity { "the identity" } else { "the device" });
+    }
+}

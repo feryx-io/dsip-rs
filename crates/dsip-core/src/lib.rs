@@ -20,6 +20,7 @@ pub mod delegation;
 pub mod did;
 pub mod envelope;
 pub mod grant;
+pub mod hello_uri;
 pub mod hpke;
 pub mod keys;
 pub mod presence_seal;

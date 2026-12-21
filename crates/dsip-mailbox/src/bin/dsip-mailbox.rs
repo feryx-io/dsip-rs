@@ -125,6 +125,18 @@ struct Args {
     /// (`dsipctl mailbox-status`).
     #[arg(long)]
     status_listen: Option<SocketAddr>,
+    /// A `wss` URI this mailbox is reached at, as it is advertised to clients (repeatable): `wss://host[:port][/path]`.
+    /// A client `hello` is accepted only when the `uri` it names is one of them (§13.2; hosts compare without regard
+    /// to case, an absent port is 443, an absent path is `/`). Behind a proxy it is the public URI, not the one the
+    /// proxy dials. None given: the mailbox cannot compare, warns at start and accepts any `uri` (a transition
+    /// default, DSIP spec-gap 219).
+    #[arg(long = "serve-uri")]
+    serve_uri: Vec<String>,
+    /// Whether a client `hello` must name the URI it was sent to (§13.2): `required`, or `optional` while clients
+    /// that send none are still in use (mailboxes are upgraded before clients, DSIP spec-gap 219). A `uri` that is
+    /// sent is checked in both.
+    #[arg(long, default_value_t)]
+    hello_uri: dsip_core::hello_uri::HelloUriMode,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -169,6 +181,8 @@ async fn main() -> Result<ExitCode> {
     cfg.release_idle = args.release_idle;
     cfg.admission = args.admission;
     cfg.drop_fanout_to = args.drop_fanout_to;
+    cfg.serve_uris = args.serve_uri.clone();
+    cfg.hello_uri = args.hello_uri;
     if args.wake {
         // a gateway's document: the --resolver-file documents, then (unless fetching is off) its did:web document
         let held: Arc<dyn dsip_transport::DidResolver> = Arc::new(dsip_transport::resolver::build_resolver(&cfg.resolver_files, &[]).await?);

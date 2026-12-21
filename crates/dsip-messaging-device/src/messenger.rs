@@ -1154,11 +1154,12 @@ impl<S: Store> Messenger<S> {
         self.resolver.insert(doc);
     }
 
-    /// The client `hello` to send first on a connection to a mailbox (§13.2, M§4.3); one per connection.
-    pub fn hello_frame(&mut self, now: f64) -> String {
+    /// The client `hello` to send first on a connection to the mailbox dialled at `url`, which it names as its `uri`
+    /// (§13.2, M§4.3); one per connection.
+    pub fn hello_frame(&mut self, url: &str, now: f64) -> String {
         let id = self.fresh_id(now as i64);
         self.hello_ids.insert(id.clone());
-        client_hello(&self.keys, &self.supported, &id, now as i64).frame()
+        client_hello(&self.keys, &self.supported, &id, url, now as i64).frame()
     }
 
     /// Verify a service's `hello` (must echo one of ours, §20.5): its DID and capabilities, or the reject code
@@ -1812,7 +1813,9 @@ impl<S: Store> Messenger<S> {
         let mut out = vec![];
         self.seen.sweep(now_i);
         let inb = {
-            let mut ctx = Context::new(now_i, &self.resolver);
+            // §10.2 (stage 7b; 2.0, spec-gap 219): a device acts only on what is addressed to it or to its identity;
+            // anything else is dropped with no reply, reported as rejected (`misdirected`)
+            let mut ctx = Context::new(now_i, &self.resolver).addressed_as([self.keys.device.did(), self.keys.identity.clone()]);
             ctx.seen_ids = self.seen.set();
             ctx.supported = self.supported.clone();
             match verify_frame(frame, &ctx) {

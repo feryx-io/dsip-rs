@@ -42,6 +42,18 @@ pub struct SemanticContext {
     /// This receiver only routes: it never opens a seal, and `sealed-body/1.0` is no critical-extension failure
     /// for it — that rule binds the addressee (§10.4).
     pub router: bool,
+    /// The `wss` URIs this receiver serves: with it a client `hello` is accepted only when its `uri` is one of them
+    /// (§13.2; spec-gap 219). `None`: not stated, and the check does not run.
+    pub hello_uris: Option<Vec<String>>,
+    /// A client `hello` that names no `uri` is accepted (one that names a `uri` is checked as ever).
+    ///
+    /// Impl (DSIP spec-gap 219): a deployment transition for servers upgraded before the clients that bind to them
+    /// (`dsip_core::hello_uri::HelloUriMode::Optional`); §13.2 requires `uri`, and so does the schema.
+    pub hello_uri_optional: bool,
+    /// The DIDs this receiver acts on envelopes for (§10.2, stage 7b): carried here so that the frame verifiers
+    /// (`dsip-endpoint`'s `verify_frame`) put it in the core context. `None`: the stage does not run. Not read from a
+    /// vector's context: the envelope stage is `dsip-core`'s.
+    pub addressed_as: Option<Vec<String>>,
 }
 
 impl SemanticContext {
@@ -66,6 +78,12 @@ impl SemanticContext {
                 b.try_into().ok()
             }),
             router: ctx.get("router").and_then(Value::as_bool).unwrap_or(false),
+            hello_uris: ctx
+                .get("hello_uris")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()),
+            hello_uri_optional: false,
+            addressed_as: None,
         }
     }
 }
@@ -108,6 +126,16 @@ pub fn selection_is_subset(selection: &Value, offer: &Value) -> bool {
 pub fn check_semantic(payload: &Value, ctx: &SemanticContext) -> Verdict {
     let t = payload.get("type").and_then(Value::as_str).unwrap_or("");
     let s = |k: &str| payload.get(k).and_then(Value::as_str);
+    if is_client_hello(payload) {
+        if let Some(served) = &ctx.hello_uris {
+            // §13.2 (spec-gap 219): a client hello is for the URI it names, and a server takes it only at a URI it
+            // serves. A hello that carries `in_reply_to` is the server's form and is not tested.
+            let unnamed = ctx.hello_uri_optional && payload.get("uri").is_none();
+            if !unnamed && !s("uri").is_some_and(|uri| dsip_core::hello_uri::is_served(uri, served)) {
+                return Verdict::reject_with(RejectCode::HelloUriNotServed, "transport.hello-rejected");
+            }
+        }
+    }
     if t == "hello" {
         if let (Some(irt), Some(sent)) = (s("in_reply_to"), ctx.sent_hello_id.as_deref()) {
             if irt != sent {
@@ -254,6 +282,11 @@ pub fn registry_effects(payload: &Value) -> Map<String, Value> {
     out
 }
 
+/// A `hello` in the client's form: it answers no other `hello`.
+fn is_client_hello(payload: &Value) -> bool {
+    payload.get("type").and_then(Value::as_str) == Some("hello") && payload.get("in_reply_to").is_none()
+}
+
 /// Stages 12–14 in order: version, sealed body (12b, §10.4), schema, semantic.
 ///
 /// An addressee holding `unseal_key` opens `sealed` and runs 13–14 on the merged payload, reporting the opened
@@ -276,7 +309,16 @@ pub fn check_payload(payload: &Value, ctx: &SemanticContext) -> Verdict {
         },
         None => (payload.clone(), vec![]),
     };
-    let v = validate(&payload);
+    let unnamed = ctx.hello_uri_optional && is_client_hello(&payload) && payload.get("uri").is_none();
+    let v = if unnamed {
+        // Impl (DSIP spec-gap 219): the schema requires `uri` in the client form. In the transition a hello that
+        // names none is held to every other rule of the schema: it is validated as it would be with a `uri`.
+        let mut named = payload.clone();
+        named["uri"] = Value::String("wss://unnamed.invalid".into());
+        validate(&named)
+    } else {
+        validate(&payload)
+    };
     if !v.ok() {
         return v;
     }

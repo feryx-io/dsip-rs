@@ -10,7 +10,7 @@ use dsip_phone::{AnswerPolicy, CallState, Outcome, Phone};
 use dsip_testkit::Network;
 
 async fn phone(net: &Network, name: &str, answer: AnswerPolicy) -> Phone {
-    Phone::builder().identity(net.identity(name)).dialer(net.dialer()).answer(answer).build().await.expect("phone")
+    Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).answer(answer).build().await.expect("phone")
 }
 
 async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
@@ -101,7 +101,7 @@ async fn a_screening_phone_answers_as_screening() {
 async fn a_call_to_nobody_says_why_and_ends_by_its_timer() {
     let net = Network::new();
     // T-Establish at its 5 s floor (§12.9): the relay's refusal changes no state (§12.7 rule 6), the timer ends it
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(net.dialer()).configure(|c| c.t_establish = Some(5))
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(net.dialer()).configure(|c| c.t_establish = Some(5))
         .build().await.unwrap();
     let nobody = net.identity("Nobody");
 
@@ -130,8 +130,8 @@ async fn two_phones_with_native_audio_hear_each_other() {
     let media = || {
         dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() })
     };
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(net.dialer()).media(media()).build().await.unwrap();
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).media(media()).answer(AnswerPolicy::Accept)
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(net.dialer()).media(media()).build().await.unwrap();
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).media(media()).answer(AnswerPolicy::Accept)
         .build().await.unwrap();
 
     let mut call = alice.call(bob.identity()).await.unwrap();
@@ -150,7 +150,7 @@ async fn two_phones_with_native_audio_hear_each_other() {
 /// A phone with a tone for media, with or without B§7.1's contributions.
 async fn tone_phone(net: &Network, id: dsip_transport::identity::Identity, pq: bool, answer: AnswerPolicy) -> Phone {
     let media = dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() });
-    let b = Phone::builder().identity(id).dialer(net.dialer()).media(media).answer(answer);
+    let b = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).media(media).answer(answer);
     let b = if pq { b.post_quantum_media() } else { b };
     b.build().await.unwrap()
 }
@@ -281,9 +281,9 @@ async fn calls_go_on_without_turn_when_the_relay_has_none_or_its_server_is_down(
         turn_endpoint(Some(r#"{"iceServers":[{"urls":["turn:127.0.0.1:9"],"username":"9999999999:dsip","credential":"x"}],"ttl":3600}"#)).await;
     let (bob_url, bob_asked) = turn_endpoint(None).await;
     let turn = |url: &str| dsip_transport::turn::TurnClient::new(url, None).unwrap();
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(net.dialer()).media(media()).turn(turn(&alice_url))
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(net.dialer()).media(media()).turn(turn(&alice_url))
         .build().await.unwrap();
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).media(media()).answer(AnswerPolicy::Accept)
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).media(media()).answer(AnswerPolicy::Accept)
         .turn(turn(&bob_url)).build().await.unwrap();
 
     for n in 0..2 {
@@ -358,7 +358,7 @@ async fn video_phone(net: &Network, name: &str, answer: AnswerPolicy) -> VideoPh
         video: Some(dsip_media::VideoConfig { source: Some(feed), sink: Some(sink), ..Default::default() }),
         ..Default::default()
     });
-    let phone = Phone::builder().identity(net.identity(name)).dialer(net.dialer()).media(media).answer(answer).build().await.unwrap();
+    let phone = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).media(media).answer(answer).build().await.unwrap();
     VideoPhone { phone, frames, received }
 }
 
@@ -489,7 +489,7 @@ async fn video_asked_of_a_phone_without_it_is_refused_and_the_call_goes_on() {
     }
     let net = Network::new();
     let alice = video_phone(&net, "Alice", AnswerPolicy::Ring).await;
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer())
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer())
         .media(dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() }))
         .answer(AnswerPolicy::Accept).build().await.unwrap();
 
@@ -543,7 +543,7 @@ async fn a_phone_whose_relay_is_gone_still_closes() {
     let net = Network::new();
     let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
     let dialer = Cut { to: net.dialer(), down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
     // the relay goes: the connection is lost, and no new one can be made
     down.store(true, std::sync::atomic::Ordering::Relaxed);
     cut.notify_waiters();
@@ -559,7 +559,7 @@ async fn a_call_is_hung_up_while_the_relay_is_away() {
     let net = Network::new();
     let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
     let dialer = Cut { to: net.dialer(), down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
     let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
     let mut call = alice.call(bob.identity()).await.unwrap();
     let mut theirs = within("incoming call", bob.incoming()).await.unwrap().call;
@@ -588,7 +588,7 @@ async fn a_phone_told_the_network_is_back_dials_its_relay_at_once() {
     let net = Network::new();
     let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
     let dialer = Cut { to: net.dialer(), down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
-    let alice = Phone::builder().identity(net.identity("Alice")).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
+    let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
     let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
     // said while the relay is connected: nothing happens
     alice.reconnect_now();

@@ -13,7 +13,7 @@ use dsip_transport::wake::{enrol, Answer};
 use serde_json::{json, Value};
 
 async fn phone(net: &Network, name: &str) -> Phone {
-    Phone::builder().identity(net.identity(name)).dialer(net.dialer()).build().await.expect("phone")
+    Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).build().await.expect("phone")
 }
 
 /// Enrol `token` at the gateway and register `bob` with his relay; the relay's answer and the seal secret.
@@ -123,7 +123,7 @@ async fn a_sleeping_phone_stays_findable_through_the_hints_its_relay_publishes_f
     let (net, node) = scheduling(&gw).await;
     let id = net.identity("Bob");
     let (bob_did, device, delegation) = (id.meta.identity.clone(), id.device.clone(), id.delegation.clone());
-    let bob = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    let bob = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).build().await.expect("phone");
     assert!(bob.relay_keeps_schedules(), "the relay says it keeps hint schedules (W§4.4): {:?}", bob.relay_wake());
 
     let now = dsip_transport::now_s();
@@ -168,7 +168,7 @@ async fn a_relay_with_no_hints_node_keeps_no_schedules_and_says_so() {
     let net = Network::waking(&gw);
     let id = net.identity("Bob");
     let (bob_did, device, delegation) = (id.meta.identity.clone(), id.device.clone(), id.delegation.clone());
-    let bob = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    let bob = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).build().await.expect("phone");
     assert!(bob.relay_wake().is_some() && !bob.relay_keeps_schedules(), "it wakes, and keeps no schedules");
     let now = dsip_transport::now_s();
     let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
