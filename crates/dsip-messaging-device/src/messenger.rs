@@ -2520,6 +2520,8 @@ impl<S: Store> Messenger<S> {
                         self.pending.insert(id, Pending::GroupInfo { gid, then });
                         out.push(Event::send(f));
                     }
+                    // the group was left while this commit was on its way (a successor that lost, M§7.5): nothing follows
+                    Err(_) if !self.convs.contains_key(&gid) => {}
                     Err(e) => out.push(Event::error(e.0)),
                 }
             }
