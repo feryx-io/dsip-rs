@@ -24,7 +24,10 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `Output::SuccessorWaiting` and creates the successor once every member it re-adds has granted (tried again when a
   grant arrives, and with the outage backoff); it deposits the grants its own device vouches with. `dsip-msg` prints
   `SUCCESSOR waiting of=… for grants from …` and `VOUCHED … for the successor of …`. The browser client
-  (`web/app.js`) does not take part in this exchange yet.
+  (`web/app.js`) does the same: `dsip-wasm` binds `successor_grants`, `introduce_successor`, `successor_ask_failed`,
+  `successors_waiting_on`, `vouch_failed`, `set_blocked`, `first_contact_frame`, `hold_key_record` and
+  `hold_key_agreement` on its `Messenger`; the page deposits the introductions and the grants at the other side's
+  mailbox on a short-lived connection, and hands the messaging device the key records its hints carry.
 - `spec/` moves to the DSIP commit with the spec-gap 226 vectors (2,990).
 - **The deposit budget** (M§5.1, DSIP spec-gap 227). `MAX_DEPOSIT_BYTES` (294,912) and
   `dsip_messaging::checks::deposit_bulk`: the message check refuses a `deposit` whose bulk values (`mls`, `welcome`,
