@@ -1,7 +1,7 @@
 //! The call glue over two cores wired back to back, with a media host that answers every request at once: offers and
 //! answers carry SDP, candidates wait for ACTIVE and ride in signed `info`, media starts on the signed answer,
-//! screening answers with a leg that sends nothing and escalates by re-offering, a refused sealed call is placed again
-//! in clear, and a declared recording holds or declines the call.
+//! screening answers with a leg that sends nothing and escalates by re-offering, a refused sealed call ends and the
+//! next is sealed all the same, and a declared recording holds or declines the call.
 //!
 //! Spec: §12.12, §14.1, §14.4, §16.3, §10.4, C§4.
 
@@ -48,7 +48,11 @@ struct Side {
 }
 
 impl Side {
-    fn new(seed: u8, name: &str, cfg: CallsConfig, core_cfg: CoreConfig) -> Side {
+    fn new(seed: u8, name: &str, cfg: CallsConfig, mut core_cfg: CoreConfig) -> Side {
+        // §10.4: what is sealed to this identity or to its device opens here, as on a device that holds both keys
+        if core_cfg.unseal_keys.is_empty() {
+            core_cfg.unseal_keys = [seed, seed.wrapping_add(100)].map(|s| KeyPair::from_seed([s; 32])).map(|k| (k.did(), k.ka_seed())).to_vec();
+        }
         let mut s = Side {
             core: Core::new(keys(seed, name), core_cfg, StaticResolver::default(), NOW),
             calls: Calls::new(cfg),
@@ -115,9 +119,26 @@ impl Side {
         self.sent.iter().map(|(t, _)| t.as_str()).collect()
     }
 
-    fn sent_of(&self, t: &str) -> Vec<&Value> {
+    /// The payloads sent of type `t`, each as its addressee reads it: a sealed one opened ([`opened`]).
+    fn sent_of(&self, t: &str) -> Vec<Value> {
+        self.wire_of(t).into_iter().map(opened).collect()
+    }
+
+    /// The payloads sent of type `t` as they went on the wire: a sealed one still sealed.
+    fn wire_of(&self, t: &str) -> Vec<&Value> {
         self.sent.iter().filter(|(x, _)| x == t).map(|(_, b)| b).collect()
     }
+}
+
+/// A sent payload as its addressee reads it (§10.4 "Receiving"): a sealed one opened with the key agreement key of
+/// the DID in `to`, an identity or a device of these tests ([`keys`]); one in clear, or sealed to another key, as it is.
+fn opened(p: &Value) -> Value {
+    if p.get("sealed").is_none() {
+        return p.clone();
+    }
+    let to = (1..=3u8).flat_map(|s| [s, s + 100]).map(|s| KeyPair::from_seed([s; 32])).find(|k| p["to"] == k.did().as_str());
+    let merged = to.and_then(|k| dsip_schema::sealed::open(p, &k.ka_seed()).ok()).map(|(merged, _)| merged);
+    merged.unwrap_or_else(|| p.clone())
 }
 
 /// Whether a relay would deliver `frame` to the one other device here: not a caller's `cancel` of the legs that did
@@ -157,7 +178,7 @@ fn pair(answer: AnswerPolicy) -> (Side, Side) {
     (alice, bob)
 }
 
-/// An `error` as a relay without `sealed-body/1.0` answers a sealed invite (§10.4, §11.3), signed by `by`.
+/// An `error` refusing the invite of `session` as an unknown critical extension (§10.4, §11.3), signed by `by`.
 fn refusal(by: &mut Side, to: &str, session: &str) -> String {
     let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
     by.core.sign_payload(json!({"dsip": dsip, "type": "error", "to": to, "session": session, "in_reply_to": session,
@@ -448,35 +469,42 @@ fn a_recording_declined_by_policy_rejects_the_call() {
 }
 
 #[test]
-fn a_sealed_call_refused_as_an_unknown_critical_extension_is_placed_once_more_in_clear() {
-    let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig { seal: true, ..Default::default() });
+fn a_sealed_call_refused_as_an_unknown_critical_extension_ends_and_the_next_call_is_sealed_all_the_same() {
+    // §10.4 (spec-gap 218): the refusal ends the attempt like any other reject; nothing is sent again in clear, and
+    // what is sealed afterwards does not change
+    let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig::default());
     let mut b = Side::new(2, "Bob", CallsConfig::default(), CoreConfig::default());
     // §7.2, §10.4 rule 3: a `did:dsip` is sealed to the `#ka` of its key record, which Alice holds (as its hint's
     // bundle gives it); a key agreement key is never derived from the DID
     assert_eq!(a.core.hold_key_records(&[KeyPair::from_seed([2; 32]).record_b64()]), 1);
+    let sealed = |p: &Value| p.get("sealed").is_some() && ["media", "transports", "identity", "policy"].iter().all(|f| p.get(*f).is_none());
     let sid = place(&mut a, &b);
-    assert!(a.sent_of("invite")[0].get("media").is_none(), "the invite went out sealed: {:?}", a.sent_of("invite")[0]);
-    // what a relay without sealed-body/1.0 answers (§10.4, §11.3)
+    assert!(sealed(a.wire_of("invite")[0]), "the invite went out sealed: {:?}", a.wire_of("invite")[0]);
+    pump(&mut a, &mut b);
+    assert_eq!(b.state(&sid), Some(SessionState::Alerting));
+    // Bob's side refuses it as an addressee without the extension does (§11.3)
+    let reason = Some("session.unsupported-critical-extension".to_string());
+    let out = b.core.local(dsip_session::LocalEvent::Decline { session: sid.clone(), reason }, NOW).unwrap();
+    b.take(out.into_iter().map(CallOut::Core).collect());
+    assert_eq!(b.sent_of("reject")[0]["reason"], "session.unsupported-critical-extension");
+    pump(&mut a, &mut b);
+    assert_eq!(a.state(&sid), Some(SessionState::Ended), "the call ended, as on any reject");
+    assert_eq!(a.wire_of("invite").len(), 1, "no second invite: {:?}", a.sent_types());
+    // an `error` with that reason is an error like any other (§12.2): it brings no invite either
     let frame = refusal(&mut b, &a.did(), &sid);
     let ev = a.core.inbound(&frame, NOW).unwrap();
     let out = a.calls.observe(&mut a.core, ev, NOW).unwrap();
     a.take(out);
-    let new = a.events.iter().find_map(|e| match e { CallEvent::ResentInClear { old, new, .. } if *old == sid => Some(new.clone()), _ => None });
-    let new = new.unwrap_or_else(|| panic!("{:?}", a.events));
-    assert!(a.media.contains(&MediaRequest::Close { session: sid.clone() }));
-    assert!(!a.core.seal());
-    let invites = a.sent_of("invite");
+    assert_eq!(a.wire_of("invite").len(), 1, "{:?}", a.sent_types());
+    // the next call is sealed as the first was, and Bob opens it
+    let next = place(&mut a, &b);
+    let invites = a.wire_of("invite");
     assert_eq!(invites.len(), 2);
-    assert_eq!(invites[1]["id"], new.as_str());
-    assert!(invites[1].get("media").is_some(), "the second invite is in clear");
-    // once: a second refusal changes nothing
-    let again = refusal(&mut b, &a.did(), &new);
-    let ev = a.core.inbound(&again, NOW).unwrap();
-    let out = a.calls.observe(&mut a.core, ev, NOW).unwrap();
-    a.take(out);
-    assert_eq!(a.sent_of("invite").len(), 2);
+    assert_eq!(invites[1]["id"], next.as_str());
+    assert!(sealed(invites[1]), "the next invite is sealed too: {:?}", invites[1]);
+    pump(&mut a, &mut b);
+    assert_eq!(b.state(&next), Some(SessionState::Alerting), "Bob opened it, and rings");
 }
-
 
 #[test]
 fn a_sealed_invite_goes_to_the_key_the_callees_key_agreement_delegation_names() {
@@ -488,13 +516,13 @@ fn a_sealed_invite_goes_to_the_key_the_callees_key_agreement_delegation_names() 
                          "key": dsip_core::b64::encode(&public), "issued_at": NOW - 60, "expires_at": NOW + 86_400});
     let credential: Value = serde_json::from_str(&sign(&payload, &bob_identity, &bob_identity.kid()).frame()).unwrap();
 
-    let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig { seal: true, ..Default::default() });
+    let mut a = Side::new(1, "Alice", CallsConfig::default(), CoreConfig::default());
     let device_signed: Value = serde_json::from_str(&sign(&payload, &KeyPair::from_seed([102; 32]), &KeyPair::from_seed([102; 32]).kid()).frame()).unwrap();
     assert!(!a.core.hold_key_agreement(&device_signed, NOW), "not the identity's own: refused");
     assert!(a.core.hold_key_agreement(&credential, NOW));
     let mut b = Side::new(2, "Bob", CallsConfig::default(), CoreConfig { unseal_keys: vec![(bob_identity.did(), secret)], ..Default::default() });
     let sid = place(&mut a, &b);
-    assert!(a.sent_of("invite")[0].get("sealed").is_some(), "sealed: {:?}", a.sent_of("invite")[0]);
+    assert!(a.wire_of("invite")[0].get("sealed").is_some(), "sealed: {:?}", a.wire_of("invite")[0]);
     pump(&mut a, &mut b);
     assert_eq!(b.state(&sid), Some(SessionState::Alerting), "Bob's device opened it with the delegated key alone, and rings");
 }

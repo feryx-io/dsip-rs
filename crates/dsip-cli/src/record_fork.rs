@@ -63,7 +63,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
         t_ring: None,
         t_ring_local: None,
         first_contact_required: false,
-        seal: false, pq_media: false,
+        pq_media: false,
         did_resolver: None,
         calls: None,
         presence: None,

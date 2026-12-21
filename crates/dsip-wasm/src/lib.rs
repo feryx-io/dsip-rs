@@ -391,7 +391,6 @@ impl Endpoint {
             t_ring: cfgv.t_ring,
             t_ring_local: cfgv.t_ring_local,
             first_contact_required: cfgv.first_contact_required.unwrap_or(false),
-            seal: cfgv.seal.unwrap_or(false),
             // B§7.1: a browser's WebRTC stack does not let a page replace SRTP keys: no contribution is offered
             pq_media: false,
             resolve_on_demand: true,
@@ -732,17 +731,6 @@ impl Endpoint {
         };
         let out = self.core.resolved(did, result, now as i64)?;
         self.observe_ts(out, now)
-    }
-
-    /// Whether outbound session bodies are sealed (§10.4); a sealed call refused as an unknown critical extension is
-    /// placed once more in clear, and sealing stays off afterwards.
-    pub fn seal(&self) -> bool {
-        self.core.seal()
-    }
-
-    /// Seal outbound session bodies to the addressee's key agreement key when it resolves (§10.4).
-    pub fn set_seal(&mut self, on: bool) {
-        self.core.set_seal(on);
     }
 
     /// The other side's recording in `session` (C§4), or nothing for a session that is not a call.

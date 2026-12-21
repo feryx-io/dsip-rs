@@ -398,10 +398,6 @@ struct ConnOpts {
     /// Hint lifetime in seconds, at most 3,600 (§12.9, DHT profile §2: nodes reject longer hints).
     #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(i64).range(3..=dsip_core::HINT_MAX_VALIDITY_S))]
     hint_ttl: i64,
-    /// Seal outbound session bodies — SDP, identity claims, DTMF, policy — to the peer's key agreement key
-    /// (extension `sealed-body/1.0`, §10.4). Relays then see only routing fields. Inbound sealed bodies open either way.
-    #[arg(long)]
-    seal: bool,
     /// Seal this identity's presence (P§12): the grants issued here carry the keys of `main` and their audience, and
     /// ending a share rotates them and re-grants the others. Labels given with `grant audience=LABEL` go on the wire as
     /// their tags.
@@ -461,7 +457,7 @@ impl ConnOpts {
         console::ConsoleOpts {
             identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, script: self.script,
             did_documents: self.did_document, t_establish: self.t_establish, t_ring: self.t_ring, t_ring_local: self.t_ring_local,
-            dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal: self.seal, seal_presence: self.seal_presence,
+            dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal_presence: self.seal_presence,
             tn_binding: self.tn_binding, tn_policy: self.tn_policy, contacts: self.contacts, tn_nodes: self.tn_nodes,
             gateway: self.gateway, destination: None, tn_authorities: self.tn_authorities,
             recorded_by: self.recorded_by, record_later: self.record_later, record_device: self.record_device, fork_taps: None, record_purpose: self.record_purpose, recording_accept: self.recording_accept,

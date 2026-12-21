@@ -19,9 +19,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - `CoreEvent::Received` and `AgentEvent::Received` gain `refused`: the engine refused the message, and a host
   applies nothing of it. The call glue, `dsip-phone` and the browser client do not act on a refused message (no
   description, candidate, recording declaration or binding failure of it).
+- **Session bodies are always sealed** (§10.4, DSIP spec-gap 218). An endpoint seals every sealable field of a
+  session message whenever a key agreement key resolves for the message's `to` (a document's, a delegation's, a held
+  key record's), and sends those fields in clear only when none resolves. It is no longer a setting: `dsip` has no
+  `--seal`, the browser client no "seal call bodies" box, and `dsip-phone` seals with or without
+  `PhoneBuilder::post_quantum_media`, which now decides only the contribution to the media keys (B§7.1). A call
+  refused with `session.unsupported-critical-extension` ends like any other refused call: it is not placed again in
+  clear, and later calls are sealed as before.
 - `spec/` moves to the DSIP commit with the vectors (2,776).
 
 **Breaking:** `EndpointConfig` has a new field; `CoreEvent::Received` and `AgentEvent::Received` have a new field.
+Removed: `CoreConfig::seal`, `Core::seal`, `Core::set_seal`, `CallEvent::ResentInClear` (`dsip-endpoint`);
+`AgentConfig::seal`, `Agent::set_seal` (`dsip-transport`); the `seal` configuration field, `Endpoint.seal()` and
+`Endpoint.set_seal()` and the `resent_in_clear` call event (`dsip-wasm`); `seal` in `ConsoleOpts` and the `--seal`
+flag (`dsip-cli`); `Engine.setSeal()` and `Engine.seal()` (`web/host/engine.js`).
 
 ## [2026-12-20] — workspace release
 

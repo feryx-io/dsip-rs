@@ -43,7 +43,7 @@ pub async fn run(identity: PathBuf, relay: String, ca: Option<PathBuf>, dir: Pat
         t_ring: None,
         t_ring_local: None,
         first_contact_required: false,
-        seal: false, pq_media: false,
+        pq_media: false,
         did_resolver: None,
         calls: None,
         presence: None,

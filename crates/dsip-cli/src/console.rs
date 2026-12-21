@@ -71,8 +71,6 @@ pub struct ConsoleOpts {
     pub record_purpose: String,
     /// `ask`, `always` or `never` when the other side declares recording (C§4).
     pub recording_accept: String,
-    /// §10.4: seal outbound session bodies (`sealed-body/1.0`).
-    pub seal: bool,
     /// P§12: seal this identity's presence (keys in grants, rotation when a share ends).
     pub seal_presence: bool,
     /// Media source spec (`none` disables media).
@@ -512,7 +510,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         t_ring: opts.t_ring,
         t_ring_local: opts.t_ring_local,
         first_contact_required: matches!(&mode, Mode::Answer { first_contact: true, .. }),
-        seal: opts.seal, pq_media: false,
+        pq_media: false,
         presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), t_rotate: None }),
         peer_dialer: None,
         dialer: None,
@@ -706,10 +704,6 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                             }
                             CallEvent::SendingResumed { .. } => println!("  media   sending resumed"),
                             CallEvent::NothingToAccept { .. } => println!("nothing to accept"),
-                            CallEvent::ResentInClear { new, by, .. } => {
-                                println!("seal      sealed body refused by {} — placing the call again in clear   §10.4, §11.3", short(&by));
-                                current = Some(new);
-                            }
                             other => println!("  ☎  {other:?}"),
                         },
                         // B§7.1: this console offers no contribution (pq_media is off), so none is said

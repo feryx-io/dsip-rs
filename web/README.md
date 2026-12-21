@@ -395,9 +395,9 @@ once the call is ACTIVE (§12.12), starts media on the signed answer (§14.1), r
 time: a second invite is declined `user.busy`), and runs recording consent (C§3–C§4): the other side's declaration is
 shown on the incoming and call screens, a callee cannot answer before accepting it, a caller's media is held until it
 accepts, and declining rejects the call or ends it with `policy.recording-declined` ("when the other side records a
-call" in Settings: ask, accept or decline). "Seal call bodies" (Settings) seals session bodies to the callee's key
-(§10.4); sealed bodies addressed to this identity or device open here, and a sealed call refused as an unknown critical
-extension is placed once more in clear, as a new session (§10.4, §11.3).
+call" in Settings: ask, accept or decline). Session bodies are sealed to the addressee's key whenever it resolves
+(§10.4), and sealed bodies addressed to this identity or device open here; a refused call ends, and is never placed
+again in clear.
 
 ## Identity
 

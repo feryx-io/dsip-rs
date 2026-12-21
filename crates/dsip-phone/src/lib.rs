@@ -670,14 +670,13 @@ impl PhoneBuilder {
     }
 
     /// Make a call's media keys safe against a recorded call being opened once its DTLS key exchange falls: the
-    /// phone seals its offers and answers (§10.4, X-Wing) when the other side's key agreement key is known, each
-    /// carries a contribution to the SRTP keys, and with one from both sides the keys are derived from them and from
+    /// phone's offers and answers, sealed whenever the other side's key agreement key is known (§10.4, X-Wing), each
+    /// carry a contribution to the SRTP keys, and with one from both sides the keys are derived from them and from
     /// what DTLS exports (B§7.1, spec-gap 214). A peer that sends none (a browser, an older phone) is called as
     /// before, keyed by DTLS alone.
     ///
     /// Impl: it takes native media on a backend that replaces SRTP keys (forge); with any other media this does
-    /// nothing, and the phone's offers stay in clear as before. A callee whose relay or app refuses a sealed invite
-    /// is called once more in clear (§10.4, §11.3).
+    /// nothing: the phone's offers carry no contribution. Sealing does not depend on it (§10.4, spec-gap 218).
     pub fn post_quantum_media(mut self) -> PhoneBuilder {
         self.pq_media = true;
         self
@@ -727,8 +726,6 @@ impl PhoneBuilder {
             t_ring: None,
             t_ring_local: None,
             first_contact_required: false,
-            // §10.4: session bodies are sealed for the sake of B§7.1's contributions, which travel only sealed
-            seal: pq_media,
             pq_media,
             did_resolver: None,
             calls: Some(calls),
