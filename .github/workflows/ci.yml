@@ -28,15 +28,15 @@ jobs:
     name: build, test, docs, the vector suite, demos
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { submodules: true }   # spec/: DSIP at the pinned tag (schemas, vectors)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
       - run: pip install jsonschema pynacl "cryptography>=49" dilithium-py kyber-py pysnmp   # the harness's 2.0 keys (spec/impl/tools/dsipvec/pq.py)
       - name: Rust, as pinned in rust-toolchain.toml
         # installs the channel, components and targets the file names, and makes it the default
         run: rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)" && rustc --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --all-targets
       - name: clippy, warnings are errors
         # Every feature, so the gateway host and both media backends are linted too. The toolchain is pinned
@@ -283,12 +283,12 @@ jobs:
     name: dsip-wasm builds; the Node smoke test and the browser client's headless call test pass
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { submodules: true }   # spec/: DSIP at the pinned tag (schemas, vectors)
       - name: Rust, as pinned in rust-toolchain.toml
         # installs the channel, components and targets the file names, and makes it the default
         run: rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)" && rustc --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Pinned: "latest" once resolved to v0.9.1, which cannot parse workspace-inherited package fields
       # (`license.workspace = true`). Installed by hand: jetli/wasm-pack-action renames across filesystems, which
       # fails (EXDEV) on the ubuntu-26.04 image, where /tmp is its own filesystem.
@@ -298,9 +298,9 @@ jobs:
             | tar xz -C "$RUNNER_TEMP"
           install -m 755 "$RUNNER_TEMP/wasm-pack-v0.15.0-x86_64-unknown-linux-musl/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
           wasm-pack --version
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: "20" }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
       - run: pip install pynacl "cryptography>=49" dilithium-py kyber-py   # the test number authority (demos/tn_issuer.py) behind the gateway fixture
       - run: web/build.sh
@@ -321,9 +321,9 @@ jobs:
     name: "service packages build, install and run (dsip-node, dsip-relay, dsip-mailbox, dsip-push: static binaries, .debs under systemd, containers; one host)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { submodules: true }   # spec/: DSIP at the pinned tag (schemas, vectors)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
       # ziglang: zig is cargo-zigbuild's C compiler for ring on both musl targets; cryptography etc.: test.sh's packet
       - run: pip install ziglang==0.13.0 pynacl "cryptography>=49" dilithium-py kyber-py
@@ -331,8 +331,8 @@ jobs:
         run: |
           rustup toolchain install && rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with: { tool: "cargo-zigbuild@0.23,cargo-deb@3" }
       - name: build — musl binaries (x86_64, aarch64), tarballs, .debs, the image
         run: bash crates/dsip-node/packaging/build.sh --image
