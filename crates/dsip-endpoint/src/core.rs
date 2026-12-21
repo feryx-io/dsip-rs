@@ -65,8 +65,6 @@ pub struct CoreConfig {
     pub t_ring_local: Option<i64>,
     /// §19.4: reject invites from identities holding no grant.
     pub first_contact_required: bool,
-    /// §10.4: seal outbound session bodies to the addressee's key agreement key when it can be resolved.
-    pub seal: bool,
     /// B§7.1 (spec-gap 214): put a contribution to the SRTP keys (`pq`) in each `transport:webrtc` offer this
     /// endpoint seals, and in its sealed answer to an offer that carried one. Only for a host whose media stack
     /// derives its keys as [`CoreEvent::MediaKeys`] says; contributions received are checked either way.
@@ -613,17 +611,6 @@ impl Core {
     pub fn new_id(&mut self, now: i64) -> String {
         self.counter = (self.counter + 1) % 1000;
         Ulid::generate_at((now as u64) * 1000 + self.counter).to_string()
-    }
-
-    /// Seal outbound session bodies from now on, or stop (§10.4; a sender MAY resend in clear after
-    /// `session.unsupported-critical-extension`).
-    pub fn set_seal(&mut self, on: bool) {
-        self.cfg.seal = on;
-    }
-
-    /// Whether outbound session bodies are sealed (§10.4).
-    pub fn seal(&self) -> bool {
-        self.cfg.seal
     }
 
     /// Whether invites offer video unless they say otherwise ([`InvitePatch::video`]), and escalations re-offer it.
@@ -1677,8 +1664,9 @@ impl Core {
         }
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
-        // §10.4: seal to the DID in `to` when its key agreement key resolves (a document's, a delegation's, or a held key record's); else clear
-        let seal_to = if self.cfg.seal { p["to"].as_str().and_then(|to| self.key_agreement_of(to, now)) } else { None };
+        // §10.4 (spec-gap 218): every sealable field is sealed to the DID in `to` whenever its key agreement key
+        // resolves (a document's, a delegation's, or a held key record's); in clear only when none resolves
+        let seal_to = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now));
         if matches!(m.msg_type.as_str(), "invite" | "update" | "answer") {
             self.pq_media(&mut p, &m.msg_type, &session, m.in_reply_to.as_deref(), seal_to.is_some());
         }

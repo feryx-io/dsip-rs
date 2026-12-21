@@ -228,16 +228,6 @@ pub enum CallEvent {
         /// Session id.
         session: String,
     },
-    /// A sealed call was refused as an unknown critical extension and is placed once more in clear, as a new
-    /// session (§10.4, §11.3).
-    ResentInClear {
-        /// The refused session.
-        old: String,
-        /// The new session.
-        new: String,
-        /// Who refused it.
-        by: String,
-    },
 }
 
 /// What [`Calls`] hands the host: the core's events (transmit the frames, show the rest), media work, and call events.
@@ -370,8 +360,6 @@ struct Call {
     /// An automatic answer held until the recording is accepted (C§4): `answered_by`.
     deferred: Option<String>,
     awaiting: Option<Awaiting>,
-    /// Already placed once more in clear (§10.4: once).
-    in_clear: bool,
     /// Media started (the engine's `start` for this session has been acted on).
     started: bool,
     /// The leg's last offer or answer has a video section: a re-offer keeps it.
@@ -394,7 +382,6 @@ impl Call {
             consent: dsip_recording::Consent::new(callee, policy),
             deferred: None,
             awaiting: None,
-            in_clear: false,
             started: false,
             video: false,
             updating: false,
@@ -516,26 +503,17 @@ impl Calls {
         match ev {
             // §12.2: nothing of a message the engine refused is applied; an invite it refused opened no session
             CoreEvent::Received { refused: true, .. } => Ok(vec![]),
-            CoreEvent::Received { message, identity, payload, .. } => {
+            CoreEvent::Received { message, payload, .. } => {
                 let sid = message.session_id().to_string();
-                self.received(core, &sid, &message.msg_type, message.reason.as_deref(), &message.id, identity, payload, now)
+                self.received(core, &sid, &message.msg_type, &message.id, payload, now)
             }
             CoreEvent::Emission(Emission::Media(m)) => self.media_command(core, *m, now),
             _ => Ok(vec![]),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn received(&mut self, core: &mut Core, sid: &str, msg_type: &str, reason: Option<&str>, id: &str, identity: &str, payload: &Value,
-                now: i64) -> Result<Vec<CallOut>> {
+    fn received(&mut self, core: &mut Core, sid: &str, msg_type: &str, id: &str, payload: &Value, now: i64) -> Result<Vec<CallOut>> {
         let mut out = vec![];
-        // §10.4, §11.3: a relay or callee without sealed-body/1.0 refuses a sealed invite as an unknown critical
-        // extension; the sender MAY send a new message in clear, once.
-        if matches!(msg_type, "error" | "reject") && reason == Some("session.unsupported-critical-extension") && core.seal() {
-            if let Some(old) = self.refused_call(core, sid) {
-                return self.resend_in_clear(core, &old, identity, now);
-            }
-        }
         let media = self.cfg.media;
         let remote_sdp = payload.pointer("/transports/0/sdp").and_then(Value::as_str).map(String::from);
         let offered = core.endpoint().session(sid).map(|s| s.state) == Some(SessionState::Offered);
@@ -667,42 +645,6 @@ impl Calls {
     /// Whether a call other than `sid` is up: placed and waiting on its offer, or a session not yet ended.
     fn busy(&self, core: &Core, sid: &str) -> bool {
         self.calls.keys().any(|s| s != sid && !matches!(core.endpoint().session(s).map(|x| x.state), Some(SessionState::Ended)))
-    }
-
-    /// The call a sealed-body refusal is about: the session it names, or else the one call we placed that is still
-    /// unanswered (a relay's `error` may name none).
-    fn refused_call(&self, core: &Core, sid: &str) -> Option<String> {
-        let ours = |s: &str| self.calls.get(s).is_some_and(|c| c.placed.is_some() && !c.in_clear);
-        if ours(sid) {
-            return Some(sid.to_string());
-        }
-        let unanswered: Vec<&String> = self
-            .calls
-            .keys()
-            .filter(|s| ours(s) && matches!(core.endpoint().session(s).map(|x| x.state), None | Some(SessionState::Inviting | SessionState::Proceeding)))
-            .collect();
-        match unanswered.as_slice() {
-            [one] => Some((*one).clone()),
-            _ => None,
-        }
-    }
-
-    fn resend_in_clear(&mut self, core: &mut Core, old: &str, by: &str, now: i64) -> Result<Vec<CallOut>> {
-        let Some(call) = self.calls.remove(old) else { return Ok(vec![]) };
-        let Some((to, invite)) = call.placed else { return Ok(vec![]) };
-        let mut out = vec![];
-        if self.cfg.media {
-            out.push(CallOut::Media(MediaRequest::Close { session: old.to_string() }));
-        }
-        core.set_seal(false);
-        let new = core.new_id(now);
-        let mut fresh = Call::new(false, self.cfg.recording);
-        fresh.placed = Some((to.clone(), invite.clone()));
-        fresh.in_clear = true;
-        self.calls.insert(new.clone(), fresh);
-        out.push(CallOut::Call(CallEvent::ResentInClear { old: old.to_string(), new: new.clone(), by: by.to_string() }));
-        out.extend(self.offer_or_place(core, &new, to, invite, now)?);
-        Ok(out)
     }
 
     /// The engine's media command (§14.1). It names no session: it is about the call the engine just moved, found by

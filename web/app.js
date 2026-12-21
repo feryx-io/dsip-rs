@@ -318,7 +318,6 @@ function renderSettings() {
   $('set-did').textContent = identity.identity;
   $('set-device').textContent = identity.device;
   $('set-first-contact').checked = !!settings.first_contact_required;
-  $('set-seal').checked = !!settings.seal;
   $('set-seal-presence').checked = !!settings.seal_presence;
   renderSealing();
   $('set-recording-accept').value = settings.recording_accept || 'ask';
@@ -619,15 +618,6 @@ async function onCall(e) {
   }
   if (e.event === 'recording_held') { log('⏺ holding our media until you accept the recording', 'C§4'); renderRecording(); }
   if (e.event === 'sending_resumed') { log('media: sending resumed', 'C§4'); renderRecording(); }
-  if (e.event === 'resent_in_clear') {
-    // §10.4, §11.3: the sealed invite was refused as an unknown critical extension; the call goes again in clear, once,
-    // as a new session (its route and its record follow it)
-    log(`seal: sealed body refused by ${short(e.by)} — placing the call again in clear`, '§10.4 · §11.3');
-    const cr = callRelays.get(e.old);
-    if (cr) { callRelays.delete(e.old); callRelays.set(e.new, cr); }
-    call.sid = e.new; call.placing = true;
-    $('call-note').textContent = 'their side cannot open sealed bodies: calling again in clear (§10.4)';
-  }
 }
 
 /** Media work the call glue asks for (B§2–B§6, §12.12, §14.1, §14.4, C§4): SDP for offers and answers is handed
@@ -1758,7 +1748,7 @@ async function startEngine() {
   // Impl: one call at a time in this client; a second invite is declined user.busy (§15) by the call glue
   // P§12: sealing presence is fixed for the engine's life: `main` and every audience named now (one added reloads)
   engine = new Engine(Endpoint, identity, { first_contact_required: !!settings.first_contact_required, one_call: true,
-    seal: !!settings.seal, recording: settings.recording_accept || 'ask',
+    recording: settings.recording_accept || 'ask',
     seal_presence: !!settings.seal_presence, presence_audiences: Object.keys(settings.presence_audiences || {}) }, now);
   sealing = engine.ep.presence_sealing();
   renderSealing();
@@ -2602,7 +2592,6 @@ function renderMessages() {
   $('btn-reject-update').onclick = rejectUpdate;
   $('set-name-save').onclick = async () => { identity.display_name = $('set-name').value.trim(); await store.set(key('identity'), identity); location.reload(); };
   $('set-first-contact').onchange = async (e) => { settings.first_contact_required = e.target.checked; await saveSettings(); location.reload(); };
-  $('set-seal').onchange = async (e) => { settings.seal = e.target.checked; await saveSettings(); engine.setSeal(settings.seal); log(`call bodies ${settings.seal ? 'sealed to the callee when its key resolves' : 'sent in clear'}`, '§10.4'); };
   $('set-seal-presence').onchange = async (e) => { settings.seal_presence = e.target.checked; await saveSettings(); location.reload(); };
   $('set-recording-accept').onchange = async (e) => { settings.recording_accept = e.target.value; await saveSettings(); location.reload(); };
   $('presence-select').onchange = async (e) => { settings.presence = e.target.value || null; await saveSettings(); presenceSet(settings.presence); };
@@ -2652,8 +2641,6 @@ function renderMessages() {
     recording: () => (call?.sid ? engine.recording(call.sid) : null),
     recordingText: () => $('call-recording-text').textContent || $('in-recording-text').textContent,
     holding: () => !!call?.media?.holding,
-    seal: () => engine.seal(),
-    setSeal: async (on) => { settings.seal = !!on; await saveSettings(); engine.setSeal(on); },
     relay: () => relayInfo?.did || null,
     rebuildContacts: () => { shownContacts = null; renderContacts(); },   // tests: the rows rebuilt as when another row changes
     inboundPackets: () => (call?.media ? call.media.inboundPackets() : Promise.resolve(0)),

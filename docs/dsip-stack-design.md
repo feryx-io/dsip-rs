@@ -45,7 +45,8 @@ About 40k lines of Rust in 21 crates (all 0.1.0, none published) and about 2,300
 
    Some logic lives in only one host:
    - **CLI only:** the seal fallback (resend once in clear after `session.unsupported-critical-extension`, §10.4;
-     console.rs:599–615) and call-recording consent (C§4; console.rs:629–665).
+     console.rs:599–615; removed since: an endpoint always seals and never resends in clear, spec-gap 218) and
+     call-recording consent (C§4; console.rs:629–665).
    - **Browser only:** the trust UI for incoming calls.
 
    So the hosts already behave differently, and a new application would have to write all of this a fourth time.

@@ -95,9 +95,6 @@ export class Engine {
    *  @param {string | null} text
    *  @param {string} [error] */
   async resolved(did, text, error) { return this.drive(this.ep.resolved(did, text || '', error || '', this.now())); }
-  /** @param {boolean} on */
-  setSeal(on) { this.ep.set_seal(!!on); }
-  seal() { return this.ep.seal(); }
 
   /** @param {boolean} v */
   setVideo(v) { this.ep.set_video(!!v); }      // the next offer's descriptors match the SDP (B§2.1)

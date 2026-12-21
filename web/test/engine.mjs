@@ -11,7 +11,7 @@ const payloadOf = (frame) => JSON.parse(Buffer.from(JSON.parse(frame).payload, '
 
 const alice = JSON.parse(create_identity(null, null, 'Alice', now()));
 const bob = JSON.parse(create_identity(null, null, 'Bob', now()));
-const A = new Endpoint(JSON.stringify(alice), { video: false, seal: true }, now());
+const A = new Endpoint(JSON.stringify(alice), { video: false }, now());
 const B = new Endpoint(JSON.stringify(bob), { one_call: true }, now());
 const eps = () => ({ A, B });
 // §7.2, §10.4 rule 3: a body is sealed to the `#ka` key of the callee's key record, which a caller that has heard

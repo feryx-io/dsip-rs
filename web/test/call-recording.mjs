@@ -4,7 +4,7 @@
 //      being recorded; then he answers.
 //   2. The same caller again: Bob declines being recorded, and the caller receives reject policy.recording-declined.
 //   3. Alice calls a CLI callee that answers recorded: her media is held until she accepts, then sent.
-//   4. Alice seals her call bodies: her invite to Bob goes sealed, Bob's client opens it, and the call runs.
+//   4. Call bodies are sealed (§10.4): Alice's invite to Bob goes sealed, Bob's client opens it, and the call runs.
 // Run by test/run.sh (FIXTURE holds the relay's certificate; DSIP_BIN the CLI).
 import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
@@ -95,7 +95,6 @@ try {
   callee.stop();
 
   // 4. sealed bodies: Alice's invite goes sealed to Bob; his client opens it (§10.4)
-  await alice.page.evaluate(() => window.dsip.setSeal(true));
   await addContact(alice, bob);
   await placeCall(alice, bob);
   await bob.page.waitForSelector('#view-incoming:not(.hidden)', { timeout: 20000 });
@@ -106,7 +105,6 @@ try {
   let a = 0, b = 0;
   for (let i = 0; i < 60 && !(a > 20 && b > 20); i++) { await sleep(500); a = await alice.page.evaluate(() => window.dsip.inboundPackets()); b = await bob.page.evaluate(() => window.dsip.inboundPackets()); }
   check('4: the sealed call is answered and media flows both ways', a > 20 && b > 20, `alice ${a}, bob ${b}`);
-  check('4: sealing stays on (nothing was refused)', await alice.page.evaluate(() => window.dsip.seal()));
   await alice.page.click('#btn-hangup');
   await until(bob.page, () => window.dsip.state() === null);
 } catch (e) {

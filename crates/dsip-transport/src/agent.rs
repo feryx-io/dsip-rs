@@ -106,10 +106,8 @@ pub struct AgentConfig {
     pub t_ring_local: Option<i64>,
     /// §19.4: reject invites from identities holding no grant.
     pub first_contact_required: bool,
-    /// §10.4: seal outbound session bodies (`sealed-body/1.0`). Inbound sealed bodies are opened either way.
-    pub seal: bool,
     /// B§7.1 (spec-gap 214): add a contribution to the SRTP keys to the offers and answers this agent seals
-    /// ([`AgentConfig::seal`]), and say how each call's keys are derived ([`AgentEvent::MediaKeys`]). Only for a host
+    /// (§10.4: whenever the addressee's key agreement key resolves), and say how each call's keys are derived ([`AgentEvent::MediaKeys`]). Only for a host
     /// whose media legs wait for that and apply it (`dsip_media::MediaConfig::await_keys`,
     /// `dsip_media::MediaLeg::set_keys`).
     pub pq_media: bool,
@@ -238,7 +236,6 @@ impl Agent {
             t_ring: cfg.t_ring,
             t_ring_local: cfg.t_ring_local,
             first_contact_required: cfg.first_contact_required,
-            seal: cfg.seal,
             pq_media: cfg.pq_media,
             resolve_on_demand: true,
             presence: cfg.presence.clone(),
@@ -504,11 +501,6 @@ impl Agent {
     pub async fn own_record(&mut self, record: &serde_json::Value) -> Result<()> {
         let out = self.core.own_record(record, now_s())?;
         self.dispatch(out).await
-    }
-
-    /// Seal outbound session bodies from now on, or stop (§10.4).
-    pub fn set_seal(&mut self, on: bool) {
-        self.core.set_seal(on);
     }
 
     /// Place a call through the call glue; returns the new session id. With media, the invite goes once the host

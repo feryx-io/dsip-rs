@@ -252,9 +252,6 @@ pub struct EndpointConfig {
     /// T-Ring-Local, seconds (§12.9).
     #[tsify(optional)]
     pub t_ring_local: Option<i64>,
-    /// Whether outbound session bodies are sealed (§10.4).
-    #[tsify(optional)]
-    pub seal: Option<bool>,
     /// What an incoming call does: `ring` when left out or not one of these.
     #[tsify(optional, type = "\"ring\" | \"accept\" | \"screen\" | \"decline\" | \"silent\"")]
     pub answer: Option<String>,
