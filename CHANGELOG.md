@@ -7,6 +7,22 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Changed
+
+- **Who may send a session's messages** (§12.2, DSIP spec-gap 217). `dsip-session`'s endpoint accepts a message that
+  names a held session only from a party to it: `progress`, `answer` and `reject` from the invited side, `cancel`
+  from the initiator's devices, `update`, `info`, `bye` and the replies to an update between the initiating and the
+  answering device, a session `error` from the other party or, with a `transport.*` reason, the relay the invite
+  went through. Anything else is answered `session.unknown-session` and changes nothing (`DropReason::NotAParty`
+  for an `error`). `EndpointConfig::relay`, `Endpoint::set_relay`, `Endpoint::set_session_relay`, `Session::relay`;
+  `Core::set_authority` also names the relay; `Agent::place_via` names the relay a call was placed through.
+- `CoreEvent::Received` and `AgentEvent::Received` gain `refused`: the engine refused the message, and a host
+  applies nothing of it. The call glue, `dsip-phone` and the browser client do not act on a refused message (no
+  description, candidate, recording declaration or binding failure of it).
+- `spec/` moves to the DSIP commit with the vectors (2,776).
+
+**Breaking:** `EndpointConfig` has a new field; `CoreEvent::Received` and `AgentEvent::Received` have a new field.
+
 ## [2026-12-20] — workspace release
 
 Maintenance: dependency updates in every service and library, and fixes in the relay and the phone library. Nothing

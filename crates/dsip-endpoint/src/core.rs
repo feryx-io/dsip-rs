@@ -31,7 +31,7 @@ use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
 use dsip_session::endpoint::Grant;
 use dsip_session::event::SendMsg;
-use dsip_session::{Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig};
+use dsip_session::{DropReason, Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig};
 
 use crate::error::{Error, Result};
 use crate::verify::{verify_frame_with, SeenIds};
@@ -208,6 +208,9 @@ pub enum CoreEvent {
         /// The full decoded payload (hosts read SDP / candidates from it).
         #[cfg_attr(feature = "ts", tsify(type = "unknown"))]
         payload: Value,
+        /// The engine refused the message (§12.2: its sender is no party to the session it names; or the session's
+        /// state does not admit it). A host applies nothing of a refused message: no description, no candidate.
+        refused: bool,
     },
     /// An inbound frame was rejected.
     Rejected {
@@ -1143,6 +1146,8 @@ impl Core {
     ///
     /// Spec: P§7, P§12.5 (spec-gap 159).
     pub fn set_authority(&mut self, authority: Option<String>) {
+        // §12.2: it is also the relay our invites go through, whose transport.* errors about them count
+        self.ep.set_relay(authority.clone());
         self.authority = authority;
     }
 
@@ -1363,10 +1368,21 @@ impl Core {
         let ours = msg.session.as_ref().is_some_and(|sid| self.subscriptions.contains(sid));
         let session_scoped = !ours
             && !matches!(msg.msg_type.as_str(), "publish" | "unpublish" | "subscribe" | "notify" | "hello" | "reachability-hint" | "provenance" | "key-rotation" | "presence" | "grant-revocation");
-        out.push(CoreEvent::Received { message: msg.clone(), identity, display_name, payload: p });
-        if session_scoped {
-            // Broadcast/subscription traffic (§9.3, §22) is handled by the host, not the §12 engine.
-            let em = self.ep.step(&Event::Recv { recv: msg.clone() });
+        // Broadcast/subscription traffic (§9.3, §22) is handled by the host, not the §12 engine.
+        let em = session_scoped.then(|| self.ep.step(&Event::Recv { recv: msg.clone() }));
+        // §12.2: what the engine refused (a sender that is no party to the session, a message its state does not
+        // admit, a late answer it ended) is not acted on by a host either: no description, candidate or consent
+        // of it is applied
+        let refused = em.as_ref().is_some_and(|em| {
+            em.iter().any(|e| match e {
+                Emission::Drop(DropReason::NotAParty) => true,
+                Emission::Send(s) if s.msg_type == "error" => s.in_reply_to.as_deref() == Some(msg.id.as_str()),
+                Emission::Send(s) if s.msg_type == "bye" => msg.msg_type == "answer" && s.to == msg.from,
+                _ => false,
+            })
+        });
+        out.push(CoreEvent::Received { message: msg.clone(), identity, display_name, payload: p, refused });
+        if let Some(em) = em {
             if msg.msg_type == "grant" && self.ep.contacts.grants_held.contains_key(&msg.id) {
                 // §19.4: the grantee holds the signed grant — the bytes as received, for presenting as a credential
                 if let Ok(env) = Envelope::from_frame(frame) {
@@ -1378,7 +1394,7 @@ impl Core {
                 }
             }
             out.extend(self.handle(em, now)?);
-            if let Some((code, reason, detail)) = binding_failure {
+            if let Some((code, reason, detail)) = binding_failure.filter(|_| !refused) {
                 // B§8: an offer that fails the binding is rejected (`media.unsupported` …); a failed
                 // answer ends that leg with `bye media.failed`.
                 let sid = msg.session.clone().unwrap_or_else(|| msg.id.clone());

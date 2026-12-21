@@ -514,6 +514,8 @@ impl Calls {
 
     fn react(&mut self, core: &mut Core, ev: &CoreEvent, now: i64) -> Result<Vec<CallOut>> {
         match ev {
+            // §12.2: nothing of a message the engine refused is applied; an invite it refused opened no session
+            CoreEvent::Received { refused: true, .. } => Ok(vec![]),
             CoreEvent::Received { message, identity, payload, .. } => {
                 let sid = message.session_id().to_string();
                 self.received(core, &sid, &message.msg_type, message.reason.as_deref(), &message.id, identity, payload, now)
