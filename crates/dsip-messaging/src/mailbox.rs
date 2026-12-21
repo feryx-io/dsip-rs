@@ -496,8 +496,8 @@ impl Mailbox {
             }
             adder = s(&o["identity"]);
         }
-        let successor = e.get("successor_of").and_then(Value::as_str).is_some_and(|g| self.groups.contains_key(g));
-        let ok = self.admit == "open" || adder == self.owner || self.grant_ok(&e["grant"], &adder, &recipient) || successor;
+        // M§14.2 (2.0, spec-gap 226): `successor_of` is given no weight; a successor's creator presents a grant
+        let ok = self.admit == "open" || adder == self.owner || self.grant_ok(&e["grant"], &adder, &recipient);
         if !ok {
             return Self::error(&e["from"], &e["id"], "policy.first-contact-required"); // M§14.2
         }
@@ -751,9 +751,8 @@ impl Mailbox {
             return Self::error(&e["from"], &e["id"], "transport.unknown-recipient");
         }
         let who = s(&e["from_identity"]);
-        // M§7.5 (spec-gap 61): a registered predecessor authorizes a successor creator's fetch, as it does the welcome
-        let successor = e["successor_of"].as_str().is_some_and(|g| self.groups.contains_key(g));
-        if !(self.admit == "open" || who == target || successor || self.grant_ok(&e["grant"], &who, &target)) {
+        // M§7.5 (2.0, spec-gap 226): a fetch carrying `successor_of` is served on the terms of any other
+        if !(self.admit == "open" || who == target || self.grant_ok(&e["grant"], &who, &target)) {
             return Self::error(&e["from"], &e["id"], "policy.first-contact-required");
         }
         let mut served = serde_json::Map::new();

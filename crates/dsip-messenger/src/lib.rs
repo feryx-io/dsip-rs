@@ -189,6 +189,14 @@ pub enum Output {
         /// The dead group.
         of: String,
     },
+    /// The successor waits for grants: its creator holds none from these members of the dead group, and each was
+    /// sent a sealed introduction naming it (M§7.5, spec-gap 226). It is created once they have granted.
+    SuccessorWaiting {
+        /// The dead group.
+        of: String,
+        /// The members whose grant has not arrived.
+        on: Vec<String>,
+    },
     /// Creating the successor failed; it is retried with backoff and the items stay pending (M§9.4, spec-gap 72).
     SuccessorRetry {
         /// The dead group.
@@ -217,12 +225,18 @@ pub trait Host<S: Store> {
     fn frame_done(&mut self, _engine: &Engine<S>) {}
 }
 
+/// The purpose a successor's creator states to a member it holds no grant from (M§7.5, spec-gap 226); the dead group
+/// is named beside it in the sealed plaintext.
+const SUCCESSOR_PURPOSE: &str = "Re-forming a conversation whose mailbox service is gone";
+
 /// Work an event asks for that needs the network, done after the frame or tick that asked for it.
 enum Job {
     /// Fetch a received content's blob (M§8.4); `attempt` from 1.
     Blob { sender: String, object: Value, blobs: Value, attempt: i64 },
     /// Create (or use) the successor of a group whose hub is gone (M§7.5, M§9.4).
     Successor(String),
+    /// Deposit the grant this device gives a successor's creator of its own accord (M§7.5, spec-gap 226).
+    Vouch { to: String, of: String, envelope: String },
     /// Fetch the ratchet tree a welcome or a GroupInfo names (M§6.4); `attempt` from 1.
     Tree { fetch: TreeFetch, attempt: i64 },
 }
@@ -986,6 +1000,17 @@ impl<S: Store> Messenger<S> {
                             self.jobs.push(Job::Blob { sender: from.clone(), object: object.clone(), blobs: blobs.clone(), attempt: 1 });
                         }
                         Event::SuccessorDue { successor_due: SuccessorDue { group, .. } } => self.jobs.push(Job::Successor(group.clone())),
+                        Event::Ui(Ui::SuccessorVouched { to, of, envelope, .. }) => {
+                            self.jobs.push(Job::Vouch { to: to.clone(), of: of.clone(), envelope: envelope.clone() });
+                        }
+                        Event::Ui(Ui::Granted { by, .. }) => {
+                            // M§7.5 (spec-gap 226): a successor that waited for this member's grant is tried again
+                            for dead in self.m.successors_waiting_on(by) {
+                                if !self.jobs.iter().any(|j| matches!(j, Job::Successor(d) if *d == dead)) {
+                                    self.jobs.push(Job::Successor(dead));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     host.output(&self.m, Output::Event(e)).await;
@@ -1002,6 +1027,14 @@ impl<S: Store> Messenger<S> {
             let result = match self.jobs.remove(0) {
                 Job::Blob { sender, object, blobs, attempt } => self.blob_in(host, &sender, &object, &blobs, attempt).await,
                 Job::Tree { fetch, attempt } => Box::pin(self.tree_in(host, fetch, attempt)).await,
+                Job::Vouch { to, of, envelope } => {
+                    let sent = self.deposit_first_contact(&to, "grant", &envelope).await;
+                    if sent.is_err() {
+                        // not delivered: the creator's next introduction naming the group is answered again
+                        self.m.vouch_failed(&of, &to);
+                    }
+                    sent.map_err(|e| Error::Refused(format!("the grant to {to} for the successor of {of}: {e}"))).and_then(|()| self.save(host))
+                }
                 Job::Successor(dead) => match self.successor(host, &dead).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
@@ -1021,6 +1054,14 @@ impl<S: Store> Messenger<S> {
     /// Create the successor of `dead`, whose hub is gone: same conversation, this mailbox as hub, the last known roster
     /// re-added (M§7.5); or use the one this device converged on. The pending items follow (M§9.4). The messenger does
     /// this itself when the engine says a successor is due.
+    ///
+    /// A mailbox gives `successor_of` no weight (M§7.5, spec-gap 226): a member this identity holds no live grant from
+    /// is first sent a sealed introduction naming the dead group, which its device answers with a grant of its own
+    /// accord. Until every such grant is held the successor is not created ([`Output::SuccessorWaiting`]); it is tried
+    /// again when a grant arrives, and with the §13.2 backoff.
+    ///
+    /// Impl (DSIP spec-gap 226): the successor is created once every member it re-adds has granted, not with those that
+    /// have and the others added as their grants come.
     pub async fn successor(&mut self, host: &mut impl Host<S>, dead: &str) -> Result<()> {
         let now = Self::now();
         if let Some(w) = self.m.successor(dead) {
@@ -1028,11 +1069,35 @@ impl<S: Store> Messenger<S> {
             let frames = self.m.create_successor(dead, &BTreeMap::new(), now)?;
             return self.send_frames(host, &frames).await;
         }
+        let grants = self.m.successor_grants(dead, now);
+        let mut waiting = grants.waiting;
+        for peer in grants.ask {
+            let made = self.m.introduce_successor(&peer, dead, SUCCESSOR_PURPOSE, Self::now()).map_err(Error::from);
+            let sent = match made {
+                Ok(intro) => {
+                    // M§14.1 (spec-gap 81): our own mailbox is told first, so the grant that answers is not rate-limited
+                    let _ = self.send_frame(host, &intro.send).await;
+                    self.deposit_first_contact(&peer, "introduction", &intro.envelope).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
+                self.m.successor_ask_failed(dead, &peer);
+                host.output(&self.m, Output::Error(format!("the introduction to {peer} for the successor of {dead}: {e}"))).await;
+            }
+            waiting.push(peer);
+        }
+        if !waiting.is_empty() {
+            self.m.successor_failed(dead);
+            self.save(host)?;
+            host.output(&self.m, Output::SuccessorWaiting { of: dead.into(), on: waiting }).await;
+            return Ok(());
+        }
         let me = self.cfg.identity.clone();
         let members: Vec<String> = self.m.conversations(now).into_iter().find(|c| c.group == dead).map(|c| c.members).unwrap_or_default();
         let mut answers = BTreeMap::new();
         for peer in members.into_iter().filter(|p| *p != me) {
-            // M§7.5 (spec-gap 61): the peer's mailbox serves a successor's creator without a grant
+            // M§7.5 (spec-gap 226): served on the terms of any fetch, with the grant held from the member
             let a = self.fetch_key_packages(host, &peer, Some(dead)).await.map_err(|e| Error::Refused(format!("{peer}'s KeyPackages: {e}")))?;
             answers.insert(peer, a);
         }
@@ -1042,6 +1107,18 @@ impl<S: Store> Messenger<S> {
         host.output(&self.m, Output::SuccessorCreated { group: gid, of: dead.into() }).await;
         self.save(host)?;
         self.send_frames(host, &frames).await
+    }
+
+    /// Deposit an introduction or a grant (`class`) for `recipient` at its mailbox (M§14.1, spec-gap 54).
+    async fn deposit_first_contact(&mut self, recipient: &str, class: &str, envelope: &str) -> Result<()> {
+        let mut conn = self.peer_connect(recipient).await?;
+        let did = conn.relay.did.clone();
+        let frame = self.m.first_contact_frame(&did, class, recipient, envelope, Self::now());
+        let answer = peer_exchange(&mut conn, &frame).await?;
+        if answer["type"] != "accepted" {
+            return Err(Error::Refused(format!("{class} refused: {}", answer["reason"])));
+        }
+        Ok(())
     }
 
     /// A short-lived connection to another identity's mailbox (M§5.5 fetch, M§14.1 first contact).
@@ -1065,7 +1142,7 @@ impl<S: Store> Messenger<S> {
 
     /// The `key-packages` answer for `target` (M§5.5): from its mailbox, or this identity's own over the bound
     /// connection, so no second binding displaces it. `successor_of` names the dead group a successor is created for
-    /// (M§7.5, spec-gap 61). A grant held from `target` is presented (M§14.2).
+    /// (M§7.5; a mailbox gives it no weight, spec-gap 226). A grant held from `target` is presented (M§14.2).
     pub async fn fetch_key_packages(&mut self, host: &mut impl Host<S>, target: &str, successor_of: Option<&str>) -> Result<Value> {
         let so = successor_of.map(String::from);
         let payload = if target == self.cfg.identity {

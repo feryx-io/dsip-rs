@@ -834,7 +834,7 @@ impl Service {
                     let mut fields = json!({"recipient": to, "mls": welcome,
                         "hub": self.conversations.get(group).map(|c| c["hub"].clone()).unwrap_or(Value::Null)});
                     if let Some(pred) = self.conversations.get(group).and_then(|c| c["successor_of"].as_str()) {
-                        fields["successor_of"] = json!(pred); // M§7.5: admitted by the member mailbox without a grant
+                        fields["successor_of"] = json!(pred); // M§7.5: for the receiving device's check; a mailbox gives it no weight
                     }
                     if let Some(g) = item.grants {
                         fields["grants"] = g;
@@ -2241,7 +2241,7 @@ fn dispatch(
             let mut event = json!({"kp_fetch": {"id": id, "from": device, "from_identity": identity,
                 "target": p["target"], "grant": grant}});
             if let Some(g) = p.get("successor_of") {
-                event["kp_fetch"]["successor_of"] = g.clone(); // M§7.5, spec-gap 61
+                event["kp_fetch"]["successor_of"] = g.clone(); // M§7.5 (spec-gap 226): carried, and inert
             }
             let target = s_of(&p["target"]);
             let emissions = st.mailbox_for(&target).step(&event);

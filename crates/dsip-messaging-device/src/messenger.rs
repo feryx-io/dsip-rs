@@ -51,7 +51,7 @@ use crate::{archive, blob, calls, first_contact, key_packages, CallLog, process_
 use crate::Store;
 use crate::events::{Event, HandedOver, NewRecorder, OpInfo, Rejected, SuccessorDue, Ui};
 use crate::types::{Available, ArchiveKey, BlobRef, TreeFetch, TreeUpload, CallEnded, CallLeg, CallRecorded, Conversation, FetchDecision, Leaf, Granted, Hub, Introduction,
-    KeyPackageDevice, Outage, ReceiptPolicy, RecordingAccepted, SealedBlob, Sent};
+    KeyPackageDevice, Outage, ReceiptPolicy, RecordingAccepted, SealedBlob, Sent, SuccessorGrants};
 use dsip_messaging::checks::{MAX_DEPOSIT_BYTES, MAX_DEPOSIT_LIST, MAX_MLS_BYTES};
 use dsip_messaging::client::{registration_on_removal, GapTracker, MoveArrival, Resume};
 use dsip_messaging::verify::verify_frame;
@@ -386,6 +386,13 @@ pub struct Messenger<S: Store = MemoryStore> {
     arrivals: BTreeMap<String, MoveArrival>,
     /// Introductions delivered through the mailbox, by id (M§14.1: requests, never messages).
     requests: BTreeMap<String, Value>,
+    /// M§7.5 (spec-gap 226): per dead group, the identities this device granted of its own accord.
+    vouched: BTreeMap<String, BTreeSet<String>>,
+    /// The owner's block list, by identity: no introduction from one of these is answered of the device's own accord.
+    blocked: BTreeSet<String>,
+    /// M§7.5 (spec-gap 226): per dead group this device re-forms, the members it sent a sealed introduction naming
+    /// the group, with the introduction's `expires_at`.
+    successor_asked: BTreeMap<String, BTreeMap<String, i64>>,
     want_live: bool,
     gap_timeout: i64,
     /// History (M§12): archive keys and join epochs, what to archive, records held until their key arrives.
@@ -549,6 +556,9 @@ impl<S: Store> Messenger<S> {
             moved_items: BTreeMap::new(),
             arrivals: BTreeMap::new(),
             requests: serde_json::from_value(st["requests"].clone()).unwrap_or_default(),
+            vouched: serde_json::from_value(st["vouched"].clone()).unwrap_or_default(),
+            blocked: serde_json::from_value(st["blocked"].clone()).unwrap_or_default(),
+            successor_asked: serde_json::from_value(st["successor_asked"].clone()).unwrap_or_default(),
             want_live: false,
             gap_timeout: dsip_messaging::client::GAP_TIMEOUT_S,
             history: History::default(),
@@ -642,6 +652,7 @@ impl<S: Store> Messenger<S> {
             "tree_wait": self.tree_wait, "rejoin_wait": self.rejoin_wait, "group_info_tree": self.group_info_tree,
             "convs": convs, "personal": self.personal, "resume": self.resume.snapshot(), "own": self.own, "outbox": self.outbox.items,
             "messages": self.messages, "grants_held": self.grants_held, "archive_keys": archive, "group_info": self.group_info,
+            "vouched": self.vouched, "blocked": self.blocked, "successor_asked": self.successor_asked,
             "held_items": self.held_items, "requests": self.requests, "held_archive": self.held_archive, "restored": self.restored.items(),
             "read_disclosed": self.read_disclosed, "policy": self.policy, "calls": self.calls,
             "outages": self.outbox.outages.iter().filter(|(_, o)| o.is_down()).map(|(g, o)| (g.clone(), json!(o.down_since()))).collect::<serde_json::Map<_, _>>(),
@@ -827,8 +838,8 @@ impl<S: Store> Messenger<S> {
 
     /// Create the successor of `dead` (M§7.5) once its hub has been unreachable past the threshold: a group for the
     /// same conversation hubbed at this identity's mailbox, `successor_of` naming the dead group, re-adding the dead
-    /// group's last roster from `key_packages` (`{identity: key-packages answer}`, fetched with `successor_of`,
-    /// M§7.5 spec-gap 61). When this device already converged on a successor, that one is used. The pending items
+    /// group's last roster from `key_packages` (`{identity: key-packages answer}`, each fetched with the grant held
+    /// from that member, M§7.5 spec-gap 226: [`Messenger::successor_grants`] says which are still to come). When this device already converged on a successor, that one is used. The pending items
     /// follow once the successor holds its members (M§9.4). Frames.
     pub fn create_successor(&mut self, dead: &str, key_packages: &BTreeMap<String, Value>, now: f64) -> Result<Vec<String>, Error> {
         let now_i = now as i64;
@@ -859,6 +870,7 @@ impl<S: Store> Messenger<S> {
             c.peer = peer;
         }
         let decisions = self.successors.created(&gid, dead);
+        self.successor_asked.remove(dead);
         let moved = self.handover.remove(dead).unwrap_or_default();
         self.handover.entry(gid.clone()).or_default().extend(moved);
         if kind == "personal" {
@@ -880,8 +892,78 @@ impl<S: Store> Messenger<S> {
         Ok(out)
     }
 
-    /// The hand-over to a successor could not be done (the peers' KeyPackages could not be fetched): retried with the
-    /// §13.2 backoff (M§9.4, spec-gap 72).
+    /// What creating the successor of `dead` still waits for (M§7.5, spec-gap 226): a mailbox gives `successor_of` no
+    /// weight, so each member the successor re-adds is fetched and welcomed with a live grant from it. Members this
+    /// identity holds none from are in `ask` (send each a sealed introduction, [`Messenger::introduce_successor`]) or,
+    /// once sent one that has not expired, in `waiting`. Both empty: the successor can be created.
+    ///
+    /// Impl (DSIP spec-gap 226): a grant counts as live while its `valid_until` is more than a minute ahead.
+    pub fn successor_grants(&mut self, dead: &str, now: f64) -> SuccessorGrants {
+        let now = now as i64;
+        self.track_rosters();
+        let mut out = SuccessorGrants::default();
+        if self.successors.successor(dead).is_some() {
+            return out;
+        }
+        let peers: Vec<String> = self.successors.roster(dead).into_iter().flatten().filter(|p| **p != self.keys.identity).cloned().collect();
+        for peer in peers {
+            if self.grant_live(&peer, now + 60) {
+                continue;
+            }
+            let asked = self.successor_asked.get(dead).and_then(|a| a.get(&peer)).is_some_and(|until| *until > now);
+            if asked { out.waiting.push(peer) } else { out.ask.push(peer) }
+        }
+        out
+    }
+
+    /// A sealed introduction to `target`, a member of the dead group `dead`, whose sealed plaintext names that group
+    /// beside `purpose` (M§7.5, M§14.1, spec-gap 226): `target`'s device answers it with a grant of its own accord
+    /// when this identity is in the last roster it holds for the group. As [`Messenger::introduce`] otherwise; the
+    /// member is recorded as asked, until the introduction expires or [`Messenger::successor_ask_failed`].
+    pub fn introduce_successor(&mut self, target: &str, dead: &str, purpose: &str, now: f64) -> Result<Introduction, Error> {
+        let intro = self.introduce_sealing(target, purpose, false, None, Some(dead), now)?;
+        self.successor_asked.entry(dead.to_string()).or_default().insert(target.to_string(), now as i64 + INTRODUCTION_TTL_S);
+        Ok(intro)
+    }
+
+    /// The introduction [`Messenger::introduce_successor`] made for `target` could not be deposited: it is asked again.
+    pub fn successor_ask_failed(&mut self, dead: &str, target: &str) {
+        if let Some(a) = self.successor_asked.get_mut(dead) {
+            a.remove(target);
+        }
+    }
+
+    /// The dead groups whose successor waits for a grant from `by` (M§7.5, spec-gap 226): a grant from it arrived, so
+    /// the host tries each again.
+    pub fn successors_waiting_on(&self, by: &str) -> Vec<String> {
+        self.successor_asked.iter().filter(|(dead, a)| a.contains_key(by) && self.successors.successor(dead).is_none()).map(|(d, _)| d.clone()).collect()
+    }
+
+    /// The grant [`Ui::SuccessorVouched`] carried for `to` could not be deposited: `to` is no longer recorded as
+    /// vouched for the dead group `of`, so its next introduction naming it is answered again (M§7.5, spec-gap 226).
+    pub fn vouch_failed(&mut self, of: &str, to: &str) {
+        if let Some(v) = self.vouched.get_mut(of) {
+            v.remove(to);
+        }
+    }
+
+    /// The owner's block list, by identity (M§7.5, spec-gap 226: an introduction from a blocked identity is never
+    /// answered of the device's own accord). Replaces the list held.
+    pub fn set_blocked(&mut self, identities: &[String]) {
+        self.blocked = identities.iter().cloned().collect();
+    }
+
+    /// Whether a grant from `from` is held whose `valid_until` is after `at` (§19.4).
+    fn grant_live(&self, from: &str, at: i64) -> bool {
+        self.grants_held.get(from).is_some_and(|g| {
+            let payload = g.split('.').nth(1).and_then(dsip_core::b64::decode);
+            let payload: Option<Value> = payload.and_then(|b| serde_json::from_slice(&b).ok());
+            payload.is_some_and(|p| p["valid_until"].as_i64().is_some_and(|until| until > at))
+        })
+    }
+
+    /// The hand-over to a successor could not be done (the peers' KeyPackages could not be fetched, or their grants
+    /// have not arrived): retried with the §13.2 backoff (M§9.4, spec-gap 72).
     pub fn successor_failed(&mut self, dead: &str) {
         if let Some(o) = self.outbox.outages.get_mut(dead) {
             o.handover_failed();
@@ -1099,11 +1181,7 @@ impl<S: Store> Messenger<S> {
     ///
     /// Spec: M§8.6 "Receiving" (spec-gap 193).
     fn card_taken(&self, sender: &str, object: &Value, now: i64) -> Option<Value> {
-        let live = self.grants_held.get(sender).is_some_and(|g| {
-            let payload = g.split('.').nth(1).and_then(dsip_core::b64::decode);
-            let payload: Option<Value> = payload.and_then(|b| serde_json::from_slice(&b).ok());
-            payload.is_some_and(|p| p["valid_until"].as_i64().is_some_and(|until| until > now))
-        });
+        let live = self.grant_live(sender, now);
         live.then(|| dsip_core::profile_card::take_card(&object["profile"])).flatten()
     }
 
@@ -1638,8 +1716,8 @@ impl<S: Store> Messenger<S> {
 
     /// A `key-package-fetch` for `target` to send on a connection to `to_mailbox` (M§5.5), presenting the grant
     /// held from `target` if any (M§14.2).
-    /// `successor_of` names the dead group a successor is created for: the target's mailbox serves it without a
-    /// grant when that group is registered for the target (M§7.5, spec-gap 61).
+    /// `successor_of` names the dead group a successor is created for; a mailbox gives it no weight (M§7.5,
+    /// spec-gap 226).
     pub fn fetch_frame(&mut self, to_mailbox: &str, target: &str, now: f64, successor_of: Option<String>) -> String {
         let mut fields = json!({"target": target});
         if let Some(g) = successor_of {
@@ -3663,10 +3741,14 @@ impl<S: Store> Messenger<S> {
     /// the compact envelope. The device's delegation rides in its header, so a verifier binds the signer to this
     /// identity (§7.4).
     pub fn grant(&self, peer: &str, session: Option<String>, now: f64) -> String {
-        let now = now as i64;
+        self.grant_valid(peer, session, 30 * 86400, now as i64)
+    }
+
+    /// [`Messenger::grant`], valid for `valid_s` seconds.
+    fn grant_valid(&self, peer: &str, session: Option<String>, valid_s: i64, now: i64) -> String {
         let p = json!({"dsip": wire::version_block(), "type": "grant", "id": wire::new_id(now), "from": self.keys.identity,
             "to": peer, "session": session.unwrap_or_else(|| wire::new_id(now)), "scope": ["dsip.message"],
-            "valid_until": now + 30 * 86400, "issued_at": now, "expires_at": now + 30});
+            "valid_until": now + valid_s, "issued_at": now, "expires_at": now + 30});
         compact(&self.sign_delegated(&p))
     }
 
@@ -3709,6 +3791,12 @@ impl<S: Store> Messenger<S> {
     ///
     /// Spec: §19.4, M§14.1.
     pub fn introduce_with_card(&mut self, target: &str, purpose: &str, plain: bool, card: Option<&Value>, now: f64) -> Result<Introduction, Error> {
+        self.introduce_sealing(target, purpose, plain, card, None, now)
+    }
+
+    /// [`Messenger::introduce_with_card`]; with `successor_of`, the sealed plaintext names that dead group beside the
+    /// purpose (M§7.5, spec-gap 226).
+    fn introduce_sealing(&mut self, target: &str, purpose: &str, plain: bool, card: Option<&Value>, successor_of: Option<&str>, now: f64) -> Result<Introduction, Error> {
         if plain && card.is_some() {
             return Err(Error::from("a profile card is sealed: it cannot go on a plain introduction".to_string()));
         }
@@ -3718,7 +3806,7 @@ impl<S: Store> Messenger<S> {
         let now = now as i64;
         let mut p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": self.keys.identity,
             "to": target, "identity": {"display_name": self.keys.display_name}, "purpose": purpose, "issued_at": now,
-            "expires_at": now + 7 * 86_400});
+            "expires_at": now + INTRODUCTION_TTL_S});
         if !plain {
             // core §7.3, §10.4 rule 3: the document's key agreement key, else the current held delegation's, else for a
             // did:dsip the `#ka` key of its key record, when this device holds it
@@ -3729,9 +3817,13 @@ impl<S: Store> Messenger<S> {
             let pk = dsip_schema::key_agreement::recipient_key(target, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
             let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
             let eseed = dsip_core::hpke::fresh_eseed();
-            let sealed = match card {
-                Some(card) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &eseed),
-                None => {
+            let sealed = match (card, successor_of) {
+                (Some(card), _) => dsip_messaging::first_contact::seal_introduction_with_card(&mut p, purpose, card, &pk, &eseed),
+                (None, Some(dead)) => {
+                    dsip_core::profile_card::list_profile_card(&mut p);
+                    dsip_messaging::first_contact::seal_successor_introduction(&mut p, purpose, dead, &pk, &eseed)
+                }
+                (None, None) => {
                     // §19.4: an introducer that supports the extension lists it on every introduction
                     dsip_core::profile_card::list_profile_card(&mut p);
                     dsip_messaging::first_contact::seal_introduction(&mut p, purpose, &pk, &eseed)
@@ -3944,6 +4036,22 @@ impl<S: Store> Messenger<S> {
         // sealed purposes (M§6.9) open with the identity's key agreement key, derived from the identity key (spec-gap 55)
         let why = match first_contact::received_with(item, &self.keys.identity, &ctx, now, &self.key_agreement_secrets) {
             first_contact::Received::Request(req) => {
+                if let Some(dead) = req.successor_of.clone() {
+                    // M§7.5 (2.0, spec-gap 226): the device, which knows the roster, grants a member of the dead group
+                    // that re-forms it, once per identity and predecessor, without asking its user
+                    self.track_rosters();
+                    let mut asked = json!({"identity": req.from, "successor_of": dead, "vouched": self.vouched.get(&dead), "blocked": self.blocked});
+                    if let Some(roster) = self.successors.roster(&dead) {
+                        asked["group"] = json!({"roster": roster});
+                    }
+                    if dsip_messaging::checks::check_successor_introduction(&asked)["verdict"] == "accept" {
+                        let envelope = self.grant_valid(&req.from, Some(req.id.clone()), VOUCH_VALID_S, now);
+                        // recorded when the grant is made: each device for itself
+                        self.vouched.entry(dead.clone()).or_default().insert(req.from.clone());
+                        return vec![Ui::SuccessorVouched { to: req.from, of: dead, request: req.id, envelope }.into()];
+                    }
+                    // refused: nothing of the device's own accord; the introduction is any other from that sender
+                }
                 let purpose = req.purpose.unwrap_or_else(|| "(sealed: this device holds no key agreement key)".to_string());
                 // with the name and devices it claims (§19.4: claims, for the user to weigh)
                 let mut kept = json!({"from": req.from, "purpose": purpose, "sealed": req.sealed, "expires_at": req.payload["expires_at"]});
@@ -3974,6 +4082,14 @@ impl<S: Store> Messenger<S> {
 }
 
 
+
+/// How long an introduction lives (§19.4: until its `expires_at`), in seconds.
+const INTRODUCTION_TTL_S: i64 = 7 * 86_400;
+
+/// How long the grant a device gives a successor's creator of its own accord is valid, in seconds.
+///
+/// Spec: M§7.5 (2.0, spec-gap 226: at most 7 days).
+const VOUCH_VALID_S: i64 = 7 * 86_400;
 
 /// Whether a refusal of a deposit to the hub is an outage (M§9.4): unreachable, or unable to store (spec-gap 99).
 fn is_outage(reason: &str) -> bool {

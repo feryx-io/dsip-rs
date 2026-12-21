@@ -77,6 +77,7 @@ pub fn run_vector(v: &Value) -> Value {
         "lapsed-leaf" => checks::lapsed_leaf(inp),
         "leave-proposals" => checks::leave_proposals(inp),
         "roster-change" => checks::check_roster_change(inp),
+        "successor-introduction" => checks::check_successor_introduction(inp),
         "conversation-update" => checks::check_conversation_update(&inp["before"], &inp["after"]),
         "mailbox-select" => client::select_mailbox(inp),
         "mailbox-switch" => client::mailbox_switch(inp),

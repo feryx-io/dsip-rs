@@ -3,7 +3,8 @@
 //! Spec: M§6.9 (HPKE base mode, X-Wing / HKDF-SHA256 / AES-256-GCM; the recipient key is the identity's X-Wing key
 //! agreement key, core §7.3),
 //! M§14.1 (`sealed` replaces `purpose`, `info` = `"dsip sealed introduction v1"`, AAD `id ‖ 0 ‖ from ‖ 0 ‖ to`,
-//! never both — [`check_introduction`], [`seal_introduction`], [`open_sealed_introduction`]), core §19.4
+//! never both — [`check_introduction`], [`seal_introduction`], [`open_sealed_introduction`]), M§7.5 (the sealed
+//! plaintext of a successor's creator names the dead group, spec-gap 226 — [`seal_successor_introduction`]), core §19.4
 //! (and its extension `profile-card/1.0`: a card beside the sealed purpose, a grant's `profile`, and whether one may
 //! be sent — [`seal_introduction_with_card`], [`seal_grant_profile`], [`open_grant_profile`], [`profile_card_send`]).
 //!
@@ -61,7 +62,19 @@ pub fn check_introduction(p: &Value) -> Value {
 /// Seal `purpose` into an introduction payload for the recipient's X-Wing key (M§14.1). `false`, and the payload
 /// unchanged, when `pk_r` is not an X-Wing key.
 pub fn seal_introduction(p: &mut Value, purpose: &str, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
-    let pt = serde_json::to_vec(&json!({"purpose": purpose})).expect("json");
+    seal_plaintext(p, &json!({"purpose": purpose}), pk_r, eseed)
+}
+
+/// Seal `purpose` and `successor_of`, the id of the dead group the sender re-forms, into an introduction payload for
+/// the recipient's X-Wing key. `false`, and the payload unchanged, when `pk_r` is not an X-Wing key.
+///
+/// Spec: M§7.5, M§14.1 (2.0, spec-gap 226: the plaintext is `{"purpose": …, "successor_of": "<group id>"}`).
+pub fn seal_successor_introduction(p: &mut Value, purpose: &str, successor_of: &str, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
+    seal_plaintext(p, &json!({"purpose": purpose, "successor_of": successor_of}), pk_r, eseed)
+}
+
+fn seal_plaintext(p: &mut Value, plaintext: &Value, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
+    let pt = serde_json::to_vec(plaintext).expect("json");
     let Some((enc, ct)) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(p), &pt, eseed) else { return false };
     if let Some(m) = p.as_object_mut() {
         m.remove("purpose");
@@ -71,9 +84,14 @@ pub fn seal_introduction(p: &mut Value, purpose: &str, pk_r: &[u8], eseed: &[u8;
 }
 
 /// Check an introduction and, if sealed, open it with the recipient identity's X-Wing seed (its record's, or a key
-/// agreement delegation's: core §7.3): `accept` with `purpose`.
+/// agreement delegation's: core §7.3): `accept` with `purpose`, and with `successor_of` when the sealed plaintext
+/// names a dead group (M§7.5).
 ///
 /// Spec: M§14.1, M§6.9, §7.3.
+///
+/// Impl (DSIP spec-gap 226): `successor_of` is read only from a sealed plaintext and must be a string there; one that
+/// is not makes the plaintext `sealed-plaintext-invalid`, as any member the plaintext does not define does. The
+/// member is not vectored.
 pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
     let v = check_introduction(p);
     if v["verdict"] != "accept" {
@@ -94,20 +112,25 @@ pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
     let Some(purpose) = body.get("purpose").and_then(Value::as_str) else {
         return reject("sealed-plaintext-invalid", None);
     };
-    if body.keys().any(|k| k != "purpose" && k != "profile") {
+    // M§7.5 (2.0, spec-gap 226): `successor_of` beside it when the sender re-forms a group
+    if body.keys().any(|k| k != "purpose" && k != "profile" && k != "successor_of") || body.get("successor_of").is_some_and(|g| !g.is_string()) {
         return reject("sealed-plaintext-invalid", None);
     }
     if purpose.chars().count() > PURPOSE_MAX_CHARS {
         return reject("purpose-too-long", None);
     }
-    let Some(card) = body.get("profile") else {
-        return json!({"verdict": "accept", "purpose": purpose});
-    };
-    // A card that fails, or one on an introduction that does not list the extension, leaves the purpose as it is.
-    match lists_profile_card(p).then(|| take_card(card)).flatten() {
-        Some(card) => json!({"verdict": "accept", "purpose": purpose, "profile": card}),
-        None => json!({"verdict": "accept", "purpose": purpose, "profile_ignored": true}),
+    let mut out = json!({"verdict": "accept", "purpose": purpose});
+    if let Some(pred) = body.get("successor_of") {
+        out["successor_of"] = pred.clone();
     }
+    if let Some(card) = body.get("profile") {
+        // A card that fails, or one on an introduction that does not list the extension, leaves the purpose as it is.
+        match lists_profile_card(p).then(|| take_card(card)).flatten() {
+            Some(card) => out["profile"] = card,
+            None => out["profile_ignored"] = json!(true),
+        }
+    }
+    out
 }
 
 pub use dsip_core::profile_card::{seal_grant_profile, PROFILE_INFO};
@@ -188,4 +211,33 @@ pub fn run_check(check: &str, inp: &Value) -> Option<Value> {
         "profile-card-send" => profile_card_send(inp),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsip_core::keys::KeyPair;
+
+    /// Spec: M§14.1, M§7.5 (2.0, spec-gap 226).
+    #[test]
+    fn a_sealed_plaintext_may_name_the_dead_group_beside_the_purpose() {
+        let bob = KeyPair::from_fixture_name("bob");
+        let intro = || json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
+            "type": "introduction", "id": "01M6CNVZ51GZPHFE0WD2FGDNNC", "from": KeyPair::from_fixture_name("alice").did(), "to": bob.did(),
+            "identity": {"display_name": "Alice"}, "purpose": "x", "issued_at": 1_790_000_000, "expires_at": 1_790_000_600});
+        let mut p = intro();
+        assert!(seal_successor_introduction(&mut p, "re-forming", "Z3JvdXA", bob.ka_public(), &[7; 64]));
+        assert!(p.get("purpose").is_none());
+        assert_eq!(open_sealed_introduction(&p, &bob.ka_seed()), json!({"verdict": "accept", "purpose": "re-forming", "successor_of": "Z3JvdXA"}));
+        // without it the answer is as it was
+        let mut q = intro();
+        assert!(seal_introduction(&mut q, "lunch?", bob.ka_public(), &[7; 64]));
+        assert_eq!(open_sealed_introduction(&q, &bob.ka_seed()), json!({"verdict": "accept", "purpose": "lunch?"}));
+        // a `successor_of` that is not a string, or any other member, is not a sealed plaintext
+        for plaintext in [json!({"purpose": "x", "successor_of": 7}), json!({"purpose": "x", "successor": "Z3JvdXA"})] {
+            let mut r = intro();
+            assert!(seal_plaintext(&mut r, &plaintext, bob.ka_public(), &[7; 64]));
+            assert_eq!(open_sealed_introduction(&r, &bob.ka_seed())["code"], "sealed-plaintext-invalid", "{plaintext}");
+        }
+    }
 }
