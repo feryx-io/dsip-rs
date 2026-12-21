@@ -9,6 +9,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The deposit budget** (M§5.1, DSIP spec-gap 227). `MAX_DEPOSIT_BYTES` (294,912) and
+  `dsip_messaging::checks::deposit_bulk`: the message check refuses a `deposit` whose bulk values (`mls`, `welcome`,
+  `group_info`, `sealed`, `archive`, `origin`, `envelope` and each entry of `grants`, in bytes of UTF-8 as they stand
+  in the payload) total more, `deposit-too-large` with `mailbox.object-too-large`, after the per-value limit and the
+  introduction cap; the deposit schema allows at most 16 `blobs` and 16 `grants` (`MAX_DEPOSIT_LIST`). `dsip-mailbox`
+  refuses such a deposit at the first hop. A device sizes a commit with its Welcome, its origin and its grants to the
+  budget together: an add that passes it is made over several commits, as one that passes `MAX_MLS_BYTES` is.
+- **A fan-out refused as too large is not retried** (M§6.5 rule 5, DSIP spec-gap 227). The hub machine takes the step
+  `refused {identity, seq, class?, reason}`: with `mailbox.object-too-large` and the head of that queue it emits
+  `skipped` and does what an acknowledgement does; `dsip-mailbox`'s delivery to a member's mailbox, in process and
+  federated, drops the item for that member on that answer and sends the next.
+- `spec/` moves to the DSIP commit with the spec-gap 227 vectors (2,980).
 - **The one standalone proposal is a leave** (M§6.5 rule 2, M§7.3, DSIP spec-gap 224). The pinned check
   `standalone-proposal` (`dsip_messaging::checks::check_standalone_proposal`): a Remove of a leaf of the proposer's
   own identity. A hub (`dsip-mailbox`) reads a standalone proposal's type and the leaf it names from the

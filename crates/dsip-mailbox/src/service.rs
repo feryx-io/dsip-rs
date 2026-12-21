@@ -1908,7 +1908,9 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
                 tracing::info!("refused frame from {sender}: {r}");
                 st.stats.refused(r.token(), &r.code);
                 // a refusal that follows the signer's binding (stage 7b) names what it answers
-                let answers = (r.code == "misdirected").then(|| claimed_id(&frame)).flatten();
+                // Impl (DSIP spec-gap 227): so does one for size, which the message check makes of a frame whose
+                // signature verified; a hub can only drop a fan-out it was told was refused (M§6.5 rule 5)
+                let answers = matches!(r.code.as_str(), "misdirected" | "object-too-large" | "deposit-too-large").then(|| claimed_id(&frame)).flatten();
                 let env = wire::error(&st.key, sender, now, answers.as_deref(), r.token(), Some(&r.code));
                 return vec![env.frame()];
             }
@@ -2819,6 +2821,17 @@ async fn peer_task(
                                 Ok(i) => i,
                                 Err(r) => {
                                     tracing::info!("our own fan-out {class} in {group} does not verify: {r}");
+                                    if r.token() == "mailbox.object-too-large" && (seq >= 0 || class == "welcome") {
+                                        // M§6.5 rule 5 (2.0, spec-gap 227): too large for this mailbox to take, now
+                                        // and at every retry; dropped for that member
+                                        let welcome_seq = if class == "welcome" { st.welcomes_sent.remove(&id).map(|(_, _, s)| s) } else { None };
+                                        let more = st.hubs.get_mut(&group).map(|h| h.step(&too_large(&identity, &class, seq, welcome_seq))).unwrap_or_default();
+                                        let outs = st.hub_out(&group, more, now);
+                                        let (local, rest): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| matches!(o, Out::Device(..)));
+                                        st.send_local(local);
+                                        route_identities(&service, &mut st, rest);
+                                        st.persist();
+                                    }
                                     continue;
                                 }
                             }
@@ -2831,7 +2844,15 @@ async fn peer_task(
                         for reply in replies {
                             let Out::Device(_, renv) = reply else { continue };
                             let Some(p) = wire::payload_of(&renv) else { continue };
-                            if p["type"] == "error" {
+                            if p["type"] == "error" && p["reason"] == "mailbox.object-too-large" && (seq >= 0 || class == "welcome") {
+                                // M§6.5 rule 5 (2.0, spec-gap 227): this refusal is not retried; the hub drops the item
+                                // for that member and its queue moves
+                                tracing::info!("our own mailbox refused hub fan-out {class} seq {} in {group} as too large: dropped for {identity}", dep["seq"]);
+                                let welcome_seq = if class == "welcome" { st.welcomes_sent.remove(&id).map(|(_, _, s)| s) } else { None };
+                                if let Some(h) = st.hubs.get_mut(&group) {
+                                    more.extend(h.step(&too_large(&identity, &class, seq, welcome_seq)));
+                                }
+                            } else if p["type"] == "error" {
                                 refused = Some(s_of(&p["reason"]));
                                 let queued = if seq >= 0 || class == "welcome" { " (queued, retried)" } else { "" };
                                 tracing::info!("our own mailbox refused hub fan-out {class} seq {} in {group}: {}{queued}", dep["seq"], p["reason"]);
@@ -2987,6 +3008,26 @@ async fn peer_run(
                     if p["type"] == "error" {
                         tracing::info!("{mailbox_did} refused our deposit: {} {}", p["reason"], p["detail"]);
                     }
+                    if p["type"] == "error" && p["reason"] == "mailbox.object-too-large" {
+                        // M§6.5 rule 5 (2.0, spec-gap 227): a fan-out refused as too large is not retried; the hub
+                        // drops the item for that member and goes on to the next
+                        let Some(id) = p["in_reply_to"].as_str() else { continue };
+                        let mut st = service.lock().await;
+                        let dropped = match st.welcomes_sent.remove(id) {
+                            Some((group, identity, seq)) => Some((group, identity, "welcome", seq)),
+                            None => inflight.remove(id).filter(|(_, _, seq)| *seq >= 0).map(|(group, identity, seq)| (group, identity, "", seq)),
+                        };
+                        if let Some((group, identity, class, seq)) = dropped {
+                            tracing::info!("seq {seq} in {group} is dropped for {identity}: its mailbox cannot take it");
+                            if let Some(hub) = st.hubs.get_mut(&group) {
+                                let more = hub.step(&too_large(&identity, class, seq, (class == "welcome").then_some(seq)));
+                                let outs = st.hub_out(&group, more, now_s());
+                                route_identities(service, &mut st, outs);
+                            }
+                            st.persist();
+                        }
+                        continue;
+                    }
                     if p["type"] == "accepted" {
                         // spec-gap 66: a welcome carries no seq, so its acknowledgement is matched by deposit id
                         if let Some(id) = p["in_reply_to"].as_str() {
@@ -3027,9 +3068,38 @@ async fn peer_run(
     Ok(())
 }
 
+/// The hub event for a fan-out a member's mailbox refused `mailbox.object-too-large`: of the welcome queue when the
+/// item was a welcome (`welcome_seq`, the seq of the commit that made it), else of the item queue at `seq`.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 227).
+fn too_large(identity: &str, class: &str, seq: i64, welcome_seq: Option<i64>) -> Value {
+    match welcome_seq {
+        Some(s) if class == "welcome" => json!({"refused": {"identity": identity, "seq": s, "class": "welcome", "reason": "mailbox.object-too-large"}}),
+        // a welcome this hub has no record of sending names no queue: nothing is dropped
+        _ if class == "welcome" => json!({"refused": {"identity": identity, "seq": null, "class": "welcome", "reason": "mailbox.object-too-large"}}),
+        _ => json!({"refused": {"identity": identity, "seq": seq, "reason": "mailbox.object-too-large"}}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fan_out_refused_as_too_large_is_dropped_for_that_member_and_its_queue_moves() {
+        let mut hub = Hub::new(&json!({"now": 1000, "kind": "group", "epoch": 1, "roster": {"a": ["da"], "b": ["db"]}}));
+        let app = |n: i64| json!({"deposit": {"id": format!("m{n}"), "device": "da", "identity": "a", "class": "application", "epoch": 1, "digest": format!("d{n}")}});
+        hub.step(&app(1));
+        hub.step(&app(2));
+        // b's mailbox answers the fan-out of seq 1 `mailbox.object-too-large`: seq 1 is dropped for b, seq 2 goes out
+        let out = hub.step(&too_large("b", "application", 1, None));
+        assert_eq!(out, vec![json!({"skipped": {"identity": "b", "seq": 1, "class": "application"}}), json!({"fanout": {"to": "b", "seq": 2, "class": "application"}})]);
+        assert_eq!(hub.snapshot()["pending"], json!({"a": [1, 2], "b": [2]}));
+        // a refusal that names no queue head changes nothing: an item that is not the head, a welcome never sent
+        assert!(hub.step(&too_large("a", "application", 2, None)).is_empty());
+        assert!(hub.step(&too_large("a", "welcome", 1, None)).is_empty());
+        assert_eq!(hub.snapshot()["pending"], json!({"a": [1, 2], "b": [2]}));
+    }
 
     /// `n` items of `bytes` each, as `items` carries them (an MLS item's sealed bytes are base64url text).
     fn items_of(n: usize, bytes: usize) -> Vec<Value> {

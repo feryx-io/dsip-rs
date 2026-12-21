@@ -679,6 +679,9 @@ fn an_add_too_large_for_one_commit_is_made_over_several() {
     let (deposits, _) = drive_uploading(&mut hub, &mut a, out);
     let commits: Vec<&Value> = deposits.iter().filter(|d| d["class"] == "handshake").collect();
     assert!(commits.len() > 1 && commits.iter().all(|d| d["welcome"].is_string() && d["origin"].is_string()), "{} commits, each with its welcome", commits.len());
+    // M§5.1 (2.0, spec-gap 227): each commit is sized with its Welcome, its origin and its grants to the deposit budget
+    let bulk: Vec<usize> = commits.iter().map(|d| dsip_messaging::checks::deposit_bulk(d)).collect();
+    assert!(bulk.iter().all(|b| *b <= dsip_messaging::checks::MAX_DEPOSIT_BYTES), "{bulk:?}");
     let gid = commits[0]["group"].as_str().unwrap().to_string();
     let conv = a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap();
     assert_eq!(conv.members.len(), 9, "{:?}", conv.members);

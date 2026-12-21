@@ -52,7 +52,7 @@ use crate::Store;
 use crate::events::{Event, HandedOver, NewRecorder, OpInfo, Rejected, SuccessorDue, Ui};
 use crate::types::{Available, ArchiveKey, BlobRef, TreeFetch, TreeUpload, CallEnded, CallLeg, CallRecorded, Conversation, FetchDecision, Leaf, Granted, Hub, Introduction,
     KeyPackageDevice, Outage, ReceiptPolicy, RecordingAccepted, SealedBlob, Sent};
-use dsip_messaging::checks::MAX_MLS_BYTES;
+use dsip_messaging::checks::{MAX_DEPOSIT_BYTES, MAX_DEPOSIT_LIST, MAX_MLS_BYTES};
 use dsip_messaging::client::{registration_on_removal, GapTracker, MoveArrival, Resume};
 use dsip_messaging::verify::verify_frame;
 use dsip_messaging::mls_wire::{open, seal, SealUse};
@@ -175,7 +175,7 @@ const TREES_REMEMBERED: usize = 8;
 enum Fit {
     /// Refused for a reason that taking less would not change.
     Refused(Error),
-    /// Its deposit does not fit a frame, or its commit `MAX_MLS_BYTES`.
+    /// Its deposit does not fit a frame or the deposit budget, or its commit `MAX_MLS_BYTES`.
     TooLarge(Error),
 }
 
@@ -2255,8 +2255,9 @@ impl<S: Store> Messenger<S> {
         Err(last)
     }
 
-    /// [`Messenger::propose`], unless the deposit would pass the `ws/2.0` frame (§13.2) or its commit or Welcome
-    /// `MAX_MLS_BYTES` (M§5.2): then the staged commit is dropped, which never left the device, and nothing is pending.
+    /// [`Messenger::propose`], unless the deposit would pass the `ws/2.0` frame (§13.2), its commit or Welcome
+    /// `MAX_MLS_BYTES` (M§5.2), or the deposit as a whole the deposit budget or its count of grants (M§5.1; 2.0,
+    /// spec-gap 227): then the staged commit is dropped, which never left the device, and nothing is pending.
     fn propose_if_it_fits(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Fit> {
         let frame = self.propose(gid, op, now).map_err(Fit::Refused)?;
         let payload = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or(Value::Null);
@@ -2265,6 +2266,12 @@ impl<S: Store> Messenger<S> {
             format!("a deposit of {} bytes passes the ws/2.0 frame (§13.2)", frame.len())
         } else if raw("mls") > MAX_MLS_BYTES || raw("welcome") > MAX_MLS_BYTES {
             "the commit or its Welcome passes MAX_MLS_BYTES (M§5.2)".to_string()
+        } else if dsip_messaging::checks::deposit_bulk(&payload) > MAX_DEPOSIT_BYTES {
+            // M§5.1 (2.0, spec-gap 227): a commit and its Welcome are sized to the deposit budget together, with the
+            // GroupInfo, the origin and the grants the deposit carries beside them
+            format!("a deposit of {} bytes of bulk values passes the deposit budget (M§5.1)", dsip_messaging::checks::deposit_bulk(&payload))
+        } else if payload["grants"].as_array().is_some_and(|g| g.len() > MAX_DEPOSIT_LIST) {
+            format!("a deposit carries at most {MAX_DEPOSIT_LIST} grants (M§5.1)")
         } else {
             return Ok(frame);
         };

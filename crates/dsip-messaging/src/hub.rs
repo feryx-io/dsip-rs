@@ -11,7 +11,8 @@
 //!
 //! Impl: MLS is abstracted — a deposit event carries the epoch, a digest of the MLS bytes, and for
 //! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries; for a
-//! standalone proposal its type and the leaf it names (spec-gap 224).
+//! standalone proposal its type and the leaf it names (spec-gap 224). A fan-out a member's mailbox refuses
+//! `mailbox.object-too-large` is dropped for that member (M§6.5 rule 5, spec-gap 227).
 //! Refusals without a profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -137,13 +138,16 @@ impl Hub {
         self.waiting.entry(ident.to_string()).or_insert(now);
     }
 
-    /// Apply one event (`deposit`, `ack`, `advance`, `restart`) and return what the hub emits.
+    /// Apply one event (`deposit`, `ack`, `refused`, `advance`, `restart`) and return what the hub emits.
     pub fn step(&mut self, ev: &Value) -> Vec<Value> {
         if let Some(n) = ev.get("advance").and_then(Value::as_i64) {
             return self.advance(n);
         }
         if let Some(a) = ev.get("ack") {
             return self.ack(&s(&a["identity"]), a["seq"].as_i64().unwrap_or(0), a["class"].as_str().unwrap_or(""));
+        }
+        if let Some(r) = ev.get("refused") {
+            return self.refused(&s(&r["identity"]), r["seq"].as_i64(), r["class"].as_str().unwrap_or(""), r["reason"].as_str().unwrap_or(""));
         }
         if ev.get("restart").is_some() {
             if let Some(h) = Hub::from_full_state(&self.full_state()) {
@@ -473,6 +477,23 @@ impl Hub {
                 out.push(json!({"fanout": {"to": i, "seq": seq, "class": class}}));
             }
         }
+        out
+    }
+
+    /// A member's mailbox answered the fan-out of `seq` with an error (`class` is `welcome` for the welcome queue).
+    /// With `reason` `mailbox.object-too-large` and `seq` the head of that queue the item is dropped for that member:
+    /// `{skipped: {identity, seq, class}}`, then everything an acknowledgement of it does. Anything else emits nothing
+    /// and changes nothing: it is retried.
+    ///
+    /// Spec: M§6.5 rule 5 (2.0, spec-gap 227) — a mailbox that answers `mailbox.object-too-large` would answer every
+    /// retry so; the member's devices find the missing `seq` as a gap (M§6.6).
+    fn refused(&mut self, ident: &str, seq: Option<i64>, class: &str, reason: &str) -> Vec<Value> {
+        let queue = if class == "welcome" { &self.welcomes } else { &self.pending };
+        let head = queue.get(ident).and_then(|q| q.first()).copied();
+        let Some(seq) = seq.filter(|s| reason == "mailbox.object-too-large" && head == Some(*s)) else { return vec![] };
+        let item = if class.is_empty() { self.seq_class.get(&seq).cloned().unwrap_or_default() } else { class.to_string() };
+        let mut out = vec![json!({"skipped": {"identity": ident, "seq": seq, "class": item}})];
+        out.extend(self.ack(ident, seq, class));
         out
     }
 
