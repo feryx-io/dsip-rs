@@ -7,6 +7,49 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-20] — workspace release
+
+Maintenance: dependency updates in every service and library, and fixes in the relay and the phone library. Nothing
+changes on the wire. DSIP spec: `poc-v2.0.3` (unchanged).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.2.0 |
+| `dsip-cli` | 0.4.1 |
+| `dsip-core` | 0.6.0 |
+| `dsip-dht` | 0.4.0 |
+| `dsip-endpoint` | 0.11.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.2.1 |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.8.2 (was 0.8.1) |
+| `dsip-media` | 0.5.0 |
+| `dsip-messaging-device` | 0.8.0 |
+| `dsip-messaging` | 0.9.0 |
+| `dsip-messenger` | 0.10.0 |
+| `dsip-mls` | 0.2.0 |
+| `dsip-node` | 0.2.1 (was 0.2.0) |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.16.1 (was 0.16.0) |
+| `dsip-push` | 0.2.2 (was 0.2.1) |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.6.4 (was 0.6.3) |
+| `dsip-schema` | 0.5.0 |
+| `dsip-session` | 0.6.0 |
+| `dsip-testkit` | 0.5.0 |
+| `dsip-transport` | 0.21.0 (was 0.20.0) |
+| `dsip-wake` | 0.5.0 |
+| `dsip-wasm` | 0.5.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes:** none.
+
+### Changed
+
+- Dependencies: `serde_json` 1.0.157, `rustls` 0.23.49, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `snow`
+  0.9.7. `dsip-mailbox`, `dsip-node` and `dsip-push` take a patch version for it. `dsip-msg events` names its TLS
+  provider (aws-lc-rs), as `dsip_transport::tls` does.
+
 ### Fixed
 
 - `dsip-relay`: a connection that cannot be accepted no longer ends the listener; the TLS handshake, the request

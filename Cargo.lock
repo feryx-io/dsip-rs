@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-mailbox"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-node"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-push"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-relay"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-transport"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
