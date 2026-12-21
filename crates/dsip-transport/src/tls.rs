@@ -187,6 +187,8 @@ mod tests {
     /// provider the host made the process's default.
     #[tokio::test]
     async fn two_of_these_agree_on_the_hybrid_key_exchange() {
+        // a default with no hybrid group, on purpose: this crate's configurations do not take the process's default
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("dsip-tls-hybrid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

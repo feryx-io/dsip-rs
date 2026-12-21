@@ -125,7 +125,7 @@ async fn closing_a_phone_ends_its_calls() {
 
 #[tokio::test]
 async fn two_phones_with_native_audio_hear_each_other() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let net = Network::new();
     let media = || {
         dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() })
@@ -183,7 +183,7 @@ async fn negotiated(call: &dsip_phone::Call, theirs: &dsip_phone::Call) -> dsip_
 /// and the SRTP keys both derive from them and from what DTLS exports are the same keys: each hears the other.
 #[tokio::test]
 async fn two_phones_mix_sealed_contributions_into_their_media_keys() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let net = Network::new();
     let (a, b) = (net.identity("Alice"), net.identity("Bob"));
     let bobs = b.key_records();
@@ -210,7 +210,7 @@ async fn two_phones_mix_sealed_contributions_into_their_media_keys() {
 /// is offered: the call is keyed by DTLS alone, on both sides, and is a call as before.
 #[tokio::test]
 async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     for (caller_pq, callee_pq) in [(true, false), (false, true)] {
         let net = Network::new();
         let (a, b) = (net.identity("Alice"), net.identity("Bob"));
@@ -233,7 +233,7 @@ async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
 /// (one in clear is refused): the call goes in clear and is keyed by DTLS alone.
 #[tokio::test]
 async fn without_the_callees_key_nothing_is_sealed_and_no_contribution_is_offered() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let net = Network::new();
     let alice = tone_phone(&net, net.identity("Alice"), true, AnswerPolicy::Ring).await;
     let bob = tone_phone(&net, net.identity("Bob"), true, AnswerPolicy::Accept).await;
@@ -271,7 +271,7 @@ async fn turn_endpoint(body: Option<&'static str>) -> (String, std::sync::Arc<st
 
 #[tokio::test]
 async fn calls_go_on_without_turn_when_the_relay_has_none_or_its_server_is_down() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let net = Network::new();
     let media = || {
         dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() })
@@ -383,7 +383,7 @@ fn camera(frames: tokio::sync::mpsc::UnboundedSender<dsip_media::VideoFrame>) ->
 
 #[tokio::test]
 async fn a_video_call_carries_video_both_ways() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
         return; // video is the forge backend's for now
     }
@@ -412,7 +412,7 @@ async fn a_video_call_carries_video_both_ways() {
 
 #[tokio::test]
 async fn a_plain_call_between_video_phones_offers_no_video() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
         return;
     }
@@ -451,7 +451,7 @@ async fn until(what: &str, want: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn video_is_added_to_an_audio_call_under_way() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
         return; // video is the forge backend's for now
     }
@@ -483,7 +483,7 @@ async fn video_is_added_to_an_audio_call_under_way() {
 
 #[tokio::test]
 async fn video_asked_of_a_phone_without_it_is_refused_and_the_call_goes_on() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
         return;
     }
