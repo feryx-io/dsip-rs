@@ -28,7 +28,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `successors_waiting_on`, `vouch_failed`, `set_blocked`, `first_contact_frame`, `hold_key_record` and
   `hold_key_agreement` on its `Messenger`; the page deposits the introductions and the grants at the other side's
   mailbox on a short-lived connection, and hands the messaging device the key records its hints carry.
-- `spec/` moves to the DSIP commit with the spec-gap 226 vectors (2,990).
+- `spec/` moves to the DSIP commit with the spec-gap 226 vectors (2,992).
 - **The deposit budget** (M§5.1, DSIP spec-gap 227). `MAX_DEPOSIT_BYTES` (294,912) and
   `dsip_messaging::checks::deposit_bulk`: the message check refuses a `deposit` whose bulk values (`mls`, `welcome`,
   `group_info`, `sealed`, `archive`, `origin`, `envelope` and each entry of `grants`, in bytes of UTF-8 as they stand
