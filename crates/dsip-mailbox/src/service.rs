@@ -2495,6 +2495,11 @@ fn hub_deposit(
             }
             if c.get("adds").is_some() {
                 deposit["commit"] = c;
+            } else if c["proposal"] == json!(true) {
+                // M§6.5 rule 2 (2.0, spec-gap 224): a standalone proposal's type and the leaf it names, read from
+                // the PublicMessage; the hub machine sequences a leave and refuses any other `policy.blocked` (the
+                // proposal the view stored to describe it is dropped with the refusal)
+                deposit["proposal"] = json!({"type": c["type"], "target": c["target"]});
             }
         }
     }

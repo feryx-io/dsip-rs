@@ -10,7 +10,8 @@
 //! identity than its owner; spec-gap 225).
 //!
 //! Impl: MLS is abstracted — a deposit event carries the epoch, a digest of the MLS bytes, and for
-//! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries.
+//! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries; for a
+//! standalone proposal its type and the leaf it names (spec-gap 224).
 //! Refusals without a profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::checks::{check_external_join, check_roster_change};
+use crate::checks::{check_external_join, check_roster_change, check_standalone_proposal};
 
 /// Hub state for one group.
 #[derive(Serialize, Deserialize)]
@@ -334,7 +335,15 @@ impl Hub {
             return Self::error(d, if conflict { "mailbox.commit-conflict" } else { "mailbox.stale-epoch" });
         }
         let Some(commit) = commit else {
-            return self.sequence(d, &targets); // standalone proposal: sequenced, epoch unchanged
+            // M§6.5 rule 2 (2.0, spec-gap 224): the one standalone proposal is a leave; a trace's deposit that
+            // describes no proposal is one
+            if let Some(p) = d.get("proposal").filter(|p| !p.is_null()) {
+                let v = check_standalone_proposal(&json!({"proposer": {"identity": ident, "device": d["device"]}, "type": p["type"], "target": p["target"]}));
+                if v["verdict"] != "accept" {
+                    return Self::error(d, "policy.blocked");
+                }
+            }
+            return self.sequence(d, &targets); // sequenced, epoch unchanged
         };
         if !commit["valid"].as_bool().unwrap_or(true) {
             return Self::error(d, "policy.blocked");

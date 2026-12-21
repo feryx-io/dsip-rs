@@ -453,11 +453,13 @@ fn leave_on_real_mls() {
     let laptop_idx = pg.members().find(|m| member_identity(&pg, m.index, &ctx).unwrap().device == bob_laptop.did()).unwrap().index;
     let own = bytes(&pg.leave_group(bob_phone.provider(), &bob_phone.signer()).unwrap());
     let other = bytes(&pg.propose_remove_member(bob_phone.provider(), &bob_phone.signer(), laptop_idx).unwrap().0);
-    for (n, p) in [(42u8, &own), (43, &other)] {
-        assert_eq!(view.observe_commit(p, &ctx).unwrap(), json!({"proposal": true, "valid": true}), "a proposal, not a commit");
+    for (n, p, target) in [(42u8, &own, bob_phone.did()), (43, &other, bob_laptop.did())] {
+        // a proposal, not a commit: described with its type and the leaf it names (spec-gap 224), which the hub tests
+        let described = view.observe_commit(p, &ctx).unwrap();
+        assert_eq!(described, json!({"proposal": true, "valid": true, "type": "remove", "target": {"identity": bob, "device": target}}));
         let (_, e, _) = message_header(p).unwrap();
         let out = hub.step(&json!({"deposit": {"id": ulid(n), "device": bob_phone.did(), "identity": bob, "class": "handshake",
-            "epoch": e, "digest": digest(p)}}));
+            "epoch": e, "digest": digest(p), "proposal": {"type": described["type"], "target": described["target"]}}}));
         assert!(out[0]["accepted"]["seq"].is_i64(), "a standalone proposal is sequenced: {out:?}");
     }
     // the proposals survive a restart of the hub's view
@@ -709,7 +711,8 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
     let pm = MlsMessageIn::tls_deserialize(&mut &bytes(&proposal)[..]).unwrap().try_into_protocol_message().unwrap();
     let ProcessedMessageContent::ProposalMessage(qp) = ag.process_message(alice_dev.provider(), pm).unwrap().into_content() else { panic!("a proposal") };
     ag.store_pending_proposal(alice_dev.provider().storage(), *qp).unwrap();
-    assert_eq!(view.observe_commit(&bytes(&proposal), &ctx).unwrap(), json!({"proposal": true, "valid": true}));
+    // the view alone stores any valid proposal; the hub machine sequences only a leave (spec-gap 224)
+    assert_eq!(view.observe_commit(&bytes(&proposal), &ctx).unwrap(), json!({"proposal": true, "valid": true, "type": "update", "target": null}));
     let (commit, _, _) = ag.commit_to_pending_proposals(alice_dev.provider(), &alice_dev.signer()).unwrap();
     let hub = view.observe_commit(&bytes(&commit), &ctx).unwrap();
     assert_eq!((&hub["valid"], &hub["code"]), (&json!(false), &json!("commit-leaf-replaced")));

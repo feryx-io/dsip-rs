@@ -1,0 +1,191 @@
+//! The one standalone proposal is a leave, at the hub, on a real mailbox and real MLS: the hub reads a proposal's type
+//! and the leaf it names from the PublicMessage, sequences a Remove of a leaf of the proposer's own identity, and
+//! refuses any other. A refused proposal is not kept in the hub's view.
+//!
+//! Spec: M§6.5 rule 2, M§7.3 (2.0, spec-gap 224).
+
+use std::time::Duration;
+
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::*;
+use serde_json::{json, Value};
+
+use dsip_core::did::StaticResolver;
+use dsip_core::envelope::{sign, Context, Envelope};
+use dsip_core::keys::KeyPair;
+use dsip_core::version::Supported;
+use dsip_mailbox::{wire, MailboxConfig, MailboxServer};
+use dsip_messaging_device::commits::{self, Change};
+use dsip_mls::{authenticate_key_package, Device};
+use dsip_transport::conn::{ConnectParams, Connection};
+use dsip_transport::now_s;
+use dsip_transport::verify::SeenIds;
+
+const CAPS: &[&str] = &["dsip.signaling", "dsip.messaging"];
+
+/// One device, bound to the mailbox.
+struct Dev {
+    key: KeyPair,
+    /// The delegation its deposits carry.
+    delegation: Envelope,
+    mls: Device,
+    conn: Connection,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    dsip_core::b64::encode(bytes)
+}
+
+fn compact(e: &Envelope) -> String {
+    format!("{}.{}.{}", e.protected, e.payload, e.signature)
+}
+
+/// A delegation of the device `key` (and its MLS key) as `named`, by `subject`, signed by `signer`, until `expires_at`.
+fn delegation(subject: &KeyPair, named: &str, key: &KeyPair, signer: &KeyPair, expires_at: i64) -> Envelope {
+    let p = dsip_core::delegation::delegation_payload(&subject.did(), named, now_s() - 60, expires_at, CAPS, Some(&key.mls_public()));
+    sign(&p, signer, &signer.kid())
+}
+
+/// A device of `identity` bound to the mailbox; the delegation its MLS leaves carry runs out at `leaf_expires_at`.
+async fn dev(server: &MailboxServer, identity: &KeyPair, leaf_expires_at: i64) -> Dev {
+    let key = KeyPair::generate();
+    let bound = delegation(identity, &key.did(), &key, identity, now_s() + 86_400);
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let s = server.clone();
+    tokio::spawn(async move {
+        let _ = s.accept(theirs).await;
+    });
+    let params = ConnectParams { url: "wss://mailbox.invalid/dsip".into(), tls: None, device: &key, on_behalf_of: Some(identity.did()),
+        delegations: vec![bound.clone()], supported: Supported::all_known() };
+    let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
+    let mls = Device::new(key.clone(), compact(&delegation(identity, &key.did(), &key, identity, leaf_expires_at)));
+    Dev { key, delegation: bound, mls, conn }
+}
+
+/// Send `env` and wait for its answer.
+async fn answer(d: &mut Dev, env: Envelope) -> Value {
+    let id = wire::payload_of(&env).unwrap()["id"].as_str().unwrap().to_string();
+    d.conn.send(&env).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let p = wire::payload_of(&Envelope::from_frame(&d.conn.recv().await.unwrap().expect("open")).unwrap()).unwrap();
+            if p["in_reply_to"] == id {
+                return p;
+            }
+        }
+    })
+    .await
+    .expect("answered")
+}
+
+/// Deposit a handshake message for `group` at the hub: `accepted`, or the reason of the `error`.
+async fn handshake(d: &mut Dev, hub: &str, group: &str, mls: &[u8]) -> String {
+    deposit(d, hub, group, "handshake", mls).await
+}
+
+/// Deposit `mls` as `class` for `group` at the hub: `accepted`, or the reason of the `error`.
+async fn deposit(d: &mut Dev, hub: &str, group: &str, class: &str, mls: &[u8]) -> String {
+    let env = wire::deposit_delegated(&d.key, vec![d.delegation.clone()], hub, now_s(), group, class, json!({"mls": b64(mls)}));
+    let a = answer(d, env).await;
+    if a["type"] == "error" { a["reason"].as_str().unwrap_or("").to_string() } else { a["type"].as_str().unwrap_or("").to_string() }
+}
+
+fn bytes(m: &MlsMessageOut) -> Vec<u8> {
+    m.tls_serialize_detached().unwrap()
+}
+
+/// `d` applies a handshake message another member made: a commit is merged, a proposal stored.
+fn follow(d: &Dev, group: &mut MlsGroup, message: &[u8]) {
+    let msg = MlsMessageIn::tls_deserialize_exact(message).unwrap().try_into_protocol_message().unwrap();
+    match group.process_message(d.mls.provider(), msg).unwrap().into_content() {
+        ProcessedMessageContent::StagedCommitMessage(staged) => group.merge_staged_commit(d.mls.provider(), *staged).unwrap(),
+        ProcessedMessageContent::ProposalMessage(qp) => group.store_pending_proposal(d.mls.provider().storage(), *qp).unwrap(),
+        _ => panic!("a handshake message"),
+    }
+}
+
+struct World {
+    server: MailboxServer,
+    hub: String,
+    gid: String,
+    alice: Dev,
+    phone: Dev,
+    a: MlsGroup,
+    p: MlsGroup,
+    dir: std::path::PathBuf,
+}
+
+/// Alice's device and Bob's phone at one mailbox, in a group it hubs: created by Alice, the phone added by a commit
+/// the hub ordered. The delegation in the phone's leaf runs out `phone_lives` seconds from now.
+async fn world(name: &str, phone_lives: i64) -> World {
+    let dir = std::env::temp_dir().join(format!("dsip-standalone-proposal-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = MailboxConfig::new(dir.clone(), "https://mailbox.invalid/blobs".into());
+    cfg.serve_any = Some(8);
+    let server = MailboxServer::open(cfg).unwrap();
+    let hub = server.did().to_string();
+    let (alice_id, bob) = (KeyPair::generate(), KeyPair::generate());
+    let mut alice = dev(&server, &alice_id, now_s() + 86_400).await;
+    let phone = dev(&server, &bob, now_s() + phone_lives).await;
+
+    let id = format!("group-{name}");
+    let gid = b64(id.as_bytes());
+    let conv = json!({"conversation": dsip_core::ulid::Ulid::generate_at(now_s() as u64 * 1000).as_str(), "kind": "group",
+                      "hub": {"did": hub, "uri": "wss://mailbox.invalid/dsip"}, "successor_of": null});
+    let mut a = alice.mls.create_group(id.as_bytes(), &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let first = b64(&bytes(&a.export_group_info(alice.mls.provider().crypto(), &alice.mls.signer(), true).unwrap()));
+    let env = wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], &hub, now_s(), &gid, "group-info", json!({"mls": first}));
+    assert_eq!(answer(&mut alice, env).await["type"], "accepted", "the first GroupInfo");
+
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(now_s(), &resolver);
+    let kp = authenticate_key_package(&phone.mls.key_package().unwrap(), alice.mls.provider(), &ctx).unwrap().0;
+    let built = commits::build(&alice.mls, &mut a, Change::Add(&[kp])).unwrap();
+    assert_eq!(handshake(&mut alice, &hub, &gid, &built.commit).await, "accepted");
+    a.merge_pending_commit(alice.mls.provider()).unwrap();
+    let p = phone.mls.join(&built.welcome.clone().unwrap()).unwrap();
+    World { server, hub, gid, alice, phone, a, p, dir }
+}
+
+impl World {
+    fn end(self) {
+        drop(self.server);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn the_hub_sequences_a_leave_and_no_other_standalone_proposal() {
+    let mut w = world("hub", 86_400).await;
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(now_s(), &resolver);
+    let carol = dev(&w.server, &KeyPair::generate(), now_s() + 86_400).await;
+    // an Update, an Add, a Remove of another identity's leaf, and the phone's leave
+    let (refused, leave) = {
+        let (provider, signer) = (w.phone.mls.provider(), w.phone.mls.signer());
+        let (update, _) = w.p.propose_self_update(provider, &signer, LeafNodeParameters::default()).unwrap();
+        let kp = authenticate_key_package(&carol.mls.key_package().unwrap(), provider, &ctx).unwrap().0;
+        let (add, _) = w.p.propose_add_member(provider, &signer, &kp).unwrap();
+        let (remove, _) = w.p.propose_remove_member(provider, &signer, w.a.own_leaf_index()).unwrap();
+        w.p.clear_pending_proposals(provider.storage()).unwrap();
+        let leave = bytes(&w.p.leave_group(provider, &signer).unwrap());
+        ([("update", bytes(&update)), ("add", bytes(&add)), ("remove of another identity", bytes(&remove))], leave)
+    };
+    for (what, proposal) in &refused {
+        assert_eq!(handshake(&mut w.phone, &w.hub, &w.gid, proposal).await, "policy.blocked", "{what}");
+    }
+    // the leave is sequenced
+    assert_eq!(handshake(&mut w.phone, &w.hub, &w.gid, &leave).await, "accepted");
+
+    // Alice commits what is pending: the leave and nothing else, which is what the hub holds too
+    follow(&w.alice, &mut w.a, &leave);
+    assert_eq!(w.a.pending_proposals().count(), 1);
+    let built = commits::build(&w.alice.mls, &mut w.a, Change::Proposals).unwrap();
+    assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &built.commit).await, "accepted");
+    w.a.merge_pending_commit(w.alice.mls.provider()).unwrap();
+    assert_eq!(w.a.members().count(), 1, "the phone left, and nobody was added");
+    // and the hub is where Alice is: her next commit is ordered
+    let built = commits::build(&w.alice.mls, &mut w.a, Change::Update).unwrap();
+    assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &built.commit).await, "accepted");
+    w.end();
+}

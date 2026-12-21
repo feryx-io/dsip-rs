@@ -808,6 +808,37 @@ pub fn item_form(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     Some((if matches!(pm, ProtocolMessage::PublicMessage(_)) { "public" } else { "private" }, content))
 }
 
+/// A proposal that came on its own, as the pinned `standalone-proposal` takes it
+/// ([`dsip_messaging::checks::check_standalone_proposal`]): `{proposer, type, target?}`. `proposer` is the leaf it was
+/// sent from, `{identity, device}` (`null` when the sender is not a member), `type` the proposal's kind (`remove`,
+/// `add`, `update`, `psk`, `reinit`, `external-init`, `group-context-extensions`, or `other`) and `target` the leaf a
+/// Remove names. A leaf's `identity` is its delegation's subject, whether or not the delegation is still live.
+///
+/// Spec: M§6.5 rule 2, M§7.3 (2.0, spec-gap 224).
+pub fn describe_proposal(group: &PublicGroup, proposal: &QueuedProposal) -> Value {
+    let leaf = |i: LeafNodeIndex| {
+        group.leaf(i).map(|l| {
+            let device = BasicCredential::try_from(l.credential().clone()).map(|b| String::from_utf8_lossy(b.identity()).into_owned()).unwrap_or_default();
+            json!({"identity": leaf_node_subject(l), "device": device})
+        })
+    };
+    let proposer = match proposal.sender() {
+        Sender::Member(i) => leaf(*i),
+        _ => None,
+    };
+    let (kind, target) = match proposal.proposal() {
+        Proposal::Remove(r) => ("remove", leaf(r.removed())),
+        Proposal::Add(_) => ("add", None),
+        Proposal::Update(_) => ("update", None),
+        Proposal::PreSharedKey(_) => ("psk", None),
+        Proposal::ReInit(_) => ("reinit", None),
+        Proposal::ExternalInit(_) => ("external-init", None),
+        Proposal::GroupContextExtensions(_) => ("group-context-extensions", None),
+        _ => ("other", None),
+    };
+    json!({"proposer": proposer, "type": kind, "target": target})
+}
+
 /// The tree of a group by leaf index: `{identity, device}` per leaf, `null` for a blank one. `device` is the leaf's
 /// credential and `identity` its delegation's subject (`null` when the leaf names none), whether or not the delegation
 /// is still live. These are the `leaves` and `previous_leaves` of the pinned `epoch-sender`
@@ -969,7 +1000,8 @@ impl HubView {
     /// `{adds: [{identity, device}], removes: [{identity, device, delegation_valid}], valid, external, moves_to?}`.
     /// A commit that fails MLS validation, leaf authentication or the pinned `commit-leaves` (then with its `code`) is
     /// `valid: false`; a valid one is merged. A valid
-    /// standalone proposal is stored for the commit that covers it and described as `{proposal: true, valid: true}`.
+    /// standalone proposal is stored for the commit that covers it and described as
+    /// `{proposal: true, valid: true, type, target}` ([`describe_proposal`]).
     pub fn observe_commit(&mut self, bytes: &[u8], ctx: &Context) -> Result<Value, MlsError> {
         let msg = MlsMessageIn::tls_deserialize(&mut &bytes[..]).map_err(err("commit bytes"))?;
         let pm = msg.try_into_protocol_message().map_err(err("protocol message"))?;
@@ -987,8 +1019,10 @@ impl HubView {
             ProcessedMessageContent::ProposalMessage(qp) => {
                 // M§7.3 "Leaving" (spec-gap 125): a standalone proposal is kept, so the commit that covers it by
                 // reference validates; it is not a commit, and the hub sequences it as one (no `adds`)
+                // M§6.5 rule 2 (2.0, spec-gap 224): what it is and the leaf it names, for the hub's `standalone-proposal`
+                let described = describe_proposal(&self.group, &qp);
                 self.group.add_proposal(&self.storage, *qp).map_err(err("store proposal"))?;
-                return Ok(json!({"proposal": true, "valid": true}));
+                return Ok(json!({"proposal": true, "valid": true, "type": described["type"], "target": described["target"]}));
             }
             _ => return Err(MlsError("not a commit".into())),
         };

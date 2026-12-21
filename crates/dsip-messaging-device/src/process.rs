@@ -8,7 +8,8 @@
 //! merged), M§7.3 "Leaving" and spec-gap 125 (a member's own Remove proposals), M§7.4 and spec-gap 60 (a commit may
 //! change the hub and nothing else in `dsip_conversation`), M§8.1 (unknown objects are ignored), C§5, C§9, M§6.4 (an
 //! item is held to its class, the pinned `item-form`) and M§6.5 rule 3 (whose an application message of the epoch
-//! before is, the pinned `epoch-sender`; spec-gap 223).
+//! before is, the pinned `epoch-sender`; spec-gap 223), M§6.5 rule 2 (the one standalone proposal is a leave, the
+//! pinned `standalone-proposal`; spec-gap 224).
 
 use dsip_core::envelope::Context;
 use dsip_messaging::checks::check_object;
@@ -347,6 +348,12 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
             Ok(Outcome::Epoch { epoch: group.epoch().as_u64(), by: sender, added, removed, left, hub })
         }
         ProcessedMessageContent::ProposalMessage(qp) => {
+            // M§6.5 rule 2 (2.0, spec-gap 224): the one standalone proposal is a leave, a Remove of a leaf of the
+            // proposer's own identity; any other is dropped and nothing of it is kept
+            let v = dsip_messaging::checks::check_standalone_proposal(&dsip_mls::describe_proposal(group.public_group(), &qp));
+            if v["verdict"] != "accept" {
+                return Ok(Outcome::Dropped(format!("proposal refused: {}", v["code"])));
+            }
             // M§7.3 "Leaving" (spec-gap 125): stored for the commit that covers it; the decision is the caller's
             group.store_pending_proposal(mls.provider().storage(), *qp).map_err(mls_err("store proposal"))?;
             let leaf = |idx: LeafNodeIndex| member_identity(group, idx, ctx).ok().map(|w| json!({"identity": w.identity, "device": w.device}));

@@ -190,7 +190,7 @@ async fn a_commit_whose_own_new_leaf_carries_a_delegation_its_subject_did_not_si
 }
 
 #[tokio::test]
-async fn a_commit_with_an_update_that_names_another_device_is_not_ordered() {
+async fn an_update_that_names_another_device_is_not_sequenced_as_a_proposal() {
     let mut w = world("update", 86_400).await;
     // the phone proposes a new leaf for itself that names another device: Bob delegated that name to the phone's key,
     // so the leaf authenticates, as another device than the one it replaces
@@ -200,23 +200,21 @@ async fn a_commit_with_an_update_that_names_another_device_is_not_ordered() {
     let params = LeafNodeParameters::builder().with_credential_with_key(credential).with_extensions(carrying(&named)).build();
     let (proposal, _) = w.p.propose_self_update(w.phone.mls.provider(), &w.phone.mls.signer(), params).unwrap();
     let proposal = bytes(&proposal);
-    assert_eq!(handshake(&mut w.phone, &w.hub, &w.gid, &proposal).await, "accepted", "a proposal is sequenced");
-    follow(&w.alice, &mut w.a, &proposal);
+    // M§6.5 rule 2 (2.0, spec-gap 224): the one standalone proposal is a leave, so the hub sequences no Update, and no
+    // commit can cover one by reference (the rule for an Update's leaf is held by the `commit-leaves` vectors and by
+    // dsip-mls's own tests)
+    assert_eq!(handshake(&mut w.phone, &w.hub, &w.gid, &proposal).await, "policy.blocked", "a standalone Update is not sequenced");
+    w.p.clear_pending_proposals(w.phone.mls.provider().storage()).unwrap();
 
-    // Alice commits it
+    // a member that took the proposal all the same cannot have it committed: the hub does not hold it
+    follow(&w.alice, &mut w.a, &proposal);
     let built = commits::build(&w.alice.mls, &mut w.a, Change::Proposals).unwrap();
     assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &built.commit).await, "policy.blocked");
     discard(&w.alice, &mut w.a);
     w.a.clear_pending_proposals(w.alice.mls.provider().storage()).unwrap();
-    w.p.clear_pending_proposals(w.phone.mls.provider().storage()).unwrap();
 
-    // a commit that leaves the proposal out is ordered
-    let update = w.a.commit_builder().consume_proposal_store(false).force_self_update(true)
-        .load_psks(w.alice.mls.provider().storage()).unwrap()
-        .build(w.alice.mls.provider().rand(), w.alice.mls.provider().crypto(), &w.alice.mls.signer(), |_| false).unwrap()
-        .stage_commit(w.alice.mls.provider()).unwrap();
-    let commit = bytes(&update.into_commit());
-    assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &commit).await, "accepted");
+    // the hub is where it was
+    w.still_orders().await;
     w.end();
 }
 

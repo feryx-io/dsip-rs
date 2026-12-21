@@ -9,6 +9,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The one standalone proposal is a leave** (M§6.5 rule 2, M§7.3, DSIP spec-gap 224). The pinned check
+  `standalone-proposal` (`dsip_messaging::checks::check_standalone_proposal`): a Remove of a leaf of the proposer's
+  own identity. A hub (`dsip-mailbox`) reads a standalone proposal's type and the leaf it names from the
+  PublicMessage (`dsip_mls::describe_proposal`; `HubView::observe_commit` describes a proposal with `type` and
+  `target`), sequences a leave and refuses any other `policy.blocked`, keeping nothing of it; the hub trace takes
+  `deposit.proposal`. A member's device drops any other standalone proposal it is handed (`dropped`,
+  `proposal refused: proposal-not-a-leave`) and stores nothing from it.
+- `spec/` moves to the DSIP commit with the spec-gap 224 vectors (2,966).
 - **What makes a group the personal group** (M§7.1, DSIP spec-gap 225). The pinned check `personal-group`
   (`dsip_messaging::checks::check_personal_group`), and `personal-foreign-sender` in the object check when its
   context names the device's identity (`context.self`). A device refuses a Welcome of a group of `kind: personal` that

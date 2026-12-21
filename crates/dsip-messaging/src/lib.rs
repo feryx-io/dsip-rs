@@ -69,6 +69,7 @@ pub fn run_vector(v: &Value) -> Value {
         "conversation-ext" => checks::check_conversation_ext(&inp["extension"]),
         "external-join" => checks::check_external_join(inp),
         "external-join-from" => checks::check_external_join_from(inp),
+        "standalone-proposal" => checks::check_standalone_proposal(inp),
         "personal-group" => checks::check_personal_group(inp),
         "item-form" => checks::check_item_form(inp),
         "epoch-sender" => checks::epoch_sender(inp),
