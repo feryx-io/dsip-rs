@@ -70,12 +70,16 @@ impl Network {
     }
 
     /// A relay configured by `cfg` (a private relay, short retention, tight rate limits).
-    pub fn with(cfg: RelayConfig) -> Network {
+    ///
+    /// The relay serves [`Network::url`] and requires every `hello` to name it (§13.2), as a deployed relay does;
+    /// `cfg.serve_uris`, when given, are served beside it.
+    pub fn with(mut cfg: RelayConfig) -> Network {
+        let n = NETWORKS.fetch_add(1, Ordering::Relaxed);
+        let url = if n == 0 { RELAY_URL.to_string() } else { format!("wss://relay-{n}.testkit.invalid/dsip") };
+        cfg.serve_uris.push(url.clone());
         let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
         let clock = relay.spawn_clock();
-        let n = NETWORKS.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("dsip-testkit-{}-{n}", std::process::id()));
-        let url = if n == 0 { RELAY_URL.to_string() } else { format!("wss://relay-{n}.testkit.invalid/dsip") };
         Network { relay, clock, dir, names: AtomicU64::new(0), url }
     }
 

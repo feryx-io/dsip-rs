@@ -151,12 +151,13 @@ impl Connection {
 
     async fn bind(mut ws: Box<dyn Socket>, p: &ConnectParams<'_>, resolver: &dyn Resolver, seen: &mut SeenIds) -> Result<Connection> {
 
-        // Client hello (§13.2)
+        // Client hello (§13.2). It names the URI it is sent to (spec-gap 219): `p.url`, the configured or resolved URL,
+        // also when a `Dialer` supplied the stream; without a query or a fragment (`dialled_uri`).
         let now = now_s();
         let id = Ulid::generate();
         let mut hello = json!({
             "dsip": dsip_core::version::version_block(&p.supported, &[]),
-            "type": "hello", "id": id.as_str(), "from": p.device.did(),
+            "type": "hello", "id": id.as_str(), "from": p.device.did(), "uri": dsip_core::hello_uri::dialled_uri(&p.url),
             "bindings": [BINDING], "issued_at": now, "expires_at": now + 30,
         });
         if let Some(obo) = &p.on_behalf_of {

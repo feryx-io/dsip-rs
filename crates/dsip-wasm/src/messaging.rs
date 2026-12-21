@@ -376,9 +376,10 @@ impl Messenger {
         }
     }
 
-    /// The client `hello` to send first on a connection to a mailbox (§13.2, M§4.3); one per connection.
-    pub fn hello_frame(&mut self, now: f64) -> String {
-        self.0.hello_frame(now)
+    /// The client `hello` to send first on a connection to the mailbox dialled at `url`, which it names as its `uri`
+    /// (§13.2, M§4.3); one per connection.
+    pub fn hello_frame(&mut self, url: &str, now: f64) -> String {
+        self.0.hello_frame(url, now)
     }
 
     /// Verify a service's `hello` (must echo one of ours, §20.5): its DID and capabilities, or the code. Named and

@@ -11,6 +11,10 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 # cert = "/etc/letsencrypt/live/mailbox.example.com/fullchain.pem"
 # key = "/etc/letsencrypt/live/mailbox.example.com/privkey.pem"
 # host = ["mailbox.example.com"]                   # extra certificate names; the first is the blob endpoint's host
+# serve_uri = ["wss://mailbox.example.com:9443/dsip"]  # the wss URI(s) clients are given for it: a hello is accepted only when
+#                                                  #   its `uri` is one of them (§13.2); unset: any uri, with a warning
+# hello_uri = "required"                           # "optional": also accept a hello with no uri (clients released
+#                                                  #   before DSIP spec-gap 219), while they are still in use
 # ca = "/etc/dsip-mailbox/peers-ca.pem"            # trust anchor for dialling peer mailboxes
 
 # --- whom it serves (M§4.1)

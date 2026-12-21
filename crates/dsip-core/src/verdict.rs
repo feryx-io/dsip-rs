@@ -24,6 +24,8 @@ pub enum RejectCode {
     PayloadFloat,
     PayloadShape,
     SignerMismatch,
+    /// `to` names a receiver other than this one (§10.2; 2.0, spec-gap 219).
+    Misdirected,
     DelegationInvalid,
     DelegationExpired,
     DelegationCapability,
@@ -66,6 +68,8 @@ pub enum RejectCode {
     IntroductionTooLarge,
     GrantUnknownIntroduction,
     HelloInReplyToMismatch,
+    /// A client `hello` whose `uri` is none of the URIs this server serves (§13.2; 2.0, spec-gap 219).
+    HelloUriNotServed,
     HintSubjectMismatch,
     /// A hint whose protected header carries `delegations` or `dsip_keys` (DHT Hints Profile §2; 2.0, spec-gap 205).
     HintHeader,

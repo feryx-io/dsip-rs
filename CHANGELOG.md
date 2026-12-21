@@ -26,7 +26,38 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `PhoneBuilder::post_quantum_media`, which now decides only the contribution to the media keys (B§7.1). A call
   refused with `session.unsupported-critical-extension` ends like any other refused call: it is not placed again in
   clear, and later calls are sealed as before.
-- `spec/` moves to the DSIP commit with the vectors (2,776).
+- **A `hello` names the URI it was sent to** (§13.2, §20.5, DSIP spec-gap 219). Every client `hello` built here
+  carries `uri`, the `wss` URI that was dialled (the configured or resolved URL, also when a `Dialer` supplies the
+  stream), without query or fragment: `Connection`, `dsip_endpoint::hello::client_hello`, the messenger and the
+  browser client. `dsip-relay` and `dsip-mailbox` accept a client `hello` only when its `uri` is one of the URIs
+  they serve, and only with no `to` or their own DID in `to`; any other is refused `transport.hello-rejected`
+  (`hello-uri-not-served`, `misdirected`). The URIs are configured: `--serve-uri` (repeatable; `serve_uri` in the
+  config file; `RelayConfig::serve_uris`, `MailboxConfig::serve_uris`). Two settings exist so that servers can be
+  upgraded before clients: a server with no `--serve-uri` logs a warning at start and accepts any `uri`; and
+  `--hello-uri optional` (`hello_uri`; default `required`) also accepts a `hello` that carries no `uri`, which is
+  what clients released before this send, while a `uri` that is carried is still checked. With the default, a
+  client released before this is refused: set `hello_uri = "optional"` until the clients in use are upgraded.
+  The in-process test network (`dsip-testkit`) serves each `Network::url` and requires `uri`.
+- **A receiver acts only on what is addressed to it** (§10.2, DSIP spec-gap 219). Pipeline stage 7b in `dsip-core`
+  (`Context::addressed_as`, `Context::router`; verdict `misdirected`), after the signer's binding and before the
+  expiry and replay stages. An endpoint (`Core::inbound`, the messenger's `inbound`) drops, with no reply, an
+  envelope whose `to` is neither its device nor its identity, and reports `Rejected` with code `misdirected`. The
+  relay answers `error` `transport.misdirected` to a `subscribe`, `presence`, `grant-revocation`, `publish`,
+  `unpublish`, `provenance`, `wake-register` or `hint-schedule` whose `to` is another DID (it answered
+  `transport.routing-refused`); what it routes is unchanged. The mailbox answers `transport.misdirected` to any
+  message but a `deposit` whose `to` is another DID, and acts on a `deposit` (first contact, welcome, archive,
+  fan-out) only when it is addressed to it: one addressed to another service is forwarded to the group's hub or
+  refused, as before (M§5.2). The push gateway answers `transport.misdirected` to a `wake-enrol` or `wake` for
+  another gateway (it answered `transport.routing-refused`).
+- New: `dsip_core::hello_uri` (`served_uri`, `same_uri`, `is_served`, `dialled_uri`, `HelloUriMode`, `Served`);
+  `RejectCode::Misdirected`, `RejectCode::HelloUriNotServed`; the reason token `transport.misdirected`;
+  `SemanticContext::hello_uris`, `hello_uri_optional`, `addressed_as`; `dsip_relay::ACTED_ON`.
+- `spec/` moves to the DSIP commit with the vectors (2,807).
+
+**Breaking:** `client_hello` takes the dialled URL; `Messenger::hello_frame` and the wasm `Endpoint.hello_frame` /
+`Messenger.hello_frame` take the URL first (`hello_frame(url, now)`); `verify_profile_frame` takes the receiver's
+DIDs; `dsip_core::envelope::Context`, `SemanticContext`, `RelayConfig` and `MailboxConfig` have new fields. A relay
+or mailbox with the default `hello_uri = "required"` refuses clients that send no `uri`.
 
 **Breaking:** `EndpointConfig` has a new field; `CoreEvent::Received` and `AgentEvent::Received` have a new field.
 Removed: `CoreConfig::seal`, `Core::seal`, `Core::set_seal`, `CallEvent::ResentInClear` (`dsip-endpoint`);

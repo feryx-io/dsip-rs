@@ -632,11 +632,11 @@ impl Endpoint {
         Ok(Presences(all.collect()).into_ts()?)
     }
 
-    /// The client `hello` frame to send first on a connection (§13.2).
-    pub fn hello_frame(&mut self, now: f64) -> String {
+    /// The client `hello` frame to send first on the connection dialled at `url`, which it names as its `uri` (§13.2).
+    pub fn hello_frame(&mut self, url: &str, now: f64) -> String {
         let id = self.core.new_id(now as i64);
         self.hello_id = Some(id.clone());
-        client_hello(self.core.keys(), &self.supported, &id, now as i64).frame()
+        client_hello(self.core.keys(), &self.supported, &id, url, now as i64).frame()
     }
 
     /// Verify the relay's `hello` (must echo our id, §20.5): its DID and capabilities, or the verdict's code.

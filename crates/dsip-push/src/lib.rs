@@ -193,20 +193,32 @@ impl Gateway {
             let resolver = Over(&self.cfg.resolver, self.cfg.web.as_deref());
             let mut st = self.state.lock().expect("state");
             st.seen.sweep(now);
-            let mut ctx = Context::new(now, &resolver);
+            // §10.2 (stage 7b): a request is for the gateway it names in `to`; one for another gateway is refused after
+            // its signer is bound and before the replay stages, so its id is not remembered
+            let mut ctx = Context::new(now, &resolver).addressed_as([self.cfg.did.clone()]);
             ctx.seen_ids = st.seen.set();
             match envelope::verify(&env, &ctx, None) {
                 Ok(v) => {
                     st.seen.insert(v.payload["id"].as_str().unwrap_or(""), now, now);
-                    v
+                    Ok(v)
+                }
+                Err(v) if v.code == Some(dsip_core::RejectCode::Misdirected) => {
+                    // the signature and the signer's binding held: the sender can be answered
+                    let p = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+                    Err((p["from"].as_str().unwrap_or("").to_string(), p["id"].as_str().unwrap_or("").to_string()))
                 }
                 Err(_) => return Reply::Status(400, "the request does not verify"),
             }
+        };
+        let verified = match verified {
+            Ok(v) => v,
+            Err((from, id)) => return self.error(&from, &id, "transport.misdirected", None, now),
         };
         let p = &verified.payload;
         let from = verified.identity.clone();
         let id = p["id"].as_str().unwrap_or("").to_string();
         if p["to"] != self.cfg.did.as_str() {
+            // no `to` at all: one that names another gateway was refused `transport.misdirected` above (§10.2)
             return self.error(&from, &id, "transport.routing-refused", None, now);
         }
         match verified.msg_type() {

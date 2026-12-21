@@ -11,6 +11,10 @@
 # cert = "/etc/letsencrypt/live/relay.example.com/fullchain.pem"
 # key = "/etc/letsencrypt/live/relay.example.com/privkey.pem"
 # host = ["relay.example.com"]                     # extra names on the self-signed certificate
+# serve_uri = ["wss://relay.example.com/dsip"]       # the wss URI(s) clients are given for it: a hello is accepted only when
+#                                                  #   its `uri` is one of them (§13.2); unset: any uri, with a warning
+# hello_uri = "required"                           # "optional": also accept a hello with no uri (clients released
+#                                                  #   before DSIP spec-gap 219), while they are still in use
 
 # --- whom it serves (§13.6)
 # serve = ["did:web:example.com"]                  # unset: an open relay, serving every identity that binds

@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use dsip_core::envelope::{self, Context, Envelope};
+use dsip_core::hello_uri::{HelloUriMode, Served};
 use dsip_core::keys::KeyPair;
 use dsip_core::did::{DidDocument, Resolver, StaticResolver};
 use dsip_core::version::Supported;
@@ -192,6 +193,8 @@ struct Service {
     welcomes_sent: HashMap<String, (String, String, i64)>,
     /// Fault injection: peer mailbox DID whose fan-out is dropped (`--drop-fanout-to`).
     drop_fanout_to: Option<String>,
+    /// The URIs a client `hello` may name, and whether it must name one (§13.2).
+    hello_served: Served,
     /// `--release-idle` and `--mls-retention`, as the status page reports them.
     release_idle: bool,
     /// Refused admission codes per device: when its window began and how many (M§14.3: rate-limited, spec-gap 185).
@@ -224,6 +227,20 @@ fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, re
     // spec-gap 57: revocations the owner sent are applied to every binding, beside those in DID documents
     ctx.revocations = revocations.to_vec();
     ctx
+}
+
+/// [`ctx_of`] for a frame this service is the receiver of: one addressed to another is `misdirected` (stage 7b), after
+/// its signer is bound and before the replay stages. Not for what the service routes (a `deposit` for another hub,
+/// M§5.2) nor for the credentials it reads inside messages, which are addressed to others by nature.
+///
+/// Spec: §10.2 ("Addressed to the receiver").
+fn ctx_for<'a>(own: &KeyPair, resolver: &'a Documents, seen: &SeenIds, supported: &Supported, revocations: &[Envelope]) -> Context<'a> {
+    ctx_of(resolver, seen, supported, revocations).addressed_as([own.did()])
+}
+
+/// The `id` a frame's payload carries, for answering a frame refused after its signer was bound.
+fn claimed_id(frame: &str) -> Option<String> {
+    Envelope::from_frame(frame).ok().and_then(|e| wire::payload_of(&e)).and_then(|p| p["id"].as_str().map(String::from))
 }
 
 /// Sent down a bound device's channel to end its connection (spec-gap 57).
@@ -946,7 +963,7 @@ impl Service {
     /// by [`Wakes::register`]; answered `wake-accepted` or a signed `error`. Returns the frames for this connection.
     fn wake_register(&mut self, frame: &str, device: &str, identity: &str, resolver: &Documents, now: i64) -> Vec<String> {
         let verdict = {
-            let ctx = ctx_of(resolver, &self.seen, &self.supported, &self.revocations);
+            let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations);
             Envelope::from_frame(frame).and_then(|env| envelope::verify(&env, &ctx, Some(frame)))
         };
         let verified = match verdict {
@@ -954,7 +971,9 @@ impl Service {
             Err(v) => {
                 let code = v.code.and_then(|c| serde_json::to_value(c).ok()).and_then(|c| c.as_str().map(String::from)).unwrap_or_default();
                 tracing::info!("refused wake-register from {device}: {code}");
-                let env = wire::error(&self.key, device, now, None, v.reason.unwrap_or("transport.routing-refused"), Some(&code));
+                // §10.2: one addressed to another receiver is answered `transport.misdirected`, in reply to it
+                let answers = (v.code == Some(dsip_core::RejectCode::Misdirected)).then(|| claimed_id(frame)).flatten();
+                let env = wire::error(&self.key, device, now, answers.as_deref(), v.reason.unwrap_or("transport.routing-refused"), Some(&code));
                 return vec![env.frame()];
             }
         };
@@ -984,13 +1003,14 @@ impl Service {
     /// (M§4.1), then the profile's checks by [`Wakes::schedule`]; answered `wake-accepted` or a signed `error`. Returns
     /// the frames for this connection.
     fn hint_schedule(&mut self, frame: &str, device: &str, identity: &str, resolver: &Documents, now: i64) -> Vec<String> {
-        let ctx = ctx_of(resolver, &self.seen, &self.supported, &self.revocations);
+        let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations);
         let verified = match Envelope::from_frame(frame).and_then(|env| envelope::verify(&env, &ctx, Some(frame))) {
             Ok(v) => v,
             Err(v) => {
                 let code = v.code.and_then(|c| serde_json::to_value(c).ok()).and_then(|c| c.as_str().map(String::from)).unwrap_or_default();
                 tracing::info!("refused hint-schedule from {device}: {code}");
-                let env = wire::error(&self.key, device, now, None, v.reason.unwrap_or("transport.routing-refused"), Some(&code));
+                let answers = (v.code == Some(dsip_core::RejectCode::Misdirected)).then(|| claimed_id(frame)).flatten();
+                let env = wire::error(&self.key, device, now, answers.as_deref(), v.reason.unwrap_or("transport.routing-refused"), Some(&code));
                 return vec![env.frame()];
             }
         };
@@ -1125,6 +1145,19 @@ pub struct MailboxConfig {
     pub wake: Option<WakeConfig>,
     /// How long a bound connection may be silent before it is pinged, and before it is closed as dead (§13.2).
     pub liveness: LivenessConfig,
+    /// The `wss` URIs this mailbox serves, as it is advertised (a `DSIPMailbox` service's `uri`, a hint, a client's
+    /// settings): a client `hello` is accepted only when its `uri` is one of them (§13.2, §20.5, M§4.3).
+    ///
+    /// Impl (DSIP spec-gap 219): empty, the mailbox cannot make the comparison: it logs a warning at start and accepts
+    /// any `uri`. That is for the deployment transition (servers are upgraded before clients, and before every
+    /// operator has named the URIs); a deployed mailbox names them.
+    pub serve_uris: Vec<String>,
+    /// Whether a client `hello` must carry `uri` (§13.2): `Required` by default.
+    ///
+    /// Impl (DSIP spec-gap 219): `Optional` accepts a `hello` with no `uri`, which is what clients released before
+    /// the rule send; a `uri` that is carried is checked all the same. It exists so that mailboxes can be upgraded
+    /// before clients, and goes when the clients in use send `uri`.
+    pub hello_uri: HelloUriMode,
 }
 
 impl MailboxConfig {
@@ -1153,6 +1186,8 @@ impl MailboxConfig {
             blob_endpoint,
             wake: None,
             liveness: LivenessConfig::default(),
+            serve_uris: vec![],
+            hello_uri: HelloUriMode::Required,
         }
     }
 }
@@ -1257,6 +1292,17 @@ impl MailboxServer {
         let mailbox_ctx = json!({"now": now_s(), "owner": "", "serves": [], "devices": [],
             "admit": cfg.admit, "intro_limit": cfg.intro_limit, "intro_window": cfg.intro_window, "inbox_cap": cfg.inbox_cap,
             "handover_wait": cfg.handover_wait, "quota_bytes": cfg.quota_bytes, "mls_retention_s": cfg.mls_retention});
+        let hello_served = Served { uris: cfg.serve_uris.clone(), mode: cfg.hello_uri };
+        if hello_served.unconfigured() {
+            // Impl (DSIP spec-gap 219): nothing to compare a hello's `uri` with
+            tracing::warn!("no served URI is configured (--serve-uri): a hello is accepted whatever `uri` it names (§13.2)");
+        }
+        for u in hello_served.malformed() {
+            tracing::warn!("served URI {u} is not wss://host[:port][/path]: no hello can name it (§13.2)");
+        }
+        if hello_served.mode == HelloUriMode::Optional {
+            tracing::warn!("hello_uri is optional: a hello that names no `uri` is accepted (a transition setting, §13.2)");
+        }
         let mut st = Service {
             key,
             configured: cfg.owners.clone(),
@@ -1301,6 +1347,7 @@ impl MailboxServer {
             replicate_later: vec![],
             welcomes_sent: HashMap::new(),
             drop_fanout_to: cfg.drop_fanout_to,
+            hello_served,
             release_idle: cfg.release_idle,
             admission_refusals: HashMap::new(),
             mls_retention: cfg.mls_retention,
@@ -1644,8 +1691,19 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     let (device, identity, hello_env) = {
         let mut st = service.lock().await;
         let resolver = st.resolver();
-        let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations);
-        let inb = match verify_frame(&first, &ctx) {
+        // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
+        // mailbox serves. Either refusal is `transport.hello-rejected`, answered and closed as for any hello.
+        let ctx = ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations);
+        let served = |inb: crate::verify::Inbound| {
+            // anything but a client hello is refused below as not a hello
+            let client_hello = inb.msg_type() == "hello" && inb.payload().get("in_reply_to").is_none();
+            if !client_hello || st.hello_served.admits(inb.payload()) {
+                Ok(inb)
+            } else {
+                Err(crate::verify::Rejection { code: "hello-uri-not-served".into(), reason: Some("transport.hello-rejected".into()) })
+            }
+        };
+        let inb = match verify_frame(&first, &ctx).and_then(served) {
             Ok(i) => i,
             Err(r) => {
                 tracing::info!("hello rejected: {r}");
@@ -1832,13 +1890,24 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         return replies;
     }
     let inb = {
-        let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations);
+        // §10.2 (stage 7b): every message this service acts on is addressed to it. A `deposit` may be for another
+        // service, the group's hub, to which this one forwards it unchanged (M§5.2): it is routed, and `dispatch` acts
+        // on a deposit only when it is addressed here. The type is read before verification to choose, and it is the
+        // verified payload's own.
+        let routed = claimed_type(&frame).as_deref() == Some("deposit");
+        let ctx = if routed {
+            ctx_of(&resolver, &st.seen, &st.supported, &st.revocations)
+        } else {
+            ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations)
+        };
         match verify_frame(&frame, &ctx) {
             Ok(i) => i,
             Err(r) => {
                 tracing::info!("refused frame from {sender}: {r}");
                 st.stats.refused(r.token(), &r.code);
-                let env = wire::error(&st.key, sender, now, None, r.token(), Some(&r.code));
+                // a refusal that follows the signer's binding (stage 7b) names what it answers
+                let answers = (r.code == "misdirected").then(|| claimed_id(&frame)).flatten();
+                let env = wire::error(&st.key, sender, now, answers.as_deref(), r.token(), Some(&r.code));
                 return vec![env.frame()];
             }
         }
@@ -2003,7 +2072,10 @@ fn dispatch(
             let class = p["class"].as_str().unwrap_or("");
             let group = p["group"].as_str().unwrap_or("").to_string();
             let mut item = Item::from_deposit(&p, &device, now);
-            if matches!(class, "introduction" | "grant") {
+            // §10.2: this service acts on a deposit addressed to it. One addressed to another service is not its to
+            // act on, whatever it carries: it is forwarded to that service, the group's hub, or refused (M§5.2).
+            let here = p["to"].as_str() == Some(st.key.did().as_str());
+            if here && matches!(class, "introduction" | "grant") {
                 // First contact (M§14.1, spec-gap 54): a signed introduction or grant for an identity, under §19.4's rules.
                 let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
                 let (sender, to, expires_at, answers) = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
@@ -2043,7 +2115,7 @@ fn dispatch(
                 return st.mailbox_out(&to, emissions, now);
             }
             let recipient = s_of(&p["recipient"]);
-            if class == "welcome" && st.serves(&recipient) {
+            if here && class == "welcome" && st.serves(&recipient) {
                 let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
                 // M§14.2: the deposit carries a grant from each identity it adds; the one for this mailbox is its owner's
                 let grant = p["grants"].as_array().into_iter().flatten().filter_map(Value::as_str)
@@ -2073,7 +2145,7 @@ fn dispatch(
                 }
                 return st.mailbox_out(&recipient, emissions, now);
             }
-            if class == "archive" {
+            if here && class == "archive" {
                 // The owner is the depositing device's identity; one not served here is refused by its machine.
                 let owner = identity.clone();
                 let event = json!({"archive": {"id": id, "device": device, "ref_group": p["ref_group"], "ref_seq": p["ref_seq"],
@@ -2083,7 +2155,7 @@ fn dispatch(
                 let emissions = st.commit(&owner, before, emissions, item);
                 return st.mailbox_out(&owner, emissions, now);
             }
-            if st.serves(&recipient) {
+            if here && st.serves(&recipient) {
                 // Fan-out from another hub for one of our owners.
                 let event = json!({"hub_deposit": {"id": id, "from": identity, "recipient": recipient,
                     "group": group, "seq": p["seq"], "class": class, "expires_at": p["expires_at"], "size": item.stored_bytes()}});
@@ -2098,7 +2170,7 @@ fn dispatch(
                 out.extend(st.mailbox_out(&recipient, emissions, now));
                 return out;
             }
-            if p["to"].as_str() != Some(st.key.did().as_str()) {
+            if !here {
                 // Addressed to another service: forward to the group's hub, or refuse (M§5.2, spec-gap 45).
                 let owner = identity.clone();
                 let event = json!({"forward": {"id": id, "device": device, "identity": identity, "group": group, "to": p["to"]}});

@@ -28,7 +28,7 @@ export const FINAL_REJECTIONS = new Set(['signer-mismatch', 'signature-invalid',
 export class Relay {
   /** `engine` is the wasm Endpoint or Messenger: each signs our hello and verifies the relay's.
    *  @param {string} url
-   *  @param {{ hello_frame(now: number): string, relay_hello(frame: string, now: number): RelayHello }} engine
+   *  @param {{ hello_frame(url: string, now: number): string, relay_hello(frame: string, now: number): RelayHello }} engine
    *  @param {RelayHandlers} on
    *  @param {() => number} now */
   constructor(url, engine, on, now) {
@@ -50,7 +50,8 @@ export class Relay {
     this.closedByUs = false; this.replacedByRelay = false;
     const ws = new WebSocket(this.url);
     this.ws = ws; this.bound = false;
-    ws.onopen = () => { ws.send(this.engine.hello_frame(this.now())); };
+    // §13.2: our hello names the URI it is sent to, the one this socket dialled
+    ws.onopen = () => { ws.send(this.engine.hello_frame(this.url, this.now())); };
     ws.onmessage = async (ev) => {
       if (!this.bound) {
         const r = this.engine.relay_hello(ev.data, this.now());   // the Endpoint's or the Messenger's: one shape

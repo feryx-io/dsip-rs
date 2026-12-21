@@ -132,6 +132,18 @@ struct Args {
     /// whose devices sleep stays findable. None given: no schedules are kept.
     #[arg(long, requires = "wake")]
     hints_node: Vec<String>,
+    /// A `wss` URI this relay is reached at, as it is advertised to clients (repeatable): `wss://host[:port][/path]`.
+    /// A client `hello` is accepted only when the `uri` it names is one of them (§13.2; hosts compare without regard
+    /// to case, an absent port is 443, an absent path is `/`). Behind a proxy it is the public URI, not the one the
+    /// proxy dials. None given: the relay cannot compare, warns at start and accepts any `uri` (a transition default,
+    /// DSIP spec-gap 219).
+    #[arg(long = "serve-uri")]
+    serve_uri: Vec<String>,
+    /// Whether a client `hello` must name the URI it was sent to (§13.2): `required`, or `optional` while clients
+    /// that send none are still in use (relays are upgraded before clients, DSIP spec-gap 219). A `uri` that is sent
+    /// is checked in both.
+    #[arg(long, default_value_t)]
+    hello_uri: dsip_core::hello_uri::HelloUriMode,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -231,6 +243,8 @@ async fn main() -> Result<ExitCode> {
         wake,
         hints,
         liveness: Default::default(),
+        serve_uris: args.serve_uri.clone(),
+        hello_uri: args.hello_uri,
     };
     let relay = RelayServer::new(key, resolver, cfg);
     relay.spawn_clock();

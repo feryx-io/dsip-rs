@@ -14,11 +14,11 @@ use dsip_phone::{GrantRequest, Phone, Presence};
 use dsip_testkit::Network;
 
 async fn phone(net: &Network, name: &str) -> Phone {
-    Phone::builder().identity(net.identity(name)).dialer(net.dialer()).build().await.expect("phone")
+    Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).build().await.expect("phone")
 }
 
 async fn sealing_phone(net: &Network, name: &str) -> Phone {
-    Phone::builder().identity(net.identity(name)).dialer(net.dialer()).seal_presence().build().await.expect("phone")
+    Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).seal_presence().build().await.expect("phone")
 }
 
 /// Wait until `phone` shows a presence for `target` that `want` accepts.
@@ -90,7 +90,7 @@ async fn a_grants_card_goes_to_the_key_agreement_key_the_requester_delegated() {
     let delegated = id.derived_key_agreement_secret(0).unwrap();
     id.issue_key_agreement(delegated, dsip_transport::now_s()).unwrap();
     let credential: serde_json::Value = serde_json::from_str(&id.key_agreement.as_ref().unwrap().delegation.frame()).unwrap();
-    let alice = Phone::builder().identity(id).dialer(net.dialer()).build().await.expect("phone");
+    let alice = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).build().await.expect("phone");
     let bob = phone(&net, "Bob").await;
     bob.hold_key_records(alice.key_records());
     let card = serde_json::json!({"display_name": "Bob"});
@@ -414,8 +414,8 @@ async fn a_sibling_seals_at_the_epoch_another_device_rotated_to() {
     let net = Network::new();
     let bob_id = net.identity("Bob");
     let sibling = net.device_of(&bob_id, "Bob's laptop");
-    let bob = Phone::builder().identity(bob_id).dialer(net.dialer()).seal_presence().build().await.unwrap();
-    let laptop = Phone::builder().identity(sibling).dialer(net.dialer()).seal_presence().build().await.unwrap();
+    let bob = Phone::builder().identity(bob_id).relay(net.url()).dialer(net.dialer()).seal_presence().build().await.unwrap();
+    let laptop = Phone::builder().identity(sibling).relay(net.url()).dialer(net.dialer()).seal_presence().build().await.unwrap();
     let alice = phone(&net, "Alice").await;
     grant(&bob, &alice).await;
     laptop.set_presence(Some("away"));
@@ -486,7 +486,7 @@ async fn a_renewed_grant_admits_past_the_first_ones_end_and_the_watch_goes_on() 
     // nothing, so the grantee's watch is not ended early (which it would take for the share ending, spec-gap 190),
     // and what the grant admitted goes on after the followed grant's own valid_until: a call, and the watch
     let net = Network::new();
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).seal_presence()
         .configure(|c| c.first_contact_required = true).build().await.expect("phone");
     let alice = phone(&net, "Alice").await;
     bob.hold_key_records(alice.key_records());
@@ -545,7 +545,7 @@ async fn a_revoked_grant_is_followed_by_a_new_one_without_an_introduction() {
     // the revoked grant, so a grant that follows it is held in its place; it carries the keys the revocation
     // rotated to, and admits the watch and the calls again
     let net = Network::new();
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).seal_presence()
         .configure(|c| c.first_contact_required = true).build().await.expect("phone");
     let alice = phone(&net, "Alice").await;
     bob.hold_key_records(alice.key_records());
@@ -604,7 +604,7 @@ async fn revoking_withdraws_every_grant_to_the_identity() {
     // P§12.5: revoking a grant that carries presence keys rotates them and re-issues the other grants that carry
     // them, under new ids. A second grant to the identity being revoked is one of those: it is withdrawn too.
     let net = Network::new();
-    let bob = Phone::builder().identity(net.identity("Bob")).dialer(net.dialer()).seal_presence()
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).seal_presence()
         .configure(|c| c.first_contact_required = true).build().await.expect("phone");
     let alice = phone(&net, "Alice").await;
     bob.hold_key_records(alice.key_records());
