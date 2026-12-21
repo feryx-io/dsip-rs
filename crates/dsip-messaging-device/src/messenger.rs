@@ -2523,26 +2523,7 @@ impl<S: Store> Messenger<S> {
                     Err(e) => out.push(Event::error(e.0)),
                 }
             }
-            Pending::GroupInfo { gid, then } => {
-                if !self.group_records.contains_key(&gid) {
-                    // M§6.8 (2.0, spec-gap 220): a device tells its siblings of a group it created, once its hub holds it
-                    out.extend(self.send_group_record(&gid, now));
-                }
-                if then.is_none() {
-                    out.extend(self.flush_handover(&gid, now)); // a successor with nobody to add (M§9.4)
-                }
-                if let Some(op) = then {
-                    match self.propose_add(&gid, &op, now) {
-                        Ok(f) => out.push(Event::send(f)),
-                        Err(e) => out.push(Event::refused(format!("add: {}", e.0))),
-                    }
-                }
-                if let Some(Pending::PersonalReady { gid: g }) = self.pending.remove(&format!("personal:{gid}")) {
-                    // M§7.1, M§12.1: the first archive key
-                    out.extend(self.new_archive_key(&g, now));
-                    out.push(Ui::Personal { group: g }.into());
-                }
-            }
+            Pending::GroupInfo { gid, then } => out.extend(self.group_info_answered(gid, then, now)),
             Pending::Application { gid, item } => {
                 let obj = self.outbox.item(&gid, &item).map(|i| i["obj"].clone());
                 let after_outage = self.outbox.item(&gid, &item).is_some_and(|i| i["forwarded"] == json!(true));
@@ -2642,6 +2623,12 @@ impl<S: Store> Messenger<S> {
                         out.push(Event::Sync { sync: true });
                     }
                 }
+            }
+            // M§6.5 rule 1 (2.0, spec-gap 221): the hub takes a GroupInfo only of its own epoch. A commit of another
+            // member was ordered before this one arrived: that member sends the GroupInfo of the newer epoch, and what
+            // was to follow this one goes on
+            Pending::GroupInfo { gid, then } if reason == "mailbox.stale-epoch" && self.convs.contains_key(&gid) => {
+                out.extend(self.group_info_answered(gid, then, now))
             }
             Pending::GroupInfo { gid, .. } => out.push(Event::refused(format!("group-info for {gid}: {reason}"))),
             // M§7.3: a refused proposal (a stale epoch) is proposed again at the next epoch
@@ -3162,6 +3149,31 @@ impl<S: Store> Messenger<S> {
         let id = Envelope::from_frame(&frame).ok().and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
         self.pending.insert(id, Pending::Commit { gid: gid.to_string(), op: Some(Op::Rejoin), fields });
         Ok(JoinStart::Sent(frame))
+    }
+
+    /// The hub answered this device's `group-info` deposit for `gid`: what waited for it goes on (the record of a group
+    /// this device created, the add that was to follow, a successor's pending items, the first archive key).
+    fn group_info_answered(&mut self, gid: String, then: Option<Op>, now: i64) -> Vec<Event> {
+        let mut out = vec![];
+        if !self.group_records.contains_key(&gid) {
+            // M§6.8 (2.0, spec-gap 220): a device tells its siblings of a group it created, once its hub holds it
+            out.extend(self.send_group_record(&gid, now));
+        }
+        if then.is_none() {
+            out.extend(self.flush_handover(&gid, now)); // a successor with nobody to add (M§9.4)
+        }
+        if let Some(op) = then {
+            match self.propose_add(&gid, &op, now) {
+                Ok(f) => out.push(Event::send(f)),
+                Err(e) => out.push(Event::refused(format!("add: {}", e.0))),
+            }
+        }
+        if let Some(Pending::PersonalReady { gid: g }) = self.pending.remove(&format!("personal:{gid}")) {
+            // M§7.1, M§12.1: the first archive key
+            out.extend(self.new_archive_key(&g, now));
+            out.push(Ui::Personal { group: g }.into());
+        }
+        out
     }
 
     /// What this device holds of `gid`, as a `group-record` and the pinned `external-join-from` take it: `{group,

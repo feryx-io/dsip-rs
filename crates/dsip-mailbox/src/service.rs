@@ -409,7 +409,9 @@ impl Service {
             self.ensure_owner(&id);
         }
         for (g, h) in v["hubs"].as_object().into_iter().flatten() {
-            self.hubs.insert(g.clone(), Hub::from_full_state(h).ok_or_else(|| bad(&format!("saved hub of {g}"), "does not load"))?);
+            let mut hub = Hub::from_full_state(h).ok_or_else(|| bad(&format!("saved hub of {g}"), "does not load"))?;
+            hub.set_group(g); // a state saved before a hub knew its group's id (spec-gap 221)
+            self.hubs.insert(g.clone(), hub);
         }
         for (g, view) in v["views"].as_object().into_iter().flatten() {
             let view = HubView::load(&serde_json::to_vec(view)?).map_err(|e| bad(&format!("saved view of {g}"), e))?;
@@ -2336,8 +2338,11 @@ struct HubSnapshot {
 }
 
 impl HubSnapshot {
-    /// Undo a deposit whose state could not be saved: the hub machine, its public view (a commit is merged into it
-    /// on validation), the conversation, and the payload kept for fan-out.
+    /// Undo a deposit the hub refused, or whose state could not be saved: the hub machine, its public view (a commit
+    /// is merged into it, and a proposal stored in it, on validation), the conversation, and the payload kept for
+    /// fan-out.
+    ///
+    /// Spec: M§6.5 rule 2 (2.0, spec-gap 221) — a hub's view changes only by a commit it orders.
     fn restore(self, st: &mut Service, group: &str, seq: Option<i64>) {
         let g = group.to_string();
         match self.hub.as_ref().and_then(Hub::from_full_state) {
@@ -2384,24 +2389,41 @@ fn hub_deposit(
         latest: st.fanout.get(&(group.clone(), -1)).cloned(),
     };
 
-    let mut refreshed = None;
-    let mut returning = None;
+    let mut returned = None;
+    let mut read = Value::Null;
     if class == "group-info" {
-        // Bootstrap or refresh the public view (M§6.5 rule 6); its tree is in the GroupInfo, or the blob it names (M§6.4).
+        // Bootstrap the public view (M§6.5 rule 6), or compare with it (rule 1); the tree is in the GroupInfo, or the
+        // blob it names (M§6.4).
         let tree = deposited_tree(st, p, &group);
         match HubView::from_group_info_with_tree(&bytes, tree.as_deref()) {
             Ok(view) if st.hubs.contains_key(&group) => {
-                // spec-gap 128: a handover group-info whose GroupInfo names this hub again brings back a group that left;
-                // the hub machine gets its epoch and roster (and refuses it unless the group had moved away)
-                if let Some(h) = p["handover_seq"].as_i64() {
-                    if view.conversation().is_some_and(|c| c["hub"]["did"] == json!(st.key.did())) {
-                        returning = Some((h, json!({"epoch": view.epoch(), "roster": view.roster(&ctx).unwrap_or(json!({}))})));
-                    }
+                let hub = &st.hubs[&group];
+                let of = dsip_core::b64::encode(view.group_id());
+                if hub.is_moved() && p["handover_seq"].is_i64() && view.conversation().is_some_and(|c| c["hub"]["did"] == json!(st.key.did())) {
+                    // spec-gap 128: a handover group-info whose GroupInfo names this hub again brings back a group that
+                    // left; the hub machine gets its group, epoch and roster
+                    read = json!({"group": of, "epoch": view.epoch(), "roster": view.roster(&ctx).unwrap_or(json!({}))});
+                    returned = Some(view); // the hub's view once the hub accepts it
+                } else {
+                    // M§6.5 rule 1 (2.0, spec-gap 221): the GroupInfo is one of the group as this hub has it. MLS
+                    // verified its signature against the signer's leaf and its tree against its tree hash; the hub
+                    // machine compares group and epoch, and is given its own roster for the GroupInfo's when the
+                    // tree hash and the confirmed transcript hash are the view's and the signer is the depositing
+                    // device's leaf, authenticating (M§6.2), and no roster otherwise
+                    let same = st.views.get(&group).is_some_and(|own| own.same_state(&view))
+                        && view.group_info_signer(&bytes, &ctx).as_deref() == Some(device);
+                    read = json!({"group": of, "epoch": view.epoch(), "roster": if same { hub.snapshot()["roster"].clone() } else { json!({}) }});
                 }
-                refreshed = Some(view); // applied once the hub accepts it
             }
             Ok(view) => {
                 let conv = view.conversation().unwrap_or(Value::Null);
+                if dsip_core::b64::encode(view.group_id()) != group {
+                    // M§6.5 rule 1 (2.0, spec-gap 221): the first GroupInfo of a group, and one that brings a group
+                    // here, is of the group the deposit names
+                    tracing::info!("group-info for {group} is of another group — not hosting it");
+                    let env = wire::error(&st.key, device, now, Some(&id), "mailbox.unknown-group", Some("the GroupInfo is of another group"));
+                    return vec![Out::Device(device.to_string(), env)];
+                }
                 if conv["hub"]["did"] != json!(st.key.did()) {
                     // Impl (spec-gap 60): a hub hosts only a group whose dsip_conversation names it
                     tracing::info!("group-info for {group} names hub {} — not hosting it", conv["hub"]["did"]);
@@ -2412,7 +2434,7 @@ fn hub_deposit(
                 let kind = conv["kind"].as_str().unwrap_or("direct");
                 // M§7.4 (spec-gap 60): a group moved here continues the numbering its previous hub reached
                 let next_seq = p["handover_seq"].as_i64().map_or(1, |h| h + 1);
-                let mut ctx_hub = json!({"now": now, "kind": kind, "epoch": view.epoch(), "roster": roster, "next_seq": next_seq,
+                let mut ctx_hub = json!({"now": now, "kind": kind, "group": group, "epoch": view.epoch(), "roster": roster, "next_seq": next_seq,
                     "mls_retention_s": st.mailbox_ctx["mls_retention_s"]});
                 if kind == "personal" {
                     // Impl (spec-gap 62): a personal group is hubbed at its owner's mailbox (M§7.1), so the owner — who may
@@ -2422,10 +2444,12 @@ fn hub_deposit(
                 let hub = Hub::new(&ctx_hub);
                 st.hubs.insert(group.clone(), hub);
                 tracing::info!("hubbing {kind} group {group} from epoch {} at seq {next_seq}", view.epoch());
+                read = json!({"group": group, "epoch": view.epoch(), "roster": roster});
                 st.conversations.insert(group.clone(), conv);
                 st.views.insert(group.clone(), view);
             }
-            Err(e) => tracing::info!("group-info refused: {e}"),
+            // M§6.5 rule 1: a GroupInfo the hub cannot read is refused as one of another epoch (the machine is given no view)
+            Err(e) => tracing::info!("group-info for {group} not read: {e}"),
         }
     }
     let Some(_) = st.hubs.get_mut(&group) else {
@@ -2433,9 +2457,11 @@ fn hub_deposit(
         return vec![Out::Device(device.to_string(), env)];
     };
     let mut deposit = json!({"id": id, "device": device, "identity": identity, "class": class, "digest": digest(&bytes)});
-    if let Some((h, view)) = returning {
-        deposit["handover_seq"] = json!(h);
-        deposit["view"] = view;
+    if class == "group-info" {
+        deposit["view"] = read;
+        if returned.is_some() {
+            deposit["handover_seq"] = p["handover_seq"].clone();
+        }
     }
     if let Ok((_, epoch, _)) = message_header(&bytes) {
         deposit["epoch"] = json!(epoch);
@@ -2455,21 +2481,43 @@ fn hub_deposit(
     }
     let hub = st.hubs.get_mut(&group).expect("hub");
     let emissions = hub.step(&json!({"deposit": deposit}));
-    if deposit.get("view").is_some() && emissions.iter().any(|e| e.get("accepted").is_some()) {
-        tracing::info!("group {group} came back to this hub at seq {} (spec-gap 128)", deposit["handover_seq"].as_i64().unwrap_or(0) + 1);
+    for e in &emissions {
+        if let Some(err) = e.get("error") {
+            tracing::info!("hub refused {class} from {identity}: {}", err["reason"]);
+        }
     }
-    if let Some(view) = refreshed.filter(|_| emissions.iter().any(|e| e.get("accepted").is_some())) {
+    let accepted = emissions.iter().filter_map(|e| e.get("accepted")).collect::<Vec<_>>();
+    if emissions.iter().any(|e| e.get("error").is_some()) || (class == "handshake" && accepted.iter().all(|a| a["duplicate"] == json!(true))) {
+        // M§6.5 rule 2 (2.0, spec-gap 221): a hub's view changes only by a commit it orders. A deposit it refuses, for
+        // any reason, leaves the epoch, the tree, the pending proposals and the GroupInfo it keeps as they were (a
+        // commit was merged into the view, and a proposal stored in it, to be described); so does one it already
+        // ordered
+        before.restore(st, &group, None);
+        return st.hub_out(&group, emissions, now);
+    }
+    if let Some(view) = returned.filter(|_| !accepted.is_empty()) {
+        tracing::info!("group {group} came back to this hub at seq {} (spec-gap 128)", deposit["handover_seq"].as_i64().unwrap_or(0) + 1);
         st.conversations.insert(group.clone(), view.conversation().unwrap_or(Value::Null));
         st.views.insert(group.clone(), view);
+    }
+    if let Some(gi) = p["group_info"].as_str().filter(|_| deposit.get("commit").is_some()) {
+        // M§6.5 rule 1 (2.0, spec-gap 221): a GroupInfo on a commit is checked with the commit, against the view
+        // after it.
+        // Impl: this hub keeps and hands on only the GroupInfo of a `group-info` deposit, so one on a commit that
+        // does not describe the view is not kept either; the commit is ordered on its own validity.
+        let tree = st.views.get(&group).and_then(|v| v.ratchet_tree().ok());
+        let described = HubView::from_group_info_with_tree(&dsip_core::b64::decode(gi).unwrap_or_default(), tree.as_deref()).ok().is_some_and(|of| {
+            of.group_id() == dsip_core::b64::decode(&group).unwrap_or_default().as_slice()
+                && st.views.get(&group).is_some_and(|own| own.epoch() == of.epoch() && own.same_state(&of))
+                && of.group_info_signer(&dsip_core::b64::decode(gi).unwrap_or_default(), &ctx).as_deref() == Some(device)
+        });
+        if !described {
+            tracing::info!("the group_info on a commit from {identity} in {group} does not describe the group after it");
+        }
     }
     if let Some(c) = deposit.get("commit").filter(|c| c["moves_to"].is_string()) {
         if emissions.iter().any(|e| e.get("accepted").is_some()) {
             tracing::info!("group {group} moves to hub {}: ordered here, refused from now on", c["moves_to"]);
-        }
-    }
-    for e in &emissions {
-        if let Some(err) = e.get("error") {
-            tracing::info!("hub refused {class} from {identity}: {}", err["reason"]);
         }
     }
     if let Some(seq) = emissions.iter().find_map(|e| e.get("accepted").and_then(|a| a.get("seq"))) {

@@ -526,14 +526,7 @@ fn delegation_state(leaf: &LeafNode, ctx: &Context, known: bool) -> (&'static st
 pub fn describe_group_info(group_info: &[u8], tree: Option<&[u8]>, ctx: &Context, held: Option<&MlsGroup>) -> Result<Value, MlsError> {
     let view = HubView::from_group_info_with_tree(group_info, tree)?;
     let conv = view.conversation().ok_or_else(|| MlsError("no dsip_conversation".into()))?;
-    // GroupInfo ends `… signer (uint32) ‖ signature<V>` (RFC 9420 §12.4.3), and the MLSMessage ends with it
-    let signer = view
-        .signature_len
-        .checked_add(4)
-        .and_then(|n| group_info.len().checked_sub(n))
-        .and_then(|at| group_info.get(at..at + 4))
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| MlsError("group info signer".into()))?;
+    let signer = view.signer_index(group_info).ok_or_else(|| MlsError("group info signer".into()))?;
     let mut leaves = vec![];
     let mut signer_device = Value::Null;
     for m in view.group.members() {
@@ -763,6 +756,39 @@ impl HubView {
             .map_err(err("load public group"))?
             .ok_or_else(|| MlsError("no public group in the saved view".into()))?;
         Ok(HubView { group, signature_len: 0, crypto: openmls_rust_crypto::RustCrypto::default(), storage })
+    }
+
+    /// The leaf index of the signer of `group_info`, the GroupInfo this view was made from.
+    fn signer_index(&self, group_info: &[u8]) -> Option<u32> {
+        // GroupInfo ends `… signer (uint32) ‖ signature<V>` (RFC 9420 §12.4.3), and the MLSMessage ends with it
+        let at = group_info.len().checked_sub(self.signature_len.checked_add(4).filter(|_| self.signature_len > 0)?)?;
+        group_info.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// The device whose leaf signed `group_info`, the GroupInfo this view was made from
+    /// ([`HubView::from_group_info_with_tree`], which had MLS verify the signature against that leaf): its DID, when
+    /// the leaf authenticates (M§6.2). `None` for a view that was loaded, or a leaf that does not authenticate.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 221) — a GroupInfo's signer is a leaf of the group that authenticates.
+    pub fn group_info_signer(&self, group_info: &[u8], ctx: &Context) -> Option<String> {
+        let signer = self.signer_index(group_info)?;
+        let leaf = self.group.leaf(LeafNodeIndex::new(signer))?;
+        authenticate_leaf_node(leaf, ctx).ok().map(|who| who.device)
+    }
+
+    /// The MLS group id.
+    pub fn group_id(&self) -> &[u8] {
+        self.group.group_id().as_slice()
+    }
+
+    /// Whether `other` is a view of the same state of the group: the same tree hash and the same confirmed transcript
+    /// hash.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 221) — the GroupInfo a hub keeps has the tree hash and the confirmed
+    /// transcript hash of the hub's view.
+    pub fn same_state(&self, other: &HubView) -> bool {
+        let (a, b) = (self.group.group_context(), other.group.group_context());
+        a.tree_hash() == b.tree_hash() && a.confirmed_transcript_hash() == b.confirmed_transcript_hash()
     }
 
     /// The group's `dsip_conversation` value, as JSON (M§6.3): its kind and its hub.
