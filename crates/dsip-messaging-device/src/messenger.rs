@@ -2939,12 +2939,14 @@ impl<S: Store> Messenger<S> {
             let leaves_now = held.filter(|_| class == "handshake").map(|c| crate::epoch_leaves(&c.group));
             let other_epoch = held.is_some_and(|c| dsip_mls::message_header(&bytes).is_ok_and(|(_, e, _)| e != c.group.epoch().as_u64()));
             let previous = if other_epoch { mls.provider().get(&previous_leaves_key(&gid)).ok().flatten() } else { None };
+            let personal = self.personal.clone();
             let target = self.convs.get_mut(&gid).filter(|_| class != "welcome").map(|c| (&mut c.group, c.conversation.as_str(), c.kind.as_str()));
             let mut delivery = Inbound { resume: &mut self.resume, own: &self.own, gaps: &mut self.gaps, held_items: &mut self.held_items,
                                          gap_timeout: self.gap_timeout };
             // committed: the delivery state records the item with its MLS effect (the host saves both together)
             delivery.commit_processed(mls.provider(), item, || {
-                let outcome = process_in_epoch(mls, target, &class, &bytes, tree.as_deref(), previous.as_ref(), &ctx, &me)?;
+                let held = crate::Held { previous: previous.as_ref(), personal: personal.as_deref() };
+                let outcome = process_in_epoch(mls, target, &class, &bytes, tree.as_deref(), held, &ctx, &me)?;
                 if let (Outcome::Epoch { .. }, Some(leaves)) = (&outcome, &leaves_now) {
                     mls.provider().put(&previous_leaves_key(&gid), leaves)?; // written with the commit's MLS effect
                 }
@@ -3220,6 +3222,14 @@ impl<S: Store> Messenger<S> {
         }
         if described["group"] != json!(gid) {
             return Ok(refused("external-join-from-other-group"));
+        }
+        // M§7.1 (2.0, spec-gap 225): then the pinned `personal-group`: a group of kind personal with a leaf of another
+        // identity is not joined from its GroupInfo, nor one that is neither the held personal group nor its successor
+        let successor_of = dsip_mls::group_info_conversation(&gi).map(|c| c["successor_of"].clone()).unwrap_or(Value::Null);
+        let pg = dsip_messaging::checks::check_personal_group(&json!({"identity": self.keys.identity, "kind": described["kind"], "via": "group-info",
+            "group": described["group"], "leaves": described["leaves"], "held": self.personal, "successor_of": successor_of}));
+        if pg["verdict"] != "accept" {
+            return Ok(refused(pg["code"].as_str().unwrap_or("personal-group")));
         }
         let store = MemoryStore::default();
         let (group, commit) = self.mls.external_join_in(&store, &gi, tree.as_deref()).map_err(|e| err(e.0))?;
@@ -3607,7 +3617,8 @@ impl<S: Store> Messenger<S> {
         };
         // M§11.1: the signature attributes it; the signing device must be a leaf of the group
         let leaf = c.group.members().filter_map(|m| member_identity(&c.group, m.index, &ctx).ok()).find(|w| w.device == ver.signer_did).map(|w| w.identity);
-        let octx = json!({"conversation": c.conversation, "conversation_kind": c.kind, "leaf_identity": leaf});
+        // M§7.1 (2.0, spec-gap 225): `self`, so that nothing in the personal group is taken from another identity
+        let octx = json!({"conversation": c.conversation, "conversation_kind": c.kind, "leaf_identity": leaf, "self": self.keys.identity});
         let obj = ver.payload;
         if dsip_messaging::checks::check_object(&obj, &octx)["verdict"] != "accept" {
             return vec![Ui::Dropped { why: format!("activity from {}: not a member's device", ver.signer_did) }.into()];
