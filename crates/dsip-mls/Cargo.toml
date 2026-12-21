@@ -12,7 +12,7 @@ rust-version = "1.91"
 dsip-core.workspace = true
 dsip-messaging.workspace = true
 serde_json.workspace = true
-serde = { workspace = true, optional = true }
+serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
 # `draft-ietf-mls-pq-ciphersuites`: the X-Wing + ML-DSA-44 suite of M§6.1 (2.0).
@@ -31,7 +31,7 @@ hpke-rs-rust-crypto = "0.7"
 rand.workspace = true
 
 [features]
-sqlite = ["dep:openmls_sqlite_storage", "dep:rusqlite", "dep:serde"]
+sqlite = ["dep:openmls_sqlite_storage", "dep:rusqlite"]
 
 [[test]]
 name = "persist"

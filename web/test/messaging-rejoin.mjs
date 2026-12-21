@@ -1,8 +1,8 @@
 // Headless messaging test, round 2 part C: joining by external commit (M§6.8). Alice and Bob talk; Alice's only
 // device goes away. A new device of Alice, enrolled from her identity file, knows of the old one and waits to be added
-// (M§12.3); nobody adds it, so it joins her personal group and the conversation by external commit from the GroupInfo
-// her mailbox delivered. The hub and Bob check the joiner's identity already had a leaf there; Bob sees Alice's new
-// device join; messages flow both ways. No archive key came with the join, so no history is shown (M§6.8).
+// (M§12.3); nobody adds it, so it joins her personal group by external commit from the GroupInfo her mailbox
+// delivered. No device of hers is there to tell it of the conversation (the `group-record`, M§6.8; 2.0, spec-gap
+// 220), so it does not join the conversation and says so (M§12.3); Bob's side is unchanged.
 import { launch, person, enrolled, ready, until, addContact, rowButton, checker, dump, logOf, submit } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
@@ -12,7 +12,6 @@ let alice, bob, alice2, aConv, bConv;
 const mailboxBound = (p, did) => until(p.page, (d) => window.dsip.mailbox() === d, did, 20000);
 const personalUp = (p) => until(p.page, () => /◇ personal /.test(document.getElementById('log').textContent), null, 20000);
 const convWith = (p, did) => p.page.evaluate((d) => window.dsip.conversations().find((c) => c.kind === 'direct' && c.peer === d) || null, did);
-const texts = (p, gid) => p.page.evaluate((g) => window.dsip.thread(g).map((m) => [m.mine ? 'me' : 'them', m.object.text]), gid);
 const say = async (p, gid, text) => {
   await p.page.click('nav button[data-view=messages]');
   await p.page.evaluate((g) => window.dsip.openConversation(g), gid);
@@ -56,24 +55,18 @@ try {
   const avail = await alice2.page.evaluate(() => window.dsip.available());
   check('Alice-2: her mailbox delivered GroupInfo for the personal group and the conversation (M§6.8)', avail[0].kind === 'personal' && avail.some((g) => g.group === aConv.group), JSON.stringify(avail.map((g) => [g.kind, g.group])));
 
-  // 3. Nobody adds it: it joins both by external commit on its own
-  await until(alice2.page, () => /◇ joined .*kind=direct.*external=true/.test(document.getElementById('log').textContent), null, 90000);
+  // 3. Nobody adds it: it joins her personal group by external commit on its own, and not the conversation
+  await until(alice2.page, () => /◇ joined .*kind=personal.*external=true/.test(document.getElementById('log').textContent), null, 90000);
   await until(alice2.page, () => !!window.dsip.personalGroup(), null, 20000);
   check('Alice-2: joined her personal group by external commit (M§6.8: the identity\'s own personal group)', (await logOf(alice2)).match(/◇ joined .*kind=personal.*external=true/) !== null);
-  check('Alice-2: joined the conversation by external commit (M§6.8: her identity already had a leaf)', (await logOf(alice2)).match(/◇ joined .*kind=direct.*external=true/) !== null, (await logOf(alice2)).split('\n').filter((l) => /joined|external/.test(l)).join(' // ').slice(0, 900));
-  await until(bob.page, (dev) => document.getElementById('log').textContent.includes('◇ epoch') && document.getElementById('log').textContent.includes(dev.slice(-8)), await alice2.page.evaluate(() => window.dsip.device()), 20000);
-  check('Bob: verified the external join and sees Alice\'s new device join (M§6.8, M§7.3)', /◇ epoch .*added=/.test(await logOf(bob)));
+  await until(alice2.page, () => /is not joined: no device of this identity has told this one of it/.test(document.getElementById('log').textContent), null, 20000);
+  check('Alice-2: says the conversation is not joined, no device of hers having told it of the group (M§12.3)', /the direct group .* is not joined/.test(await logOf(alice2)));
+  check('Alice-2: the conversation is listed as not known of (M§6.8)', (await alice2.page.evaluate(() => window.dsip.available())).some((g) => g.group === aConv.group && g.known === false));
+  check('Alice-2: did not join the conversation', !(await logOf(alice2)).match(/◇ joined .*kind=direct/) && !(await alice2.page.evaluate((g) => window.dsip.conversations().some((c) => c.group === g), aConv.group)));
 
-  // 4. Messages flow both ways with the new device; no history came with the join
-  await say(bob, bConv.group, 'welcome back');
-  await until(alice2.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'welcome back'), aConv.group, 20000);
-  check('Alice-2: receives Bob\'s message', true);
-  await say(alice2, aConv.group, 'from the new device');
-  await until(bob.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'from the new device'), bConv.group, 20000);
-  check('Bob: receives the new device\'s message as Alice\'s', (await bob.page.evaluate((g) => window.dsip.thread(g).find((m) => m.object.text === 'from the new device'), bConv.group)).sender === bob.did ? false : true);
-  const t2 = await texts(alice2, aConv.group);
-  check('Alice-2: no history before her join: an external joiner gets no archive key (M§6.8, M§12.3)', !t2.some((m) => m[1] === 'before the move'), JSON.stringify(t2));
-  check('Alice-2: the old device\'s leaf is still in the group until someone removes it', (await bob.page.evaluate((g) => window.dsip.conversations().find((c) => c.group === g).members, bConv.group)).length === 2, alice1Device.slice(-8));
+  // 4. Bob's conversation is as it was: no commit reached it
+  check('Bob: no commit in the conversation', !/◇ epoch .*added=/.test(await logOf(bob)));
+  check('Bob: the old device\'s leaf is still in the group until someone removes it', (await bob.page.evaluate((g) => window.dsip.conversations().find((c) => c.group === g).members, bConv.group)).length === 2, alice1Device.slice(-8));
 } catch (err) {
   check.fail(`exception: ${err.message}`);
   await dump(alice, bob, alice2);

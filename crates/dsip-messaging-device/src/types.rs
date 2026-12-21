@@ -45,7 +45,7 @@ pub struct ArchiveKey {
     pub created_at: i64,
 }
 
-/// A group this device can join by external commit (M§6.8), as its GroupInfo describes it.
+/// A group this identity's mailbox delivered a GroupInfo for (M§6.8), as that GroupInfo describes it, unchecked.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
 pub struct Available {
@@ -57,6 +57,9 @@ pub struct Available {
     pub kind: String,
     /// Its hub.
     pub hub: Hub,
+    /// Whether this device holds a `group-record` for the group: without one only the identity's personal group can
+    /// be joined (M§6.8, M§12.3; 2.0, spec-gap 220).
+    pub known: bool,
 }
 
 /// How one inbound leg of this device ended, as the host saw it (M§13.3).
@@ -139,6 +142,9 @@ pub struct Conversation {
     pub peer: Option<String>,
     /// The identities with a leaf that authenticates now, sorted (M§6.2).
     pub members: Vec<String>,
+    /// Every leaf of the group, in leaf order: one that does not authenticate is listed and flagged, never left out
+    /// (M§6.8; 2.0, spec-gap 220).
+    pub leaves: Vec<Leaf>,
     /// The MLS epoch.
     pub epoch: u64,
     /// Whether a recorder is in it (C§5).
@@ -157,6 +163,18 @@ pub struct Conversation {
     pub hub_down: bool,
     /// The groups it succeeds, by lineage (M§7.5).
     pub predecessors: Vec<String>,
+}
+
+/// One leaf of a group, as [`Conversation::leaves`] lists it (M§6.2, M§6.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
+pub struct Leaf {
+    /// The device its credential names.
+    pub device: String,
+    /// The identity its delegation names as subject; `None` when it names none.
+    pub identity: Option<String>,
+    /// Whether the leaf authenticates now (M§6.2). A leaf that does not is shown as such.
+    pub authenticated: bool,
 }
 
 /// A recorder device in a conversation (C§5).

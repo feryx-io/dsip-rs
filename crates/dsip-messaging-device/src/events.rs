@@ -572,6 +572,32 @@ pub enum Ui {
         #[cfg_attr(feature = "ts", tsify(type = "unknown", optional))]
         successor_of: Option<Value>,
     },
+    /// The GroupInfo this device would have joined a group from was refused: nothing was joined, and what the device
+    /// held is kept (M§6.8; 2.0, spec-gap 220). With `external-join-from-unknown-group` the device is in no state to
+    /// join that conversation until a device of its identity adds it or tells it of the group (M§12.3).
+    JoinRefused {
+        /// The group.
+        group: String,
+        /// The pinned check's code, `external-join-from-…`.
+        code: String,
+    },
+    /// A `group-record` arrived: what a device of this identity knows of a group it is in (M§6.8; 2.0, spec-gap 220).
+    GroupRecord {
+        /// The group it describes.
+        group: String,
+        /// Its conversation.
+        conversation: String,
+        /// Its kind.
+        kind: String,
+        /// The epoch it was written at.
+        epoch: u64,
+        /// Whether it is now the newest record this device holds for the group.
+        newest: bool,
+        /// The device that sent it; `null` from the archive.
+        from_device: Option<String>,
+        /// Whether it was restored from the archive (M§12.2).
+        from_archive: bool,
+    },
     /// KeyPackages uploaded (M§5.5).
     KeyPackagesUploaded {
         /// How many.
@@ -800,7 +826,9 @@ pub enum Ui {
     },
     /// The cursor was invalid: syncing from the start (M§5.4).
     Resync,
-    /// A roster change by identity (M§7.3), attributed to the committing identity.
+    /// A roster change by identity (M§7.3), attributed to the committing identity. One found at a join by external
+    /// commit (M§6.8; 2.0, spec-gap 220), made while this device was away, has `by` empty: who committed it is not
+    /// known.
     Roster {
         /// The group.
         group: String,
@@ -808,7 +836,7 @@ pub enum Ui {
         seq: Option<i64>,
         /// The epoch.
         epoch: u64,
-        /// The committing identity.
+        /// The committing identity; empty when the change was found at a join by external commit.
         by: String,
         /// Identities added.
         added: Vec<String>,
@@ -816,6 +844,10 @@ pub enum Ui {
         removed: Vec<String>,
         /// Identities that left by their own proposals.
         left: Vec<String>,
+        /// Whether the change was found at a join by external commit (M§6.8) and not seen as a commit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", tsify(optional))]
+        at_join: bool,
     },
     /// Our own deposit fanned back (M§6.5 rule 5, spec-gap 47).
     #[serde(rename = "self")]

@@ -1240,11 +1240,12 @@ impl Resume {
 }
 
 /// Whether an object of this type is state: archived and applied once by `id`, never a timeline entry. A receipt
-/// (spec-gaps 64, 68), a call event (spec-gap 63) and a profile card sent in a conversation (M§8.6, spec-gap 193).
+/// (spec-gaps 64, 68), a call event (spec-gap 63), a profile card sent in a conversation (M§8.6, spec-gap 193) and a
+/// group record (M§6.8, spec-gap 220).
 ///
-/// Spec: M§12.2, M§8.6.
+/// Spec: M§12.2, M§8.6, M§6.8.
 fn is_state(object: &Value) -> bool {
-    matches!(object.as_str(), Some("receipt" | "call-event" | "profile-card"))
+    matches!(object.as_str(), Some("receipt" | "call-event" | "profile-card" | "group-record"))
 }
 
 /// Whether an event carries an object history has no place for: its `object` is present and is neither `content` nor
