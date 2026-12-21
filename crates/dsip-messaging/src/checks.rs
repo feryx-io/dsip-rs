@@ -39,7 +39,7 @@ pub const MESSAGE_SCHEMAS: &[&str] =
     &["deposit", "accepted", "sync", "items", "key-packages", "key-package-fetch", "blob-put", "mailbox-config", "welcome-origin"];
 /// Content object types with schemas.
 pub const OBJECT_SCHEMAS: &[&str] =
-    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card"];
+    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card", "group-record"];
 
 /// Registry `dsip-deposit-class` (M§17).
 pub const DEPOSIT_CLASSES: &[&str] = &["handshake", "application", "welcome", "group-info", "ephemeral", "archive", "introduction", "grant"];
@@ -210,8 +210,8 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
             return reject("ulid-sent-at-mismatch", None);
         }
     }
-    if matches!(name, "archive-key" | "call-event" | "recording-acceptance") && ctx["conversation_kind"].as_str() != Some("personal") {
-        return reject("personal-group-only", None); // M§12.1, M§13.3, Recording Profile C§5
+    if matches!(name, "archive-key" | "call-event" | "recording-acceptance" | "group-record") && ctx["conversation_kind"].as_str() != Some("personal") {
+        return reject("personal-group-only", None); // M§12.1, M§13.3, Recording Profile C§5, M§6.8 (spec-gap 220)
     }
     match name {
         "call-record" => check_call_record(o, ctx),
@@ -478,6 +478,66 @@ pub fn check_external_join(inp: &Value) -> Value {
         return reject("external-join-removes-other", None);
     }
     accept()
+}
+
+/// The GroupInfo a device may join from by external commit, checked before it builds one.
+///
+/// Spec: M§6.8 (spec-gap 220) — the reference is what the device already knows of the group: the state it holds
+/// (`held`) or the `group-record` one of its identity's devices wrote to the personal group (`record`), whichever is
+/// at the higher epoch (`held` on a tie). With no reference only the identity's personal group is joined. The
+/// GroupInfo is the reference's group, conversation, kind and hub, at no lower an epoch; every leaf's delegation is
+/// `valid` or `lapsed`; in a personal group every leaf is the device's own identity; the signer is a leaf of an
+/// identity in the reference's roster. Accepted, it tells the hub whose `accepted` completes the join and the
+/// identities that came (`added`) and went (`removed`) since the reference, rendered as roster changes (M§7.3).
+pub fn check_external_join_from(inp: &Value) -> Value {
+    let (gi, me) = (&inp["group_info"], &inp["identity"]);
+    let (held, record) = (inp.get("held").filter(|v| v.is_object()), inp.get("record").filter(|v| v.is_object()));
+    let reference = match (held, record) {
+        (Some(h), Some(r)) => Some(if int(r, "epoch") > int(h, "epoch") { r } else { h }), // held on a tie
+        (h, r) => h.or(r),
+    };
+    let leaves: Vec<&Value> = gi["leaves"].as_array().into_iter().flatten().collect();
+    if reference.is_none() && gi["kind"] != "personal" {
+        return reject("external-join-from-unknown-group", None);
+    }
+    if let Some(r) = reference {
+        if gi["group"] != r["group"] {
+            return reject("external-join-from-other-group", None);
+        }
+        if gi["conversation"] != r["conversation"] || gi["kind"] != r["kind"] {
+            return reject("external-join-from-other-conversation", None);
+        }
+        if gi["hub"] != r["hub"] {
+            return reject("external-join-from-other-hub", None);
+        }
+        if int(gi, "epoch") < int(r, "epoch") {
+            return reject("external-join-from-older-epoch", None);
+        }
+    }
+    // any value but `valid` and `lapsed` is `invalid`: a leaf the device cannot name is never passed over
+    if leaves.iter().any(|l| !matches!(l["delegation"].as_str(), Some("valid" | "lapsed"))) {
+        return reject("external-join-from-unauthenticated-leaf", None);
+    }
+    if gi["kind"] == "personal" && leaves.iter().any(|l| l["identity"] != *me) {
+        return reject("external-join-from-not-personal", None);
+    }
+    let own = [me.clone()];
+    let before: &[Value] = match reference {
+        Some(r) => r["roster"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        None => &own,
+    };
+    if !leaves.iter().any(|l| l["device"] == gi["signer"] && before.contains(&l["identity"])) {
+        return reject("external-join-from-unknown-signer", None);
+    }
+    let mut now: Vec<&Value> = Vec::new();
+    for l in &leaves {
+        if !now.contains(&&l["identity"]) {
+            now.push(&l["identity"]);
+        }
+    }
+    let added: Vec<&Value> = now.iter().copied().filter(|i| !before.contains(i)).collect();
+    let removed: Vec<&Value> = before.iter().filter(|i| !now.contains(i)).collect();
+    json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
 }
 
 /// Schema plus kind fallback for the `dsip_conversation` GroupContext extension.

@@ -2,10 +2,13 @@
 # DSIP Messaging Profile 1.0: joining by external commit (M§6.8; spec-gap 62).
 #
 # Two situations where no welcome can come. Bob's new tablet appears while his phone — the only device that could add
-# it — is offline: the tablet syncs Bob's mailbox, finds the latest GroupInfo of each of Bob's groups, and joins them by
-# external commit; the hub and Alice's device each check that the joiner's identity is already a member (or that it is
-# Bob's own personal group) before applying it. Then Bob's phone loses its whole MLS state: with the same device key it
-# rejoins, and its external commit removes its own stale leaf. Self-verifying.
+# it — is offline: the tablet syncs Bob's mailbox, finds the latest GroupInfo of each of Bob's groups, and joins his
+# personal group by external commit. It joins the conversation only from what a device of Bob's knows of it (the
+# `group-record`, M§6.8; 2.0, spec-gap 220): with none it is refused, and when the phone is back, sees the tablet in
+# the personal group and tells it of the conversation, it joins. The hub and Alice's device each check that the
+# joiner's identity is already a member (or that it is Bob's own personal group) before applying the commit. Then
+# Bob's phone loses its whole MLS state: with the same device key it rejoins its personal group, is told of the
+# conversation by the tablet, and rejoins that; its external commit removes its own stale leaf. Self-verifying.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -71,10 +74,16 @@ wait_for "$DIR/bt.log" "^AVAILABLE group=.* kind=personal" 10; wait_for "$DIR/bt
 PERSONAL=$(grep -m1 "^AVAILABLE .*kind=personal" "$DIR/bt.log" | sed -E 's/.*group=([^ ]+).*/\1/')
 DIRECT=$(grep -m1 "^AVAILABLE .*kind=direct" "$DIR/bt.log" | sed -E 's/.*group=([^ ]+).*/\1/')
 
-echo "=== the tablet joins both by external commit (M§6.8)"
+echo "=== the tablet joins the personal group by external commit (M§6.8); of the conversation it knows nothing yet"
+grep -q "^AVAILABLE group=$DIRECT .* known=false" "$DIR/bt.log" || { echo "FAIL: the tablet should hold no record of the conversation"; exit 1; }
+echo "rejoin $DIRECT" >&5; wait_for "$DIR/bt.log" "^ERR rejoin refused group=$DIRECT: external-join-from-unknown-group" 30
 echo "rejoin $PERSONAL" >&5; wait_for "$DIR/bt.log" "^OK rejoined .* kind=personal" 30
-echo "rejoin $DIRECT" >&5; wait_for "$DIR/bt.log" "^OK rejoined .* kind=direct" 30
 echo "live" >&5
+
+echo "=== the phone is back: it sees the tablet in the personal group and tells it of the conversation (M§6.8)"
+echo "online" >&4; echo "live" >&4
+wait_for "$DIR/bt.log" "^GROUP-RECORD group=$DIRECT kind=direct .* newest=true" 30
+echo "rejoin $DIRECT" >&5; wait_for "$DIR/bt.log" "^OK rejoined .* kind=direct" 30
 wait_for "$DIR/a.log" "^EPOCH [0-9]+ kind=direct by=$BOB added=\[\"$BOB#$TABLET\"\] removed=\[\]" 30
 echo "send Hello from Bob's tablet" >&5; wait_for "$DIR/a.log" "^RECV $BOB: Hello from Bob's tablet" 30
 echo "send Welcome, tablet" >&3; wait_for "$DIR/bt.log" "^RECV $ALICE: Welcome, tablet" 30
@@ -87,8 +96,10 @@ exec 4>"$DIR/bp2.in"
 wait_for "$DIR/bp2.log" "OK connected" 20
 [ "$(grep -m1 "^DEVICE " "$DIR/bp2.log" | cut -d' ' -f2)" = "$PHONE" ] || { echo "FAIL: the phone came back with another key"; exit 1; }
 echo "sync" >&4; sleep 3
-echo "rejoin $DIRECT" >&4; wait_for "$DIR/bp2.log" "^OK rejoined .* kind=direct" 30
+echo "rejoin $PERSONAL" >&4; wait_for "$DIR/bp2.log" "^OK rejoined .* kind=personal" 30
 echo "live" >&4
+wait_for "$DIR/bp2.log" "^GROUP-RECORD group=$DIRECT kind=direct .* newest=true" 30
+echo "rejoin $DIRECT" >&4; wait_for "$DIR/bp2.log" "^OK rejoined .* kind=direct" 30
 wait_for "$DIR/a.log" "^EPOCH [0-9]+ kind=direct by=$BOB added=\[\"$BOB#$PHONE\"\] removed=\[\"$BOB#$PHONE\"\]" 30
 wait_for "$DIR/bt.log" "^EPOCH [0-9]+ kind=direct by=$BOB added=\[\"$BOB#$PHONE\"\] removed=\[\"$BOB#$PHONE\"\]" 30
 echo "send The phone is back" >&4
@@ -98,9 +109,10 @@ wait_for "$DIR/bp2.log" "^RECV $ALICE: Good" 30; wait_for "$DIR/bt.log" "^RECV $
 sleep 1
 
 echo "quit" >&3; echo "quit" >&4; echo "quit" >&5; sleep 0.5
-if grep -HE "^(DROP|ERR)" "$DIR"/a.log "$DIR"/bt.log "$DIR"/bp2.log; then echo "FAIL: a device refused or failed an item"; exit 1; fi
+if grep -HE "^(DROP|ERR)" "$DIR"/a.log "$DIR"/bt.log "$DIR"/bp2.log | grep -v "ERR rejoin refused group=$DIRECT: external-join-from-unknown-group"; then echo "FAIL: a device refused or failed an item"; exit 1; fi
 echo "=== Alice saw:"; grep -E "^(EPOCH|RECV)" "$DIR/a.log" | sed 's/^/  /'
 echo "=== the hub (Alice's mailbox):"; grep -E "sequenced handshake" "$DIR/mbx-a.log" | sed 's/.*dsip_mailbox[^ ]* /  /'
 echo
-echo "PASS: a new device with no sibling online and a device that lost its state both joined by external commit from"
-echo "      the latest GroupInfo, checked by the hub and by every member; the stale leaf was replaced."
+echo "PASS: a new device with no sibling online and a device that lost its state both joined the personal group by"
+echo "      external commit, and the conversation once a device of the identity had told them of it, from the latest"
+echo "      GroupInfo, checked by the joiner, the hub and every member; the stale leaf was replaced."

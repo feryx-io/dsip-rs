@@ -97,6 +97,7 @@ let recorder = null;                          // {rec, chunks, started, stream} 
 const VOICEMAIL_MAX_S = 180;                  // what this client's owner accepts as voicemail (M§4.2 `voicemail.max_duration_s`)
 const EXTERNAL_JOIN_WAIT_S = 30;              // Impl: how long a device that knows of siblings waits to be added (M§12.3) before joining by external commit; M§6.8 leaves it to the device (v0.13, spec-gap 120)
 let externalJoinTimer = null;
+let joinsExternally = false;              // this device joined by external commit (M§6.8): it joins a group it is told of (M§12.3)
 let pendingVoicemail = null;                  // {peer, session, max_s}: a voicemail offered after an unanswered call (M§13.2)
 let lastVoice = null;                         // what the last recording became: {plain_size, sha256, size, content_type, duration_ms} (for tests)
 const HINT_TTL_S = 3600;   // the profile's maximum (§12.9, spec-gap 96)
@@ -1099,23 +1100,25 @@ async function callRecording(accept) {
   renderCall();
 }
 
-/** M§6.8: no sibling added this device, so it joins by external commit every group its mailbox holds a GroupInfo for,
- *  the personal group first; each member (and the hub) checks the joiner's identity already had a leaf there. No
- *  archive key comes with it: history waits for a sibling to re-send one (M§12.3). */
+/** M§6.8: no sibling added this device, so it joins by external commit: the personal group first, then every group
+ *  its mailbox holds a GroupInfo for and a device of its identity wrote a `group-record` of (2.0, spec-gap 220). The
+ *  GroupInfo is checked against that record before anything is joined; without one the device is in no conversation
+ *  until a sibling adds it or tells it of the group, and says so (M§12.3). Each member (and the hub) checks the
+ *  joiner's identity already had a leaf there. No archive key comes with it: history waits for a sibling to re-send
+ *  one (M§12.3). */
 async function joinAvailable() {
   if (!messenger || !mailboxInfo) return [];
+  joinsExternally = true;
   const groups = messenger.available();
   if (!groups.length) { log('external join: the mailbox holds no GroupInfo for a group this device is not in', 'M§6.8'); return []; }
   const joined = [];
   for (const g of groups) {
-    try {
-      const p = awaitEmission((e) => (e.ui === 'joined' && e.group === g.group) || (e.refused && e.refused.includes(g.group)), 30000);
-      await driveMailbox(messenger.external_join(g.group, now()).map((f) => ({ send: f })));
-      log(`external commit for the ${g.kind} group ${short(g.group)} sent to its hub ${short(g.hub?.did)}`, 'M§6.8');
-      const r = await p;
-      if (r.ui === 'joined') joined.push(g.group);
-      else log(`external join of ${short(g.group)} refused: ${r.refused}`, 'M§6.8');
-    } catch (e) { log(`external join of ${short(g.group)}: ${e.message || e}`, 'M§6.8'); }
+    if (g.kind !== 'personal' && !g.known) {
+      log(`the ${g.kind} group ${short(g.group)} is not joined: no device of this identity has told this one of it. It is joined once one does, or once one adds this device`, 'M§12.3');
+      notify('A conversation cannot be joined from this device yet: another of your devices has to add it');
+      continue;
+    }
+    if (await joinGroup(g)) joined.push(g.group);
   }
   renderMessages();
   return joined;
@@ -1919,6 +1922,19 @@ async function driveMailbox(list) {
   renderMessages();
 }
 
+/** Join one group [`joinAvailable`] listed by external commit (M§6.8): whether it was joined. A GroupInfo that fails
+ *  the check made before the join is refused (`join_refused`), nothing is joined, and the user is told. */
+async function joinGroup(g) {
+  try {
+    const p = awaitEmission((e) => ((e.ui === 'joined' || e.ui === 'join_refused') && e.group === g.group) || (e.refused && e.refused.includes(g.group)), 30000);
+    await driveMailbox(messenger.external_join(g.group, now()));
+    const r = await p;
+    if (r.ui === 'joined') return true;
+    log(`external join of ${short(g.group)} refused: ${r.code || r.refused}`, 'M§6.8');
+  } catch (e) { log(`external join of ${short(g.group)}: ${e.message || e}`, 'M§6.8'); }
+  return false;
+}
+
 /** Upload the ratchet trees the Messenger's last deposits name (M§6.4, M§5.6; 2.0, spec-gap 209): a Welcome or a
  *  GroupInfo that would pass MAX_MLS_BYTES with its tree inline leaves it out, and the tree goes to our mailbox as a
  *  blob, not encrypted, before the deposit is sent. Returns the ids of the deposits whose tree did not go up, which
@@ -1996,6 +2012,17 @@ function onMessagingUi(e) {
   else if (e.ui === 'committed' && e.added) notify(`conversation with ${nameOf(e.added) || short(e.added)} is up (epoch ${e.epoch})`);
   if (e.ui === 'epoch' && e.added?.length) notify(`${e.added.map((a) => { const [who, dev] = a.split('#'); return `${who === identity.identity ? 'your' : `${nameOf(who) || short(who)}'s`} device ${short(dev)}`; }).join(', ')} joined (epoch ${e.epoch})`);
   if (e.ui === 'roster' || e.ui === 'hub_moved') notify(rosterLine(e));
+  // M§6.8 (2.0, spec-gap 220): the GroupInfo failed the check made before the join; nothing was joined
+  if (e.ui === 'join_refused') notify(e.code === 'external-join-from-unknown-group'
+    ? 'A conversation cannot be joined from this device yet: another of your devices has to add it'
+    : `A conversation was not joined: what the mailbox handed over does not match what this device knows of it (${e.code})`);
+  // M§12.3: told of a group by a sibling, a device that had nobody to add it joins it
+  if (e.ui === 'group_record' && e.newest && joinsExternally) {
+    setTimeout(() => {
+      const g = messenger?.available().find((a) => a.group === e.group && a.known);
+      if (g) joinGroup(g).then(() => renderMessages());
+    }, 0);
+  }
   if (e.ui === 'joined' && e.kind === 'group') { activeConv = activeConv || e.group; notify(`you were added to a group with ${e.members.filter((m) => m !== identity.identity).map((m) => nameOf(m) || short(m)).join(', ')}`); }
   if (e.ui === 'removed' && !e.left) notify(`${e.by ? nameOf(e.by) || short(e.by) : 'a member'} removed you from a conversation`);
   if (e.ui === 'hub_down') notify(`the hub of a conversation is unreachable: messages wait (M§9.4)`);
@@ -2164,6 +2191,8 @@ async function rekey(gid) {
 /** One roster change as members see it (M§7.3: attributed to the committing identity), or a hub move (M§7.4). */
 function rosterLine(r) {
   const who = (d) => (d === identity.identity ? 'you' : nameOf(d) || short(d));
+  // M§6.8: a change found at a join by external commit was made while this device was away, by whom is not known
+  if (r.at_join) return [r.added.length ? `${r.added.map(who).join(', ')} joined while this device was away` : '', r.removed.length ? `${r.removed.map(who).join(', ')} went while this device was away` : ''].filter(Boolean).join('; ');
   const by = r.by ? who(r.by) : 'a device that no longer authenticates';
   if (r.hub) return `${by} moved the conversation's hub to ${r.hub === mailboxOf()?.did ? 'your mailbox' : `mailbox ${short(r.hub)}`}`;
   const parts = [];
@@ -2393,14 +2422,17 @@ function renderMessages() {
   $('group-members').classList.toggle('hidden', !isGroup);
   if (isGroup) {
     const members = conv.members.map((m) => [m, m === identity.identity ? 'you ' : `${nameOf(m) || short(m)} `]);
+    // M§6.8 (2.0, spec-gap 220): every leaf is shown; one that does not authenticate is shown as such, never left out
+    const unverified = (conv.leaves || []).filter((l) => !l.authenticated).map((l) => `${l.identity ? `${nameOf(l.identity) || short(l.identity)}: ` : ''}device ${short(l.device)} (not verified) `);
     const ml = $('group-member-list');
-    rebuildIf(ml, JSON.stringify([conv.group, members]), () => {
+    rebuildIf(ml, JSON.stringify([conv.group, members, unverified]), () => {
       for (const [m, label] of members) {
         const span = document.createElement('span'); span.className = 'member';
         span.textContent = label;
         if (m !== identity.identity) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Remove'; b.dataset.member = m; b.onclick = () => removeMember(conv.group, m); span.append(b); }
         ml.append(span, ' ');
       }
+      for (const label of unverified) { const span = document.createElement('span'); span.className = 'member unverified'; span.textContent = label; ml.append(span, ' '); }
     });
     const candidates = contacts.filter((c) => !conv.members.includes(c.did)).map((c) => [c.did, c.name || short(c.did)]);
     const sel = $('add-member-select');

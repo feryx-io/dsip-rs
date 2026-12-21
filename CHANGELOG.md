@@ -52,12 +52,47 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - New: `dsip_core::hello_uri` (`served_uri`, `same_uri`, `is_served`, `dialled_uri`, `HelloUriMode`, `Served`);
   `RejectCode::Misdirected`, `RejectCode::HelloUriNotServed`; the reason token `transport.misdirected`;
   `SemanticContext::hello_uris`, `hello_uri_optional`, `addressed_as`; `dsip_relay::ACTED_ON`.
-- `spec/` moves to the DSIP commit with the vectors (2,807).
+- **The GroupInfo a device joins from** (M§6.8, M§12.3, DSIP spec-gap 220). Before it builds an external commit the
+  messaging device (`dsip-messaging-device`) checks the GroupInfo against what it knows of the group: the state it
+  holds, or the newest `group-record` a device of its identity wrote to the personal group, whichever is at the
+  higher epoch (the pinned check `external-join-from`, `dsip_messaging::checks::check_external_join_from`). A
+  GroupInfo that fails the check is not joined from: nothing is sent, everything held is kept, and the event
+  `join_refused` (`Ui::JoinRefused`) names the group and the code. With no state and no record only the identity's
+  personal group is joined (`external-join-from-unknown-group` for any other). The joined state is built apart from
+  the device's own and replaces it only when the hub the reference names answers `accepted`; an `accepted` from
+  another service completes nothing, and on `mailbox.commit-conflict` or `mailbox.stale-epoch` the joined state is
+  discarded and the held state stays, the retry as before. Identities that came or went since the reference are
+  reported at the join as a `roster` event with `at_join`.
+- **The `group-record`** (M§6.8, M§8.1, M§12.2). A new content object of the personal group, checked like the others
+  (`check: "object"`; outside the personal group it is refused) and archived as state. A device sends one for a
+  group other than its personal group when it creates or joins it, when a commit changes its roster or hub, and for
+  every group it is in after it adds a device to the personal group or sees one join it. It keeps the newest record
+  per group with its messenger state, also those restored from the archive, and reports each as `group_record`
+  (`Ui::GroupRecord`). `Available::known` says whether a group that can be joined by external commit has a record
+  or held state.
+- **Every leaf is listed.** `Conversation::leaves` (new type `Leaf`) lists every leaf of a group with
+  `authenticated`; `members` is unchanged (the identities whose leaves authenticate). The browser client shows a
+  leaf that does not authenticate as "not verified".
+- `dsip-mls`: `Device::external_join_in` (an external join built in another provider), `adopt_group` (moves a
+  group's state from one provider to another), `describe_group_info` (what a GroupInfo says, for the check),
+  `leaves`. `serde` is no longer optional there.
+- `dsip-msg`: `rejoin` prints `ERR rejoin refused group=…: <code>` when the check refuses; `AVAILABLE` lines end with
+  `known=<bool>`; a record received prints `GROUP-RECORD …`. The browser client joins by external commit only the
+  personal group and the groups it holds a record of, says which it did not join, and joins a group when its record
+  arrives. `demos/external-join-demo.sh` and `web/test/messaging-rejoin.mjs` follow: a device with no record joins
+  its personal group, and a conversation once a device of its identity has told it of the group.
+- `spec/` moves to the DSIP commit with the vectors (2,841).
 
 **Breaking:** `client_hello` takes the dialled URL; `Messenger::hello_frame` and the wasm `Endpoint.hello_frame` /
 `Messenger.hello_frame` take the URL first (`hello_frame(url, now)`); `verify_profile_frame` takes the receiver's
 DIDs; `dsip_core::envelope::Context`, `SemanticContext`, `RelayConfig` and `MailboxConfig` have new fields. A relay
 or mailbox with the default `hello_uri = "required"` refuses clients that send no `uri`.
+
+**Breaking:** `Messenger::external_join` (`dsip-messaging-device`) returns events (`Vec<Event>`), not frames, and the
+wasm `Messenger.external_join` returns them as `inbound` does; `Available`, `Conversation` and `Ui::Roster` have new
+fields. A device that holds neither state nor a `group-record` for a group no longer joins it by external commit
+(its personal group excepted). An external join that was in flight when a device is upgraded is dropped at load and
+can be started again.
 
 **Breaking:** `EndpointConfig` has a new field; `CoreEvent::Received` and `AgentEvent::Received` have a new field.
 Removed: `CoreConfig::seal`, `Core::seal`, `Core::set_seal`, `CallEvent::ResentInClear` (`dsip-endpoint`);

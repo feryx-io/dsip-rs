@@ -175,8 +175,9 @@ impl Messenger {
         list(&self.0.archive_keys())
     }
 
-    /// Groups this identity's mailbox delivered a GroupInfo for that this device is not in (M§6.8): what it can join by
-    /// external commit, the personal group first.
+    /// Groups this identity's mailbox delivered a GroupInfo for that this device is not in (M§6.8), the personal group
+    /// first, each as its GroupInfo describes it, unchecked. `known` says whether this device holds a `group-record`
+    /// for the group: without one only the identity's personal group can be joined (M§12.3; 2.0, spec-gap 220).
     pub fn available(&self) -> Result<Vec<Ts<Available>>, JsValue> {
         list(&self.0.available())
     }
@@ -184,9 +185,13 @@ impl Messenger {
     /// Join `gid` by external commit (M§6.8): a device of an identity that has a leaf there, or the identity's own
     /// personal group, with no sibling online to add it. The commit goes to the hub; a `commit-conflict` or
     /// `stale-epoch` refusal discards the joined state, syncs and joins again from the newer GroupInfo (the pinned
-    /// `CommitRetry`, spec-gap 58). No archive key comes with it: history waits for a sibling (M§12.3). Frames.
-    pub fn external_join(&mut self, gid: &str, now: f64) -> Result<Vec<String>, JsValue> {
-        self.0.external_join(gid, now).map_err(js_err)
+    /// `CommitRetry`, spec-gap 58). No archive key comes with it: history waits for a sibling (M§12.3).
+    ///
+    /// The GroupInfo is first checked against what this device knows of the group (M§6.8; 2.0, spec-gap 220): one that
+    /// fails is not joined from, and the event `{ui: "join_refused", group, code}` says so. The join is complete, and
+    /// `joined` said, when the group's hub answers `accepted`. Frames and events, as `inbound` returns them.
+    pub fn external_join(&mut self, gid: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.external_join(gid, now).map_err(js_err)?))
     }
 
     /// A callee leg of this device ended (M§13.3): whether it sends a `call-event` to the personal group, by the
@@ -474,7 +479,8 @@ impl Messenger {
         self.0.send_text(gid, text, now).map_err(js_err)
     }
 
-    /// Conversations: members are the leaves that authenticate at `now` (M§6.2); `pending` counts items not yet
+    /// Conversations: members are the identities whose leaves authenticate at `now` (M§6.2), and `leaves` every leaf,
+    /// `{device, identity, authenticated}`, one that does not authenticate flagged, never left out (M§6.8); `pending` counts items not yet
     /// accepted by the hub; `recorders_pending` lists the recorders the user has still to accept (C§5).
     pub fn conversations(&self, now: f64) -> Result<Vec<Ts<Conversation>>, JsValue> {
         list(&self.0.conversations(now))

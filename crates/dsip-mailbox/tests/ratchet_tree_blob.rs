@@ -51,6 +51,8 @@ struct Ears {
     /// The epochs commits of others moved a group to, and the hubs groups moved to.
     epochs: Vec<u64>,
     moved: Vec<String>,
+    /// Groups this device did not join by external commit, and the code (M§6.8).
+    refused: Vec<(String, String)>,
     /// Why items could not be processed.
     unprocessable: Vec<String>,
     other: Vec<String>,
@@ -61,6 +63,7 @@ impl Host<MemoryStore> for Ears {
         match out {
             Output::Event(Event::Ui(Ui::Joined { group, external: Some(true), .. })) => self.rejoined.push(group),
             Output::Event(Event::Ui(Ui::Joined { group, .. })) => self.joined.push(group),
+            Output::Event(Event::Ui(Ui::JoinRefused { group, code })) => self.refused.push((group, code)),
             Output::Event(Event::Ui(Ui::TreeWanted { group, .. })) => self.tree_wanted.push(group),
             Output::Event(Event::Ui(Ui::Epoch { epoch, .. })) => self.epochs.push(epoch),
             Output::Event(Event::Ui(Ui::HubMoved { hub, .. })) => self.moved.push(hub),
@@ -247,13 +250,47 @@ async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     Box::pin(pump(&mut nina, "Nina reads the group", |e| e.texts.contains(&"eight of us".to_string()))).await;
     Box::pin(pump(&mut members[0], "member 0 reads the group", |e| e.texts.contains(&"eight of us".to_string()))).await;
 
-    // --- a member's device lost its state: it joins again by external commit (M§6.8) from the GroupInfo its mailbox
-    // holds, whose tree is a blob too
+    // --- a device joins by external commit from what its identity knows of the group (M§6.8; 2.0, spec-gap 220), so
+    // member 1 has a second device: in its personal group, and in the group, where it is the ninth leaf
+    let me = members[1].2.clone();
+    let frames = members[1].0.engine_mut().create_personal(now_s() as f64).unwrap();
+    Box::pin(send(&mut members[1], &frames)).await;
+    let personal = members[1].0.engine_mut().personal().unwrap();
+    let tablet_did = Identity::init(&dir.join("member-1-tablet"), "member-1-tablet", None, Some(&dir.join("member-1"))).unwrap().device.did();
+    let mut tablet = Box::pin(device(&dir, "member-1-tablet", &a_box, &hints)).await;
+    for gid in [&personal, &group] {
+        let (mx, ears, _) = &mut members[1];
+        let answer = Box::pin(mx.fetch_key_packages(ears, &me, None)).await.unwrap();
+        let frame = mx.engine_mut().add_device(gid, &tablet_did, &answer, now_s() as f64).unwrap();
+        Box::pin(send(&mut members[1], &[frame])).await;
+        Box::pin(pump(&mut tablet, "member 1's second device joins", |e| e.joined.contains(gid))).await;
+    }
+
+    // --- member 1's first device lost its state: it joins again by external commit (M§6.8) from the GroupInfo its
+    // mailbox holds, whose tree is a blob too
     let lost = members.remove(1);
     drop(lost);
     let mut again = Box::pin(device(&dir, "member-1", &a_box, &hints)).await;
-    Box::pin(pump_engine(&mut again, "the GroupInfo is delivered", |engine, _| engine.available().iter().any(|a| a.group == group))).await;
+    Box::pin(pump_engine(&mut again, "the GroupInfo is delivered", |engine, _| {
+        [&group, &personal].iter().all(|g| engine.available().iter().any(|a| &a.group == *g))
+    })).await;
     assert!(again.0.engine().state()["group_info_tree"][&group]["sha256"].is_string(), "the GroupInfo came without its tree");
+    // it holds nothing of the group and no record of it: the group is not joined, the personal group is (M§12.3)
+    // (the GroupInfo is read with its tree, which is fetched first)
+    let waits = again.0.engine_mut().external_join(&group, now_s() as f64).unwrap();
+    assert!(waits.is_empty() && again.0.engine().tree_fetches().len() == 1, "{waits:?}");
+    Box::pin(pump(&mut again, "the device is told it cannot join the group", |e| !e.refused.is_empty())).await;
+    assert_eq!(again.1.refused, vec![(group.clone(), "external-join-from-unknown-group".to_string())]);
+    assert!(again.1.rejoined.is_empty() && again.0.engine().settled());
+    let out = again.0.engine_mut().external_join(&personal, now_s() as f64).unwrap();
+    {
+        let (mx, ears, _) = &mut again;
+        Box::pin(mx.handle(ears, out)).await.unwrap();
+    }
+    Box::pin(pump(&mut again, "the device joins its personal group by external commit", |e| e.rejoined.contains(&personal))).await;
+    // its sibling sees it join and says what it knows of the group
+    Box::pin(pump(&mut tablet, "the second device follows the join", |e| !e.epochs.is_empty())).await;
+    Box::pin(pump_engine(&mut again, "the record of the group arrives", |engine, _| engine.available().iter().any(|a| a.group == group && a.known))).await;
     let frames = again.0.engine_mut().external_join(&group, now_s() as f64).unwrap();
     assert!(frames.is_empty(), "the commit waits for the tree");
     assert_eq!(again.0.engine().tree_fetches().len(), 1);

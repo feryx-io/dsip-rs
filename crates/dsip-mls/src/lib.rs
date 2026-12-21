@@ -224,6 +224,16 @@ impl<P: OpenMlsProvider> Device<P> {
     ///
     /// Spec: M§6.4 (2.0, spec-gap 209), M§6.8.
     pub fn external_join_with_tree(&self, group_info: &[u8], tree: Option<&[u8]>) -> Result<(MlsGroup, MlsMessageOut), MlsError> {
+        self.external_join_in(&self.provider, group_info, tree)
+    }
+
+    /// As [`Device::external_join_with_tree`], with the joined group stored in `provider` and not in this device's own:
+    /// a device that holds state for the group keeps it, untouched, until the join is complete, and then takes the
+    /// joined state over with [`adopt_group`].
+    ///
+    /// Spec: M§6.8 (2.0, spec-gap 220) — a device that holds state for the group keeps it until the join is complete.
+    /// Impl: OpenMLS keeps one state per group id in a store, so the joined state is made in another.
+    pub fn external_join_in<Q: OpenMlsProvider>(&self, provider: &Q, group_info: &[u8], tree: Option<&[u8]>) -> Result<(MlsGroup, MlsMessageOut), MlsError> {
         let tree = tree.map(tree_in).transpose()?;
         let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).map_err(err("group info bytes"))?;
         let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return Err(MlsError("not a group info".into())) };
@@ -238,14 +248,14 @@ impl<P: OpenMlsProvider> Device<P> {
             builder = builder.with_ratchet_tree(t);
         }
         let (group, bundle) = builder
-            .build_group(&self.provider, gi, self.credential_with_key())
+            .build_group(provider, gi, self.credential_with_key())
             .map_err(err("external commit"))?
             .leaf_node_parameters(leaf)
-            .load_psks(self.provider.storage())
+            .load_psks(provider.storage())
             .map_err(err("external commit psks"))?
-            .build(self.provider.rand(), self.provider.crypto(), &self.signer(), |_| true)
+            .build(provider.rand(), provider.crypto(), &self.signer(), |_| true)
             .map_err(err("external commit build"))?
-            .finalize(&self.provider)
+            .finalize(provider)
             .map_err(err("external commit finalize"))?;
         Ok((group, bundle.into_commit()))
     }
@@ -392,7 +402,11 @@ pub fn member_identity(group: &MlsGroup, index: LeafNodeIndex, ctx: &Context) ->
 /// Spec: M§6.2 (the identity a leaf belongs to), M§7.5 (the roster by identity).
 /// Impl: spec-gap 139 — the roster recorded for the successor checks counts lapsed leaves.
 pub fn leaf_subject(group: &MlsGroup, index: LeafNodeIndex) -> Option<String> {
-    let leaf = group.public_group().leaf(index)?;
+    leaf_node_subject(group.public_group().leaf(index)?)
+}
+
+/// [`leaf_subject`] of a leaf node.
+fn leaf_node_subject(leaf: &LeafNode) -> Option<String> {
     let device = BasicCredential::try_from(leaf.credential().clone()).ok().map(|b| b.identity().to_vec())?;
     let mut delegations = leaf.extensions().iter().filter_map(|e| match e {
         Extension::Unknown(t, UnknownExtension(d)) if *t == EXT_DSIP_DELEGATION => Some(d.clone()),
@@ -404,6 +418,157 @@ pub fn leaf_subject(group: &MlsGroup, index: LeafNodeIndex) -> Option<String> {
     let deleg = dsip_core::envelope::Envelope { protected: protected.into(), payload: payload.into(), signature: signature.into() };
     let (subject, named) = dsip_core::delegation::names(&deleg)?;
     (named.as_bytes() == device.as_slice()).then_some(subject)
+}
+
+/// One stored MLS value, moved between stores as the JSON both encode it in.
+struct Stored(Value);
+
+impl serde::Serialize for Stored {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Stored {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Stored, D::Error> {
+        Value::deserialize(d).map(Stored)
+    }
+}
+
+mod stored {
+    use openmls_traits::storage::{traits, Entity, CURRENT_VERSION};
+
+    impl Entity<CURRENT_VERSION> for super::Stored {}
+    impl traits::TreeSync<CURRENT_VERSION> for super::Stored {}
+    impl traits::GroupContext<CURRENT_VERSION> for super::Stored {}
+    impl traits::InterimTranscriptHash<CURRENT_VERSION> for super::Stored {}
+    impl traits::ConfirmationTag<CURRENT_VERSION> for super::Stored {}
+    impl traits::GroupState<CURRENT_VERSION> for super::Stored {}
+    impl traits::MessageSecrets<CURRENT_VERSION> for super::Stored {}
+    impl traits::ResumptionPskStore<CURRENT_VERSION> for super::Stored {}
+    impl traits::LeafNodeIndex<CURRENT_VERSION> for super::Stored {}
+    impl traits::GroupEpochSecrets<CURRENT_VERSION> for super::Stored {}
+    impl traits::MlsGroupJoinConfig<CURRENT_VERSION> for super::Stored {}
+    impl traits::LeafNode<CURRENT_VERSION> for super::Stored {}
+    impl traits::HpkeKeyPair<CURRENT_VERSION> for super::Stored {}
+}
+
+/// Take the state of `group`, which lives in the store of `from`, over into the store of `to`, replacing whatever
+/// `to` holds under the same group id (deleted first), and load it from there. `from` keeps its copy.
+///
+/// Spec: M§6.8 (2.0, spec-gap 220) — the state a device holds for a group is kept until its join by external commit
+/// is complete; the joined state, made apart ([`Device::external_join_in`]), replaces it only then.
+/// Impl: every record OpenMLS keeps for a group (what `MlsGroup::delete` removes) is read from one store and written
+/// to the other as the JSON both stores encode it in; a group just joined has no queued proposals to carry.
+pub fn adopt_group<A: OpenMlsProvider, B: OpenMlsProvider>(from: &A, to: &B, group: &MlsGroup) -> Result<MlsGroup, MlsError> {
+    use openmls_traits::storage::StorageProvider as _;
+    let (a, b, id) = (from.storage(), to.storage(), group.group_id());
+    if let Some(mut old) = MlsGroup::load(b, id).map_err(err("load the held group"))? {
+        old.delete(b).map_err(err("delete the held group"))?;
+    }
+    macro_rules! carry {
+        ($read:ident, $write:ident) => {
+            if let Some(v) = a.$read::<_, Stored>(id).map_err(err("read group state"))? {
+                b.$write(id, &v).map_err(err("write group state"))?;
+            }
+        };
+    }
+    carry!(tree, write_tree);
+    carry!(group_context, write_context);
+    carry!(interim_transcript_hash, write_interim_transcript_hash);
+    carry!(confirmation_tag, write_confirmation_tag);
+    carry!(message_secrets, write_message_secrets);
+    carry!(resumption_psk_store, write_resumption_psk_store);
+    carry!(own_leaf_index, write_own_leaf_index);
+    carry!(group_epoch_secrets, write_group_epoch_secrets);
+    carry!(mls_group_join_config, write_mls_join_config);
+    if let Some(v) = a.group_state::<Stored, _>(id).map_err(err("read group state"))? {
+        b.write_group_state(id, &v).map_err(err("write group state"))?;
+    }
+    for leaf in a.own_leaf_nodes::<_, Stored>(id).map_err(err("read own leaf nodes"))? {
+        b.append_own_leaf_node(id, &leaf).map_err(err("write own leaf nodes"))?;
+    }
+    let (epoch, leaf) = (group.epoch(), group.own_leaf_index().u32());
+    let pairs: Vec<Stored> = a.encryption_epoch_key_pairs(id, &epoch, leaf).map_err(err("read epoch key pairs"))?;
+    b.write_encryption_epoch_key_pairs(id, &epoch, leaf, &pairs).map_err(err("write epoch key pairs"))?;
+    MlsGroup::load(b, id).map_err(err("load the joined group"))?.ok_or_else(|| MlsError("the joined group did not load".into()))
+}
+
+/// How a leaf's delegation stands (M§6.2), as the pinned check `external-join-from` takes it: `valid` when the leaf
+/// authenticates; `lapsed` when it would but for its delegation being live no longer; `invalid` otherwise.
+///
+/// Spec: M§6.8 (2.0, spec-gap 220), M§6.2.
+/// Impl: a delegation that expired or was revoked still verifies as its subject's, so it is `lapsed`. One whose
+/// signature no longer verifies (its subject's key rotated) cannot be told from one its subject never signed, unless
+/// the device saw the same leaf authenticate before: `known` says so (the group state it holds has the same leaf
+/// node), and then it is `lapsed`. Without that it is `invalid`.
+fn delegation_state(leaf: &LeafNode, ctx: &Context, known: bool) -> (&'static str, Option<String>) {
+    let device = BasicCredential::try_from(leaf.credential().clone()).ok().and_then(|b| String::from_utf8(b.identity().to_vec()).ok());
+    match authenticate_leaf_node(leaf, ctx) {
+        Ok(who) => ("valid", Some(who.identity)),
+        Err("delegation-expired" | "delegation-revoked") => ("lapsed", leaf_node_subject(leaf)),
+        Err(_) if known && device.is_some() => match leaf_node_subject(leaf) {
+            Some(subject) => ("lapsed", Some(subject)),
+            None => ("invalid", None),
+        },
+        Err(_) => ("invalid", leaf_node_subject(leaf)),
+    }
+}
+
+/// A TLS-serialized GroupInfo as the pinned check `external-join-from` takes it, without joining:
+/// `{group, conversation, kind, hub, epoch, signer, leaves: [{identity, device, delegation}]}`, with `group` the group
+/// id base64url, `hub` the hub's DID, `signer` the device of the leaf that signed it and `delegation` each leaf's
+/// `valid`, `lapsed` or `invalid`. `tree` is the ratchet tree when the GroupInfo came without it. `held` is the state
+/// the device holds for the group, if any: a leaf it has, unchanged, was authenticated when it entered.
+///
+/// Spec: M§6.8 (2.0, spec-gap 220) — the GroupInfo is checked before an external commit is built; MLS verifies its
+/// signature against the signer's leaf and the tree against the tree hash it signs.
+pub fn describe_group_info(group_info: &[u8], tree: Option<&[u8]>, ctx: &Context, held: Option<&MlsGroup>) -> Result<Value, MlsError> {
+    let view = HubView::from_group_info_with_tree(group_info, tree)?;
+    let conv = view.conversation().ok_or_else(|| MlsError("no dsip_conversation".into()))?;
+    // GroupInfo ends `… signer (uint32) ‖ signature<V>` (RFC 9420 §12.4.3), and the MLSMessage ends with it
+    let signer = view
+        .signature_len
+        .checked_add(4)
+        .and_then(|n| group_info.len().checked_sub(n))
+        .and_then(|at| group_info.get(at..at + 4))
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| MlsError("group info signer".into()))?;
+    let mut leaves = vec![];
+    let mut signer_device = Value::Null;
+    for m in view.group.members() {
+        let leaf = view.group.leaf(m.index).ok_or_else(|| MlsError("missing leaf".into()))?;
+        let known = held.is_some_and(|h| h.members().any(|hm| h.public_group().leaf(hm.index) == Some(leaf)));
+        let (delegation, identity) = delegation_state(leaf, ctx, known);
+        let device = String::from_utf8_lossy(&BasicCredential::try_from(leaf.credential().clone()).map(|b| b.identity().to_vec()).unwrap_or_default()).into_owned();
+        if m.index.u32() == signer {
+            signer_device = json!(device);
+        }
+        leaves.push(json!({"identity": identity, "device": device, "delegation": delegation}));
+    }
+    Ok(json!({
+        "group": dsip_core::b64::encode(view.group.group_id().as_slice()), "conversation": conv["conversation"], "kind": conv["kind"],
+        "hub": conv["hub"]["did"], "hub_uri": conv["hub"]["uri"], "epoch": view.epoch(), "signer": signer_device, "leaves": leaves,
+    }))
+}
+
+/// Every leaf of a group as a device shows it: `{device, identity, authenticated}`, in leaf order. `identity` is the
+/// leaf's delegation subject, `null` when the leaf names none; `authenticated` is whether the leaf authenticates now.
+///
+/// Spec: M§6.8 (2.0, spec-gap 220) — a device shows every leaf of a group it is in, and a leaf that does not
+/// authenticate is shown as such, never left out.
+pub fn leaves(group: &MlsGroup, ctx: &Context) -> Vec<Value> {
+    group
+        .members()
+        .filter_map(|m| {
+            let leaf = group.public_group().leaf(m.index)?;
+            let device = String::from_utf8_lossy(&BasicCredential::try_from(leaf.credential().clone()).map(|b| b.identity().to_vec()).unwrap_or_default()).into_owned();
+            Some(match authenticate_leaf_node(leaf, ctx) {
+                Ok(who) => json!({"device": who.device, "identity": who.identity, "authenticated": true}),
+                Err(_) => json!({"device": device, "identity": leaf_node_subject(leaf), "authenticated": false}),
+            })
+        })
+        .collect()
 }
 
 /// The `dsip_conversation` extension bytes of a group, if present.
@@ -532,6 +697,8 @@ pub fn digest(bytes: &[u8]) -> String {
 /// commit (framing signature by a member leaf, credentials per M§6.2) before sequencing it.
 pub struct HubView {
     group: PublicGroup,
+    /// The serialized length of the signature of the GroupInfo the view was made from (0 for a loaded view).
+    signature_len: usize,
     crypto: openmls_rust_crypto::RustCrypto,
     storage: openmls_rust_crypto::MemoryStorage,
 }
@@ -556,8 +723,9 @@ impl HubView {
             (None, Some(bytes)) => tree_in(bytes)?,
             (None, None) => return Err(MlsError("group info without ratchet tree".into())),
         };
-        let (group, _) = PublicGroup::from_external(&crypto, &storage, tree, gi, ProposalStore::new()).map_err(err("public group"))?;
-        Ok(HubView { group, crypto, storage })
+        let (group, gi) = PublicGroup::from_external(&crypto, &storage, tree, gi, ProposalStore::new()).map_err(err("public group"))?;
+        let signature_len = gi.signature().tls_serialize_detached().map_err(err("group info signature"))?.len();
+        Ok(HubView { group, signature_len, crypto, storage })
     }
 
     /// The tree this view holds, as [`ratchet_tree`] gives a member's: what a GroupInfo of the view's epoch made
@@ -594,7 +762,7 @@ impl HubView {
         let group = PublicGroup::load(&storage, &group_id)
             .map_err(err("load public group"))?
             .ok_or_else(|| MlsError("no public group in the saved view".into()))?;
-        Ok(HubView { group, crypto: openmls_rust_crypto::RustCrypto::default(), storage })
+        Ok(HubView { group, signature_len: 0, crypto: openmls_rust_crypto::RustCrypto::default(), storage })
     }
 
     /// The group's `dsip_conversation` value, as JSON (M§6.3): its kind and its hub.

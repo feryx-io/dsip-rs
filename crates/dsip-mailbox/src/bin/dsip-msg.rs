@@ -790,6 +790,11 @@ impl Console {
             Ui::ActivityNotSent { activity, state, .. } => println!("OK {activity} {state} (not sent: refresh bound or not disclosed)"),
             // rendered by the lines above, or nothing to say
             Ui::Roster { .. } | Ui::Personal { .. } | Ui::ArchiveKey { .. } | Ui::Archived { .. } | Ui::HistoryApplied { .. } => {}
+            // M§6.8 (2.0, spec-gap 220): the GroupInfo failed the check made before a join; nothing was joined
+            Ui::JoinRefused { group, code } => println!("ERR rejoin refused group={group}: {code}"),
+            Ui::GroupRecord { group, kind, epoch, newest, from_archive, .. } => {
+                println!("GROUP-RECORD group={group} kind={kind} epoch={epoch} newest={newest} from_archive={from_archive}")
+            }
         }
     }
 
@@ -1208,7 +1213,7 @@ impl Client {
             "available" => {
                 for a in self.mx.engine_mut().available() {
                     let or_unknown = |v: &str| if v.is_empty() { "?".to_string() } else { v.to_string() };
-                    println!("AVAILABLE group={} conversation={} kind={}", a.group, or_unknown(&a.conversation), or_unknown(&a.kind));
+                    println!("AVAILABLE group={} conversation={} kind={} known={}", a.group, or_unknown(&a.conversation), or_unknown(&a.kind), a.known);
                 }
                 Ok(())
             }
@@ -1266,9 +1271,8 @@ impl Client {
             }
             "rejoin" => {
                 // M§6.8: join by external commit from the latest GroupInfo this identity's mailbox delivered
-                let frames = self.mx.engine_mut().external_join(rest.trim(), now).map_err(messenger_err)?;
-                self.mx.save(&self.c)?;
-                Ok(self.mx.send_frames(&mut self.c, &frames).await?)
+                let out = self.mx.engine_mut().external_join(rest.trim(), now).map_err(messenger_err)?;
+                Ok(self.mx.handle(&mut self.c, out).await?)
             }
             "move-hub" => {
                 // M§7.4: move the active group to another hub, by default this identity's own mailbox

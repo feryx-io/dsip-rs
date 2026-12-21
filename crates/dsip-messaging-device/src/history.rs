@@ -18,11 +18,16 @@ use serde_json::{json, Value};
 use crate::archive::{self, Opened, Received};
 
 /// The key an object is shown and deduplicated by: `conversation|sender|id` (M§8.5), and for a call event
-/// `call|session`, one per session whichever device reported it (M§13.3, spec-gap 63).
+/// `call|session`, one per session whichever device reported it (M§13.3, spec-gap 63); for a group record
+/// `group-record|group|epoch`.
 pub fn object_key(obj: &Value) -> String {
     let s = |k: &str| obj[k].as_str().unwrap_or("");
     if obj["object"] == "call-event" {
         return format!("call|{}", s("session"));
+    }
+    if obj["object"] == "group-record" {
+        // M§6.8 (2.0, spec-gap 220): one per group and epoch, whichever device wrote it: an epoch has one roster and hub
+        return format!("group-record|{}|{}", s("group"), obj["epoch"]);
     }
     format!("{}|{}|{}", s("conversation"), s("sender"), s("id"))
 }
@@ -114,21 +119,23 @@ impl History {
     }
 
     /// An object received from MLS: `group`'s item `seq` at `epoch`, keyed `id`. Content is shown and archived; a call
-    /// event is state, archived once (spec-gap 63), and so is a profile card (M§8.6, spec-gap 193).
+    /// event is state, archived once (spec-gap 63), and so are a profile card (M§8.6, spec-gap 193) and a group record
+    /// (M§6.8, spec-gap 220).
     pub fn mls(&mut self, group: &str, seq: i64, epoch: u64, id: &str, object: &Value) -> Vec<Decision> {
         let mut e = json!({"group": group, "seq": seq, "epoch": epoch, "id": id});
-        if object["object"] == "call-event" || object["object"] == "profile-card" {
+        if object["object"] == "call-event" || object["object"] == "profile-card" || object["object"] == "group-record" {
             e["object"] = object["object"].clone();
         }
         decisions(self.0.step(&json!({"mls": e})))
     }
 
     /// This device's own `object`, keyed `id`, accepted at `group`'s `seq`: content is shown and archived (spec-gap
-    /// 51); a read watermark, call event or profile card is archived as state (spec-gaps 68, 63, 193). Nothing else it
+    /// 51); a read watermark, call event, profile card or group record is archived as state (spec-gaps 68, 63, 193,
+    /// 220). Nothing else it
     /// sends is history.
     pub fn sent(&mut self, group: &str, seq: i64, id: &str, object: &Value) -> Vec<Decision> {
         let history = match object["object"].as_str() {
-            Some("content" | "call-event" | "profile-card") => true,
+            Some("content" | "call-event" | "profile-card" | "group-record") => true,
             Some("receipt") => object["kind"] == "read",
             _ => false,
         };
