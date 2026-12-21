@@ -9,8 +9,8 @@
 //! comes back to a hub it left (spec-gap 128).
 //!
 //! Impl: MLS is abstracted — a deposit event carries the epoch, a digest of the MLS bytes, and for
-//! a commit its adds, removes, validity and whether it is external. Refusals without a
-//! profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
+//! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries.
+//! Refusals without a profile-specific token use `policy.blocked` (spec-gap 34 records the hub model).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -25,6 +25,9 @@ pub struct Hub {
     now: i64,
     kind: String,
     owner: Option<String>,
+    /// The group this hub state is for, when its context names it (spec-gap 221).
+    #[serde(default)]
+    group: Option<String>,
     epoch: i64,
     next_seq: i64,
     roster: BTreeMap<String, BTreeSet<String>>,
@@ -64,8 +67,13 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
+/// A roster as a trace gives it, `{identity: [device]}`, as sets of devices.
+fn roster_of(v: &Value) -> BTreeMap<String, BTreeSet<String>> {
+    v.as_object().into_iter().flatten().map(|(i, devs)| (i.clone(), devs.as_array().into_iter().flatten().map(s).collect())).collect()
+}
+
 impl Hub {
-    /// A hub from a vector `context`: `now`, `kind`, `owner`, `epoch`, `next_seq`, `roster`.
+    /// A hub from a vector `context`: `now`, `kind`, `owner`, `group`, `epoch`, `next_seq`, `roster`.
     pub fn new(ctx: &Value) -> Hub {
         let roster = ctx["roster"]
             .as_object()
@@ -75,6 +83,7 @@ impl Hub {
             now: ctx["now"].as_i64().unwrap_or(0),
             kind: ctx["kind"].as_str().unwrap_or("direct").to_string(),
             owner: ctx["owner"].as_str().map(String::from),
+            group: ctx["group"].as_str().map(String::from),
             epoch: ctx["epoch"].as_i64().unwrap_or(0),
             next_seq: ctx["next_seq"].as_i64().unwrap_or(1),
             roster,
@@ -175,6 +184,48 @@ impl Hub {
         items.chain(welcomes).collect()
     }
 
+    /// Whether `view`, what was read of a GroupInfo, names a group other than this hub's. A view that names none does
+    /// not; one that names a group when this hub's context named none does.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 221) — the GroupInfo's `group_id` is the deposit's `group`.
+    fn names_another_group(&self, view: &Value) -> bool {
+        view.get("group").is_some_and(|g| g.as_str() != self.group.as_deref())
+    }
+
+    /// The roster as `commit` (`{adds, removes}`) would leave it: its removes, then its adds, applied to the hub's.
+    fn roster_with(&self, commit: &Value) -> BTreeMap<String, BTreeSet<String>> {
+        let mut after = self.roster.clone();
+        for r in commit["removes"].as_array().into_iter().flatten() {
+            if let Some(devs) = after.get_mut(&s(&r["identity"])) {
+                devs.remove(&s(&r["device"]));
+            }
+        }
+        for a in commit["adds"].as_array().into_iter().flatten() {
+            after.entry(s(&a["identity"])).or_default().insert(s(&a["device"]));
+        }
+        after.retain(|_, devs| !devs.is_empty());
+        after
+    }
+
+    /// The roster as `commit`, a deposit's `commit` (`{adds, removes}`), would leave it, `{identity: [device]}`: what
+    /// a host gives as the roster of a GroupInfo carried on that commit (`commit.group_info.roster`) when the
+    /// GroupInfo has the tree hash and the confirmed transcript hash of its view after the commit.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 221) — a carried GroupInfo is checked against the view as the commit leaves it.
+    pub fn roster_after(&self, commit: &Value) -> Value {
+        json!(self.roster_with(commit))
+    }
+
+    /// Name the group this hub state is for: a host whose saved state predates the field sets it when it restores.
+    pub fn set_group(&mut self, group: &str) {
+        self.group = Some(group.to_string());
+    }
+
+    /// Whether the group moved to another hub and has not come back (M§7.4).
+    pub fn is_moved(&self) -> bool {
+        self.moved_to.is_some()
+    }
+
     fn error(d: &Value, reason: &str) -> Vec<Value> {
         vec![json!({"error": {"to": d["device"], "in_reply_to": d["id"], "reason": reason}})]
     }
@@ -197,6 +248,22 @@ impl Hub {
             // external-join, and forwards it to the members' mailboxes. Never sequenced.
             if !self.roster.contains_key(&ident) {
                 return Self::error(d, "policy.blocked");
+            }
+            // M§6.5 rule 1 (2.0, spec-gap 221): the GroupInfo describes the group as this hub has it. `view` is what
+            // the daemon read of it: its group id, its epoch, and its leaves, which stand for the tree hash and the
+            // confirmed transcript hash
+            let view = &d["view"];
+            if self.names_another_group(view) {
+                return Self::error(d, "mailbox.unknown-group");
+            }
+            if view["epoch"].as_i64() != Some(self.epoch) {
+                return Self::error(d, "mailbox.stale-epoch"); // another epoch, or a GroupInfo that could not be read
+            }
+            if roster_of(&view["roster"]) != self.roster {
+                return Self::error(d, "policy.blocked");
+            }
+            if !self.roster.get(&ident).is_some_and(|devs| devs.contains(&s(&d["device"]))) {
+                return Self::error(d, "policy.blocked"); // its signer is a current leaf: the depositor's own
             }
             self.group_info = true;
             let mut out = vec![json!({"accepted": {"to": d["device"], "in_reply_to": d["id"]}})];
@@ -262,6 +329,19 @@ impl Hub {
         }
         let adds: Vec<&Value> = commit["adds"].as_array().into_iter().flatten().collect();
         let removes: Vec<&Value> = commit["removes"].as_array().into_iter().flatten().collect();
+        // M§6.5 rule 1 (2.0, spec-gap 221): a GroupInfo carried on a commit (`group_info` present; null is one that
+        // could not be read) is of the group as the commit leaves it, or the commit is refused; nothing has changed yet
+        let carried = commit.get("group_info");
+        if let Some(gi) = carried {
+            let after = self.roster_with(commit);
+            if self.names_another_group(gi)
+                || gi["epoch"].as_i64() != Some(self.epoch + 1)
+                || roster_of(&gi["roster"]) != after
+                || !after.get(&ident).is_some_and(|devs| devs.contains(&s(&d["device"])))
+            {
+                return Self::error(d, "policy.blocked");
+            }
+        }
         let mut out = self.sequence(d, &targets);
         let before = self.roster.clone();
         for r in &removes {
@@ -302,6 +382,12 @@ impl Hub {
                 }
             }
         }
+        if carried.is_some() {
+            // M§6.5 rule 1 (2.0, spec-gap 221): kept as the group's latest and handed on as a deposited one is, after
+            // the commit: to the group as it now is
+            self.group_info = true;
+            out.extend(self.roster.keys().map(|i| json!({"fanout": {"to": i, "class": "group-info"}})));
+        }
         out
     }
 
@@ -312,8 +398,10 @@ impl Hub {
     /// Spec: M§7.4, M§12.2. Impl (spec-gap 128): the spec has the old hub refuse every later deposit and never says a
     /// group may come back; a member's handover `group-info` that names this hub again returns it.
     fn returned(&mut self, d: &Value) -> Vec<Value> {
-        let roster: BTreeMap<String, BTreeSet<String>> = d["view"]["roster"].as_object().into_iter().flatten()
-            .map(|(i, devs)| (i.clone(), devs.as_array().into_iter().flatten().map(s).collect())).collect();
+        if self.names_another_group(&d["view"]) {
+            return Self::error(d, "mailbox.unknown-group"); // spec-gap 221: the GroupInfo is of the group the deposit names
+        }
+        let roster = roster_of(&d["view"]["roster"]);
         if !roster.contains_key(&s(&d["identity"])) {
             return Self::error(d, "policy.blocked");
         }

@@ -81,7 +81,27 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   personal group and the groups it holds a record of, says which it did not join, and joins a group when its record
   arrives. `demos/external-join-demo.sh` and `web/test/messaging-rejoin.mjs` follow: a device with no record joins
   its personal group, and a conversation once a device of its identity has told it of the group.
-- `spec/` moves to the DSIP commit with the vectors (2,841).
+- **The GroupInfo a hub keeps** (M§6.5 rule 1, DSIP spec-gap 221). `dsip-mailbox` takes a `group-info` deposit for
+  a group it hosts only when the GroupInfo describes the group as the hub has it: its group id is the deposit's
+  `group` (`mailbox.unknown-group` otherwise), its epoch is the hub's (`mailbox.stale-epoch`; a GroupInfo that cannot
+  be read likewise), its tree hash and confirmed transcript hash are those of the hub's view, and its signer is a
+  leaf that authenticates and is the depositing device's (`policy.blocked`). The first GroupInfo of a group and one
+  that brings a group to the hub must be of the group the deposit names. The hub's view is no longer replaced by an
+  accepted GroupInfo (only when a group comes back, spec-gap 128), and a refused deposit is not kept for fan-out.
+  The hub trace machine (`dsip_messaging::hub::Hub`) takes `context.group` and a `group-info` deposit's `view`
+  (`Hub::set_group`, `Hub::is_moved`); `HubView::group_id`, `same_state`, `group_info_signer` (`dsip-mls`). A
+  `group_info` carried on a commit is checked with the commit, by the same tests against the view as the commit
+  leaves it (its tree is its own, or the one the commit's `ratchet_tree_blob` names): when one fails, or the
+  GroupInfo cannot be read, the commit is refused `policy.blocked` and nothing changes. The carried GroupInfo of a
+  commit the hub orders is kept as the group's latest and forwarded to the members' mailboxes as a `group-info`
+  item, after the commit. The trace machine takes `commit.group_info` (`Hub::roster_after`). The messaging device
+  sends no `group_info` on its commits and deposits its `group-info` as before.
+- **A hub's view changes only by a commit it orders** (M§6.5 rule 2). A deposit the hub refuses, for any reason,
+  leaves its epoch, tree, pending proposals and kept GroupInfo as they were, so the next valid commit for that epoch
+  is ordered.
+- The messaging device goes on with what waited for its `group-info` deposit when the hub answers
+  `mailbox.stale-epoch` (another member's commit was ordered first; that member sends the newer GroupInfo).
+- `spec/` moves to the DSIP commit with the vectors (2,859).
 
 **Breaking:** `client_hello` takes the dialled URL; `Messenger::hello_frame` and the wasm `Endpoint.hello_frame` /
 `Messenger.hello_frame` take the URL first (`hello_frame(url, now)`); `verify_profile_frame` takes the receiver's
