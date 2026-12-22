@@ -35,6 +35,23 @@ fn keys(seed: u8, name: &str) -> IdentityKeys {
     IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
 }
 
+/// Another device of the identity of [`keys`]`(seed, _)`.
+fn other_device(seed: u8, device: u8) -> IdentityKeys {
+    let now = now_s();
+    let (controller, device) = (KeyPair::from_seed([seed; 32]), KeyPair::from_seed([device; 32]));
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], None);
+    IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: "another".into() }
+}
+
+/// The identity of `seed` revokes `device`, `ago` seconds before now.
+fn revocation(seed: u8, device: &IdentityKeys, ago: i64) -> Envelope {
+    let controller = KeyPair::from_seed([seed; 32]);
+    let now = now_s();
+    let p = dsip_core::delegation::revocation_payload(version_block(&Supported::all_known(), &[]), Ulid::generate().as_str(), &controller.did(),
+                                                      &device.device.did(), now - ago, "lost", now);
+    sign(&p, &controller, &controller.kid())
+}
+
 fn payload(frame: &str) -> Value {
     let env = Envelope::from_frame(frame).unwrap();
     serde_json::from_slice(&dsip_core::b64::decode(&env.payload).unwrap()).unwrap()
@@ -48,11 +65,7 @@ struct Process {
 
 impl Process {
     fn start(store: Option<&Path>, cfg: RelayConfig) -> Process {
-        let queue_store = store.map(|p| {
-            // the first relay's writer lets go of the file a moment after its last commit
-            let opened = (0..100).find_map(|_| QueueStore::open(p).map_err(|_| std::thread::sleep(Duration::from_millis(20))).ok());
-            Arc::new(opened.expect("the store opens"))
-        });
+        let queue_store = store.map(|p| Arc::new(open_at(p)));
         let relay = RelayServer::new(KeyPair::from_seed([77; 32]), StaticResolver::default(), RelayConfig { queue_store, ..cfg });
         let clock = relay.spawn_clock();
         Process { relay, tasks: std::sync::Mutex::new(vec![clock]) }
@@ -68,6 +81,11 @@ impl Process {
     }
 
     async fn bind(&self, k: &IdentityKeys) -> Device {
+        self.bind_presenting(k, vec![]).await.expect("bound")
+    }
+
+    /// Bind `k`, its `hello` presenting `revocations`.
+    async fn bind_presenting(&self, k: &IdentityKeys, revocations: Vec<Envelope>) -> Result<Device, String> {
         let (ours, theirs) = tokio::io::duplex(1 << 18);
         let (r, name) = (self.relay.clone(), k.display_name.clone());
         self.tasks.lock().unwrap().push(tokio::spawn(async move {
@@ -79,10 +97,11 @@ impl Process {
             device: &k.device,
             on_behalf_of: Some(k.identity.clone()),
             delegations: vec![k.delegation.clone()],
+            revocations,
             supported: Supported::all_known(),
         };
-        let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
-        Device { core: Core::new(k.clone(), CoreConfig::default(), StaticResolver::default(), now_s()), conn }
+        let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.map_err(|e| e.to_string())?;
+        Ok(Device { core: Core::new(k.clone(), CoreConfig::default(), StaticResolver::default(), now_s()), conn })
     }
 }
 
@@ -156,6 +175,15 @@ impl Device {
             out.push(p);
         }
     }
+}
+
+/// The store in `path`: the writer of the relay that had it lets go of the file a moment after its last commit.
+fn open_at(path: &Path) -> QueueStore {
+    (0..100).find_map(|_| QueueStore::open(path).map_err(|_| std::thread::sleep(Duration::from_millis(20))).ok()).expect("the store opens")
+}
+
+fn open(dir: &Dir) -> QueueStore {
+    open_at(&dir.store())
 }
 
 struct Dir(PathBuf);
@@ -376,4 +404,52 @@ async fn a_relay_with_no_store_says_it_holds_nothing_and_holds_nothing() {
     a.send(&f).await;
     b.next("routed envelope", |p| p["id"] == payload(&f)["id"]).await;
     relay.kill().await;
+}
+
+#[tokio::test]
+async fn a_revoked_device_stays_refused_after_a_restart() {
+    let dir = Dir::new("revoked");
+    let (bob, carol, dave) = (keys(2, "Bob"), keys(3, "Carol"), keys(4, "Dave"));
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    // §7.4: Bob's first device is revoked by a frame another of his devices hands over, Carol's by what a `hello`
+    // presents; Dave, who is not here, is revoked by a frame Bob's device hands over
+    let mut bobs = first.bind(&other_device(2, 52)).await;
+    bobs.send(&revocation(2, &bob, 0).frame()).await;
+    bobs.send(&revocation(4, &dave, 0).frame()).await;
+    assert_eq!(bobs.settled().await, Vec::<Value>::new(), "a revocation taken is not answered");
+    first.bind_presenting(&other_device(3, 53), vec![revocation(3, &carol, 0)]).await.expect("the presenting device binds");
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    for k in [&bob, &carol] {
+        let refused = second.bind_presenting(k, vec![]).await.err().expect("a revoked device does not bind");
+        assert!(refused.contains("delegation-revoked"), "{}: {refused}", k.display_name);
+    }
+    second.bind(&other_device(2, 52)).await;
+    second.bind(&other_device(3, 53)).await;
+    // §12.9: a service keeps the revocations of the identities it serves or has bound, not every record handed to it
+    second.bind(&dave).await;
+    // and the one Dave's identity presents counts from then on
+    let refused = second.bind_presenting(&dave, vec![revocation(4, &dave, 0)]).await.err().expect("a revoked device does not bind");
+    assert!(refused.contains("delegation-revoked"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_revocation_goes_when_nothing_it_covers_can_be_live() {
+    let dir = Dir::new("revocation-ends");
+    let bob = keys(2, "Bob");
+    let ends_soon = dsip_core::delegation::DELEGATION_MAX_LIFETIME_S - 2;
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut bobs = first.bind(&other_device(2, 52)).await;
+    bobs.send(&revocation(2, &bob, ends_soon).frame()).await;
+    bobs.settled().await;
+    first.kill().await;
+    assert_eq!(open(&dir).load().unwrap().revocations.len(), 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    second.bind(&bob).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    second.kill().await;
+    // a row of a subject whose records all ended goes too
+    assert!(open(&dir).load().unwrap().revocations.is_empty());
 }

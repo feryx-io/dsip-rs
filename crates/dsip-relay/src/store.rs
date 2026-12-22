@@ -10,10 +10,12 @@
 //! difference; every write commits durably, since an envelope the relay accepted is one it promised to hold. The relay
 //! groups the changes of the steps taken while a commit is under way into the next.
 //!
-//! §12.9 "What survives a restart" (2.0, spec-gap 235) adds four tables: `seen`, the ids tracked for replay, by when
+//! §12.9 "What survives a restart" (2.0, spec-gap 235) adds these tables: `seen`, the ids tracked for replay, by when
 //! each may be forgotten; `intro_rate`, the first-contact rate window (§19.4); `authority`, what the presence and
 //! broadcast authority keeps ([`AuthorityRow`]); and `clock`, when the relay last said it was running, from which the
-//! end of a binding that was live at the stop is taken (§13.3). Every row in them has an end, and goes with it.
+//! end of a binding that was live at the stop is taken (§13.3). A fifth,
+//! `revocations`, has the `delegation-revocation` records held of each subject (§7.4). Every row has an end, and goes
+//! with it.
 //! Impl (DSIP spec-gap 235): a release that does not know these tables opens the file and leaves them alone; a later
 //! one drops the rows whose time has passed meanwhile. A file without them opens with the tables empty.
 
@@ -25,6 +27,7 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use dsip_broadcast::authority::{Kept, KeptKey};
+use dsip_core::envelope::Envelope;
 use dsip_session::fork::{Known, Queued};
 
 const QUEUE: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("queue");
@@ -32,6 +35,7 @@ const KNOWN: TableDefinition<&str, &[u8]> = TableDefinition::new("known");
 const SEEN: TableDefinition<(i64, &str), ()> = TableDefinition::new("seen");
 const INTRO_RATE: TableDefinition<&str, &[u8]> = TableDefinition::new("intro_rate");
 const AUTHORITY: TableDefinition<&str, &[u8]> = TableDefinition::new("authority");
+const REVOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("revocations");
 const CLOCK: TableDefinition<&str, i64> = TableDefinition::new("clock");
 const RUNNING: &str = "running";
 
@@ -80,6 +84,8 @@ pub struct Loaded {
     pub intro_rate: HashMap<String, Vec<i64>>,
     /// What the authority kept (§12.9).
     pub authority: Vec<AuthorityRow>,
+    /// The `delegation-revocation` records held, by subject (§7.4).
+    pub revocations: Vec<(String, Vec<Envelope>)>,
     /// When the relay last said it was running ([`Batch::running`]).
     pub running: Option<i64>,
 }
@@ -111,6 +117,8 @@ pub struct Batch<'a> {
     pub intro_rate: Vec<(&'a str, Option<&'a Vec<i64>>)>,
     /// What the authority holds anew or no longer holds.
     pub authority: Vec<(&'a KeptKey, Option<AuthorityRow>)>,
+    /// Each subject whose revocations changed, with all that are held of it; with none its row goes.
+    pub revocations: Vec<(&'a str, &'a [Envelope])>,
     /// The relay is running at this instant: also drops the replay ids whose time has passed.
     pub running: Option<i64>,
 }
@@ -159,6 +167,7 @@ impl QueueStore {
         w.open_table(SEEN).map_err(err)?;
         w.open_table(INTRO_RATE).map_err(err)?;
         w.open_table(AUTHORITY).map_err(err)?;
+        w.open_table(REVOCATIONS).map_err(err)?;
         w.open_table(CLOCK).map_err(err)?;
         w.commit().map_err(err)?;
         Ok(QueueStore {
@@ -229,6 +238,13 @@ impl QueueStore {
                 Err(e) => tracing::warn!("queue store: skipping {}: {e}", k.value()),
             }
         }
+        for row in r.open_table(REVOCATIONS).map_err(err)?.iter().map_err(err)? {
+            let (k, v) = row.map_err(err)?;
+            match serde_json::from_slice::<Vec<String>>(v.value()) {
+                Ok(of) => out.revocations.push((k.value().to_string(), of.iter().filter_map(|c| Envelope::from_compact(c)).collect())),
+                Err(e) => tracing::error!("queue store: skipping the revocations of {}: {e}", k.value()),
+            }
+        }
         out.running = r.open_table(CLOCK).map_err(err)?.get(RUNNING).map_err(err)?.map(|v| v.value());
         if let Ok(mut m) = self.known.lock() {
             *m = mirror;
@@ -240,7 +256,7 @@ impl QueueStore {
     /// only those that changed since the last write are written. `frame` gives each queued envelope's frame by its id;
     /// an entry whose frame is not held is not written (it could not be delivered).
     pub fn write<'a>(&self, batch: Batch<'a>, frame: impl Fn(&str) -> Option<&'a str>) -> Result<(), StoreError> {
-        let Batch { queues, known, seen, intro_rate, authority, running } = batch;
+        let Batch { queues, known, seen, intro_rate, authority, revocations, running } = batch;
         #[cfg(test)]
         {
             std::thread::sleep(self.slowed);
@@ -311,6 +327,17 @@ impl QueueStore {
                     None => {
                         t.remove(key.as_str()).map_err(err)?;
                     }
+                }
+            }
+        }
+        if !revocations.is_empty() {
+            let mut t = w.open_table(REVOCATIONS).map_err(err)?;
+            for (subject, of) in revocations {
+                if of.is_empty() {
+                    t.remove(subject).map_err(err)?;
+                } else {
+                    let compact: Vec<String> = of.iter().map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect();
+                    t.insert(subject, serde_json::to_vec(&compact).map_err(err)?.as_slice()).map_err(err)?;
                 }
             }
         }
@@ -389,7 +416,7 @@ mod tests {
             let store = QueueStore::open(&path).unwrap();
             let held = store.load().unwrap();
             assert_eq!((held.inbox["did:key:bob"].clone(), held.known), (vec![bob.clone()], vec![known.clone()]));
-            assert!(held.seen.is_empty() && held.intro_rate.is_empty() && held.authority.is_empty() && held.running.is_none());
+            assert!(held.seen.is_empty() && held.intro_rate.is_empty() && held.authority.is_empty() && held.revocations.is_empty() && held.running.is_none());
             let seen = [("a".to_string(), 1_300), ("b".to_string(), 9_000)];
             store.write(Batch { seen: &seen, running: Some(1_000), ..Batch::default() }, |_| None).unwrap();
         }

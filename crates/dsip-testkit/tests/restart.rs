@@ -4,6 +4,7 @@
 //! Spec: §12.9 "What survives a restart" (2.0, spec-gap 235), §19.4. The frames come again through another relay, which
 //! has not seen them: the refusals here are the endpoint's own.
 
+use dsip_session::LocalEvent;
 use dsip_testkit::{Device, Network};
 use dsip_transport::agent::AgentEvent;
 use dsip_transport::identity::Identity;
@@ -77,4 +78,47 @@ async fn files_from_an_older_release_open_and_one_that_cannot_be_read_is_set_asi
     let now = introduction(&mut alice, &bob_did);
     alice.agent.send_frame(&now, None).await.unwrap();
     bob.expect("an introduction issued after the start", received(&payload(&now)["id"])).await;
+}
+
+#[tokio::test]
+async fn a_grant_withdrawn_before_a_restart_is_withdrawn_at_the_relay_bound_next() {
+    // §12.9: a device sends its grant revocations again when it binds to an authority, here one that never had them
+    let (first, second) = (Network::new(), Network::new());
+    let (alice_id, bob_id) = (first.identity("Alice"), first.identity("Bob"));
+    let (alice_dir, bob_dir) = (alice_id.dir.clone(), bob_id.dir.clone());
+    let mut alice = first.connect(alice_id, first.config()).await;
+    let mut bob = first.connect(bob_id, first.config()).await;
+    let (alice_did, bob_did) = (alice.identity(), bob.identity());
+    let intro_id = alice.agent.new_id();
+    alice.agent.local(LocalEvent::Introduce { id: intro_id.clone(), to: bob_did.clone(), purpose: None, contact_token: None }).await.unwrap();
+    bob.expect("the introduction", received(&json!(intro_id))).await;
+    let until = dsip_transport::now_s() + 3_600;
+    let sent = bob.agent.grant_request(&intro_id, &alice_did, vec!["dsip.subscribe".into()], until, None).await.unwrap().expect("the grant");
+    assert!(alice.agent.hold_grant(&sent).await.unwrap(), "as from her mailbox (M§14.1)");
+    let grant = bob.agent.endpoint().contacts.grants_issued.keys().next().unwrap().clone();
+    let claims = alice.agent.presence_claims(&bob_did);
+    assert_eq!(claims.len(), 1);
+    bob.agent.save_contacts().unwrap();
+    let granted = std::fs::read(bob_dir.join("contacts.json")).unwrap();
+    assert!(bob.agent.revoke_grant(&grant).await.unwrap());
+    drop((alice, bob));
+
+    for (withdrawn, answer) in [(true, "reject"), (false, "notify")] {
+        let net = if withdrawn { &second } else { &Network::new() };
+        if !withdrawn {
+            std::fs::write(bob_dir.join("contacts.json"), &granted).unwrap(); // as if it had not been revoked
+        }
+        let bob = net.connect(Identity::load(&bob_dir).unwrap(), net.config()).await;
+        let mut alice = net.connect(Identity::load(&alice_dir).unwrap(), net.config()).await;
+        let relay = net.relay().did().to_string();
+        let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+        alice.agent.send_payload(json!({"dsip": dsip, "type": "subscribe", "to": relay, "target": bob_did, "events": ["presence"],
+                                        "expires_in": 600, "claims": claims}), 30).await.unwrap();
+        let got = alice.expect("an answer", |e| match e {
+            AgentEvent::Received { payload, .. } if ["reject", "notify"].iter().any(|t| payload["type"] == *t) => Some(payload["type"].clone()),
+            _ => None,
+        }).await;
+        assert_eq!(got, answer);
+        drop(bob);
+    }
 }

@@ -9,6 +9,39 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What survives a restart** (§12.9, §13.3, §7.4, §19.4, DSIP spec-gap 235). What a component holds in order to
+  refuse something later, and what a relay holds for delivery, outlasts a restart.
+  - Relay: `queue.redb` keeps, beside the queues and the known recipients, the replay ids, the introduction rate
+    window, what the presence and broadcast authority refuses by (grant revocations, last accepted records, live
+    records and publications) and the `delegation-revocation` records held. A binding that was live at the stop ends
+    then (to within a minute), and its retention runs from there. Changes are written by one writer off the relay's
+    lock: what changes while a commit is under way shares the next one. An envelope for an offline recipient that
+    cannot be written is taken back and refused `transport.routing-refused`, and an invite wakes devices once it is
+    written. `RelayServer::written` waits for the store; the binary does before it exits on `SIGTERM` or `SIGINT`
+    (at most 5 s). A relay that is killed loses what its last two commits had not finished (Impl).
+  - A relay with no `RelayConfig::queue_store` holds nothing for an offline recipient: it advertises
+    `offline_retention_s: 0` and `store_and_forward: false`, refuses such an envelope at once (an `introduction` is
+    dropped silently), and for 300 s after it starts refuses what was issued before (`replay-window`). Embedders that
+    relied on a queue in memory give it a `QueueStore`. The `dsip-relay` binary always has one, and now does not
+    start when it cannot be read.
+  - Delegation revocations are held until D-Delegation (30 days) after `revoked_at` by relay, mailbox and endpoint
+    (Impl: 366 days by a service with `delegation_lifetime = optional`), at most 64 handed of one subject (Impl), and
+    by a relay at most 10,000 in all (Impl). A relay keeps those of the sender's identity, of identities with a device
+    bound there and of those it is set to serve; it no longer keeps every record handed to it.
+  - A device sends its `grant-revocation`s again when it binds (`Core::grant_revocations_again`, at most 64, the
+    latest first; `Agent` and the browser client do), each grant of a chain by itself, also those withdrawn while no
+    relay was there.
+  - Endpoint: the ids of introductions received (`Contacts::introductions_seen`) and the replay ids outlast a
+    restart. `Agent` writes `contacts.json` when it changes, not only when the host asks, and `seen.json` beside it,
+    both by a file renamed over the old one; one that cannot be read is set aside as `*.json.unreadable`. The
+    messaging device keeps its replay ids in its state.
+  - Push gateway: the handles that ended are in `<state>/ended.json` (`GatewayConfig::ended`); replay ids follow the
+    300 s floor.
+  - `dsip-core`: `delegation::held_until`, `forget_ended`, `keep_handed`; `keep_presented` takes the time and the
+    lifetime mode. `ContactFile` gains `introductions_seen`, `replay_ids` and `grant_revocations`.
+  - Files written by earlier releases open. An earlier release opens the new ones and ignores what it does not know:
+    it refuses by none of it, and `contacts.json` loses the new members when it writes it. No order of deployment.
+  - `spec/` moves to the DSIP commit with the spec-gap 235 vectors (3,109).
 - **A reachability hint's `seq` is its `issued_at`** (DHT Hints Profile §2, §4, W§4.5, DSIP spec-gap 233). A hint
   whose `seq` is an integer other than its `issued_at` is refused `hint-seq` (stage 9, after `hint-validity`) by
   nodes, readers and wakers (a scheduled hint included). Before, any integer ≥ 0 was a `seq`.

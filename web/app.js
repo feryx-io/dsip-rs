@@ -1658,6 +1658,8 @@ function presenceDrain() {
 /** Bound to our relay: our record goes to it, and every contact is watched (again). */
 function presenceBound(authority) {
   presenceSend(engine.ep.presence_bound(authority, now()));
+  // §12.9 (2.0, spec-gap 235): the grants this device withdrew are withdrawn at this relay too, whatever it held before
+  for (const f of engine.ep.grant_revocations_again(now())) relay.send(f);
   for (const s of presenceSubs.values()) if (s.relay === relay) s.renewAt = 0;
   ownWatch = null;   // P§12.5: our own watch, at our relay, opened again
   clearInterval(presenceTimer);

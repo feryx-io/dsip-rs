@@ -274,6 +274,7 @@ impl Service {
     fn persist(&mut self) -> bool {
         let now = now_s();
         self.seen.sweep(now);
+        dsip_core::delegation::forget_ended(&mut self.revocations, now, self.delegation_lifetime.mode); // §12.9 (2.0, spec-gap 235)
         let queued: HashMap<&String, std::collections::BTreeSet<i64>> = self.hubs.iter().map(|(g, h)| (g, h.queued_seqs())).collect();
         // A fan-out payload is kept while its seq is queued for some mailbox; group-info and ephemeral (-1) are the latest.
         self.fanout.retain(|(g, seq), _| *seq < 0 || queued.get(g).is_some_and(|q| q.contains(seq)));
@@ -613,7 +614,7 @@ impl Service {
             .map(|r| r.subject)
             .filter(|s| s == sender || self.serves(s) || self.bound_as.values().any(|b| b == s))
             .collect();
-        let kept = dsip_core::delegation::keep_presented(&mut self.revocations, presented, &|s| subjects.contains(s));
+        let kept = dsip_core::delegation::keep_presented(&mut self.revocations, presented, &|s| subjects.contains(s), now, self.delegation_lifetime.mode);
         for r in kept {
             tracing::info!("delegation of {} revoked by {} (presented)", r.device, r.subject);
             if self.bound_as.get(&r.device) == Some(&r.subject) {
@@ -2457,7 +2458,8 @@ fn dispatch(
                 match device_of {
                     Some(d) => {
                         tracing::info!("delegation of {d} revoked by {identity}");
-                        st.revocations.push(rev);
+                        let mode = st.delegation_lifetime.mode;
+                        dsip_core::delegation::keep_handed(&mut st.revocations, &rev, now, mode);
                         revoked_devices.push(d);
                     }
                     None => tracing::info!("revocation refused: not signed by {identity}"),

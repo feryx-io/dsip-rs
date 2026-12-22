@@ -266,6 +266,8 @@ pub struct Agent {
     delegation_warned_at: Option<i64>,
     /// The first-contact state as `contacts.json` has it: it is written again when it changes ([`Agent::keep`]).
     saved: dsip_session::endpoint::Contacts,
+    /// And the `delegation-revocation` records in it (§7.4).
+    saved_revocations: Vec<dsip_core::envelope::Envelope>,
     /// `seen.json`: the replay ids (§12.9).
     seen_file: crate::files::Kept,
 }
@@ -334,9 +336,26 @@ impl Agent {
         let did_resolver = cfg.did_resolver.clone().unwrap_or_else(|| Arc::new(DidWebResolver::new()));
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
-        Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
+        let saved_revocations = core.revocations().to_vec();
+        let mut agent = Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
                    wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), hello_due: false, hello_sent: Default::default(), routes: Default::default(),
-                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None, saved, seen_file })
+                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None, saved, saved_revocations, seen_file };
+        agent.revocations_again().await;
+        Ok(agent)
+    }
+
+    /// Bound to our relay, the authority: the `grant-revocation`s of the grants we withdrew go to it again. A relay
+    /// that has gone meanwhile gets them at the next bind.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235), §19.4.
+    async fn revocations_again(&mut self) {
+        let frames = self.core.grant_revocations_again(now_s()).unwrap_or_default();
+        for f in frames.iter().filter_map(|f| dsip_core::envelope::Envelope::from_frame(f).ok()) {
+            if let Err(e) = self.conn.send(&f).await {
+                tracing::debug!("grant revocations not sent again: {e}");
+                return;
+            }
+        }
     }
 
     /// What a `hello` from this device is made with; `revocations` are the identity's that it presents (§7.4
@@ -502,7 +521,7 @@ impl Agent {
     }
 
     /// Keep what must outlast a restart, when it changed: the first-contact state (grants, revocations of grants,
-    /// introductions received) and the replay ids. It is done with every step, before what the step sends goes out, so
+    /// introductions received), the revocations of delegations and the replay ids. It is done with every step, before what the step sends goes out, so
     /// it does not depend on when the host calls [`Agent::save_contacts`].
     ///
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
@@ -510,9 +529,12 @@ impl Agent {
         if self.core.replay_ids_changed() {
             self.seen_file.put(serde_json::to_vec(&self.core.replay_ids()).unwrap_or_default());
         }
-        if self.core.endpoint().contacts != self.saved {
+        if self.core.endpoint().contacts != self.saved || self.core.revocations() != self.saved_revocations {
             match self.save_contacts() {
-                Ok(()) => self.saved = self.core.endpoint().contacts.clone(),
+                Ok(()) => {
+                    self.saved = self.core.endpoint().contacts.clone();
+                    self.saved_revocations = self.core.revocations().to_vec();
+                }
                 Err(e) => tracing::warn!("the first-contact state could not be written, and is written with the next step: {e}"),
             }
         }
@@ -1075,6 +1097,7 @@ impl Agent {
                         Some((conn, attempts)) => {
                             self.conn = conn;
                             self.core.set_authority(Some(self.conn.relay.did.clone()));
+                            self.revocations_again().await;
                             self.events.push(AgentEvent::Reconnected { attempts });
                             self.send_held().await;
                         }

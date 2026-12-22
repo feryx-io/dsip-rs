@@ -23,6 +23,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use dsip_core::delegation::DelegationLifetime;
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign_presenting_with, Context, Envelope};
 use dsip_core::keys::KeyPair;
@@ -106,6 +107,27 @@ pub const RESOLVE_MAX_PENDING: usize = 16;
 /// Impl: a host renews each watch with a fresh `subscribe` (a renewal replaces, §9.3), so only recent ids matter.
 const SUBSCRIPTIONS_KEPT: usize = 64;
 
+/// How many withdrawn grants are remembered ([`ContactFile::grant_revocations`]); past it the earliest withdrawn goes.
+/// Impl (DSIP spec-gap 235): the authority holds each revocation itself; this is for one that lost or never had it.
+pub const WITHDRAWN_KEPT: usize = 1_000;
+
+/// How many `grant-revocation`s are sent again at one bind ([`Core::grant_revocations_again`]).
+pub const REVOCATIONS_AGAIN: usize = 64;
+
+/// A grant this endpoint withdrew at its authority.
+///
+/// Spec: §19.4 (spec-gap 147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    /// Whom it had been granted to.
+    pub grantee: String,
+    /// The grant's `valid_until`: its revocation is held until then.
+    pub valid_until: i64,
+    /// When it was withdrawn; 0 in what an older file says.
+    #[serde(default)]
+    pub at: i64,
+}
+
 /// Persisted first-contact state.
 ///
 /// Spec: §19.4 — "The recipient's endpoint and relay record the grant; the grantee also holds the signed grant."
@@ -135,6 +157,13 @@ pub struct ContactFile {
     /// keep a link across a restart without the delegation it came from. Each is verified again when it is loaded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_delegations: Vec<String>,
+    /// The grants this endpoint withdrew at its authority, each grant of a chain by itself, until its `valid_until`: a
+    /// `grant-revocation` of each goes to the authority again at every bind ([`Core::grant_revocations_again`]). A file
+    /// from before has none, and then those in `grants_revoked` are sent.
+    ///
+    /// Spec: §12.9 "What survives a restart", §19.4 (2.0, spec-gap 235).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub grant_revocations: std::collections::BTreeMap<String, Withdrawn>,
     /// The `delegation-revocation` records this endpoint holds, as compact serializations: its own identity's, and
     /// those peers presented and it verified. Each is held again when the file is loaded, and counts in every
     /// verification from then on.
@@ -443,6 +472,8 @@ pub struct Core {
     authority: Option<String>,
     /// The grants we had issued before the request being handled: a revoked grant's grantee and `valid_until`.
     issued_before: BTreeMap<String, Grant>,
+    /// The grants we revoked, by id: [`ContactFile::grant_revocations`].
+    withdrawn: BTreeMap<String, Withdrawn>,
 }
 
 /// Of the `delegation-revocation` records `held`, those `identity` presents with what it signs at `now`: its own,
@@ -540,6 +571,7 @@ impl Core {
             held_keys: BTreeMap::new(),
             authority: None,
             issued_before: BTreeMap::new(),
+            withdrawn: BTreeMap::new(),
         }
     }
 
@@ -718,7 +750,7 @@ impl Core {
         let own = self.keys.identity.clone();
         let mut held = self.revocations.clone();
         let before = held.clone();
-        dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s));
+        dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s), self.ep.now, DelegationLifetime::Required);
         // one evicted for a newer goes; each newly kept ends the links it covers
         self.revocations.retain(|r| held.contains(r));
         for r in held.into_iter().filter(|r| !before.contains(r)) {
@@ -730,10 +762,10 @@ impl Core {
     /// revocations "in any store they hold, however obtained"). A link this endpoint learned from a delegation the
     /// record covers ends now (§7.4; 2.0, spec-gap 234): the device acts for no identity until it presents a
     /// delegation that verifies. A session that exists is not touched.
+    /// It is held until D-Delegation after its `revoked_at` (§12.9; 2.0, spec-gap 235).
     pub fn hold_revocation(&mut self, rev: Envelope) {
-        if !self.revocations.contains(&rev) {
-            self.revocations.push(rev.clone());
-        }
+        dsip_core::delegation::forget_ended(&mut self.revocations, self.ep.now, DelegationLifetime::Required);
+        dsip_core::delegation::keep_handed(&mut self.revocations, &rev, self.ep.now, DelegationLifetime::Required);
         let covered: Vec<bool> = {
             let ctx = Context::new(self.ep.now, &self.resolver);
             let none = dsip_core::did::KeyRecords::new();
@@ -851,6 +883,10 @@ impl Core {
         self.ep.contacts.grants_issued = file.grants_issued.clone();
         self.ep.contacts.grants_held = file.grants_held.clone();
         self.ep.contacts.grants_revoked = file.grants_revoked.clone();
+        self.withdrawn = file.grant_revocations.clone();
+        for (id, g) in &file.grants_revoked {
+            self.withdrawn.entry(id.clone()).or_insert_with(|| Withdrawn { grantee: g.identity.clone(), valid_until: g.valid_until, at: 0 });
+        }
         self.ep.contacts.requests = file.requests.clone();
         self.ep.contacts.pending_sent = file.pending_sent.clone();
         self.ep.contacts.tokens = file.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -949,6 +985,7 @@ impl Core {
             grants_held: self.ep.contacts.grants_held.clone(),
             // §19.4 (spec-gap 216): kept until the revoked grant's valid_until
             grants_revoked: self.ep.contacts.grants_revoked.iter().filter(|(_, g)| g.valid_until > self.ep.now).map(|(k, g)| (k.clone(), g.clone())).collect(),
+            grant_revocations: self.withdrawn.iter().filter(|(_, g)| g.valid_until > self.ep.now).map(|(k, g)| (k.clone(), g.clone())).collect(),
             identities: self.ep.identities().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             // §7.4 (2.0, spec-gap 234): the delegations the links came from, while they last
             peer_delegations: self
@@ -957,8 +994,9 @@ impl Core {
                 .filter(|d| dsip_core::delegation::times(d).is_some_and(|(_, expires_at)| expires_at > self.ep.now))
                 .map(|d| format!("{}.{}.{}", d.protected, d.payload, d.signature))
                 .collect(),
-            // §7.4 (2.0, spec-gap 232): kept for every later verification
-            revocations: self.revocations.iter().map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect(),
+            // §7.4 (2.0, spec-gap 232), §12.9 (spec-gap 235): kept for every later verification, while they can count
+            revocations: self.revocations.iter().filter(|r| dsip_core::delegation::revocation_unchecked(r)
+                .is_some_and(|v| dsip_core::delegation::held_until(v.revoked_at, DelegationLifetime::Required) > self.ep.now)).map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect(),
             requests: self.ep.contacts.requests.clone(),
             pending_sent: self.ep.contacts.pending_sent.clone(),
             tokens: self.ep.contacts.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -1361,9 +1399,47 @@ impl Core {
     /// A signed `grant-revocation` of `grant`, issued to `g`'s grantee until `g`'s `valid_until` (a rotation chain
     /// shares both, P§12.5).
     fn revocation_frame(&mut self, grant: &str, g: &Grant, authority: &str, now: i64) -> Result<String> {
+        self.revocation_payload(grant, &g.identity, g.valid_until, authority, now)
+    }
+
+    fn revocation_payload(&mut self, grant: &str, grantee: &str, valid_until: i64, authority: &str, now: i64) -> Result<String> {
         let p = json!({"dsip": dsip_core::version::version_block(&self.supported, &[]), "type": "grant-revocation", "to": authority,
-                       "grant": grant, "grantee": g.identity, "valid_until": g.valid_until});
+                       "grant": grant, "grantee": grantee, "valid_until": valid_until});
         self.sign_payload(p, now, 30)
+    }
+
+    /// Remember that the grants `ids`, issued to `g`'s grantee, were revoked at `now`.
+    fn withdraw(&mut self, ids: &[String], g: &Grant, now: i64) {
+        self.withdrawn.retain(|_, w| w.valid_until > now);
+        for id in ids {
+            self.withdrawn.insert(id.clone(), Withdrawn { grantee: g.identity.clone(), valid_until: g.valid_until, at: now });
+        }
+        while self.withdrawn.len() > WITHDRAWN_KEPT {
+            let Some(earliest) = self.withdrawn.iter().min_by_key(|(_, w)| w.at).map(|(id, _)| id.clone()) else { break };
+            self.withdrawn.remove(&earliest);
+        }
+    }
+
+    /// The signed `grant-revocation`s to send again now that this device is bound to its authority
+    /// ([`Core::set_authority`]): of each grant it withdrew whose `valid_until` has not come, the latest first. The
+    /// authority may be another than the one they were sent to, or have been away when the grant was revoked; one it
+    /// holds already changes nothing.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235) — a device SHOULD send a grant revocation again when
+    /// it binds to an authority; §19.4, P§7.
+    /// Impl (DSIP spec-gap 235): at most [`REVOCATIONS_AGAIN`] at one bind. Only the device that revoked a grant does
+    /// so: the others of its identity do not know of it.
+    pub fn grant_revocations_again(&mut self, now: i64) -> Result<Vec<String>> {
+        let Some(authority) = self.authority.clone() else { return Ok(vec![]) };
+        let mut live: Vec<(String, Withdrawn)> = self.withdrawn.iter().filter(|(_, w)| w.valid_until > now).map(|(k, w)| (k.clone(), w.clone())).collect();
+        live.sort_by_key(|(_, w)| std::cmp::Reverse(w.at));
+        live.truncate(REVOCATIONS_AGAIN);
+        live.iter().map(|(id, w)| self.revocation_payload(id, &w.grantee, w.valid_until, &authority, now)).collect()
+    }
+
+    /// The `delegation-revocation` records this endpoint holds (§7.4).
+    pub fn revocations(&self) -> &[Envelope] {
+        &self.revocations
     }
 
     /// Present `delegation` in every header from now on, in place of the one held: the renewal of this device's
@@ -1725,6 +1801,9 @@ impl Core {
                 Emission::Revoke(ids) => {
                     // P§7, P§12.5 (spec-gap 159): the grant and its chain, at our authority, before what follows
                     let head = ids.first().and_then(|id| self.issued_before.get(id)).cloned();
+                    if let Some(g) = &head {
+                        self.withdraw(&ids, g, now);
+                    }
                     if let (Some(authority), Some(g)) = (self.authority.clone(), head) {
                         for id in &ids {
                             let frame = self.revocation_frame(id, &g, &authority, now)?;

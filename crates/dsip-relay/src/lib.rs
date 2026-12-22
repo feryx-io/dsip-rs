@@ -15,7 +15,8 @@
 //! `min(expires_at, offline_retention_s)` and flushed on the next `hello`;
 //! never-seen recipients get `transport.unknown-recipient` — spec-gap 17; what it holds outlasts a restart, and
 //! without a [`RelayConfig::queue_store`] it holds nothing and says so — 2.0, spec-gap 235), §12.9 ("What survives a
-//! restart": with that store the replay ids, the introduction rate window and what the authority refuses by),
+//! restart": with that store the replay ids, the introduction rate window, the revocations it holds and what the authority
+//! refuses by),
 //! §19.4 (introductions: mandatory per-sender and per-inbox rate limits; unknown
 //! and offline recipients treated identically — Impl, spec-gap 14), §13.6
 //! (service scope: open by default, private with [`RelayConfig::served`] — spec-gap 100), Presence Profile P§3 (a served
@@ -59,6 +60,7 @@ use dsip_transport::liveness::{Due, Liveness};
 use dsip_transport::{now_s, HELLO_TIMEOUT_S};
 
 mod error;
+mod revocations;
 mod status;
 
 /// The admin commands the status port answers (`dsip-relay admin …`: `bindings`).
@@ -98,7 +100,8 @@ pub struct RelayConfig {
     pub did_web: Option<Arc<WebDocuments>>,
     /// Where the relay keeps what outlasts a restart: the store-and-forward queue and the recipients it knows, so a
     /// restarted relay delivers what it held (§13.3), and what it holds in order to refuse something later (§12.9: the
-    /// replay ids, the introduction rate window, grant revocations and the last accepted presence records).
+    /// replay ids, the introduction rate window, revocations of delegations and of grants, and the last accepted
+    /// presence records).
     ///
     /// Spec: §13.3 "What a relay holds outlasts a restart", §12.9 (2.0, spec-gap 235). `None`: the relay has nowhere
     /// durable, so it holds nothing for an offline recipient: it advertises `offline_retention_s: 0` and refuses such
@@ -225,6 +228,7 @@ impl RelayServer {
         let (mut seen, mut intro_log) = (SeenIds::starting_at(now), HashMap::new());
         let (mut records, mut statements, mut presence_frames) = (HashMap::new(), HashMap::new(), HashMap::new());
         let (mut queue_store, mut unsaved) = (None, Unsaved::default());
+        let mut revocations = revocations::Revocations::restored(vec![], now, cfg.delegation_lifetime);
         match kept {
             None => tracing::warn!("no store: nothing is held for offline recipients, and offline_retention_s is 0 (§13.3)"),
             Some((store, held)) => {
@@ -244,6 +248,7 @@ impl RelayServer {
                 seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
                 seen.follow_new();
                 intro_log = held.intro_rate;
+                revocations = revocations::Revocations::restored(held.revocations, now, cfg.delegation_lifetime);
                 authority.follow_changes();
                 let (live, ended): (Vec<store::AuthorityRow>, Vec<_>) = held.authority.into_iter().partition(|r| r.kept.until() > now);
                 unsaved.authority = ended.iter().map(|r| (r.kept.key(), None)).collect(); // their rows go with the next write
@@ -312,7 +317,7 @@ impl RelayServer {
             records,
             statements,
             presence_frames,
-            revocations: vec![],
+            revocations,
             stats: status::Stats::new(now_s()),
         };
         RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)),
@@ -470,11 +475,13 @@ struct Unsaved {
     seen: Vec<(String, i64)>,
     intro: BTreeSet<String>,
     authority: BTreeMap<KeptKey, Option<Kept>>,
+    /// Subjects whose revocations changed.
+    revocations: BTreeSet<String>,
 }
 
 impl Unsaved {
     fn is_empty(&self) -> bool {
-        self.touched.is_empty() && self.seen.is_empty() && self.intro.is_empty() && self.authority.is_empty()
+        self.touched.is_empty() && self.seen.is_empty() && self.intro.is_empty() && self.authority.is_empty() && self.revocations.is_empty()
     }
 
     /// What a write that failed did not keep: what changed since is newer. The envelopes it queued were refused.
@@ -482,6 +489,7 @@ impl Unsaved {
         self.touched.extend(failed.touched);
         self.seen.extend(failed.seen);
         self.intro.extend(failed.intro);
+        self.revocations.extend(failed.revocations);
         for (k, held) in failed.authority {
             self.authority.entry(k).or_insert(held);
         }
@@ -508,6 +516,7 @@ struct Taken {
     intro: Vec<(String, Option<Vec<i64>>)>,
     /// What the store keeps for each of `unsaved.authority`, in its order.
     rows: Vec<Option<store::AuthorityRow>>,
+    revocations: Vec<(String, Vec<Envelope>)>,
     running: Option<i64>,
     /// [`State::asked`] when it was taken.
     asked: u64,
@@ -522,6 +531,7 @@ impl Taken {
             seen: &self.unsaved.seen,
             intro_rate: self.intro.iter().map(|(k, times)| (k.as_str(), times.as_ref())).collect(),
             authority: self.unsaved.authority.keys().zip(self.rows.iter().cloned()).collect(),
+            revocations: self.revocations.iter().map(|(s, of)| (s.as_str(), of.as_slice())).collect(),
             running: self.running,
         };
         store.write(batch, |id| self.frames.get(id).map(String::as_str))
@@ -537,9 +547,10 @@ impl Taken {
 /// [`RelayServer::written`] (killed, or the power lost) loses what had not been committed: what changed since the commit
 /// under way began, and that commit's own batch if it did not finish, so at most the last two commits' time. For replay
 /// ids that is the ids of the frames of that time: one of those envelopes, sent again within its window after the
-/// restart, is taken once more here, and its recipient, which tracks ids too, refuses it. An envelope for an offline
-/// recipient of that time is lost with no word to its sender, as one in transit when the process ended is; one whose
-/// write failed is refused ([`State::wrote`]).
+/// restart, is taken once more here, and its recipient, which tracks ids too, refuses it. A revocation of that time is
+/// presented again by its identity's devices at their next `hello` (§7.4). An envelope for an offline recipient of that
+/// time is lost with no word to its sender, as one in transit when the process ended is; one whose write failed is
+/// refused ([`State::wrote`]).
 async fn write_batches(state: Weak<Mutex<State>>, mut dirty: mpsc::Receiver<()>) {
     while dirty.recv().await.is_some() {
         let Some(st) = state.upgrade() else { return };
@@ -622,7 +633,8 @@ struct State {
     presence_frames: HashMap<String, (String, i64)>,
     /// `delegation-revocation` records handed to this relay (§7.4, v0.8; spec-gap 57): applied to every later
     /// `hello` and frame. A `did:dsip` identity has no document, so this is where its revocations reach the relay.
-    revocations: Vec<Envelope>,
+    /// They are in the store too, and outlast a restart (§12.9; 2.0, spec-gap 235).
+    revocations: revocations::Revocations,
     /// Counters and the sessions followed for the status page (`--status-listen`).
     stats: status::Stats,
 }
@@ -700,7 +712,6 @@ impl State {
     fn presented_grants(&self, p: &Value) -> Value {
         let resolver = Over(&self.resolver, self.web.as_deref());
         let mut ctx = dsip_core::envelope::Context::new(now_s(), &resolver);
-        ctx.revocations = self.revocations.clone();
         ctx.delegation_lifetime = self.delegation_lifetime.clone();
         let out: Vec<Value> = p["claims"]
             .as_array()
@@ -709,6 +720,7 @@ impl State {
             .filter(|c| c["type"] == "dsip-grant")
             .filter_map(|c| {
                 let env = dsip_core::envelope::Envelope::from_value(&c["grant"]).ok()?;
+                ctx.revocations = self.revocations.about(&env);
                 let g = dsip_core::grant::credential(&env, &ctx)?;
                 let mut summary = json!({"id": g["id"], "from": g["from"], "identity": g["from"], "to": g["to"],
                                          "scope": g["scope"], "valid_until": g["valid_until"]});
@@ -797,7 +809,7 @@ impl State {
             "in_reply_to": in_reply_to, "from": self.key.did(),
             "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES,
                              // §13.3 (2.0, spec-gap 235): 0 without a store
-                             // Impl (DSIP spec-gap 235): then `store_and_forward` is false, since nothing is stored
+                             // and then `store_and_forward` is false
                              "store_and_forward": self.offline_retention > 0,
                              "offline_retention_s": self.offline_retention,
                              // §19.4 (profile-card/1.0): this relay holds the larger introductions
@@ -870,10 +882,23 @@ impl State {
             return;
         }
         tracing::info!("delegation of {revoked} revoked by {subject} ({})", p["reason"].as_str().unwrap_or(""));
-        if !self.revocations.contains(&inb.envelope) {
-            self.revocations.push(inb.envelope.clone());
+        // whose device handed it over: the record itself is signed by its subject, whoever sends it
+        let handed_by = self.tracker.devices.get(sender).cloned().unwrap_or_default();
+        if self.keeps_revocations_of(&subject, &handed_by) {
+            self.revocations.hand(&inb.envelope, now_s());
+        } else {
+            tracing::info!("{subject} is neither served nor bound here: its revocation is not kept");
         }
         self.revoked(&subject, &revoked);
+    }
+
+    /// Whether this relay keeps the revocations of `subject`, handed or presented by a device that acts for `sender`:
+    /// the sender's identity, one with a device bound here, and one it is set to serve ([`RelayConfig::served`]).
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235) — a service keeps the revocations of the identities
+    /// it serves or has bound, not every record handed to it.
+    fn keeps_revocations_of(&self, subject: &str, sender: &str) -> bool {
+        subject == sender || self.tracker.devices.values().any(|i| i == subject) || self.served.as_ref().is_some_and(|s| s.contains(subject))
     }
 
     /// Keep the revocations a verified envelope presented in its header (`Verified::revocations`, each verified as
@@ -881,8 +906,8 @@ impl State {
     ///
     /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep them for every later
     /// verification, and a link made from a delegation they cover ends; §7.4 — a service handed a revocation for a
-    /// device it has bound MUST end that binding at once. Impl (DSIP spec-gap 232): kept for the identity the sender
-    /// acts for and for one with a device bound here, at most [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`]
+    /// device it has bound MUST end that binding at once. Impl (DSIP spec-gap 232): kept for the subjects
+    /// [`State::keeps_revocations_of`] names, at most [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`]
     /// of one.
     fn keep_presented(&mut self, inb: &Inbound) {
         let presented = &inb.verified.revocations;
@@ -894,9 +919,9 @@ impl State {
             .iter()
             .filter_map(dsip_core::delegation::revocation_unchecked)
             .map(|r| r.subject)
-            .filter(|s| s == sender || self.tracker.devices.values().any(|i| i == s))
+            .filter(|s| self.keeps_revocations_of(s, sender))
             .collect();
-        for r in dsip_core::delegation::keep_presented(&mut self.revocations, presented, &|s| subjects.contains(s)) {
+        for r in self.revocations.present(presented, &|s| subjects.contains(s), now_s()) {
             tracing::info!("delegation of {} revoked by {} (presented)", r.device, r.subject);
             self.revoked(&r.subject, &r.device);
         }
@@ -1004,6 +1029,7 @@ impl State {
     /// Spec: none (infrastructure).
     fn forget(&mut self, now: i64) {
         let tracker = &self.tracker;
+        self.revocations.forget_ended(now); // §12.9
         self.reject_frames.retain(|(sid, _), _| tracker.attempt_initiator(sid).is_some());
         let window = self.intro_window;
         let unsaved = &mut self.unsaved;
@@ -1030,12 +1056,14 @@ impl State {
     }
 
     /// Everything that changed since the last batch: the queues touched, after a binding change or a clock advance the
-    /// known recipients, and what §12.9 keeps (the replay ids, the introduction times, what the authority holds).
+    /// known recipients, and what §12.9 keeps (the replay ids, the introduction times, what the authority holds, the
+    /// revocations held).
     /// `None` when nothing did.
     fn take_batch(&mut self) -> Option<(Arc<store::QueueStore>, Taken)> {
         let store = self.queue_store.clone()?;
         self.unsaved.seen.extend(self.seen.take_new());
         self.unsaved.authority.extend(self.authority.take_changes());
+        self.unsaved.revocations.extend(self.revocations.take_changes());
         let known = std::mem::take(&mut self.known_touched).then(|| self.tracker.known_recipients()).filter(|k| store.known_changed(k));
         let now = now_s();
         let running = Some(now).filter(|t| t - self.said_running >= RUNNING_EVERY_S);
@@ -1049,7 +1077,8 @@ impl State {
         let frames = ids.filter_map(|id| Some((id.clone(), self.frames.get(id)?.0.clone()))).collect();
         let intro = unsaved.intro.iter().map(|k| (k.clone(), self.intro_log.get(k).cloned())).collect();
         let rows = unsaved.authority.values().map(|held| held.clone().map(|h| self.authority_row(h))).collect();
-        Some((store, Taken { queues, frames, known, intro, rows, running, asked: self.asked, unsaved }))
+        let revocations = unsaved.revocations.iter().map(|s| (s.clone(), self.revocations.of(s))).collect();
+        Some((store, Taken { queues, frames, known, intro, rows, revocations, running, asked: self.asked, unsaved }))
     }
 
     /// The outcome of a batch.
@@ -1315,7 +1344,7 @@ impl State {
         let verdict = {
             let State { resolver, web, seen, revocations, key, delegation_lifetime, .. } = &mut *self;
             let own = [key.did()];
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own), delegation_lifetime)
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), &revocations.about_frame(frame), seen, Some(&own), delegation_lifetime)
         };
         let inb = match verdict {
             Ok(inb) => inb,
@@ -1363,7 +1392,7 @@ impl State {
         let verdict = {
             let State { resolver, web, seen, revocations, key, delegation_lifetime, .. } = &mut *self;
             let own = [key.did()];
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own), delegation_lifetime)
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), &revocations.about_frame(frame), seen, Some(&own), delegation_lifetime)
         };
         let inb = match verdict {
             Ok(inb) => inb,
@@ -1395,7 +1424,7 @@ impl State {
             let Some(w) = wakes.as_mut() else { return };
             let over = Over(resolver, web.as_deref());
             let mut ctx = dsip_core::envelope::Context::new(now, &over);
-            ctx.revocations = revocations.clone();
+            ctx.revocations = revocations.of(identity); // every hint of a schedule is the identity's (W§4.5)
             ctx.delegation_lifetime = delegation_lifetime.clone();
             w.schedule(p, device, identity, &ctx)
         };
@@ -1477,7 +1506,7 @@ impl RelayServer {
             let mut st = state.lock().await;
             let sem = st.hello_context();
             let State { resolver, web, seen, revocations, .. } = &mut *st;
-            match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem) {
+            match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(&first), seen, &sem) {
                 Ok(inb) if inb.verified.msg_type() == "hello" && inb.verified.payload.get("in_reply_to").is_none() => {
                     // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
                     st.keep_presented(&inb);
@@ -1597,7 +1626,7 @@ impl RelayServer {
                             };
                             let verdict = {
                                 let State { resolver, web, seen, revocations, .. } = &mut *st;
-                                verify_frame_with(&t, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem)
+                                verify_frame_with(&t, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(&t), seen, &sem)
                             };
                             match verdict {
                                 Ok(inb) => {
@@ -1754,6 +1783,7 @@ mod tests {
             device: &k.device,
             on_behalf_of: Some(k.identity.clone()),
             delegations: vec![k.delegation.clone()],
+            revocations: vec![],
             supported: Supported::all_known(),
         };
         Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound")
