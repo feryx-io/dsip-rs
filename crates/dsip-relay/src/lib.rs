@@ -265,6 +265,14 @@ impl RelayServer {
         &self.did
     }
 
+    /// When `device`'s binding ends with the delegation its latest `hello` presented; `None` when it is not bound,
+    /// or bound as itself (a binding with no end of its own).
+    ///
+    /// Spec: §7.4, §13.2 (2.0, spec-gap 234).
+    pub async fn binding_until(&self, device: &str) -> Option<i64> {
+        self.state.lock().await.tracker.binding_until(device)
+    }
+
     /// Run the relay's clock once a second, without traffic too: a leg that never answered expires with its invite
     /// and the initiator is told `transport.no-response` within a second of it (§12.7 rule 6, spec-gap 132).
     /// With [`RelayConfig::wake`] it also starts sending wakes to gateways, each on its own task (W§5.2).
@@ -559,11 +567,88 @@ impl State {
         }
     }
 
+    /// What a client `hello` is verified against, the first on a connection and any after it.
+    ///
+    /// Spec: §13.2, §20.5 (spec-gap 219) — the hello is for a URI this relay serves (stage 14), and names no server
+    /// but this one in `to` (stage 7b). Either refusal is `transport.hello-rejected`, as for any hello.
+    fn hello_context(&self) -> dsip_schema::SemanticContext {
+        dsip_schema::SemanticContext {
+            supported: self.supported.clone(),
+            hello_uris: self.hello_served.hello_uris(),
+            hello_uri_optional: self.hello_served.mode == HelloUriMode::Optional,
+            addressed_as: Some(vec![self.key.did()]),
+            delegation_lifetime: self.delegation_lifetime.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// This relay's signed `hello`, answering the client `hello` whose id is `in_reply_to` (§13.2, §20.5).
+    fn hello_frame(&self, in_reply_to: &str) -> String {
+        let now = now_s();
+        let mut hello = json!({
+            "dsip": version_block(&self.supported, &[]), "type": "hello", "id": Ulid::generate().as_str(),
+            "in_reply_to": in_reply_to, "from": self.key.did(),
+            "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES, "store_and_forward": true,
+                             "offline_retention_s": self.offline_retention,
+                             // §19.4 (profile-card/1.0): this relay holds the larger introductions
+                             "introduction_max_bytes": dsip_core::profile_card::INTRODUCTION_CARD_MAX_BYTES,
+                             "rate_limit": {"envelopes_per_minute": 600, "invites_per_minute": 30}},
+            "issued_at": now, "expires_at": now + 30,
+        });
+        if self.wakes.is_some() {
+            // W§4.4: the profile and the kinds this relay sends
+            hello["capabilities"]["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": wake::KINDS});
+            if self.hints.is_some() {
+                // W§4.4: this relay keeps hint schedules
+                hello["capabilities"]["wake"]["hint_schedule"] = json!(true);
+            }
+        }
+        let env: Envelope = sign(&hello, &self.key, &self.key.kid());
+        env.frame()
+    }
+
+    /// A verified client `hello` on a connection already bound as `device` for `identity`: it replaces the binding,
+    /// which from now on lasts as long as the delegation this `hello` presented, and is answered with the relay's
+    /// `hello` like the first. This is how a device renews before its old delegation ends.
+    ///
+    /// Spec: §13.2 (a `hello` on an established connection replaces the prior binding), §7.4 (2.0, spec-gap 234).
+    /// Impl (DSIP spec-gap 234): the connection stays the same device's for the same identity. A `hello` that
+    /// verifies for another device or another identity is refused `transport.hello-rejected` and the binding stays
+    /// as it was: §13.2 does not say that a connection may change whom it is bound for, and every table here (the
+    /// device's queue, its legs, its presence) is keyed by the device that bound.
+    fn hello_again(&mut self, device: &str, identity: &str, inb: &Inbound, peer: &str) {
+        let id = inb.verified.payload["id"].as_str().unwrap_or("").to_string();
+        if inb.verified.payload.get("in_reply_to").is_some() {
+            // the server's form: this relay said hello to nobody on this connection
+            let f = self.error_frame(device, "transport.routing-refused", Some(&id), None, Some("a hello that answers none"));
+            self.deliver(device, &f);
+            return;
+        }
+        if inb.verified.signer_did != device || inb.verified.identity != identity {
+            let f = self.error_frame(device, "transport.hello-rejected", Some(&id), None, Some("this connection is bound for another device or identity"));
+            self.deliver(device, &f);
+            return;
+        }
+        let until = inb.verified.link_until;
+        tracing::info!("{peer}: {device} said hello again: its binding now lasts until {}", until.map_or("it closes".to_string(), |t| t.to_string()));
+        let hello = self.hello_frame(&id);
+        self.deliver(device, &hello);
+        self.advance();
+        let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.to_string(), identity: identity.to_string(), until }));
+        self.touched.insert(identity.to_string());
+        self.touched.insert(device.to_string());
+        self.apply(em, None, None, "");
+        if let Some(w) = self.wakes.as_mut() {
+            w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+        }
+        self.persist();
+    }
+
     /// A `delegation-revocation` handed to this relay (§7.4, v0.8; spec-gap 57). The frame passed verification like
     /// any other; here its signer must be the subject itself (the semantic signer rule needs the kid, which the
-    /// pipeline does not supply). Held for every later verification; the named device's binding ends at once (its
-    /// connection loop ends when its channel is dropped) and its next `hello` is refused (`transport.hello-rejected`,
-    /// `delegation-revoked`). Impl (spec-gap 113): the record itself is the carriage, on any bound connection, not
+    /// pipeline does not supply). Held for every later verification; the named device's binding ends at once (MUST,
+    /// 2.0, spec-gap 234: the tracker unbinds it and says [`Emission::Unbound`], and its connection loop ends when
+    /// its channel is dropped) and its next `hello` is refused (`transport.hello-rejected`, `delegation-revoked`). Impl (spec-gap 113): the record itself is the carriage, on any bound connection, not
     /// only the subject's own: a validly signed record can only remove authority, "so its source does not matter"
     /// (§7.4); nothing acknowledges it.
     fn revoke(&mut self, sender: &str, inb: &Inbound) {
@@ -582,8 +667,10 @@ impl State {
         // §7.4: a revocation ends the subject's own delegation and nothing else. A record naming a device that acts
         // for another identity is kept, and changes nothing here: that device's binding and registration are its
         // own identity's to end.
-        if self.tracker.devices.get(&revoked) == Some(&subject) && self.devices.remove(&revoked).is_some() {
-            tracing::info!("closed the binding of revoked device {revoked}");
+        if self.tracker.devices.get(&revoked) == Some(&subject) {
+            let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Revoked { device: revoked.clone() }));
+            self.known_touched = true;
+            self.apply(em, None, None, "");
         }
         let State { wakes, key, .. } = self;
         if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(&revoked) == Some(subject.as_str())) {
@@ -757,6 +844,16 @@ impl State {
                         self.deliver(&to, &f);
                     }
                 }
+                Emission::Unbound { device, identity, why } => {
+                    // §7.4, §13.2 (2.0, spec-gap 234): the binding ended with the delegation behind it. The tracker
+                    // has unbound the device; dropping its channel ends its connection loop, which closes the socket
+                    // and clears what else this relay keeps of the binding. The device binds again with a `hello`
+                    // that presents a delegation that verifies.
+                    if self.devices.remove(&device).is_some() {
+                        tracing::info!("closed the binding of {device} for {identity}: {why}");
+                    }
+                    self.known_touched = true;
+                }
                 Emission::Drop(why) => tracing::info!("dropped on {sid}: {why}"),
                 _ => {}
             }
@@ -916,8 +1013,10 @@ impl State {
             return;
         }
         let relay = self.key.did();
+        // §7.4, W§4.3: the registration lasts as long as the delegation the device is bound under
+        let until = self.tracker.binding_until(device);
         let Some(w) = self.wakes.as_mut() else { return };
-        match w.register(p, device, identity, &relay, now) {
+        match w.register(p, device, identity, &relay, until, now) {
             Ok(()) => {
                 let a = dsip_wake::accepted_message(&relay, device, &id, None, now);
                 let f = sign(&a, &self.key, &self.key.kid()).frame();
@@ -1050,23 +1149,15 @@ impl RelayServer {
             }
         };
         self.fetch_documents(&first).await;
-        let (device, identity, hello_id) = {
+        let (device, identity, hello_id, until) = {
             let mut st = state.lock().await;
-            // §13.2, §20.5 (spec-gap 219): the hello is for a URI this relay serves (stage 14), and names no server but
-            // this one in `to` (stage 7b). Either refusal is `transport.hello-rejected`, as for any hello.
-            let sem = dsip_schema::SemanticContext {
-                supported: st.supported.clone(),
-                hello_uris: st.hello_served.hello_uris(),
-                hello_uri_optional: st.hello_served.mode == HelloUriMode::Optional,
-                addressed_as: Some(vec![st.key.did()]),
-                delegation_lifetime: st.delegation_lifetime.clone(),
-                ..Default::default()
-            };
+            let sem = st.hello_context();
             let State { resolver, web, seen, revocations, .. } = &mut *st;
             match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem) {
                 Ok(inb) if inb.verified.msg_type() == "hello" && inb.verified.payload.get("in_reply_to").is_none() => {
                     let p = &inb.verified.payload;
-                    (inb.verified.signer_did.clone(), inb.verified.identity.clone(), p["id"].as_str().unwrap_or("").to_string())
+                    // §7.4, §13.2 (2.0, spec-gap 234): the binding lasts as long as the delegation this hello presented
+                    (inb.verified.signer_did.clone(), inb.verified.identity.clone(), p["id"].as_str().unwrap_or("").to_string(), inb.verified.link_until)
                 }
                 Ok(inb) => {
                     let to = inb.verified.signer_did.clone();
@@ -1108,32 +1199,13 @@ impl RelayServer {
             st.identities.entry(identity.clone()).or_default().insert(device.clone());
             let now = now_s();
             st.bound_at.insert(device.clone(), (identity.clone(), peer.to_string(), now));
-            let hello = json!({
-                "dsip": version_block(&st.supported, &[]), "type": "hello", "id": Ulid::generate().as_str(),
-                "in_reply_to": hello_id, "from": st.key.did(),
-                "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES, "store_and_forward": true,
-                                 "offline_retention_s": st.offline_retention,
-                                 // §19.4 (profile-card/1.0): this relay holds the larger introductions
-                                 "introduction_max_bytes": dsip_core::profile_card::INTRODUCTION_CARD_MAX_BYTES,
-                                 "rate_limit": {"envelopes_per_minute": 600, "invites_per_minute": 30}},
-                "issued_at": now, "expires_at": now + 30,
-            });
-            let mut hello = hello;
-            if st.wakes.is_some() {
-                // W§4.4: the profile and the kinds this relay sends
-                hello["capabilities"]["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": wake::KINDS});
-                if st.hints.is_some() {
-                    // W§4.4: this relay keeps hint schedules
-                    hello["capabilities"]["wake"]["hint_schedule"] = json!(true);
-                }
-            }
-            let env: Envelope = sign(&hello, &st.key, &st.key.kid());
-            ws.send(WsMessage::Text(env.frame().into())).await?;
+            let hello = st.hello_frame(&hello_id);
+            ws.send(WsMessage::Text(hello.into())).await?;
             tracing::info!("{peer}: bound device {device} for identity {identity}");
             st.stats.bound();
             // §13.3: binding flushes the store-and-forward queues and adds this device as a leg to live attempts (§12.7 rule 3)
             st.advance();
-            let em = st.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.clone(), identity: identity.clone() }));
+            let em = st.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.clone(), identity: identity.clone(), until }));
             // the bind flushed both queues (§13.3), and the device and its identity are known
             st.touched.insert(identity.clone());
             st.touched.insert(device.clone());
@@ -1141,6 +1213,7 @@ impl RelayServer {
             st.apply(em, None, None, "");
             if let Some(w) = st.wakes.as_mut() {
                 w.bound(&device, true);
+                w.delegation(&device, until); // §7.4, W§4.3: a registration follows the delegation presented now
             }
             let em = st.authority.advance_to(now_s());
             st.apply_authority(em);
@@ -1181,11 +1254,17 @@ impl RelayServer {
                             // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The
                             // type is read before verification to choose, and it is the verified payload's own.
                             let acted_on = claimed_type(&t).is_some_and(|c| ACTED_ON.contains(&c.as_str()));
-                            let sem = dsip_schema::SemanticContext {
-                                supported: st.supported.clone(),
-                                addressed_as: acted_on.then(|| vec![st.key.did()]),
-                                delegation_lifetime: st.delegation_lifetime.clone(),
-                                ..Default::default()
+                            // §13.2: a hello on an established connection is judged as the first one was
+                            let again = claimed_type(&t).as_deref() == Some("hello");
+                            let sem = if again {
+                                st.hello_context()
+                            } else {
+                                dsip_schema::SemanticContext {
+                                    supported: st.supported.clone(),
+                                    addressed_as: acted_on.then(|| vec![st.key.did()]),
+                                    delegation_lifetime: st.delegation_lifetime.clone(),
+                                    ..Default::default()
+                                }
                             };
                             let verdict = {
                                 let State { resolver, web, seen, revocations, .. } = &mut *st;
@@ -1194,7 +1273,7 @@ impl RelayServer {
                             match verdict {
                                 Ok(inb) => {
                                     if inb.verified.msg_type() == "hello" {
-                                        tracing::info!("{peer}: re-hello ignored (binding unchanged)");
+                                        st.hello_again(&device, &identity, &inb, peer);
                                     } else if inb.verified.msg_type() == "delegation-revocation" {
                                         // signed by the identity key, not the bound device: handled before the signer check
                                         st.revoke(&device, &inb);
@@ -1218,8 +1297,9 @@ impl RelayServer {
                                         _ => code,
                                     };
                                     // a refusal that follows the signer's binding (stage 7b) can name what it answers
+                                    // and so can the refusal of a hello sent again: the binding it would have replaced stays
                                     let misdirected = v.code == Some(dsip_core::RejectCode::Misdirected);
-                                    let answers = misdirected.then(|| claimed_id(&t)).flatten();
+                                    let answers = (misdirected || again).then(|| claimed_id(&t)).flatten();
                                     let f = st.error_frame(&device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&detail));
                                     st.deliver(&device, &f);
                                 }

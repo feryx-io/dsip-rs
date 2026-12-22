@@ -37,7 +37,8 @@ export type Emission =
     | { drop: "ended-session" | "not-a-party" | "duplicate-introduction" | "unknown-introduction" | "stale-update-reply" | "unknown-about" | "leg-terminated" | "not-attempt-scoped" }
     | { deliver: { leg: string; type: string; reason?: string; id?: string } }
     | { dequeue: { to: string; type: string; why: "expired" | "cancelled" } }
-    | { forward: { type: string; status?: string; reason?: string; from: string } };
+    | { forward: { type: string; status?: string; reason?: string; from: string } }
+    | { unbound: { device: string; identity: string; why: "delegation-expired" | "delegation-revoked" } };
 
 /** The §12.9 timers. */
 export type TimerName = "T-Establish" | "T-Ring" | "T-Queue" | "T-Ring-Local";

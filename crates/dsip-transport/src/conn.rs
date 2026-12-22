@@ -153,17 +153,7 @@ impl Connection {
 
         // Client hello (§13.2). It names the URI it is sent to (spec-gap 219): `p.url`, the configured or resolved URL,
         // also when a `Dialer` supplied the stream; without a query or a fragment (`dialled_uri`).
-        let now = now_s();
-        let id = Ulid::generate();
-        let mut hello = json!({
-            "dsip": dsip_core::version::version_block(&p.supported, &[]),
-            "type": "hello", "id": id.as_str(), "from": p.device.did(), "uri": dsip_core::hello_uri::dialled_uri(&p.url),
-            "bindings": [BINDING], "issued_at": now, "expires_at": now + 30,
-        });
-        if let Some(obo) = &p.on_behalf_of {
-            hello["on_behalf_of"] = obo.clone().into();
-        }
-        let env = sign_bytes(&serde_json::to_vec(&hello)?, p.device, &p.device.kid(), p.delegations.clone());
+        let (id, env) = Self::client_hello(p)?;
         ws.send(WsMessage::Text(env.frame().into())).await?;
 
         // Relay hello: first text frame, verified, bound via in_reply_to (§20.5)
@@ -201,6 +191,45 @@ impl Connection {
             last_activity: tokio::time::Instant::now(),
             unanswered: None,
         })
+    }
+
+    /// A client `hello` for `p`, signed now: its id and the envelope (§13.2).
+    fn client_hello(p: &ConnectParams<'_>) -> Result<(Ulid, Envelope)> {
+        let now = now_s();
+        let id = Ulid::generate();
+        let mut hello = json!({
+            "dsip": dsip_core::version::version_block(&p.supported, &[]),
+            "type": "hello", "id": id.as_str(), "from": p.device.did(), "uri": dsip_core::hello_uri::dialled_uri(&p.url),
+            "bindings": [BINDING], "issued_at": now, "expires_at": now + 30,
+        });
+        if let Some(obo) = &p.on_behalf_of {
+            hello["on_behalf_of"] = obo.clone().into();
+        }
+        Ok((id, sign_bytes(&serde_json::to_vec(&hello)?, p.device, &p.device.kid(), p.delegations.clone())))
+    }
+
+    /// Say `hello` again on this established connection, presenting `p.delegations`: the server replaces the binding,
+    /// which then lasts as long as the delegation presented now. Returns the `hello`'s id. The answer, when one
+    /// comes, arrives among the frames of [`Connection::recv`] and is the caller's to pick out by `in_reply_to` and
+    /// to check with [`Connection::hello_answer`]; a server from before this rule sends none.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — a device renews by
+    /// sending `hello` again with its new delegation; §13.2 (a `hello` on an established connection replaces the
+    /// prior binding).
+    pub async fn hello_again(&mut self, p: &ConnectParams<'_>) -> Result<String> {
+        let (id, env) = Self::client_hello(p)?;
+        self.send(&env).await?;
+        Ok(id.to_string())
+    }
+
+    /// Whether `frame` is this server's `hello` answering the one sent again with id `sent`: verified like the first
+    /// (it echoes the id, §20.5) and from the same server.
+    ///
+    /// Spec: §13.2, §20.5.
+    pub fn hello_answer(&self, frame: &str, sent: &str, resolver: &dyn Resolver, supported: &Supported) -> bool {
+        let sem = SemanticContext { supported: supported.clone(), sent_hello_id: Some(sent.to_string()), ..Default::default() };
+        verify_frame(frame, now_s(), resolver, &[], &mut SeenIds::default(), &sem)
+            .is_ok_and(|inbound| inbound.verified.msg_type() == "hello" && inbound.verified.identity == self.relay.did)
     }
 
     /// Send one envelope as one text frame. Enforces the size cap before sending.

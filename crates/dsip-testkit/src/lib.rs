@@ -263,6 +263,11 @@ impl Device {
         }
     }
 
+    /// Whether an event taken and not yet passed over by [`Device::expect`] satisfies `f`.
+    pub fn backlog_has(&self, f: impl Fn(&AgentEvent) -> bool) -> bool {
+        self.backlog.iter().any(f)
+    }
+
     /// Take events for `d`, keeping them for the next [`Device::expect`]: a device that is not waiting still answers
     /// its relay and runs its timers only while something drives it.
     pub async fn pump(&mut self, d: Duration) {

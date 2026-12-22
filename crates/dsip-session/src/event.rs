@@ -185,6 +185,22 @@ pub enum LocalEvent {
         /// Grant id to issue on match.
         grant_id: String,
     },
+    /// A delegation of `device` for `identity` verified: the link from the device to the identity is made, or
+    /// renewed, and lasts until `until`, the delegation's `expires_at` (§7.4; 2.0, spec-gap 234). Emits nothing.
+    Delegation {
+        /// Device DID.
+        device: String,
+        /// The identity it acts for.
+        identity: String,
+        /// The delegation's `expires_at`.
+        until: i64,
+    },
+    /// A revocation that covers `device`'s delegation is held: its link ends now (§7.4; 2.0, spec-gap 234). Emits
+    /// nothing.
+    Revocation {
+        /// Device DID.
+        device: String,
+    },
 }
 
 impl LocalEvent {
@@ -198,7 +214,9 @@ impl LocalEvent {
             | LocalEvent::RenewGrant { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
-            | LocalEvent::IssueToken { .. } => "",
+            | LocalEvent::IssueToken { .. }
+            | LocalEvent::Delegation { .. }
+            | LocalEvent::Revocation { .. } => "",
             LocalEvent::PlaceCall { session, .. }
             | LocalEvent::Cancel { session }
             | LocalEvent::Hangup { session, .. }
@@ -557,6 +575,31 @@ impl std::fmt::Display for DequeueReason {
     }
 }
 
+/// Why a relay ended a binding on its own (§7.4, §13.2; 2.0, spec-gap 234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnboundReason {
+    /// The clock reached the `expires_at` of the delegation the device bound with.
+    DelegationExpired,
+    /// The relay holds a revocation that covers that delegation.
+    DelegationRevoked,
+}
+
+impl UnboundReason {
+    /// `delegation-expired` | `delegation-revoked`, as the vectors write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnboundReason::DelegationExpired => "delegation-expired",
+            UnboundReason::DelegationRevoked => "delegation-revoked",
+        }
+    }
+}
+
+impl std::fmt::Display for UnboundReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Everything the engine can emit.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Emission {
@@ -634,6 +677,15 @@ pub enum Emission {
         /// The attempt it belongs to: what a host needs to find the initiator when no frame is in hand (an outcome
         /// reached on a clock advance, spec-gap 132). Not part of the vector emission shape.
         session: String,
+    },
+    /// Relay: a binding ended with the delegation behind it (§7.4, §13.2; 2.0, spec-gap 234).
+    Unbound {
+        /// The device that was bound.
+        device: String,
+        /// The identity it was bound for.
+        identity: String,
+        /// Why.
+        why: UnboundReason,
     },
 }
 
@@ -735,6 +787,7 @@ impl Emission {
                 o.insert("from".into(), from.clone().into());
                 json!({ "forward": o })
             }
+            Emission::Unbound { device, identity, why } => json!({"unbound": {"device": device, "identity": identity, "why": why.as_str()}}),
         }
     }
 }

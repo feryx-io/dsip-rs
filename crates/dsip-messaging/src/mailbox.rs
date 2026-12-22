@@ -7,7 +7,9 @@
 //! hub match), M§11.2 (ephemeral never stored), M§12.2 (archive first-wins, refused in `queue`),
 //! M§14.2 (first-contact authorization, `origin` on hub-forwarded welcomes), M§15.5 (unknown recipients),
 //! M§5.2 (forwarding an owner device's deposit to its group's hub), M§5.6 and M§8.4 (the blob endpoint —
-//! [`blob_put`], [`blob_get`]).
+//! [`blob_put`], [`blob_get`]), M§4.3 with §7.4 (2.0, spec-gap 234: a device's access lasts as long as the delegation
+//! it bound with — at its `expires_at` the live binding is closed and the device's owner operations are refused
+//! `policy.blocked` until it binds again with one that verifies; registration and KeyPackages stay).
 //!
 //! Impl: cursors are `c:` plus 16 lowercase hex digits of a per-mailbox counter; a grant is
 //! presented already verified (signature checks are the envelope pipeline's job), and so is an `origin`
@@ -29,6 +31,12 @@ pub const KEY_PACKAGES_PER_DEVICE: i64 = 100;
 ///
 /// Spec: M§14.2 condition 2.
 pub const MESSAGE_GRANT_SCOPES: &[&str] = &["dsip.message", "dsip.invite"];
+
+/// The steps an owner device makes: each is refused `policy.blocked` once the delegation the device bound with has
+/// ended.
+///
+/// Spec: M§4.3, §7.4 (2.0, spec-gap 234).
+pub const OWNER_OPERATIONS: &[&str] = &["sync", "config", "archive", "kp_upload", "forward", "forward_failed"];
 
 /// Maximum distance between a hub-forwarded welcome's `origin` and the hub deposit, seconds.
 ///
@@ -130,6 +138,10 @@ pub struct Mailbox {
     /// (`mailbox-config` `introductions`, M§5.7, spec-gap 239): id → that identity.
     #[serde(default)]
     introductions: BTreeMap<String, String>,
+    /// Owner device → the `expires_at` of the delegation it bound with (M§4.3, §7.4; spec-gap 234). A device not
+    /// listed has no end. Kept across a restart.
+    #[serde(default)]
+    link_until: BTreeMap<String, i64>,
     /// Cursors stored and dropped since the host last saved them ([`Mailbox::changes`]): not state.
     #[serde(skip)]
     changes: Changes,
@@ -240,6 +252,10 @@ impl Mailbox {
             intro_log: HashMap::new(),
             introductions_sent: Vec::new(),
             introductions: BTreeMap::new(),
+            link_until: ctx["delegation_until"]
+                .as_object()
+                .map(|m| m.iter().filter_map(|(d, t)| Some((d.clone(), t.as_i64()?))).collect())
+                .unwrap_or_default(),
             changes: Changes::default(),
         }
     }
@@ -285,6 +301,11 @@ impl Mailbox {
     /// Apply one event and return what the mailbox emits.
     pub fn step(&mut self, ev: &Value) -> Vec<Value> {
         let Some((name, e)) = ev.as_object().and_then(|m| m.iter().next()) else { return vec![] };
+        if OWNER_OPERATIONS.contains(&name.as_str()) && self.delegation_ended(e["device"].as_str().unwrap_or("")) {
+            // M§4.3 (2.0, spec-gap 234): access lasts as long as the delegation the device bound with; refused
+            // before anything else is looked at, and nothing else about the device changes
+            return Self::error(&e["device"], &e["id"], "policy.blocked");
+        }
         match name.as_str() {
             "advance" => self.advance(e.as_i64().unwrap_or(0)),
             "welcome" => self.welcome(e),
@@ -305,6 +326,14 @@ impl Mailbox {
             "archive" => self.archive(e),
             "kp_upload" => self.kp_upload(e),
             "kp_fetch" => self.kp_fetch(e),
+            "delegation" => {
+                // M§4.3, §7.4 (2.0, spec-gap 234): the device bound again with a delegation that verified. Only the
+                // end moves: a live binding still comes from a `sync` with `live: true`
+                if let (Some(device), Some(until)) = (e["device"].as_str(), e["until"].as_i64()) {
+                    self.link_until.insert(device.to_string(), until);
+                }
+                vec![]
+            }
             "restart" => {
                 // spec-gap 59: everything durable survives; live bindings are connections and do not
                 if let Some(m) = Mailbox::from_full_state(&self.full_state()) {
@@ -314,6 +343,18 @@ impl Mailbox {
             }
             _ => vec![],
         }
+    }
+
+    /// Whether the delegation `device` bound with has ended at the mailbox's clock (M§4.3, §7.4; spec-gap 234).
+    fn delegation_ended(&self, device: &str) -> bool {
+        self.link_until.get(device).is_some_and(|until| *until <= self.now)
+    }
+
+    /// When the delegation `device` bound with ends, if the mailbox was told ([`Mailbox::step`] `delegation`).
+    ///
+    /// Spec: M§4.3, §7.4 (2.0, spec-gap 234).
+    pub fn delegation_until(&self, device: &str) -> Option<i64> {
+        self.link_until.get(device).copied()
     }
 
     fn error(to: &Value, id: &Value, reason: &str) -> Vec<Value> {
@@ -490,6 +531,14 @@ impl Mailbox {
     fn advance(&mut self, n: i64) -> Vec<Value> {
         self.now += n;
         let now = self.now;
+        // M§4.3, §7.4 (2.0, spec-gap 234): a live binding ends with the delegation it was made with, devices in DID
+        // order, first in what this advance emits. Registration, KeyPackages and acknowledgements stay.
+        let ended: Vec<String> = self.bound.iter().filter(|d| self.delegation_ended(d)).cloned().collect();
+        let mut out = vec![];
+        for d in ended {
+            self.bound.remove(&d);
+            out.push(json!({"close": {"device": d, "reason": "delegation-expired"}}));
+        }
         self.drop_items(|it| it.expires_at.is_none_or(|t| t > now)); // §19.4: held until the envelope expires (at expires_at, spec-gap 141)
         let expired: Vec<String> = self
             .groups
@@ -502,7 +551,7 @@ impl Mailbox {
             self.groups.remove(&g);
             self.drop_items(|it| !(it.group == g && it.class != "archive"));
         }
-        vec![]
+        out
     }
 
     fn welcome(&mut self, e: &Value) -> Vec<Value> {
