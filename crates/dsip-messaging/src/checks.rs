@@ -573,6 +573,34 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
 }
 
+/// Whether a device answers an introduction that names a predecessor group with a grant of its own accord:
+/// `identity` (the introduction's sender, verified), `successor_of` (from its sealed plaintext), `group?
+/// {roster: [identity]}` (the group of that id this device holds, with its last roster), `vouched? [identity]`
+/// (identities this device already granted for this predecessor) and `blocked? [identity]` (the owner's block list).
+///
+/// Spec: M§7.5 "The member's device vouches" (2.0, spec-gap 226) — in order: the sender is blocked
+/// (`successor-blocked`); the device holds no group of that id (`successor-unknown-group`); the sender is not in the
+/// last roster held for it (`successor-not-a-member`); the device already granted that identity for that predecessor
+/// (`successor-already-vouched`); else `accept`. On any refusal the device gives nothing of its own accord and the
+/// introduction is treated as any other from that sender (M§14.1).
+pub fn check_successor_introduction(inp: &Value) -> Value {
+    let who = &inp["identity"];
+    let lists = |v: &Value| v.as_array().is_some_and(|a| a.contains(who));
+    if lists(&inp["blocked"]) {
+        return reject("successor-blocked", None);
+    }
+    let Some(group) = inp.get("group").filter(|g| !g.is_null()) else {
+        return reject("successor-unknown-group", None);
+    };
+    if !lists(&group["roster"]) {
+        return reject("successor-not-a-member", None);
+    }
+    if lists(&inp["vouched"]) {
+        return reject("successor-already-vouched", None);
+    }
+    accept()
+}
+
 /// Whether a proposal may travel on its own: `proposer {identity, device}`, `type` (`remove`, `add`, `update`, `psk`,
 /// `reinit`, `external-init`, `group-context-extensions`, or any other name) and `target? {identity, device}` (the leaf
 /// a `remove` names).

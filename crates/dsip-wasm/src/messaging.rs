@@ -18,7 +18,7 @@ use dsip_core::keys::KeyPair;
 use dsip_messaging_device::blob::Tried;
 use dsip_messaging_device::messenger::{Error, Messenger as Inner};
 use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorded, Conversation, FetchDecision, Hub,
-                            RecordingAccepted, SealedBlob, TreeFetch, TreeUpload};
+                            Introduction, RecordingAccepted, SealedBlob, SuccessorGrants, TreeFetch, TreeUpload};
 
 use crate::types::{ByIdentity, Events, Grants, Json, Outages, RelayHello};
 use crate::js;
@@ -137,17 +137,79 @@ impl Messenger {
 
     /// Create the successor of `dead` (M§7.5) once its hub has been unreachable past the threshold: a group for the
     /// same conversation hubbed at this identity's mailbox, `successor_of` naming the dead group, re-adding the dead
-    /// group's last roster from `key_packages` (`{identity: key-packages answer}`, fetched with `successor_of`,
-    /// M§7.5 spec-gap 61). When this device already converged on a successor, that one is used. The pending items
-    /// follow once the successor holds its members (M§9.4). Frames.
+    /// group's last roster from `key_packages` (`{identity: key-packages answer}`, each fetched with the grant held
+    /// from that member, M§7.5 spec-gap 226: [`Messenger::successor_grants`] says which are still to come). When this
+    /// device already converged on a successor, that one is used. The pending items follow once the successor holds
+    /// its members (M§9.4). Frames.
     pub fn create_successor(&mut self, dead: &str, key_packages: Ts<ByIdentity>, now: f64) -> Result<Vec<String>, JsValue> {
         self.0.create_successor(dead, &lenient(&key_packages).0, now).map_err(js_err)
     }
 
-    /// The hand-over to a successor could not be done (the peers' KeyPackages could not be fetched): retried with the
-    /// §13.2 backoff (M§9.4, spec-gap 72).
+    /// The hand-over to a successor could not be done (the peers' KeyPackages could not be fetched, or their grants
+    /// have not arrived): retried with the §13.2 backoff (M§9.4, spec-gap 72).
     pub fn successor_failed(&mut self, dead: &str) {
         self.0.successor_failed(dead)
+    }
+
+    /// What creating the successor of `dead` still waits for (M§7.5, spec-gap 226): `{ask, waiting}`, the members
+    /// this identity holds no live grant from. Each of `ask` is sent a sealed introduction
+    /// ([`Messenger::introduce_successor`]); those of `waiting` were sent one whose grant has not arrived. Both empty:
+    /// the successor can be created.
+    pub fn successor_grants(&mut self, dead: &str, now: f64) -> Result<Ts<SuccessorGrants>, JsValue> {
+        obj(&self.0.successor_grants(dead, now))
+    }
+
+    /// A sealed introduction to `target`, a member of the dead group `dead`, whose sealed plaintext names that group
+    /// beside `purpose` (M§7.5, M§14.1, spec-gap 226): `{id, envelope, send}`. The host sends `send` to this
+    /// identity's own mailbox, then deposits `envelope` at `target`'s as an `introduction`
+    /// ([`Messenger::first_contact_frame`]), and says [`Messenger::successor_ask_failed`] when it could not. It is
+    /// sealed to the key agreement key held for `target` ([`Messenger::hold_key_record`],
+    /// [`Messenger::hold_key_agreement`], [`Messenger::add_document`]).
+    pub fn introduce_successor(&mut self, target: &str, dead: &str, purpose: &str, now: f64) -> Result<Ts<Introduction>, JsValue> {
+        obj(&self.0.introduce_successor(target, dead, purpose, now).map_err(js_err)?)
+    }
+
+    /// The introduction [`Messenger::introduce_successor`] made for `target` could not be deposited: it is asked
+    /// again (M§7.5, spec-gap 226).
+    pub fn successor_ask_failed(&mut self, dead: &str, target: &str) {
+        self.0.successor_ask_failed(dead, target)
+    }
+
+    /// The dead groups whose successor waits for a grant from `by` (M§7.5, spec-gap 226): when a grant from it
+    /// arrives (`{ui: "granted", by}`), the host tries each again.
+    pub fn successors_waiting_on(&self, by: &str) -> Vec<String> {
+        self.0.successors_waiting_on(by)
+    }
+
+    /// The grant `{ui: "successor_vouched", to, of, envelope}` carried could not be deposited at `to`'s mailbox: its
+    /// next introduction naming the dead group `of` is answered again (M§7.5, spec-gap 226).
+    pub fn vouch_failed(&mut self, of: &str, to: &str) {
+        self.0.vouch_failed(of, to)
+    }
+
+    /// The owner's block list, by identity, replacing the one held (M§7.5, spec-gap 226: an introduction from a
+    /// blocked identity is never answered of the device's own accord).
+    pub fn set_blocked(&mut self, identities: Vec<String>) {
+        self.0.set_blocked(&identities)
+    }
+
+    /// A first-contact deposit of `class` `introduction` or `grant` for `recipient` (M§14.1, spec-gap 54), to send on
+    /// a connection to `recipient`'s mailbox `to_mailbox`; the mailbox answers on that connection.
+    pub fn first_contact_frame(&self, to_mailbox: &str, class: &str, recipient: &str, envelope: &str, now: f64) -> String {
+        self.0.first_contact_frame(to_mailbox, class, recipient, envelope, now)
+    }
+
+    /// Hold a key record (§7.2), unpadded base64url, as a verified hint's credential bundle carries it (DHT Hints
+    /// Profile §5): an introduction to its `did:dsip` is sealed to its `#ka` (§7.3). It counts only for the DID it
+    /// hashes to. Whether it is a key record.
+    pub fn hold_key_record(&mut self, record: &str) -> bool {
+        self.0.hold_key_record(record)
+    }
+
+    /// Hold another identity's key agreement delegation (as its hint carries it), when it verifies: introductions to
+    /// it are sealed to that key from now on (§7.3, spec-gap 179). Whether it was taken.
+    pub fn hold_key_agreement(&mut self, credential: Ts<Json>, now: f64) -> bool {
+        credential.to_rust().is_ok_and(|c| self.0.hold_key_agreement(&c.0, now as i64))
     }
 
     /// Add one device of this identity (M§12.3, M§6.7) to `gid` from its mailbox's `key-packages` answer (only the
@@ -419,8 +481,8 @@ impl Messenger {
 
     /// A `key-package-fetch` for `target` to send on a connection to `to_mailbox` (M§5.5), presenting the grant
     /// held from `target` if any (M§14.2).
-    /// `successor_of` names the dead group a successor is created for: the target's mailbox serves it without a
-    /// grant when that group is registered for the target (M§7.5, spec-gap 61).
+    /// `successor_of` names the dead group a successor is created for; a mailbox gives it no weight (M§7.5,
+    /// spec-gap 226).
     pub fn fetch_frame(&mut self, to_mailbox: &str, target: &str, now: f64, successor_of: Option<String>) -> String {
         self.0.fetch_frame(to_mailbox, target, now, successor_of)
     }

@@ -906,6 +906,14 @@ function holdPeerKeys(p) {
   if (!engine || !p) return;
   if (p.keys?.length) engine.ep.hold_key_records(p.keys);
   if (p.key_agreement) engine.ep.hold_key_agreement(p.key_agreement, now());
+  holdPeerKeysForMessaging(p);
+}
+
+/** The same for the messaging device: a sealed introduction it makes (M§7.5, M§14.1) goes to that key (§7.3). */
+function holdPeerKeysForMessaging(p) {
+  if (!messenger || !p) return;
+  for (const k of p.keys || []) messenger.hold_key_record(k);
+  if (p.key_agreement) messenger.hold_key_agreement(p.key_agreement, now());
 }
 
 /** Route a call (or an introduction, keyed by the peer's DID) through another relay: the shared connection there
@@ -1844,6 +1852,7 @@ async function startMessagingNow() {
   clearInterval(messagingTick);
   messagingTick = setInterval(() => { if (messenger === m && mailboxInfo) driveMailbox(m.tick(now())).catch(() => {}); }, 5000);
   for (const d of Object.values(documents)) messenger.add_document(d);
+  for (const p of Object.values(peerKeys)) holdPeerKeysForMessaging(p);   // §7.2: a messenger starts holding no one's key record
   // Every callback belongs to this connection: a restart replaces `mailboxConn`, and the old socket's late close or
   // frame must not touch the state of the new one.
   const m = messenger;
@@ -2008,7 +2017,7 @@ function onMessagingUi(e) {
   const sec = { joined: 'M§6.6', committed: 'M§6.5', personal: 'M§7.1', message: 'M§8.1', sent: 'M§9.2', receipt: 'M§10.2', receipt_sent: 'M§10.2', epoch: 'M§7.3', removed: 'M§7.3',
     key_packages_uploaded: 'M§5.5', archive_key: 'M§12.1', archive_key_created: 'M§12.1', granted: 'M§14.1', request: 'M§14.1', duplicate: 'M§8.5', self: 'spec-gap 47', hold: 'M§6.5', released: 'M§6.5', conflict: 'M§6.5',
     archive: 'M§12.2', archived: 'M§12.2', archive_held: 'M§12.3', history: 'M§12.3', history_receipt: 'M§12.2', history_applied: 'M§12.2', read_private_kept: 'M§10.5',
-    call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
+    call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_vouched: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
     gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4' }[e.ui] || 'M§';
   const fields = Object.entries(e).filter(([k]) => k !== 'ui' && k !== 'text' && k !== 'object').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v) : JSON.stringify(v)}`).join(' ');
   log(`◇ ${e.ui} ${fields}`, sec);
@@ -2040,7 +2049,12 @@ function onMessagingUi(e) {
   if (e.ui === 'successor') { if (activeConv === e.of) activeConv = e.group; notify(`the conversation continues in a successor group (its old hub is gone, M§7.5)`); }
   if (e.ui === 'history') notify(`history: ${e.from === identity.identity ? 'you' : nameOf(e.from) || short(e.from)} #${e.seq}`);
   if (e.ui === 'request') notify(`Message request from ${short(e.from)}: see Messages`);
-  if (e.ui === 'granted') notify(`${nameOf(e.by) || short(e.by)} granted you dsip.message`);
+  if (e.ui === 'granted') {
+    notify(`${nameOf(e.by) || short(e.by)} granted you dsip.message`);
+    // M§7.5 (spec-gap 226): a successor that waited for this member's grant is tried again
+    for (const dead of messenger.successors_waiting_on(e.by)) if (successorDues.has(dead)) setTimeout(() => successorDue(successorDues.get(dead)), 0);
+  }
+  if (e.ui === 'successor_vouched') setTimeout(() => depositVouch(e), 0);
 }
 
 /** Wait for one Messenger emission on the mailbox connection. */
@@ -2063,9 +2077,9 @@ async function peerMailbox(did) {
 }
 const peerMailboxEntry = peerMailbox;
 
-/** A short-lived connection to another mailbox for one `key-package-fetch` (M§5.5): bound with our hello, the
- *  answer returned, closed. */
-function fetchFromMailbox(mb, target, successorOf) {
+/** A short-lived connection to another mailbox for one exchange: bound with our hello, `send(r)` sends the request,
+ *  `answer(text)` reads each frame that comes back and returns `{value}` or `{error}` when it is the answer; closed. */
+function mailboxExchange(mb, send, answer) {
   return new Promise((resolve, reject) => {
     let done = false;
     const finish = (fn) => { if (!done) { done = true; r.close(); fn(); } };
@@ -2073,23 +2087,54 @@ function fetchFromMailbox(mb, target, successorOf) {
       bound: (info) => {
         if (info.did !== mb.did) return finish(() => reject(new Error(`their mailbox is ${short(info.did)}, not ${short(mb.did)}`)));
         log(`← hello        their mailbox ${short(info.did)} bound us (in_reply_to matched)`, 'M§4.3 · §20.5');
-        r.send(messenger.fetch_frame(mb.did, target, now(), successorOf));
-        log(`→ key-package-fetch for ${short(target)} to their mailbox${heldGrantFrames()[target] ? ', presenting their grant' : ', no grant held'}`, 'M§5.5 · M§14.2');
+        send(r);
       },
       refused: (x) => finish(() => reject(new Error(`their mailbox's hello rejected: ${x.code}`))),
       rejected: (code) => finish(() => reject(new Error(`their mailbox refused our hello: ${code}`))),
       frame: (text) => {
-        for (const e of messenger.inbound(text, now())) {
-          if ('key_packages' in e) return finish(() => resolve(e.key_packages));
-          if ('error' in e) return finish(() => reject(new Error(e.error)));
-          if ('rejected' in e) return finish(() => reject(new Error(`frame rejected: ${e.rejected.code}`)));
-        }
+        const got = answer(text);
+        if (got) finish(() => ('error' in got ? reject(new Error(got.error)) : resolve(got.value)));
       },
       closed: () => { if (!done) finish(() => reject(new Error('their mailbox closed the connection'))); },
       dropped: () => {},
     }, now);
     r.connect();
     setTimeout(() => finish(() => reject(new Error('their mailbox did not answer in 15 s'))), 15000);
+  });
+}
+
+/** One `key-package-fetch` at another mailbox (M§5.5), presenting the grant held from `target` (M§14.2): its answer.
+ *  `successorOf` names the dead group a successor is created for; a mailbox gives it no weight (M§7.5, spec-gap 226). */
+function fetchFromMailbox(mb, target, successorOf) {
+  return mailboxExchange(mb, (r) => {
+    r.send(messenger.fetch_frame(mb.did, target, now(), successorOf));
+    log(`→ key-package-fetch for ${short(target)} to their mailbox${successorOf ? ', presenting the grant held from them' : heldGrantFrames()[target] ? ', presenting their grant' : ', no grant held'}`, 'M§5.5 · M§14.2');
+  }, (text) => {
+    for (const e of messenger.inbound(text, now())) {
+      if ('key_packages' in e) return { value: e.key_packages };
+      if ('error' in e) return { error: e.error };
+      if ('rejected' in e) return { error: `frame rejected: ${e.rejected.code}` };
+    }
+    return null;
+  });
+}
+
+/** Deposit an introduction or a grant (`cls`) for `recipient` at its mailbox `mb` (M§14.1, spec-gap 54): resolves when
+ *  the mailbox answers `accepted`, rejects with its reason otherwise. */
+function depositFirstContact(mb, cls, recipient, envelope) {
+  const m = messenger;
+  let id = null;
+  return mailboxExchange(mb, (r) => {
+    const frame = m.first_contact_frame(mb.did, cls, recipient, envelope, now());
+    id = payloadOf(frame).id;
+    r.send(frame);
+    log(`→ deposit      (${cls}) for ${short(recipient)} to their mailbox`, 'M§14.1');
+  }, (text) => {
+    // the Messenger verifies the frame; the answer to a deposit it does not track is read here
+    for (const e of m.inbound(text, now())) if ('rejected' in e) return { error: `frame rejected: ${e.rejected.code}` };
+    const p = payloadOf(text);
+    if (p.in_reply_to !== id) return null;
+    return p.type === 'accepted' ? { value: true } : { error: `${cls} refused: ${p.reason || p.type}` };
   });
 }
 
@@ -2212,16 +2257,62 @@ function rosterLine(r) {
   return parts.join('; ');
 }
 
-/** M§9.4 → M§7.5: a group's hub has been unreachable past the threshold. Fetch the KeyPackages of the other
- *  identities of its last roster from their mailboxes, `successor_of` naming the dead group (served without a grant
- *  when the group is registered for them, spec-gap 61), and create the successor at our own mailbox; the pending items
- *  follow once it holds its members. A failure is retried with the §13.2 backoff (spec-gap 72). */
+/** The purpose a successor's creator states to a member it holds no grant from (M§7.5, spec-gap 226); the dead group
+ *  is named beside it in the sealed plaintext. */
+const SUCCESSOR_PURPOSE = 'Re-forming a conversation whose mailbox service is gone';
+
+/** M§9.4 → M§7.5: a group's hub has been unreachable past the threshold. A mailbox gives `successor_of` no weight
+ *  (spec-gap 226), so each member of the last roster we hold no live grant from is first sent a sealed introduction
+ *  naming the dead group, deposited at its mailbox; its device answers with a grant of its own accord, which arrives
+ *  through our mailbox (`granted`). Once every such grant is held, fetch their KeyPackages with it and create the
+ *  successor at our own mailbox; the pending items follow once it holds its members. Until then, and on a failure,
+ *  it is retried with the §13.2 backoff (spec-gap 72), and at once when a grant arrives. */
 const successorBusy = new Set();
+const successorAgain = new Set();                // dead groups a grant arrived for while their successor was being worked on
+const successorDues = new Map();                 // dead group → the engine's last `successor_due` for it
 async function successorDue(d) {
-  if (successorBusy.has(d.group)) return;
+  successorDues.set(d.group, d);
+  if (successorBusy.has(d.group)) { successorAgain.add(d.group); return; }
   successorBusy.add(d.group);
+  const m = messenger;
   try {
     log(`hub of ${short(d.group)} unreachable past the threshold: creating its successor${d.peers.length ? ` with ${d.peers.map((p) => nameOf(p) || short(p)).join(', ')}` : ''}`, 'M§9.4 · M§7.5');
+    if (m.conversations(now()).some((c) => c.predecessors.includes(d.group))) {
+      // already converged on one (ours, or one we were welcomed to): it is used, and nobody is asked or fetched from
+      await driveMailbox(m.create_successor(d.group, {}, now()).map((f) => ({ send: f })));
+      successorDues.delete(d.group);
+      return;
+    }
+    let need = m.successor_grants(d.group, now());
+    if (need.ask.length || need.waiting.length) {
+      // a grant of theirs the calling engine holds counts (§19.4); only for those the Messenger holds no live one from
+      const held = heldGrantFrames();
+      m.set_grants(Object.fromEntries([...need.ask, ...need.waiting].filter((p) => held[p]).map((p) => [p, held[p]])));
+      need = m.successor_grants(d.group, now());
+    }
+    const waiting = [...need.waiting];
+    for (const peer of need.ask) {
+      try {
+        const mb = await peerMailbox(peer);   // their hint's key record too: the introduction is sealed to its key
+        if (!mb) throw new Error('no mailbox found for them');
+        const intro = m.introduce_successor(peer, d.group, SUCCESSOR_PURPOSE, now());
+        // M§14.1 (spec-gap 81): our own mailbox is told first, so the grant that answers is not rate-limited
+        await driveMailbox([intro.send]);
+        await depositFirstContact(mb, 'introduction', peer, intro.envelope);
+        log(`introduction to ${short(peer)} for the successor of ${short(d.group)} accepted by their mailbox: sealed, naming the dead group`, 'M§7.5 · M§14.1');
+      } catch (e) {
+        m.successor_ask_failed(d.group, peer);
+        log(`✗ the introduction to ${short(peer)} for the successor of ${short(d.group)}: ${e.message || e}; asked again`, 'M§7.5');
+      }
+      waiting.push(peer);
+    }
+    if (m !== messenger) return;
+    if (waiting.length) {
+      m.successor_failed(d.group);
+      await driveMailbox([]);   // what was asked is kept
+      log(`successor of ${short(d.group)} waits for grants from ${waiting.map((p) => nameOf(p) || short(p)).join(', ')}: their devices give them unasked`, 'M§7.5');
+      return;
+    }
     /** @type {Record<string, any>} */
     const kps = {};
     for (const peer of d.peers) {
@@ -2230,14 +2321,36 @@ async function successorDue(d) {
       kps[peer] = await fetchFromMailbox(mb, peer, d.group);
       log(`key packages of ${short(peer)} for the successor: ${(kps[peer].key_packages || []).length} one-time${kps[peer].last_resort ? ' + last resort' : ''}`, 'M§7.5');
     }
-    const frames = messenger.create_successor(d.group, kps, now());
+    const frames = m.create_successor(d.group, kps, now());
     await driveMailbox(frames.map((f) => ({ send: f })));
+    successorDues.delete(d.group);
     log(`successor of ${short(d.group)} created at our mailbox; the members are added once the hub holds it`, 'M§7.5');
-    if (activeConv === d.group) activeConv = messenger.conversations(now()).find((c) => c.predecessors.includes(d.group))?.group || activeConv;
+    if (activeConv === d.group) activeConv = m.conversations(now()).find((c) => c.predecessors.includes(d.group))?.group || activeConv;
   } catch (e) {
-    messenger.successor_failed(d.group);
+    m.successor_failed(d.group);
     log(`successor of ${short(d.group)} not created: ${e.message || e}; retried`, 'M§9.4');
-  } finally { successorBusy.delete(d.group); }
+  } finally {
+    successorBusy.delete(d.group);
+    if (successorAgain.delete(d.group) && m === messenger && successorDues.has(d.group)) successorDue(successorDues.get(d.group));
+  }
+}
+
+/** M§7.5 (spec-gap 226): our device answered a sealed introduction that named a dead group it holds, from a member of
+ *  that group's last roster, with a grant, without asking. Deposit it at the creator's mailbox; when that cannot be
+ *  done, the creator's next introduction naming the group is answered again. */
+async function depositVouch(e) {
+  const m = messenger;
+  try {
+    const mb = await peerMailbox(e.to);
+    if (!mb) throw new Error('no mailbox found for them');
+    await depositFirstContact(mb, 'grant', e.to, e.envelope);
+    log(`grant for ${short(e.to)}, who re-forms ${short(e.of)}, accepted by their mailbox: given unasked, valid 7 days`, 'M§7.5');
+  } catch (err) {
+    if (m !== messenger) return;
+    m.vouch_failed(e.of, e.to);
+    await driveMailbox([]);
+    log(`✗ the grant to ${short(e.to)} for the successor of ${short(e.of)}: ${err.message || err}`, 'M§7.5');
+  }
 }
 
 /** Our own identity's KeyPackage directory answer (M§5.5), asked of our mailbox on the bound connection. */
@@ -2730,6 +2843,7 @@ function renderMessages() {
     setSealPresence: async (on) => { settings.seal_presence = !!on; await saveSettings(); },   // applies at the next load
     contactStatus: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.status').textContent || null,
     requests: () => engine.requests(),
+    messageRequests: () => (messenger ? messenger.requests() : {}),   // M§14.1: introductions delivered through the mailbox
     // resolves once the latest contact-file write and the Messenger's latest state are in storage
     saved: () => Promise.all([lastPersist, lastMessengerSave]).then(() => {}),
     links: () => links.map((l) => l.url),

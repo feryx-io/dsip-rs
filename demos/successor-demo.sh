@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# DSIP Messaging Profile 1.0: successor groups when the hub is gone for good (M§7.5; spec-gap 61).
+# DSIP Messaging Profile 2.0: successor groups when the hub is gone for good (M§7.5; spec-gaps 61 and 226).
 #
 # A three-member group is hubbed at a dedicated hub service (moved there by commit, M§7.4). The hub dies and its
 # state is lost, so nothing can be ordered. Bob and Carol each create a successor group at the same moment: same
-# conversation, their own mailbox as hub, the last known roster re-added. KeyPackage fetches and welcomes are admitted
-# because every member mailbox has the dead group registered. Every device checks a successor against the dead group
+# conversation, their own mailbox as hub, the last known roster re-added. A mailbox gives the dead group's id no
+# weight: each creator sends the members it holds no grant from a sealed introduction naming the dead group, their
+# devices (which know its roster) answer with a grant unasked, and the creator fetches KeyPackages and welcomes with
+# those grants. Every device checks a successor against the dead group
 # (creator and members were members) and converges on the lowest group_id: whoever joined or created the other one
 # leaves it. The conversation carries on in one group. Self-verifying.
 set -euo pipefail
@@ -77,6 +79,10 @@ kill -9 "$PID_h"; wait "$PID_h" 2>/dev/null || true; rm -rf "$DIR/mbx-h"
 
 echo "=== Bob and Carol each create a successor at the same moment (M§7.5)"
 echo "successor" >&4; echo "successor" >&5
+# neither holds a grant from the other two: each asks them, and their devices vouch (spec-gap 226)
+wait_for "$DIR/b.log" "^SUCCESSOR waiting of=$PRED for grants from " 30; wait_for "$DIR/c.log" "^SUCCESSOR waiting of=$PRED for grants from " 30
+wait_for "$DIR/a.log" "^VOUCHED $BOB for the successor of $PRED" 30; wait_for "$DIR/a.log" "^VOUCHED $CAROL for the successor of $PRED" 30
+wait_for "$DIR/c.log" "^VOUCHED $BOB for the successor of $PRED" 30; wait_for "$DIR/b.log" "^VOUCHED $CAROL for the successor of $PRED" 30
 wait_for "$DIR/b.log" "^SUCCESSOR (created|exists) group=" 30; wait_for "$DIR/c.log" "^SUCCESSOR (created|exists) group=" 30
 sleep 8
 CREATED=$(grep -hoE "^SUCCESSOR created group=[A-Za-z0-9_-]+" "$DIR/b.log" "$DIR/c.log" | cut -d= -f2)
@@ -111,7 +117,13 @@ for x in a b c; do
   [ "$n" -le 2 ] || { echo "FAIL: $x received a message twice (two groups still live)"; exit 1; }
 done
 if grep -HE "^(\?\?|DROP|ERR)" "$DIR"/[abc].log; then echo "FAIL: a device hit an item it could not process"; exit 1; fi
+# the members' devices answered of their own accord: nobody was shown a request
+if grep -HE "^REQUEST " "$DIR"/[abc].log; then echo "FAIL: a successor's introduction was shown as a request"; exit 1; fi
+for x in a b c; do
+  [ "$(grep -c "first-contact-required" "$DIR/$x.log" || true)" = 0 ] || { echo "FAIL: $x was refused for first contact"; exit 1; }
+done
 for x in a b c; do echo "=== ${NAME[$x]}:"; grep -E "^(SUCCESSOR|LEFT)" "$DIR/$x.log" | sed 's/^/  /'; done
 echo
-echo "PASS: with the hub gone, concurrent successor groups were created, checked against the dead group, and every"
-echo "      member converged on the lowest group_id; the conversation continued in one group."
+echo "PASS: with the hub gone, the members' devices granted each creator unasked, concurrent successor groups were"
+echo "      created with those grants, checked against the dead group, and every member converged on the lowest"
+echo "      group_id; the conversation continued in one group."

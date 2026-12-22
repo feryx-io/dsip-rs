@@ -9,6 +9,26 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The member's device vouches for a successor's creator, not its mailbox** (M§7.5, M§14.2, DSIP spec-gap 226,
+  replacing spec-gap 61's exemption). The mailbox machine gives `successor_of` no weight on a `welcome` or a
+  `key-package-fetch`: a successor's creator presents a grant, as for any add, and so `dsip-mailbox` answers
+  `policy.first-contact-required` without one. New check `successor-introduction`
+  (`dsip_messaging::checks::check_successor_introduction`). A sealed introduction's plaintext may carry
+  `successor_of` beside `purpose` (`first_contact::seal_successor_introduction`; `open_sealed_introduction` returns
+  it). `dsip-messaging-device`: `Messenger::successor_grants` says which members of a dead group are still to grant,
+  `introduce_successor` makes the sealed introduction that names the group, and a device that receives one from an
+  identity of the last roster it holds for that group answers with a `dsip.message` grant valid 7 days without
+  asking its user, once per identity and predecessor (`Ui::SuccessorVouched`, which the host deposits;
+  `vouch_failed`, `set_blocked`, `successors_waiting_on`, `successor_ask_failed`). Any other such introduction is a
+  request like any other. `dsip-messenger`: `Messenger::successor` sends those introductions, reports
+  `Output::SuccessorWaiting` and creates the successor once every member it re-adds has granted (tried again when a
+  grant arrives, and with the outage backoff); it deposits the grants its own device vouches with. `dsip-msg` prints
+  `SUCCESSOR waiting of=… for grants from …` and `VOUCHED … for the successor of …`. The browser client
+  (`web/app.js`) does the same: `dsip-wasm` binds `successor_grants`, `introduce_successor`, `successor_ask_failed`,
+  `successors_waiting_on`, `vouch_failed`, `set_blocked`, `first_contact_frame`, `hold_key_record` and
+  `hold_key_agreement` on its `Messenger`; the page deposits the introductions and the grants at the other side's
+  mailbox on a short-lived connection, and hands the messaging device the key records its hints carry.
+- `spec/` moves to the DSIP commit with the spec-gap 226 vectors (2,992).
 - **The deposit budget** (M§5.1, DSIP spec-gap 227). `MAX_DEPOSIT_BYTES` (294,912) and
   `dsip_messaging::checks::deposit_bulk`: the message check refuses a `deposit` whose bulk values (`mls`, `welcome`,
   `group_info`, `sealed`, `archive`, `origin`, `envelope` and each entry of `grants`, in bytes of UTF-8 as they stand

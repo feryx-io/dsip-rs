@@ -594,6 +594,11 @@ impl SuccessorTracker {
         self.groups.insert(group.to_string(), roster.iter().cloned().collect());
     }
 
+    /// The last roster recorded for `group`, by identity: kept after the device left it or was removed (M§7.5).
+    pub fn roster(&self, group: &str) -> Option<&BTreeSet<String>> {
+        self.groups.get(group)
+    }
+
     /// The successor this device converged on for `predecessor`, if any.
     pub fn successor(&self, predecessor: &str) -> Option<&str> {
         self.winner.get(predecessor).map(String::as_str)

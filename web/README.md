@@ -105,10 +105,12 @@ external commit every group its mailbox holds a GroupInfo for, personal group fi
 (`mailbox.hub-unreachable`, `mailbox.quota-exceeded`, or no answer within 60 s) starts an outage, run by the pinned
 outbox (M§9.4): new content queues behind the pending head, the head is re-deposited as the same bytes with the
 §13.2 backoff, and an `accepted` flushes the rest. When the hub has been gone past the device's threshold (24 h by
-default; `setHubTimeout` changes it), the device fetches the KeyPackages of the dead group's other identities from
-their mailboxes with `successor_of` (served without a grant where the group is registered for them, spec-gap 61),
-creates the successor at its own mailbox for the same conversation, and re-encrypts the pending items into it once
-it holds its members. A device welcomed to a successor checks it by the pinned tracker (its creator, leaf 0, was in
+default; `setHubTimeout` changes it), the device re-forms the group. A mailbox gives `successor_of` no weight
+(spec-gap 226), so each of the dead group's other identities the device holds no live grant from is first sent a
+sealed introduction naming the dead group, deposited at its mailbox; that member's device, which knows the roster,
+answers with a grant without asking its user and deposits it at the creator's mailbox. With every grant held the
+device fetches their KeyPackages, creates the successor at its own mailbox for the same conversation, and
+re-encrypts the pending items into it once it holds its members. A device welcomed to a successor checks it by the pinned tracker (its creator, leaf 0, was in
 the dead group, and it adds nobody new) and joins, declines, or leaves a higher one so that everyone converges on
 the lowest group id (M§7.5). The thread keeps the dead group's history before the successor's, and the dead group is
 no longer listed. An identity that moves to another mailbox registers every group it is in there and syncs it from
@@ -226,7 +228,7 @@ test/messaging-gaps.mjs     a push lost on its way leaves a commit beyond a seq 
                         unprocessable, rolled back and acknowledged, never redelivered (spec-gaps 44, 138)
 test/messaging-successor.mjs  round 2D: a conversation hubbed at a third mailbox the test starts and kills; Bob moves to
                         mailbox B; Alice's message waits out the outage, her device creates the successor and re-adds
-                        Bob without a grant; Bob checks it and joins; the message arrives; the thread is kept
+                        Bob with the grant Bob's device gives unasked; Bob checks it and joins; the message arrives
 test/messaging-pending.mjs  a lost answer: the personal group's GroupInfo deposit is dropped; a reload, and a move to
                         mailbox B, send it again and the personal group comes up (M§9.3, spec-gap 122)
 test/messaging-rebind.mjs  a device binds again while its old connection is still open (a reload, or a second
@@ -344,8 +346,8 @@ Then Alice's page keeps Bob's next message back while she rekeys twice: it canno
 handled, and after a reload it is not delivered again.
 `messaging-successor.mjs`: Bob's mailbox is a third one the test starts; he opens the conversation there and the
 test kills it. Bob moves to mailbox B and registers his groups. Alice's next message is refused as hub-unreachable and
-kept pending; past her 12 s threshold her device fetches Bob's KeyPackages from B without a grant and creates the
-successor at A; Bob checks it and joins; the pending message arrives, re-encrypted; both see one conversation whose
+kept pending; past her 12 s threshold her device deposits a sealed introduction naming the dead group at B, Bob's
+device grants her unasked, and with that grant hers fetches Bob's KeyPackages from B and creates the successor at A; Bob checks it and joins; the pending message arrives, re-encrypted; both see one conversation whose
 thread runs from the dead group into the successor; Bob's reply arrives; a reload keeps it all.
 `messaging-pending.mjs`: the page drops its own group-info deposits while a flag is set, so neither Alice's nor Bob's
 personal group is confirmed. Deposits awaiting an answer are saved, and every binding sends them again under fresh

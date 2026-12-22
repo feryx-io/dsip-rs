@@ -892,6 +892,19 @@ pub enum Ui {
         /// Who created it.
         creator: String,
     },
+    /// A sealed introduction named a dead group this device holds, from an identity of its last roster: answered
+    /// with a grant without asking the user (M§7.5, spec-gap 226). The host deposits `envelope` as a `grant` at `to`'s
+    /// mailbox (`Messenger::first_contact_frame`), and says so when it could not (`Messenger::vouch_failed`).
+    SuccessorVouched {
+        /// The successor's creator: who is granted.
+        to: String,
+        /// The dead group.
+        of: String,
+        /// The introduction it answers.
+        request: String,
+        /// The grant's compact envelope.
+        envelope: String,
+    },
     /// A successor's welcome declined (M§7.5).
     SuccessorDeclined {
         /// The successor declined.

@@ -2,8 +2,11 @@
 // third one, C, that this test starts; Bob opens the conversation, so its hub is C. Then C goes away for good. Bob
 // moves to mailbox B and re-registers his groups there (spec-gap 122). Alice's next message meets an unreachable hub:
 // it waits, retried with backoff, and when the hub has been gone past her threshold (12 s here, 24 h by default) her
-// device creates the successor at her own mailbox: the same conversation, `successor_of` the dead group, Bob re-added
-// from KeyPackages his new mailbox serves for the registered predecessor without a grant (spec-gap 61). Bob's device
+// device re-forms the group at her own mailbox: the same conversation, `successor_of` the dead group. She holds no
+// grant from Bob, and a mailbox gives `successor_of` no weight (spec-gap 226): her device deposits a sealed
+// introduction naming the dead group at Bob's new mailbox; Bob's device, which holds that group and her in its roster,
+// grants her without asking Bob and deposits the grant at her mailbox; with it she fetches his KeyPackages and
+// creates the successor. Bob's device
 // checks the successor (its creator was in the dead group, it adds nobody new) and joins; the pending message is
 // re-encrypted into it and arrives; the thread keeps the dead group's history; replies flow.
 import { spawn } from 'node:child_process';
@@ -41,6 +44,7 @@ try {
   bob = await person(browser, 'Bob');
   await mailboxBound(alice, MAILBOX_A_DID); await personalUp(alice);
   await mailboxBound(bob, MAILBOX_A_DID); await personalUp(bob);   // his personal group stays hubbed at A
+  const bobAtA = Date.now();
   await bob.page.evaluate(({ uri, did }) => window.dsip.setMailbox({ uri, did }), { uri: `wss://${MBX_C}/dsip`, did: MAILBOX_C_DID });
   await mailboxBound(bob, MAILBOX_C_DID);
   // Alice's threshold is short; Bob's long, so that she creates the successor (both creating converge on the lowest
@@ -72,7 +76,11 @@ try {
   await until(bob.page, () => /→ mailbox-config to mailbox/.test(document.getElementById('log').textContent.split('mailbox did:dsip').pop() || ''), null, 10000).catch(() => {});
   check('Bob: moved to mailbox B, enrolled there, and registered his groups (spec-gap 122)', await fileHas(`${FIXTURE}/mbx-b.log`, new RegExp(`enrolled ${bob.did}`)) && (await logOf(bob)).includes('mailbox-config'));
   await until(bob.page, () => /hint .*published|reachability/.test(document.getElementById('log').textContent), null, 10000).catch(() => {});
-  await sleep(1500);
+  // Mailbox A, the successor's hub, may have looked Bob up while his hint still named A, where he stays enrolled, and
+  // reuses a lookup for 60 s (spec-gap 116). The successor's welcome now carries Bob's own grant (spec-gap 226), so A
+  // would take it for him as his mailbox and never send it to B; before, A refused it there for want of a grant and
+  // the hub sent it again after the next lookup. A real threshold is hours, not seconds: wait the lookup out.
+  await sleep(Math.max(1500, 62000 - (Date.now() - bobAtA)));
 
   // 3. Alice writes: the hub is unreachable, the message waits
   await say(alice, aConv.group, 'while the hub is gone', false);
@@ -81,7 +89,13 @@ try {
 
   // 4. Past the threshold Alice's device creates the successor and re-adds Bob; Bob checks it and joins
   await until(alice.page, () => /successor of .* created at our mailbox/.test(document.getElementById('log').textContent), null, 90000);
-  check('Alice: fetched Bob\'s KeyPackages for the successor from his new mailbox, without a grant (M§7.5, spec-gap 61)', /key packages of .* for the successor: [1-9]/.test(await logOf(alice)));
+  const aLog = await logOf(alice), bLog = await logOf(bob);
+  check('Alice: held no grant from Bob, so her device deposited a sealed introduction naming the dead group at his new mailbox and waited (M§7.5, spec-gap 226)',
+    /introduction to .* for the successor of .* accepted by their mailbox/.test(aLog) && /successor of .* waits for grants from/.test(aLog));
+  check('Bob: his device granted Alice unasked and deposited the grant at her mailbox; no request was shown (M§7.5, spec-gap 226)',
+    /◇ successor_vouched /.test(bLog) && /grant for .* accepted by their mailbox/.test(bLog) && (await bob.page.evaluate(() => Object.keys(window.dsip.messageRequests()).length)) === 0);
+  check('Alice: the grant arrived through her mailbox, and she fetched Bob\'s KeyPackages for the successor presenting it (M§7.5, M§14.2)',
+    /◇ granted /.test(aLog) && /key-package-fetch for .*presenting the grant held from them/.test(aLog) && /key packages of .* for the successor: [1-9]/.test(aLog));
   // the hub finds Bob's new mailbox at its next lookup (spec-gap 116: a lookup is reused at most 60 s) and retries an
   // unacknowledged welcome with backoff, so this can take a couple of minutes after a move
   await until(bob.page, () => /◇ successor /.test(document.getElementById('log').textContent), null, 180000);
@@ -99,6 +113,7 @@ try {
   await say(bob, bNew.group, 'got it in the new group');
   await until(alice.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'got it in the new group'), aNew.group, 20000);
   check('Alice: Bob\'s reply arrives in the successor', true);
+  await alice.page.evaluate(() => window.dsip.saved());   // the reply is in storage before the page goes
   await alice.page.reload();
   await ready(alice.page);
   await mailboxBound(alice, MAILBOX_A_DID);

@@ -526,6 +526,7 @@ impl Host<Db> for Console {
                 println!("SUCCESSOR created group={group} of={of}");
                 self.active = Some(group);
             }
+            Output::SuccessorWaiting { of, on } => println!("SUCCESSOR waiting of={of} for grants from {}", on.join(",")),
             Output::SuccessorRetry { of, error } => println!("SUCCESSOR-RETRY of={of}: {error}"),
             other => println!("?? {other:?}"),
         }
@@ -752,6 +753,7 @@ impl Console {
                 println!("REQUEST {id} from {from}: \"{purpose}\" sealed={sealed} purpose_on_wire={purpose_on_wire}")
             }
             Ui::Granted { by, scope, request, .. } => println!("GRANTED by {by} scope={scope} request={request}"),
+            Ui::SuccessorVouched { to, of, request, .. } => println!("VOUCHED {to} for the successor of {of} request={request}"),
             Ui::Recording { group, new, ended, .. } => self.recording(group, new, *ended),
             Ui::RecordingAccepted { conversation, recorders, from_device } => {
                 let target = self.names.iter().find(|(_, (c, _))| c == conversation).map(|(g, _)| g.clone()).unwrap_or_default();

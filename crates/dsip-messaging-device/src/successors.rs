@@ -72,6 +72,12 @@ impl Successors {
         self.0.member_of(group, roster);
     }
 
+    /// The last roster recorded for `group`, by identity: kept after this device left it or was removed from it
+    /// (M§7.5: the dead group stays readable).
+    pub fn roster(&self, group: &str) -> Option<&BTreeSet<String>> {
+        self.0.roster(group)
+    }
+
     /// The successor this device converged on for `predecessor`.
     pub fn successor(&self, predecessor: &str) -> Option<&str> {
         self.0.successor(predecessor)

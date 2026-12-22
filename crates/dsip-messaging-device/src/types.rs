@@ -293,6 +293,17 @@ pub struct Introduction {
     pub send: String,
 }
 
+/// What creating a successor still waits for: the members it re-adds that this identity holds no live grant from
+/// (M§7.5, spec-gap 226).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
+pub struct SuccessorGrants {
+    /// Members to send a sealed introduction naming the dead group ([`crate::messenger::Messenger::introduce_successor`]).
+    pub ask: Vec<String>,
+    /// Members already sent one that has not expired, whose grant has not arrived.
+    pub waiting: Vec<String>,
+}
+
 /// A request answered with a grant (M§14.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]

@@ -1,7 +1,7 @@
 //! Introductions and grants delivered through the mailbox: verified as credentials, an introduction checked and its
 //! sealed purpose opened, a grant kept for the `dsip.message` scope.
 //!
-//! Spec: M§14.1 (an introduction under the profile, `sealed` or `purpose` and never both; the purpose sealed to the
+//! Spec: M§7.5 (the dead group a successor's creator names in its sealed plaintext, spec-gap 226), M§14.1 (an introduction under the profile, `sealed` or `purpose` and never both; the purpose sealed to the
 //! identity's key agreement key, M§6.9), core §19.4 (an introduction lives until its `expires_at`; a grant until its
 //! `valid_until`), §7.4 (the signer bound to `from`), spec-gap 54 (they travel as mailbox deposits, held since they
 //! were checked fresh), core §7.3 (the identity's X-Wing key agreement key: its key record's, its document's, or one
@@ -26,6 +26,8 @@ pub struct Request {
     pub purpose: Option<String>,
     /// Whether the purpose was sealed.
     pub sealed: bool,
+    /// The dead group the sender re-forms, from the sealed plaintext this device opened (M§7.5, spec-gap 226).
+    pub successor_of: Option<String>,
     /// The introducer's profile card, as taken (§19.4, `profile-card/1.0`): its own unverified claim. `None` when it
     /// sent none, the card was ignored, or this device cannot open the seal.
     pub profile: Option<Value>,
@@ -155,7 +157,9 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
         };
         let profile = opened.get("profile").filter(|c| c.is_object()).cloned();
         let profile_cards = dsip_core::profile_card::lists_profile_card(&p);
-        Received::Request(Request { id, from, purpose, sealed, profile, profile_cards, payload: p })
+        // M§7.5: it has no meaning on an introduction that is not sealed
+        let successor_of = opened["successor_of"].as_str().filter(|_| sealed).map(String::from);
+        Received::Request(Request { id, from, purpose, sealed, successor_of, profile, profile_cards, payload: p })
     } else {
         let scope = p["scope"].clone();
         if !scope.as_array().is_some_and(|s| s.iter().any(|x| x == "dsip.message")) {
