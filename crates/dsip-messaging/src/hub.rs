@@ -6,7 +6,8 @@
 //! (idempotent re-deposit), M§11.2 (ephemeral activity is forwarded, never sequenced), M§7.4 (a commit with `moves_to`
 //! is the group's last here: later deposits are refused `mailbox.unknown-group` while the queues drain; spec-gap 60),
 //! M§4.4 (`mls_retention_s` bounds what is kept for a member that acknowledges nothing; spec-gap 119), and a group that
-//! comes back to a hub it left (spec-gap 128).
+//! comes back to a hub it left (spec-gap 128), M§7.1 (the hub of a personal group orders no commit that adds another
+//! identity than its owner; spec-gap 225).
 //!
 //! Impl: MLS is abstracted — a deposit event carries the epoch, a digest of the MLS bytes, and for
 //! a commit its adds, removes, validity, whether it is external, and what was read of a GroupInfo it carries.
@@ -337,6 +338,12 @@ impl Hub {
         };
         if !commit["valid"].as_bool().unwrap_or(true) {
             return Self::error(d, "policy.blocked");
+        }
+        if let Some(owner) = self.owner.as_deref().filter(|_| self.kind == "personal") {
+            // M§7.1 (2.0, spec-gap 225): a personal group holds its owner's devices. With no owner the test is not made
+            if commit["adds"].as_array().into_iter().flatten().any(|a| a["identity"].as_str() != Some(owner)) {
+                return Self::error(d, "policy.blocked");
+            }
         }
         let roster: Vec<Value> = self.roster.iter().flat_map(|(i, devs)| devs.iter().map(move |dev| json!({"identity": i, "device": dev}))).collect();
         let v = check_roster_change(&json!({"committer": ident, "roster": roster, "adds": commit["adds"], "removes": commit["removes"]}));

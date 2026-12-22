@@ -15,7 +15,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Context};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
-use dsip_messaging_device::{epoch_leaves, process, process_in_epoch, Outcome};
+use dsip_messaging_device::{epoch_leaves, process, process_in_epoch, Held, Outcome};
 use dsip_mls::{authenticate_key_package, Device};
 
 const NOW: i64 = 1_790_000_000;
@@ -167,27 +167,27 @@ fn a_message_of_the_epoch_before_is_its_senders_in_that_epochs_tree() {
     // Alice keeps the leaves of epoch e as she merges the commit
     let previous = epoch_leaves(&w.ag);
     assert_eq!(previous["leaves"][2]["device"], w.laptop.did().as_str());
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "handshake", &commit, None, None, &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "handshake", &commit, None, Held::default(), &ctx, &alice).unwrap();
     assert!(matches!(out, Outcome::Epoch { .. }), "{out:?}");
     let now = epoch_leaves(&w.ag);
     assert_eq!(now["leaves"][2], json!({"identity": carol, "device": carol_dev.did()}), "leaf 2 names another device now");
 
     // a message of epoch e from the phone, which has a leaf in both epochs: the phone's
     let m = from_phone.remove(0);
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Some(&previous), &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None }, &ctx, &alice).unwrap();
     assert!(matches!(&out, Outcome::Object { sender, sender_device, .. } if *sender == bob && *sender_device == w.phone.1.did()), "{out:?}");
 
     // one from the laptop, whose leaf the commit removed: dropped, and never read as from the device at leaf 2 now
     let m = from_laptop.remove(0);
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Some(&previous), &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None }, &ctx, &alice).unwrap();
     assert!(dropped_with(&out, "epoch-sender-removed"), "{out:?}");
 
     // the leaves of the epoch before not held, or those of another epoch: dropped, whoever sent it
     let m = from_phone.remove(0);
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, None, &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held::default(), &ctx, &alice).unwrap();
     assert!(dropped_with(&out, "epoch-sender-tree-not-held"), "{out:?}");
     let m = from_laptop.remove(0);
     let stale: Value = json!({"epoch": previous["epoch"].as_u64().unwrap() - 1, "leaves": previous["leaves"]});
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Some(&stale), &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&stale), personal: None }, &ctx, &alice).unwrap();
     assert!(dropped_with(&out, "epoch-sender-tree-not-held"), "{out:?}");
 }

@@ -9,6 +9,17 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What makes a group the personal group** (M§7.1, DSIP spec-gap 225). The pinned check `personal-group`
+  (`dsip_messaging::checks::check_personal_group`), and `personal-foreign-sender` in the object check when its
+  context names the device's identity (`context.self`). A device refuses a Welcome of a group of `kind: personal` that
+  has a leaf of another identity, or that is neither the personal group it holds nor that group's successor
+  (`dropped`, `welcome refused: <code>`; no group is kept of it); it does not join such a group from its GroupInfo
+  (`join_refused` with the code); it does not merge a commit that would add another identity's leaf to its personal
+  group (`commit refused: personal-foreign-leaf`); and it drops every object, and every activity, in its personal
+  group whose sender leaf is another identity's. The hub of a personal group refuses a commit that adds an identity
+  other than its owner `policy.blocked`. `dsip_messaging_device::process_in_epoch` takes `Held` (the leaves of the
+  epoch before, and the personal group held).
+- `spec/` moves to the DSIP commit with the spec-gap 225 vectors (2,955).
 - **An item is held to its class** (M§6.4, DSIP spec-gap 223). The pinned check `item-form`
   (`dsip_messaging::checks::check_item_form`): a `handshake` item is a PublicMessage holding a proposal or a commit,
   an `application` item a PrivateMessage, holding application content where a member reads it. `dsip-mailbox`, as a

@@ -187,11 +187,20 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
         return reject("payload-float", None); // §10.3 applies inside MLS plaintext too
     }
     let name = o["object"].as_str().unwrap_or("");
+    // M§7.1 (2.0, spec-gap 225): nothing in a personal group is another identity's to send. Asked only when the
+    // context names the device's own identity (`self`)
+    let foreign = ctx["conversation_kind"] == "personal" && ctx.get("self").is_some_and(|me| ctx["leaf_identity"] != *me);
     if !OBJECT_SCHEMAS.contains(&name) {
+        if foreign {
+            return reject("personal-foreign-sender", None); // of the sender, whatever the object
+        }
         return accept_effective(json!({"render": "ignore"}));
     }
     if !schema_ok(name, o) {
         return reject("schema-invalid", None);
+    }
+    if foreign {
+        return reject("personal-foreign-sender", None);
     }
     if matches!(name, "content" | "receipt" | "activity" | "profile-card") {
         if o["sender"] != ctx["leaf_identity"] {
@@ -538,6 +547,33 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     let added: Vec<&Value> = now.iter().copied().filter(|i| !before.contains(i)).collect();
     let removed: Vec<&Value> = before.iter().filter(|i| !now.contains(i)).collect();
     json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
+}
+
+/// What makes a group an identity's personal group, asked of a Welcome, of a GroupInfo a device would join from and of
+/// every commit in one: `identity` (this device's), `kind`, `via` (`welcome`, `group-info` or `commit`), `group`,
+/// `leaves [{identity, device}]` (of the Welcome's or the GroupInfo's tree, or before the commit), `adds?` (a
+/// commit's), `held?` (the group id of the personal group the device holds) and `successor_of?`.
+///
+/// Spec: M§7.1 "What makes a group the personal group" (2.0, spec-gap 225) — a group of another `kind` is not judged.
+/// A leaf or an add of another identity is `personal-foreign-leaf`; a Welcome or GroupInfo of a group that is neither
+/// the held personal group nor its successor (M§7.5) is `personal-second-group`. A refused Welcome or GroupInfo is
+/// not joined and a refused commit is not merged.
+pub fn check_personal_group(inp: &Value) -> Value {
+    if inp["kind"] != "personal" {
+        return accept();
+    }
+    let me = &inp["identity"];
+    let list = |k: &str| inp[k].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if list("leaves").iter().chain(list("adds")).any(|l| l["identity"] != *me) {
+        return reject("personal-foreign-leaf", None);
+    }
+    let held = inp.get("held").filter(|h| !h.is_null());
+    if let Some(held) = held {
+        if matches!(inp["via"].as_str(), Some("welcome" | "group-info")) && inp["group"] != *held && inp.get("successor_of") != Some(held) {
+            return reject("personal-second-group", None);
+        }
+    }
+    accept()
 }
 
 /// Whether an item is of the form its class has: `at` (`hub`, or anything else for a member's device), `class`, `wire`

@@ -138,29 +138,51 @@ pub fn epoch_leaves(group: &MlsGroup) -> Value {
 /// It holds no leaves of the epoch before, so an application message of that epoch is dropped ([`process_in_epoch`]).
 pub fn process_with_tree<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8],
                                              tree: Option<&[u8]>, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
-    process_in_epoch(mls, group, class, bytes, tree, None, ctx, me)
+    process_in_epoch(mls, group, class, bytes, tree, Held::default(), ctx, me)
 }
 
-/// [`process_with_tree()`], with the leaves of the epoch before when the host holds them: `previous` is what
-/// [`epoch_leaves`] gave before the last commit was merged.
+/// What a host holds beside the group an item is for, that the item is judged against.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Held<'a> {
+    /// The leaves of the group's epoch before, as [`epoch_leaves`] gave them before the last commit was merged
+    /// (M§6.5 rule 3, spec-gap 223).
+    pub previous: Option<&'a Value>,
+    /// The group id (base64url) of the personal group this device holds (M§7.1, spec-gap 225).
+    pub personal: Option<&'a str>,
+}
+
+/// [`process_with_tree()`], with what the host holds: the leaves of the epoch before, and its personal group.
+///
+/// Spec: M§7.1 (2.0, spec-gap 225), the pinned `personal-group` and `personal-foreign-sender` — a Welcome of a group
+/// of `kind: personal` that has a leaf of another identity than `me`, or that is neither the held personal group nor
+/// its successor, is refused: the group is not kept. A commit that would add a leaf of another identity to a personal
+/// group is not merged, and an object in one from another identity's leaf is dropped.
 ///
 /// Spec: M§6.4 (2.0, spec-gap 223) — a `handshake` item that is not a PublicMessage holding a proposal or a commit,
 /// and an `application` item that is not a PrivateMessage holding application content, is dropped without being
 /// processed. M§6.5 rule 3 — the sender of an application message is the leaf at its sender index in the tree of the
-/// message's own epoch; one of the epoch before is dropped when `previous` is not of that epoch, and when its sender's
-/// device has no leaf now.
+/// message's own epoch; one of the epoch before is dropped when `held.previous` is not of that epoch, and when its
+/// sender's device has no leaf now.
 #[allow(clippy::too_many_arguments)] // one item, with everything it is judged against
 pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut MlsGroup, &str, &str)>, class: &str, bytes: &[u8],
-                                            tree: Option<&[u8]>, previous: Option<&Value>, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
+                                            tree: Option<&[u8]>, held: Held, ctx: &Context, me: &str) -> Result<Outcome, MlsError> {
     if class == "welcome" {
-        let (joined, adder) = match mls.join_from_with_tree(bytes, tree) {
+        let (mut joined, adder) = match mls.join_from_with_tree(bytes, tree) {
             Ok(g) => g,
             Err(e) if e.0.contains("NoMatchingKeyPackage") => return Ok(Outcome::NotForDevice),
             Err(e) => return Err(e),
         };
-        let members: Vec<String> = authenticate_members(&joined, ctx)?.into_iter().map(|m| m.identity).collect();
         let conv: Value = serde_json::from_slice(&conversation_extension(&joined).ok_or_else(|| MlsError("no dsip_conversation".into()))?)
             .map_err(mls_err("dsip_conversation"))?;
+        // M§7.1 (2.0, spec-gap 225): a group of kind personal is this identity's by its leaves, and a device that holds
+        // its personal group takes no other but that group's successor. A refused Welcome leaves no group behind (MLS
+        // joins no group it already holds, so the state deleted is the Welcome's own)
+        let v = dsip_messaging::checks::check_personal_group(&personal_group(&joined, &conv, "welcome", me, held.personal, &[]));
+        if v["verdict"] != "accept" {
+            joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
+            return Ok(Outcome::Dropped(format!("welcome refused: {}", v["code"])));
+        }
+        let members: Vec<String> = authenticate_members(&joined, ctx)?.into_iter().map(|m| m.identity).collect();
         let by = member_identity(&joined, adder, ctx).map(|w| w.identity).unwrap_or_default();
         return Ok(Outcome::Joined { members, group: dsip_core::b64::encode(joined.group_id().as_slice()), conv, epoch: joined.epoch().as_u64(), by });
     }
@@ -184,9 +206,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         // M§6.5 rule 3 (2.0, spec-gap 223): the sender index of a message of the epoch before is read in that epoch's
         // tree, never in this one's; the message counts only while that device still has a leaf
         let now_leaves = dsip_mls::tree_leaves(group);
-        let held = previous.filter(|p| p["epoch"].as_u64() == Some(message_epoch)).map(|p| p["leaves"].clone());
+        let before = held.previous.filter(|p| p["epoch"].as_u64() == Some(message_epoch)).map(|p| p["leaves"].clone());
         let v = dsip_messaging::checks::epoch_sender(&json!({"epoch": epoch, "message_epoch": message_epoch, "sender_index": from.map(|i| i.u32()),
-            "leaves": now_leaves, "previous_leaves": held}));
+            "leaves": now_leaves, "previous_leaves": before}));
         if v["verdict"] != "accept" {
             return Ok(Outcome::Dropped(format!("message of epoch {message_epoch} at epoch {epoch}: {}", v["code"])));
         }
@@ -209,8 +231,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 return Ok(Outcome::Unauthenticated(format!("{} from {device}: its delegation no longer verifies", obj["id"])));
             }
             // E§2 (spec-gap 165): a device-event needs the sender leaf's delegation to carry dsip.events
+            // M§7.1 (2.0, spec-gap 225): `self`, so that nothing in a personal group is taken from another identity
             let octx = json!({"conversation": conversation, "conversation_kind": kind, "leaf_identity": sender, "leaf_device": sender_device,
-                              "leaf_capabilities": sender_capabilities});
+                              "leaf_capabilities": sender_capabilities, "self": me});
             let verdict = check_object(&obj, &octx);
             if verdict["verdict"] != "accept" {
                 return Ok(Outcome::Dropped(format!("{} {}", verdict["code"], obj["id"])));
@@ -270,6 +293,17 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                     sender = described["sender"]["identity"].as_str().unwrap_or("").to_string();
                 }
                 brought = described["adds"].as_array().cloned().unwrap_or_default();
+            }
+            if kind == "personal" {
+                // M§7.1 (2.0, spec-gap 225): a commit that would add a leaf of another identity to the personal group
+                // is not merged; an external joiner is such a leaf too
+                let mut adds = brought.clone();
+                adds.extend(joined_externally.iter().map(|j| json!({"identity": j.split('#').next().unwrap_or("")})));
+                let conv = json!({"kind": kind});
+                let v = dsip_messaging::checks::check_personal_group(&personal_group(group, &conv, "commit", me, held.personal, &adds));
+                if v["verdict"] != "accept" {
+                    return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
+                }
             }
             let rc = dsip_messaging::checks::check_roster_change(&dsip_mls::roster_change(group, &staged, ctx, &sender));
             if rc["verdict"] != "accept" {
@@ -335,6 +369,16 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         }
         _ => Ok(Outcome::Nothing),
     }
+}
+
+/// A group as the pinned `personal-group` takes it: its `kind` and `successor_of` from `conv`, its leaves by their
+/// delegations' subjects, `me` as the device's identity and `held` as the personal group it holds.
+///
+/// Spec: M§7.1 (2.0, spec-gap 225).
+fn personal_group(group: &MlsGroup, conv: &Value, via: &str, me: &str, held: Option<&str>, adds: &[Value]) -> Value {
+    let leaves: Vec<Value> = dsip_mls::tree_leaves(group).into_iter().filter(|l| l.is_object()).collect();
+    json!({"identity": me, "kind": conv["kind"], "via": via, "group": dsip_core::b64::encode(group.group_id().as_slice()), "leaves": leaves,
+           "adds": adds, "held": held, "successor_of": conv["successor_of"]})
 }
 
 /// The identities a staged commit removes by their own Remove proposals: a leave (M§7.3 "Leaving"), told apart from a
