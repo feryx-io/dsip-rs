@@ -1,5 +1,6 @@
-//! A relay stopped without a word and started again from its store: every task of the first one is ended where it is, as
-//! when the process is killed, the file is closed, and a second relay with the same key opens it.
+//! A relay stopped and started again from its store: every task of the first one is ended where it is, with no connection
+//! closed and nobody unbound, what it had changed is written, the file is closed, and a second relay with the same key
+//! opens it.
 //!
 //! Spec: §13.3 "What a relay holds outlasts a restart", §12.9 "What survives a restart" (2.0, spec-gap 235); P§3, P§7,
 //! P§8 for the presence authority. A relay with no store: §13.3 (`offline_retention_s: 0`), §12.9 (the replay window
@@ -47,18 +48,23 @@ struct Process {
 
 impl Process {
     fn start(store: Option<&Path>, cfg: RelayConfig) -> Process {
-        let queue_store = store.map(|p| Arc::new(QueueStore::open(p).expect("the store opens")));
+        let queue_store = store.map(|p| {
+            // the first relay's writer lets go of the file a moment after its last commit
+            let opened = (0..100).find_map(|_| QueueStore::open(p).map_err(|_| std::thread::sleep(Duration::from_millis(20))).ok());
+            Arc::new(opened.expect("the store opens"))
+        });
         let relay = RelayServer::new(KeyPair::from_seed([77; 32]), StaticResolver::default(), RelayConfig { queue_store, ..cfg });
         let clock = relay.spawn_clock();
         Process { relay, tasks: std::sync::Mutex::new(vec![clock]) }
     }
 
-    /// End every task where it is: no connection is closed first and nothing is written on the way out.
+    /// End every task where it is: no connection is closed and nobody is unbound. Then the last batch is written.
     async fn kill(self) {
         for t in self.tasks.into_inner().unwrap() {
             t.abort();
             let _ = t.await;
         }
+        assert!(self.relay.written().await);
     }
 
     async fn bind(&self, k: &IdentityKeys) -> Device {

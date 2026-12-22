@@ -6,8 +6,9 @@
 //! Impl: a redb file. Two tables: `queue`, keyed by (recipient, arrival), holding the tracker's [`Queued`] entry and
 //! the exact frame received (§10.2: forwarded as received, never re-serialized); and `known`, the recipients the
 //! relay knows ([`Known`]), so a restart does not turn a known, offline recipient into an unknown one (§13.2
-//! `transport.unknown-recipient`). After each step only the queues it touched are rewritten, and the known table by
-//! difference; every write commits durably, since an envelope the relay accepted is one it promised to hold.
+//! `transport.unknown-recipient`). Of the queues only those that changed are rewritten, and the known table by
+//! difference; every write commits durably, since an envelope the relay accepted is one it promised to hold. The relay
+//! groups the changes of the steps taken while a commit is under way into the next.
 //!
 //! §12.9 "What survives a restart" (2.0, spec-gap 235) adds four tables: `seen`, the ids tracked for replay, by when
 //! each may be forgotten; `intro_rate`, the first-contact rate window (§19.4); `authority`, what the presence and
@@ -46,6 +47,12 @@ pub const AUTHORITY_KEPT: u64 = 500_000;
 #[derive(Debug, thiserror::Error)]
 #[error("relay queue store: {0}")]
 pub struct StoreError(String);
+
+impl From<tokio::task::JoinError> for StoreError {
+    fn from(e: tokio::task::JoinError) -> StoreError {
+        err(e)
+    }
+}
 
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
@@ -90,7 +97,7 @@ pub struct AuthorityRow {
     pub statements: Vec<String>,
 }
 
-/// What one step of the relay changed, written in one durable commit ([`QueueStore::write`]).
+/// What the relay's steps changed since the last write, written in one durable commit ([`QueueStore::write`]).
 #[derive(Debug, Default)]
 pub struct Batch<'a> {
     /// Each recipient whose queue changed, with its whole queue as the tracker now holds it; an absent or empty one is
@@ -124,6 +131,12 @@ pub struct QueueStore {
     db: Database,
     /// The known table as last written, to write only what changed.
     known: Mutex<BTreeMap<String, Known>>,
+    /// Added to every write, to measure and test with a slow disk.
+    #[cfg(test)]
+    slowed: std::time::Duration,
+    /// How many commits it made.
+    #[cfg(test)]
+    commits: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for QueueStore {
@@ -148,7 +161,25 @@ impl QueueStore {
         w.open_table(AUTHORITY).map_err(err)?;
         w.open_table(CLOCK).map_err(err)?;
         w.commit().map_err(err)?;
-        Ok(QueueStore { db, known: Mutex::new(BTreeMap::new()) })
+        Ok(QueueStore {
+            db,
+            known: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            slowed: std::time::Duration::ZERO,
+            #[cfg(test)]
+            commits: Default::default(),
+        })
+    }
+
+    /// The same store on a disk whose commits take `by` longer.
+    #[cfg(test)]
+    pub(crate) fn slowed(self, by: std::time::Duration) -> QueueStore {
+        QueueStore { slowed: by, ..self }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commits(&self) -> usize {
+        self.commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Everything the store holds. An entry that does not parse is skipped and logged.
@@ -210,6 +241,11 @@ impl QueueStore {
     /// an entry whose frame is not held is not written (it could not be delivered).
     pub fn write<'a>(&self, batch: Batch<'a>, frame: impl Fn(&str) -> Option<&'a str>) -> Result<(), StoreError> {
         let Batch { queues, known, seen, intro_rate, authority, running } = batch;
+        #[cfg(test)]
+        {
+            std::thread::sleep(self.slowed);
+            self.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut mirror = self.known.lock().map_err(err)?;
         let w = self.db.begin_write().map_err(err)?;
         {

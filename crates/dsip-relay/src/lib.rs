@@ -30,14 +30,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
@@ -50,7 +50,7 @@ use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
 use dsip_broadcast::authority::{Kept, KeptKey};
 use dsip_broadcast::Authority;
-use dsip_session::fork::{Known, RelayAction, RelayEvent};
+use dsip_session::fork::{Known, Queued, RelayAction, RelayEvent};
 use dsip_session::{Emission, Message, Relay};
 use dsip_transport::conn::ws_config;
 use dsip_transport::resolver::{Over, WebDocuments};
@@ -173,6 +173,8 @@ pub struct RelayServer {
     did: String,
     /// The wakes to send, taken by the sender task [`RelayServer::spawn_clock`] starts.
     wake_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<wake::Outgoing>>>>,
+    /// Taken by the writer ([`write_batches`]) when it starts.
+    dirty_rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     /// [`RelayConfig::liveness`].
     liveness: dsip_transport::liveness::LivenessConfig,
 }
@@ -274,6 +276,7 @@ impl RelayServer {
             }
             None => (None, None),
         };
+        let (dirty, dirty_rx) = mpsc::channel(1);
         let state = State {
             wakes,
             hints: cfg.hints,
@@ -289,10 +292,11 @@ impl RelayServer {
             bound_at: HashMap::new(),
             tracker,
             queue_store,
-            touched: BTreeSet::new(),
             known_touched: false,
             unsaved,
-            just_queued: vec![],
+            dirty,
+            asked: 0,
+            done: watch::Sender::new((0, true)),
             said_running: 0,
             store_failing: false,
             reject_frames: HashMap::new(),
@@ -311,7 +315,8 @@ impl RelayServer {
             revocations: vec![],
             stats: status::Stats::new(now_s()),
         };
-        RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)), liveness }
+        RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)),
+                      dirty_rx: Arc::new(std::sync::Mutex::new(Some(dirty_rx))), liveness }
     }
 
     /// The relay's DID: the `from` of its `hello` and the address of what it is the authority for.
@@ -327,10 +332,32 @@ impl RelayServer {
         self.state.lock().await.tracker.binding_until(device)
     }
 
+    /// Start the writer of [`RelayConfig::queue_store`], once.
+    fn spawn_writer(&self) {
+        if let Some(rx) = self.dirty_rx.lock().ok().and_then(|mut r| r.take()) {
+            tokio::spawn(write_batches(Arc::downgrade(&self.state), rx));
+        }
+    }
+
+    /// Wait until everything that has changed so far is in [`RelayConfig::queue_store`]: `false` when it could not be
+    /// written. A host that stops a relay on purpose waits for this last, and then the restart loses nothing (§13.3).
+    /// Without a store there is nothing to wait for.
+    pub async fn written(&self) -> bool {
+        self.spawn_writer();
+        let (mut done, asked) = {
+            let mut st = self.state.lock().await;
+            st.persist();
+            (st.done.subscribe(), st.asked)
+        };
+        let ok = done.wait_for(|(upto, _)| *upto >= asked).await.is_ok_and(|d| d.1);
+        ok
+    }
+
     /// Run the relay's clock once a second, without traffic too: a leg that never answered expires with its invite
     /// and the initiator is told `transport.no-response` within a second of it (§12.7 rule 6, spec-gap 132).
     /// With [`RelayConfig::wake`] it also starts sending wakes to gateways, each on its own task (W§5.2).
     pub fn spawn_clock(&self) -> tokio::task::JoinHandle<()> {
+        self.spawn_writer();
         if let Some(mut rx) = self.wake_rx.lock().ok().and_then(|mut r| r.take()) {
             let state = self.state.clone();
             tokio::spawn(async move {
@@ -432,13 +459,98 @@ const INTRO_KEYS: usize = 200_000;
 /// How long an invite's frame is kept for the devices that bind while its attempt is live (§12.7 rule 3), at most.
 const ATTEMPT_FRAME_S: i64 = 86_400;
 
-/// What changed and is not in the store yet, besides the queues and the known recipients. It is kept when a write
-/// fails, and written with the next one.
+/// What changed and is not in the store yet, besides the known recipients. It is kept when a write fails, and written
+/// with the next one.
 #[derive(Default)]
 struct Unsaved {
+    /// Recipients whose queues changed.
+    touched: BTreeSet<String>,
+    /// The envelopes put in a queue: refused if they cannot be written.
+    queued: Vec<JustQueued>,
     seen: Vec<(String, i64)>,
     intro: BTreeSet<String>,
     authority: BTreeMap<KeptKey, Option<Kept>>,
+}
+
+impl Unsaved {
+    fn is_empty(&self) -> bool {
+        self.touched.is_empty() && self.seen.is_empty() && self.intro.is_empty() && self.authority.is_empty()
+    }
+
+    /// What a write that failed did not keep: what changed since is newer. The envelopes it queued were refused.
+    fn put_back(&mut self, failed: Unsaved) {
+        self.touched.extend(failed.touched);
+        self.seen.extend(failed.seen);
+        self.intro.extend(failed.intro);
+        for (k, held) in failed.authority {
+            self.authority.entry(k).or_insert(held);
+        }
+    }
+}
+
+/// An envelope put in a queue and not written yet.
+struct JustQueued {
+    to: String,
+    id: String,
+    /// The bound device it came from, and whom that device is bound for.
+    sender: String,
+    identity: String,
+    /// Its payload.
+    message: Value,
+}
+
+/// One batch for the store, apart from the relay's state so that it is written without holding it.
+struct Taken {
+    queues: Vec<(String, Vec<Queued>)>,
+    /// The frame of each envelope in `queues`, by its id.
+    frames: HashMap<String, String>,
+    known: Option<BTreeMap<String, Known>>,
+    intro: Vec<(String, Option<Vec<i64>>)>,
+    /// What the store keeps for each of `unsaved.authority`, in its order.
+    rows: Vec<Option<store::AuthorityRow>>,
+    running: Option<i64>,
+    /// [`State::asked`] when it was taken.
+    asked: u64,
+    unsaved: Unsaved,
+}
+
+impl Taken {
+    fn write(&self, store: &store::QueueStore) -> std::result::Result<(), store::StoreError> {
+        let batch = store::Batch {
+            queues: self.queues.iter().map(|(to, q)| (to.as_str(), Some(q))).collect(),
+            known: self.known.as_ref(),
+            seen: &self.unsaved.seen,
+            intro_rate: self.intro.iter().map(|(k, times)| (k.as_str(), times.as_ref())).collect(),
+            authority: self.unsaved.authority.keys().zip(self.rows.iter().cloned()).collect(),
+            running: self.running,
+        };
+        store.write(batch, |id| self.frames.get(id).map(String::as_str))
+    }
+}
+
+/// The relay's writer: one durable commit at a time, off the relay's lock, each with everything that changed while the
+/// one before it was under way. The cost of a commit is per batch, and no connection waits for it. It ends with the
+/// relay.
+///
+/// Spec: §13.3 "What a relay holds outlasts a restart", §12.9 "What survives a restart" (2.0, spec-gap 235).
+/// Impl (DSIP spec-gap 235): a frame is acted on before what it changed is written. A process that ends without
+/// [`RelayServer::written`] (killed, or the power lost) loses what had not been committed: what changed since the commit
+/// under way began, and that commit's own batch if it did not finish, so at most the last two commits' time. For replay
+/// ids that is the ids of the frames of that time: one of those envelopes, sent again within its window after the
+/// restart, is taken once more here, and its recipient, which tracks ids too, refuses it. An envelope for an offline
+/// recipient of that time is lost with no word to its sender, as one in transit when the process ended is; one whose
+/// write failed is refused ([`State::wrote`]).
+async fn write_batches(state: Weak<Mutex<State>>, mut dirty: mpsc::Receiver<()>) {
+    while dirty.recv().await.is_some() {
+        let Some(st) = state.upgrade() else { return };
+        let Some((store, taken)) = st.lock().await.take_batch() else { continue };
+        drop(st);
+        let taken = Arc::new(taken);
+        let writing = taken.clone();
+        let result = tokio::task::spawn_blocking(move || writing.write(&store)).await.unwrap_or_else(|e| Err(store::StoreError::from(e)));
+        let (Some(st), Some(taken)) = (state.upgrade(), Arc::into_inner(taken)) else { return };
+        st.lock().await.wrote(taken, result);
+    }
 }
 
 /// The recipients as the store had them, with an end for each binding that was live when the relay stopped.
@@ -473,14 +585,16 @@ struct State {
     bound_at: HashMap<String, (String, String, i64)>,
     tracker: Relay,
     queue_store: Option<Arc<store::QueueStore>>,
-    /// Recipients whose queues changed since the store was last written.
-    touched: BTreeSet<String>,
-    /// Whether a binding began or ended, or the clock advanced, since then (the known recipients may have changed).
+    /// Whether a binding began or ended, or the clock advanced, since the writer last took a batch (the known recipients
+    /// may have changed).
     known_touched: bool,
-    /// What else changed since then (§12.9).
+    /// What else changed since then (§13.3, §12.9).
     unsaved: Unsaved,
-    /// The envelopes this step put in a queue, as (recipient, id, type, sender): refused if they cannot be written.
-    just_queued: Vec<(String, String, String, String)>,
+    /// Tells the writer that there may be something to take ([`write_batches`]); it ends when this is dropped.
+    dirty: mpsc::Sender<()>,
+    /// How often [`State::persist`] was called, and up to which call the writer is done, with whether it could write.
+    asked: u64,
+    done: watch::Sender<(u64, bool)>,
     /// When the store was last told that the relay runs ([`store::Batch::running`]).
     said_running: i64,
     /// Whether the last write to the store failed: said once when it starts and once when it ends.
@@ -682,7 +796,8 @@ impl State {
             "dsip": version_block(&self.supported, &[]), "type": "hello", "id": Ulid::generate().as_str(),
             "in_reply_to": in_reply_to, "from": self.key.did(),
             "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES,
-                             // §13.3 (2.0, spec-gap 235): 0 without a store, and then nothing is stored
+                             // §13.3 (2.0, spec-gap 235): 0 without a store
+                             // Impl (DSIP spec-gap 235): then `store_and_forward` is false, since nothing is stored
                              "store_and_forward": self.offline_retention > 0,
                              "offline_retention_s": self.offline_retention,
                              // §19.4 (profile-card/1.0): this relay holds the larger introductions
@@ -730,8 +845,8 @@ impl State {
         self.deliver(device, &hello);
         self.advance();
         let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.to_string(), identity: identity.to_string(), until }));
-        self.touched.insert(identity.to_string());
-        self.touched.insert(device.to_string());
+        self.unsaved.touched.insert(identity.to_string());
+        self.unsaved.touched.insert(device.to_string());
         self.apply(em, None, None, "");
         if let Some(w) = self.wakes.as_mut() {
             w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
@@ -905,56 +1020,72 @@ impl State {
         self.statements.retain(|id, _| current.contains(id.as_str()));
     }
 
-    /// Write what changed to the store, in one commit: the queues touched, after a binding change or a clock advance the
-    /// known recipients, and what §12.9 keeps (the replay ids, the introduction times, what the authority holds).
-    ///
-    /// Spec: §13.3 "What a relay holds outlasts a restart" (2.0, spec-gap 235). A write that fails is not silent: what
-    /// this step put in a queue is taken back and refused to its sender `transport.routing-refused`, as at any bound (an
-    /// `introduction` is dropped silently, §19.4). Everything else that changed stays to be written with the next step,
-    /// at the latest a second later.
+    /// Something may have changed that a restart must not lose: the writer takes it with its next commit
+    /// ([`write_batches`]). Called at the end of every step; it neither writes nor waits.
     fn persist(&mut self) {
-        let just_queued = std::mem::take(&mut self.just_queued);
-        let Some(store) = self.queue_store.clone() else { return };
+        if self.queue_store.is_some() {
+            self.asked += 1;
+            let _ = self.dirty.try_send(()); // full: the writer has not taken the one before, and takes both together
+        }
+    }
+
+    /// Everything that changed since the last batch: the queues touched, after a binding change or a clock advance the
+    /// known recipients, and what §12.9 keeps (the replay ids, the introduction times, what the authority holds).
+    /// `None` when nothing did.
+    fn take_batch(&mut self) -> Option<(Arc<store::QueueStore>, Taken)> {
+        let store = self.queue_store.clone()?;
         self.unsaved.seen.extend(self.seen.take_new());
         self.unsaved.authority.extend(self.authority.take_changes());
-        let known = Some(()).filter(|()| self.known_touched).map(|()| self.tracker.known_recipients()).filter(|k| store.known_changed(k));
+        let known = std::mem::take(&mut self.known_touched).then(|| self.tracker.known_recipients()).filter(|k| store.known_changed(k));
         let now = now_s();
         let running = Some(now).filter(|t| t - self.said_running >= RUNNING_EVERY_S);
-        let u = &self.unsaved;
-        if self.touched.is_empty() && known.is_none() && running.is_none() && u.seen.is_empty() && u.intro.is_empty() && u.authority.is_empty() {
-            self.known_touched = false;
-            return;
+        if known.is_none() && running.is_none() && self.unsaved.is_empty() {
+            self.done.send_replace((self.asked, !self.store_failing));
+            return None;
         }
-        let batch = store::Batch {
-            queues: self.touched.iter().map(|to| (to.as_str(), self.tracker.inbox.get(to))).collect(),
-            known: known.as_ref(),
-            seen: &u.seen,
-            intro_rate: u.intro.iter().map(|k| (k.as_str(), self.intro_log.get(k))).collect(),
-            authority: u.authority.iter().map(|(k, held)| (k, held.clone().map(|h| self.authority_row(h)))).collect(),
-            running,
-        };
-        match store.write(batch, |id| self.frames.get(id).map(|(f, _)| f.as_str())) {
+        let unsaved = std::mem::take(&mut self.unsaved);
+        let queues: Vec<(String, Vec<Queued>)> = unsaved.touched.iter().map(|to| (to.clone(), self.tracker.inbox.get(to).cloned().unwrap_or_default())).collect();
+        let ids = queues.iter().flat_map(|(_, q)| q).map(|e| &e.message.id);
+        let frames = ids.filter_map(|id| Some((id.clone(), self.frames.get(id)?.0.clone()))).collect();
+        let intro = unsaved.intro.iter().map(|k| (k.clone(), self.intro_log.get(k).cloned())).collect();
+        let rows = unsaved.authority.values().map(|held| held.clone().map(|h| self.authority_row(h))).collect();
+        Some((store, Taken { queues, frames, known, intro, rows, running, asked: self.asked, unsaved }))
+    }
+
+    /// The outcome of a batch.
+    ///
+    /// Spec: §13.3 "What a relay holds outlasts a restart" (2.0, spec-gap 235). A write that fails is not silent: what
+    /// the batch put in a queue is taken back and refused to its sender `transport.routing-refused`, as at any bound (an
+    /// `introduction` is dropped silently, §19.4). Everything else that changed stays to be written with the next batch,
+    /// at the latest a second later. An invite wakes devices (W§5.1) only once it is written.
+    fn wrote(&mut self, taken: Taken, result: std::result::Result<(), store::StoreError>) {
+        let ok = result.is_ok();
+        match result {
             Ok(()) => {
-                self.touched.clear();
-                self.known_touched = false;
-                self.unsaved = Unsaved::default();
-                self.said_running = running.unwrap_or(self.said_running);
+                self.said_running = taken.running.unwrap_or(self.said_running);
                 if std::mem::take(&mut self.store_failing) {
                     tracing::info!("queue store: writing again");
+                }
+                for q in taken.unsaved.queued.iter().filter(|q| q.message["type"] == "invite") {
+                    self.wake_on("invite", &q.id, &q.to, &q.sender, &q.identity, &q.message);
                 }
             }
             Err(e) => {
                 if !std::mem::replace(&mut self.store_failing, true) {
                     tracing::error!("{e}: envelopes for offline recipients are refused until it can be written");
                 }
-                for (to, id, t, sender) in just_queued {
-                    if self.tracker.give_up(&to, &id) && t != "introduction" {
-                        let f = self.error_frame(&sender, "transport.routing-refused", Some(&id), None, Some("relay cannot store"));
-                        self.deliver(&sender, &f);
+                for q in &taken.unsaved.queued {
+                    // one flushed to a device that bound meanwhile was delivered, and is not refused
+                    if self.tracker.give_up(&q.to, &q.id) && q.message["type"] != "introduction" {
+                        let f = self.error_frame(&q.sender, "transport.routing-refused", Some(&q.id), None, Some("relay cannot store"));
+                        self.deliver(&q.sender, &f);
                     }
                 }
+                self.known_touched = true;
+                self.unsaved.put_back(taken.unsaved);
             }
         }
+        self.done.send_replace((taken.asked, ok));
     }
 
     /// What the store keeps for `kept`: with it, the signed frames this relay's notifies carry (P§3, §22.3).
@@ -1004,14 +1135,17 @@ impl State {
                 Emission::Queue { to, msg_type } => {
                     tracing::info!("queued {msg_type} for {to} (§13.3)");
                     if let (Some(sender), Some(inb)) = (sender, inbound) {
-                        let id = inb.verified.payload["id"].as_str().unwrap_or("").to_string();
-                        self.just_queued.push((to.clone(), id, msg_type, sender.to_string()));
+                        let message = inb.verified.payload.clone();
+                        let id = message["id"].as_str().unwrap_or("").to_string();
+                        // whom the sender is bound for: the message need not say it (§13.2)
+                        let identity = self.tracker.devices.get(sender).cloned().unwrap_or_else(|| sender.to_string());
+                        self.unsaved.queued.push(JustQueued { to: to.clone(), id, sender: sender.to_string(), identity, message });
                     }
-                    self.touched.insert(to);
+                    self.unsaved.touched.insert(to);
                 }
                 Emission::Dequeue { to, msg_type, why } => {
                     tracing::info!("dequeued {msg_type} for {to}: {why}");
-                    self.touched.insert(to);
+                    self.unsaved.touched.insert(to);
                 }
                 Emission::Send(m) if m.msg_type == "error" => {
                     // The relay's own signed error. Usually it answers the sender of the frame in hand; the attempt
@@ -1152,8 +1286,10 @@ impl State {
         self.stats.observe(&t, &sid, sender_identity, &to_identity, now_s());
         let em = self.tracker.step(&RelayEvent::Recv { recv: msg });
         self.apply(em, Some(sender), Some(inbound), &sid);
-        self.persist(); // before a wake: an envelope that could not be written is not held
-        self.wake_on(&t, &sid, &to, sender, sender_identity, p);
+        // an invite put in a queue wakes nobody until it is written ([`State::wrote`])
+        if t != "invite" || self.unsaved.queued.last().is_none_or(|q| q.id != id) {
+            self.wake_on(&t, &sid, &to, sender, sender_identity, p);
+        }
     }
 
     /// W§5.1: an invite this relay now holds (an attempt, or a queued envelope) wakes the registered devices it is
@@ -1324,6 +1460,7 @@ impl RelayServer {
     /// and routed. `peer` names it in log lines.
     pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(&self, mut ws: WebSocketStream<S>, peer: &str) -> Result<()> {
         let state = &self.state;
+        self.spawn_writer();
 
         // --- hello phase (§13.2): first envelope, within HELLO_TIMEOUT_S
         let first = match tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_S), ws.next()).await {
@@ -1396,8 +1533,8 @@ impl RelayServer {
             st.advance();
             let em = st.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.clone(), identity: identity.clone(), until }));
             // the bind flushed both queues (§13.3), and the device and its identity are known
-            st.touched.insert(identity.clone());
-            st.touched.insert(device.clone());
+            st.unsaved.touched.insert(identity.clone());
+            st.unsaved.touched.insert(device.clone());
             st.known_touched = true;
             st.apply(em, None, None, "");
             if let Some(w) = st.wakes.as_mut() {
@@ -1656,6 +1793,7 @@ mod tests {
         while relay.state.lock().await.tracker.inbox.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(relay.written().await);
         full.store(true, Ordering::Relaxed);
         a.send(&lost).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), a.recv()).await.expect("answered").unwrap().unwrap();
@@ -1664,6 +1802,90 @@ mod tests {
         assert_eq!(p["in_reply_to"].as_str(), claimed_id(&lost.frame()).as_deref());
         let st = relay.state.lock().await;
         assert_eq!(st.tracker.inbox[&bob.identity].len(), 1, "what was written before is still held, and only that");
-        assert!(!st.touched.is_empty() && !st.unsaved.seen.is_empty(), "what was not written waits for the next write");
+        assert!(!st.unsaved.touched.is_empty() && !st.unsaved.seen.is_empty(), "what was not written waits for the next write");
+    }
+
+    #[tokio::test]
+    async fn no_frame_waits_for_a_commit_and_those_that_come_meanwhile_share_the_next() {
+        let slow = Duration::from_millis(250);
+        let db = redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new()).unwrap();
+        let store = Arc::new(store::QueueStore::over(db).unwrap().slowed(slow));
+        let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig { queue_store: Some(store.clone()), ..RelayConfig::default() });
+        let (alice, bob) = (keys(1), keys(2));
+        let (mut a, mut b) = (bind(&relay, &alice).await, bind(&relay, &bob).await);
+        let mut core = Core::new(alice, CoreConfig::default(), StaticResolver::default(), now_s());
+        assert!(relay.written().await);
+        let (start, before) = (std::time::Instant::now(), store.commits());
+        for _ in 0..40 {
+            let body = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "error", "to": bob.identity,
+                              "session": Ulid::generate().as_str(), "reason": "session.unknown"});
+            a.send(&Envelope::from_frame(&core.sign_payload(body, now_s(), 300).unwrap()).unwrap()).await.unwrap();
+        }
+        for _ in 0..40 {
+            b.recv().await.unwrap().expect("a frame");
+        }
+        assert!(start.elapsed() < slow * 20, "forty frames wait for no commit of their own: {:?}", start.elapsed());
+        assert!(relay.written().await);
+        assert!(store.commits() - before < 20, "they share commits: {}", store.commits() - before);
+        assert!(store.load().unwrap().seen.len() >= 42, "and every id is written: both hellos and the forty");
+    }
+
+    /// Frames a second through a relay whose commits take at least `sync`: `n` senders, each to a bound receiver of its
+    /// own, `each` frames signed beforehand.
+    async fn frames_per_second(n: u8, each: usize, sync: Duration, db: redb::Database) -> f64 {
+        let store = Arc::new(store::QueueStore::over(db).unwrap().slowed(sync));
+        let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig { queue_store: Some(store), ..RelayConfig::default() });
+        let clock = relay.spawn_clock();
+        let mut pairs = vec![];
+        for i in 0..n {
+            let (from, to) = (keys(10 + i), keys(60 + i));
+            let (tx, rx) = (bind(&relay, &from).await, bind(&relay, &to).await);
+            let mut core = Core::new(from, CoreConfig::default(), StaticResolver::default(), now_s());
+            let frames: Vec<Envelope> = (0..each)
+                .map(|_| {
+                    let body = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "error", "to": to.identity,
+                                      "session": Ulid::generate().as_str(), "reason": "session.unknown"});
+                    Envelope::from_frame(&core.sign_payload(body, now_s(), 300).unwrap()).unwrap()
+                })
+                .collect();
+            pairs.push((tx, rx, frames));
+        }
+        let start = std::time::Instant::now();
+        let mut tasks = vec![];
+        for (mut tx, mut rx, frames) in pairs {
+            tasks.push(tokio::spawn(async move {
+                let send = async {
+                    for f in &frames {
+                        tx.send(f).await.unwrap();
+                    }
+                };
+                let recv = async {
+                    for _ in 0..each {
+                        rx.recv().await.unwrap().expect("a frame");
+                    }
+                };
+                tokio::join!(send, recv);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let took = start.elapsed();
+        clock.abort();
+        f64::from(n) * each as f64 / took.as_secs_f64()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement: cargo test -p dsip-relay --lib throughput -- --ignored --nocapture"]
+    async fn throughput() {
+        for n in [1, 4, 16] {
+            for ms in [0, 10] {
+                let path = std::env::temp_dir().join(format!("dsip-relay-throughput-{}.redb", std::process::id()));
+                let _ = std::fs::remove_file(&path);
+                let fps = frames_per_second(n, 100, Duration::from_millis(ms), redb::Database::create(&path).unwrap()).await;
+                let _ = std::fs::remove_file(&path);
+                println!("{n} connections, {ms} ms added to each commit: {fps:.0} frames/s");
+            }
+        }
     }
 }
