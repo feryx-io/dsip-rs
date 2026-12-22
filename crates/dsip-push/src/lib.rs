@@ -8,6 +8,12 @@
 //! The rules themselves are `dsip-wake`'s ([`dsip_wake::check_enrol`], [`dsip_wake::check_wake`]); this crate is the
 //! service around them: [`Gateway`] (the requests), [`providers`] (APNs, FCM, and a recording provider for tests),
 //! [`server`] (HTTPS, and the gateway's own `did:web` document).
+//!
+//! §12.9 "What survives a restart" (2.0, spec-gap 235): the handles that ended outlast one ([`GatewayConfig::ended`]).
+//! Impl (DSIP spec-gap 235): the replay ids do not. For 300 s after it starts the gateway refuses what was issued
+//! before (`replay-window`), as §12.9 allows: it has no store of its own, writing one for every wake would cost each of
+//! them a disk sync, and what it refuses this way is only the wakes in flight while it restarted. The rate windows
+//! ([`Limits`]) start empty: they are this gateway's own bound, a minute long.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -15,7 +21,8 @@
 pub mod providers;
 pub mod server;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -35,6 +42,11 @@ pub use providers::{Outcome, Provider};
 pub const MAX_REQUEST_BYTES: usize = dsip_core::WS_MAX_ENVELOPE_BYTES;
 /// The longest handle. Spec: W§3
 pub const MAX_HANDLE_CHARS: usize = 512;
+/// How long a handle that ended is remembered: as long as a registration that names it can last (W-Registration, 30
+/// days). A registration made for it later has it end again at its first wake. Spec: W§5.3
+pub const ENDED_KEPT_S: i64 = 2_592_000;
+/// How many ended handles are remembered; past it the ones that ended first are forgotten.
+pub const ENDED_MAX: usize = 100_000;
 const HANDLE_AAD: &[u8] = b"dsip-push handle v1";
 
 /// Wakes per handle, and per waker, within [`Limits::window_s`].
@@ -82,12 +94,16 @@ pub struct GatewayConfig {
     /// rate-limited log line. It exists so that gateways can be upgraded before clients, and goes when the clients in
     /// use issue within the bound.
     pub delegation_lifetime: dsip_core::delegation::DelegationLifetime,
+    /// The file that keeps the handles that ended across a restart (§12.9, W§5.3; 2.0, spec-gap 235). `None`: in
+    /// memory only; after a restart the provider is asked once more for each.
+    pub ended: Option<PathBuf>,
 }
 
 struct State {
     seen: SeenIds,
-    /// Handles whose platform token the provider reported unknown (W§5.3: every later wake is answered so).
-    ended: HashSet<String>,
+    /// Handles whose platform token the provider reported unknown (W§5.3: every later wake is answered so), by the
+    /// SHA-256 of the handle, with when each ended.
+    ended: HashMap<String, i64>,
     per_handle: HashMap<String, VecDeque<i64>>,
     per_waker: HashMap<String, VecDeque<i64>>,
 }
@@ -120,7 +136,23 @@ impl Gateway {
         let delegation_lifetime = dsip_core::delegation::LifetimePolicy::reporting(cfg.delegation_lifetime, dsip_transport::now_s, |total| {
             tracing::warn!("accepted a device delegation that lasts longer than 30 days (delegation_lifetime = optional, §7.4): {total} so far")
         });
-        Gateway { cfg, delegation_lifetime, state: Mutex::new(State { seen: SeenIds::default(), ended: HashSet::new(), per_handle: HashMap::new(), per_waker: HashMap::new() }) }
+        let ended = match &cfg.ended {
+            Some(path) => match std::fs::read(path).map(|b| serde_json::from_slice(&b)) {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(e)) => {
+                    tracing::warn!("{}: {e}; starting with no ended handles", path.display());
+                    HashMap::new()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                Err(e) => {
+                    tracing::warn!("{}: {e}; starting with no ended handles", path.display());
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        };
+        let seen = SeenIds::starting_at(dsip_transport::now_s());
+        Gateway { cfg, delegation_lifetime, state: Mutex::new(State { seen, ended, per_handle: HashMap::new(), per_waker: HashMap::new() }) }
     }
 
     /// The gateway's DID.
@@ -216,6 +248,10 @@ impl Gateway {
             ctx.seen_ids = st.seen.set();
             ctx.delegation_lifetime = self.delegation_lifetime.clone();
             match envelope::verify(&env, &ctx, None) {
+                // §12.9 (2.0, spec-gap 235): issued before this gateway started, which keeps no replay ids
+                Ok(v) if st.seen.before_start(v.payload["issued_at"].as_i64().unwrap_or(0), now) => {
+                    return Reply::Status(400, "the request does not verify");
+                }
                 Ok(v) => {
                     st.seen.insert(v.payload["id"].as_str().unwrap_or(""), now, now);
                     Ok(v)
@@ -278,7 +314,7 @@ impl Gateway {
         let Some(h) = self.open_handle(&handle) else { return self.error(waker, id, "wake.not-authorized", None, now) };
         {
             let mut st = self.state.lock().expect("state");
-            if st.ended.contains(&handle) {
+            if st.ended.get(&ended_name(&handle)).is_some_and(|at| *at + ENDED_KEPT_S > now) {
                 return self.error(waker, id, "wake.registration-ended", None, now);
             }
             let l = self.cfg.limits;
@@ -297,7 +333,7 @@ impl Gateway {
             }
             Outcome::Unregistered => {
                 tracing::info!("{} reports a token unknown: its handle is ended", h.provider);
-                self.state.lock().expect("state").ended.insert(handle);
+                self.end(&handle, now);
                 self.error(waker, id, "wake.registration-ended", None, now)
             }
             Outcome::Failed(why) => {
@@ -306,6 +342,30 @@ impl Gateway {
             }
         }
     }
+}
+
+impl Gateway {
+    /// W§5.3: `handle` ended; every later wake for it is answered so, after a restart too.
+    fn end(&self, handle: &str, now: i64) {
+        let mut st = self.state.lock().expect("state");
+        st.ended.insert(ended_name(handle), now);
+        st.ended.retain(|_, at| *at + ENDED_KEPT_S > now);
+        while st.ended.len() > ENDED_MAX {
+            let Some(first) = st.ended.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
+            st.ended.remove(&first);
+        }
+        let Some(path) = &self.cfg.ended else { return };
+        let write = serde_json::to_vec(&st.ended).map_err(std::io::Error::other).and_then(|b| dsip_transport::files::write_atomically(path, &b));
+        if let Err(e) = write {
+            tracing::warn!("writing {}: {e}", path.display());
+        }
+    }
+}
+
+/// What an ended handle is remembered by: its SHA-256, so that the file names no handle.
+fn ended_name(handle: &str) -> String {
+    use sha2::Digest as _;
+    dsip_core::b64::encode(&sha2::Sha256::digest(handle.as_bytes()))
 }
 
 /// A sliding-window limit: `0` and the time recorded when `key` is under `max` in the last `window_s`, else the
@@ -338,6 +398,7 @@ mod tests {
             web: None,
             limits: Limits::default(),
             delegation_lifetime: Default::default(),
+            ended: None,
         })
     }
 
@@ -392,5 +453,40 @@ mod tests {
         assert_eq!(window(&mut log, "h", 110, 2, 60), 0);
         assert_eq!(window(&mut log, "h", 120, 2, 60), 40);
         assert_eq!(window(&mut log, "h", 160, 2, 60), 0);
+    }
+    #[test]
+    fn a_handle_that_ended_stays_ended_after_a_restart_for_as_long_as_a_registration_lasts() {
+        let dir = std::env::temp_dir().join(format!("dsip-push-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ended.json");
+        let start = || Gateway::new(GatewayConfig { ended: Some(file.clone()), ..gateway().cfg });
+        let ended = |g: &Gateway, h: &str| g.state.lock().unwrap().ended.contains_key(&ended_name(h));
+        start().end("handle-1", 1_000);
+        let g = start();
+        assert!(ended(&g, "handle-1") && !ended(&g, "handle-2"));
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("handle-1"), "the file names no handle");
+        g.end("handle-2", 1_000 + ENDED_KEPT_S);
+        let g = start();
+        assert!(!ended(&g, "handle-1") && ended(&g, "handle-2"), "one no registration can name any more is forgotten");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_was_issued_before_the_gateway_started_is_not_taken() {
+        // §12.9 (2.0, spec-gap 235): it keeps no replay ids, so it refuses these for the replay window
+        let g = gateway();
+        let started = dsip_transport::now_s();
+        let k = KeyPair::from_seed([5; 32]);
+        let request = |issued_at: i64| {
+            let p = serde_json::json!({
+                "dsip": dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]),
+                "type": "wake", "id": dsip_core::ulid::Ulid::from_parts(issued_at as u64 * 1000, rand::random()).as_str(), "from": k.did(), "to": g.did(),
+                "issued_at": issued_at, "expires_at": issued_at + 600,
+            });
+            sign(&p, &k, &k.kid()).frame()
+        };
+        assert_eq!(g.handle(&request(started - 5), started).await, Reply::Status(400, "the request does not verify"));
+        assert!(matches!(g.handle(&request(started + 1), started + 1).await, Reply::Answer(_)));
+        assert!(matches!(g.handle(&request(started + 200), started + 301).await, Reply::Answer(_)));
     }
 }

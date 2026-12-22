@@ -102,6 +102,7 @@ async fn world(tag: &str, cfg: impl FnOnce(&mut MailboxConfig)) -> World {
         web: None,
         limits: Limits::default(),
         delegation_lifetime: Default::default(),
+        ended: None,
     }));
     let mut docs = StaticResolver::default();
     docs.insert(gateway.document(&endpoint));

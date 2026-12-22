@@ -168,7 +168,8 @@ async fn main() -> Result<ExitCode> {
     let resolver = dsip_transport::resolver::build_resolver(&args.did_document, &[]).await?;
     let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref())?;
     let limits = Limits { per_handle: args.per_handle, per_waker: args.per_waker, ..Limits::default() };
-    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, delegation_lifetime: args.delegation_lifetime }));
+    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, delegation_lifetime: args.delegation_lifetime,
+                                                    ended: Some(args.state.join("ended.json")) }));
 
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     hosts.push(host.split(':').next().unwrap_or(&host).to_string());
