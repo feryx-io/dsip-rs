@@ -9,6 +9,32 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A welcome and a group-info are delivered on a resolution of the member's mailbox made for them** (M§6.5 rule 5,
+  DSIP spec-gap 230). `dsip-mailbox`: the hub still uses a resolution of a member's mailbox again for up to 60 s,
+  for items with a `seq`; when a member's delivery comes to a `welcome` or a `group-info` it resolves the mailbox
+  anew, reading nothing it remembered (its own in-process delivery included), and delivers the item, and what
+  follows it for that member, where that resolution says. Before, a member that moved to another mailbox within
+  the 60 s and was still enrolled at the old one had such an item stored at the old one, where its devices no
+  longer sync. The items of one member keep their order. `web/test/messaging-successor.mjs` no longer waits the
+  60 s out; `crates/dsip-mailbox/tests/discovery.rs` has the case between two mailboxes.
+
+- **A delegation under a key its subject retired is lapsed where the key was kept** (M§6.2 "How a delegation
+  stands", DSIP spec-gap 228). New pinned check `leaf-delegation` (`dsip_messaging::checks::leaf_delegation`):
+  from whether a delegation binds its leaf, which of the subject's keys signed it, and whether it has run out or
+  been revoked, it gives the `valid`, `lapsed` or `invalid` that `commit-leaves` and `external-join-from` take.
+  `lapsed-leaf` gains the state `rotated`: removal at once when the rotation's reason is `compromised` or `lost`,
+  otherwise 7 days after the rotation. `dsip-mls`: `KeptKey` and `KeptKeys` are the retired keys a device kept;
+  `commit_leaves`, `roster_change`, `describe_group_info` and `lapsed_leaves` take them (breaking: one more
+  argument), and a leaf's standing goes through the pinned check. A leaf a commit brings whose delegation is under
+  a kept key is `lapsed` (before: `invalid`, so the commit was not merged); one under a key the device never held
+  stays `invalid`. `lapsed_leaves` lists a leaf under a kept key as `rotated`, and once more as `revoked` or
+  `expired` when that applies too. `dsip-messaging-device`: new module `verified_keys`; `Messenger::add_document`
+  keeps a signing key the document held before named and the new one does not, with the device's state
+  (`verified_keys` in `Messenger::state`), for as long as the device holds a group the identity is in;
+  `Messenger::hold_key_rotation` takes a `key-rotation` record signed by a key the device verified for its
+  subject, for the rotation's reason and time; the device proposes the removal of a leaf under a retired key as the
+  check says. `Held` gains `kept` (breaking for a struct literal). A hub keeps no retired keys.
+
 - **A successor group does not wait for every member** (M§7.5: "a successor may omit members"; "a member whose
   devices are all away is re-added when one returns"; DSIP spec-gap 229). A successor is created once every member
   has granted, or 30 s after the creator's first introduction with at least one grant held
@@ -48,6 +74,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `successors_waiting_on`, `vouch_failed`, `set_blocked`, `first_contact_frame`, `hold_key_record` and
   `hold_key_agreement` on its `Messenger`; the page deposits the introductions and the grants at the other side's
   mailbox on a short-lived connection, and hands the messaging device the key records its hints carry.
+- `spec/` moves to the DSIP commit with the spec-gap 228 vectors (3,017).
 - `spec/` moves to the DSIP commit with the spec-gap 226 vectors (2,992).
 - **The deposit budget** (M§5.1, DSIP spec-gap 227). `MAX_DEPOSIT_BYTES` (294,912) and
   `dsip_messaging::checks::deposit_bulk`: the message check refuses a `deposit` whose bulk values (`mls`, `welcome`,

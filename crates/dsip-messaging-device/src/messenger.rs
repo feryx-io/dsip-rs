@@ -333,6 +333,9 @@ pub struct Messenger<S: Store = MemoryStore> {
     mls: Device<S>,
     mailbox: (String, String),
     resolver: StaticResolver,
+    /// The keys verified for identities through the documents held, and those an earlier document named (M§6.2,
+    /// spec-gap 228).
+    verified: crate::verified_keys::VerifiedKeys,
     seen: SeenIds,
     supported: Supported,
     /// Hello ids sent and not yet answered: one per connection being opened (§20.5 anti-splicing).
@@ -522,6 +525,7 @@ impl<S: Store> Messenger<S> {
             mls,
             mailbox: (mailbox_did.to_string(), mailbox_uri.to_string()),
             resolver: StaticResolver::default(),
+            verified: crate::verified_keys::VerifiedKeys::restore(&st["verified_keys"]),
             seen: SeenIds::default(),
             supported: Supported::all_known(),
             hello_ids: BTreeSet::new(),
@@ -673,6 +677,8 @@ impl<S: Store> Messenger<S> {
         // M§7.5: a successor waited for, and the members one was created without (set apart: `json!` takes no more keys)
         st["successor_first_ask"] = json!(self.successor_first_ask);
         st["successor_left_out"] = json!(self.successor_left_out);
+        // M§6.2 (2.0, spec-gap 228): the keys verified for the identities of this device's groups
+        st["verified_keys"] = self.verified.snapshot(&self.group_identities());
         st
     }
 
@@ -784,10 +790,13 @@ impl<S: Store> Messenger<S> {
     }
 
     /// Propose and commit the removal of leaves that are no longer live, one a group at a time: a leaf of a revoked
-    /// device at once, a leaf whose delegation expired 7 days ago or more (the pinned `lapsed-leaf`). Run whenever
-    /// the device processes a frame and on its tick, so a revocation it has just come to hold is acted on then.
+    /// device at once, a leaf whose delegation expired 7 days ago or more, and a leaf whose delegation is under a key
+    /// its subject retired — at once when the rotation's reason is `compromised` or `lost`, otherwise 7 days or more
+    /// after the rotation (the pinned `lapsed-leaf`; a leaf several of these apply to is removed when any says so).
+    /// Run whenever the device processes a frame and on its tick, so a revocation or a rotation it has just come to
+    /// hold is acted on then.
     ///
-    /// Spec: M§6.2 (2.0, spec-gap 222) — a leaf that cannot authenticate still holds the group's keys; M§7.3 — any
+    /// Spec: M§6.2 (2.0, spec-gaps 222, 228) — a leaf that cannot authenticate still holds the group's keys; M§7.3 — any
     /// member may remove a leaf whose delegation no longer verifies. Several members may propose the same removal:
     /// the hub orders the first, and the others' is no longer needed after their sync (M§6.5, spec-gap 58).
     /// Impl: this device's own leaf is never removed this way, and nothing is proposed before a sync has caught the
@@ -797,6 +806,11 @@ impl<S: Store> Messenger<S> {
     /// removal is proposed once an epoch.
     fn remove_lapsed_leaves(&mut self, now: i64) -> Vec<Event> {
         let mut out = vec![];
+        // M§6.2 (2.0, spec-gap 228): a key found gone from its subject's document is counted from now on, and the keys
+        // of an identity no longer in any group of this device are let go
+        self.verified.stamp(now);
+        let members = self.group_identities();
+        self.verified.forget_but(&members);
         if self.recorder || !self.caught_up {
             return out; // a recorder device is receive-only (C§5); a device not caught up waits
         }
@@ -812,7 +826,7 @@ impl<S: Store> Messenger<S> {
             }
             let ctx = Context::new(now, &self.resolver);
             let epoch = c.group.epoch().as_u64();
-            let leaves = dsip_mls::lapsed_leaves(&c.group, &ctx);
+            let leaves = dsip_mls::lapsed_leaves(&c.group, &ctx, self.verified.retired());
             if !leaves.iter().any(|l| l["device"] == json!(me) && l["state"] == "live") {
                 continue;
             }
@@ -1509,9 +1523,29 @@ impl<S: Store> Messenger<S> {
         self.receipt_sends(gid, emissions, now_i)
     }
 
-    /// A DID document to hold (§8.1), for `did:web` peers.
+    /// A DID document to hold (§8.1), for `did:web` peers: one the host resolved by the identity's method.
+    ///
+    /// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — a signing key the document held before named and
+    /// this one names no longer is kept as retired, for as long as this device holds a group the identity is in.
+    /// Impl: the time such a key was first found gone is this device's next step with a clock (a frame processed, or
+    /// its tick): this call has none.
     pub fn add_document(&mut self, doc: dsip_core::did::DidDocument) {
+        self.verified.document(&doc);
         self.resolver.insert(doc);
+    }
+
+    /// Hold a `key-rotation` record (§7.5), compact or JSON: whether it was taken. It says why and when an identity
+    /// retired a key this device verified for it; it adds no key and changes no document.
+    ///
+    /// Spec: M§6.2 (2.0, spec-gap 228) — a leaf whose delegation is under a key retired as `compromised` or `lost` is
+    /// proposed for removal at once, any other counted from the record's `issued_at`.
+    pub fn hold_key_rotation(&mut self, record: &str) -> bool {
+        Envelope::from_frame(record).is_ok_and(|r| self.verified.rotation(&r))
+    }
+
+    /// The identities that have a leaf in a group this device holds.
+    fn group_identities(&self) -> BTreeSet<String> {
+        self.convs.values().flat_map(|c| c.group.members().filter_map(|m| dsip_mls::leaf_subject(&c.group, m.index))).collect()
     }
 
     /// The client `hello` to send first on a connection to the mailbox dialled at `url`, which it names as its `uri`
@@ -3132,6 +3166,7 @@ impl<S: Store> Messenger<S> {
             let ctx = Context::new(now, &self.resolver);
             let me = self.keys.identity.clone();
             let mls = &self.mls;
+            let kept = self.verified.retired();
             // M§6.5 rule 3 (2.0, spec-gap 223): the leaves as a commit in this item would replace them, and, for a
             // message of another epoch than the group's, the leaves kept of the epoch before
             let held = self.convs.get(&gid).filter(|_| class != "welcome");
@@ -3144,7 +3179,7 @@ impl<S: Store> Messenger<S> {
                                          gap_timeout: self.gap_timeout };
             // committed: the delivery state records the item with its MLS effect (the host saves both together)
             delivery.commit_processed(mls.provider(), item, || {
-                let held = crate::Held { previous: previous.as_ref(), personal: personal.as_deref() };
+                let held = crate::Held { previous: previous.as_ref(), personal: personal.as_deref(), kept: Some(kept) };
                 let outcome = process_in_epoch(mls, target, &class, &bytes, tree.as_deref(), held, &ctx, &me)?;
                 if let (Outcome::Epoch { .. }, Some(leaves)) = (&outcome, &leaves_now) {
                     mls.provider().put(&previous_leaves_key(&gid), leaves)?; // written with the commit's MLS effect
@@ -3403,7 +3438,7 @@ impl<S: Store> Messenger<S> {
         let refused = |code: &str| JoinStart::Refused(Box::new(Ui::JoinRefused { group: gid.to_string(), code: code.to_string() }.into()));
         let described = {
             let ctx = Context::new(now, &self.resolver);
-            match dsip_mls::describe_group_info(&gi, tree.as_deref(), &ctx, self.convs.get(gid).map(|c| &c.group)) {
+            match dsip_mls::describe_group_info(&gi, tree.as_deref(), &ctx, self.verified.retired(), self.convs.get(gid).map(|c| &c.group)) {
                 Ok(d) => d,
                 Err(e) => return Err(err(format!("the GroupInfo of {gid}: {}", e.0))),
             }

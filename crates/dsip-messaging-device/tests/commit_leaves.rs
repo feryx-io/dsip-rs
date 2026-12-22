@@ -6,6 +6,9 @@
 //! commit that brings a leaf whose delegation its subject did not sign; it merges one whose delegation has run out,
 //! and that leaf is unauthenticated; it removes a leaf of a revoked device at once and one that expired 7 days ago.
 //! M§6.2 "Renewal"; M§6.5 and spec-gap 58 (a removal another member made first is not proposed again).
+//! M§6.2 "How a delegation stands" (2.0, spec-gap 228) — a delegation under a key its subject retired is lapsed at a
+//! device that kept the key and not its subject's at one that never held it; its leaf is removed at once after a
+//! `compromised` rotation, and otherwise 7 days after the rotation.
 
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
@@ -223,7 +226,7 @@ impl Bob {
         let Sender::Member(sender) = *processed.sender() else { panic!("a member's commit") };
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { panic!("a commit") };
         let resolver = StaticResolver::default();
-        let described = dsip_mls::commit_leaves(self.group.public_group(), &staged, sender, &Context::new(now, &resolver), "hub");
+        let described = dsip_mls::commit_leaves(self.group.public_group(), &staged, sender, &Context::new(now, &resolver), &dsip_mls::KeptKeys::new(), "hub");
         self.group.merge_staged_commit(self.device.provider(), *staged).unwrap();
         described
     }
@@ -459,4 +462,180 @@ fn a_device_does_not_remove_its_own_leaf_nor_any_leaf_while_its_own_is_not_live(
     let out = w.net.caught_up(&mut w.phone);
     assert!(deposits(&out).is_empty(), "{out:?}");
     assert_eq!(w.conv().leaves.len(), 2);
+}
+
+/// Bob as an identity with a mutable document (§7.5): `did:dsip` identities do not rotate.
+const BOB_WEB: &str = "did:web:example.com:users:bob";
+
+/// Bob's document naming `keys`, each under its fragment.
+fn bobs_document(keys: &[(&str, &KeyPair)]) -> DidDocument {
+    let methods: Vec<Value> = keys
+        .iter()
+        .map(|(frag, k)| {
+            json!({"id": format!("{BOB_WEB}#{frag}"), "type": "JsonWebKey", "controller": BOB_WEB,
+                   "publicKeyJwk": {"kty": "AKP", "alg": "ML-DSA-65-Ed25519", "pub": b64(k.public())}})
+        })
+        .collect();
+    serde_json::from_value(json!({"id": BOB_WEB, "verificationMethod": methods})).unwrap()
+}
+
+/// A delegation of `device` by Bob's `did:web`, signed by `signer` as the method `frag`, live until `NOW + lives`.
+fn bobs_delegation(device: &KeyPair, signer: &KeyPair, frag: &str, lives: i64) -> Envelope {
+    sign(&delegation_payload(BOB_WEB, &device.did(), NOW - 3600, NOW + lives, CAPS, Some(&device.mls_public())), signer, &format!("{BOB_WEB}#{frag}"))
+}
+
+/// Bob's `key-rotation` record from `key-1` to `key-2` (§7.5), signed by `signer`.
+fn bobs_rotation(signer: &KeyPair, reason: &str, issued_at: i64) -> String {
+    let id = dsip_core::ulid::Ulid::generate_at(issued_at as u64 * 1000).as_str().to_string();
+    let p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []}, "type": "key-rotation", "id": id,
+                   "from": BOB_WEB, "subject": BOB_WEB, "previous": format!("{BOB_WEB}#key-1"), "next": format!("{BOB_WEB}#key-2"),
+                   "next_public_key_multibase": format!("u{}", b64(key("bob-next").public())), "reason": reason, "devices": [key("bob-phone").did()],
+                   "issued_at": issued_at, "expires_at": issued_at + DAY});
+    sign(&p, signer, &format!("{BOB_WEB}#key-1")).frame()
+}
+
+/// Alice's phone in a direct conversation with Bob's `did:web` identity, whose document names `key-1` and whose
+/// device joined under a delegation that key signed.
+fn web_world() -> World {
+    let mut net = Net::new();
+    let mut phone = net.device("alice-phone", 30 * DAY);
+    phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    let bob_phone = key("bob-phone");
+    let device = Device::new(bob_phone.clone(), compact(&bobs_delegation(&bob_phone, &key("bob"), "key-1", 30 * DAY)));
+    let out = phone.m.create_direct(BOB_WEB, &key_packages_of(&device), None, NOW as f64).unwrap();
+    let told = net.run(&mut [&mut phone], 0, out);
+    let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
+    let welcome = dsip_core::b64::decode(net.last("handshake", &group)["welcome"].as_str().unwrap()).unwrap();
+    let joined = device.join(&welcome).unwrap();
+    let conversation = phone.m.state()["convs"][&group]["conversation"].as_str().unwrap().to_string();
+    World { net, phone, bob: Bob { device, group: joined }, group, conversation }
+}
+
+#[test]
+fn a_commit_with_a_leaf_under_a_key_its_subject_retired_is_merged_where_the_key_was_kept() {
+    let mut w = web_world();
+    let epoch = w.conv().epoch;
+    assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(true));
+
+    // Bob rotates his key, for no pressing reason, and Alice's phone resolves his document again
+    w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
+    w.net.now = NOW + 60;
+    assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(false), "a delegation under the retired key no longer verifies");
+    assert_eq!(w.phone.m.state()["verified_keys"]["retired"][BOB_WEB][0]["kid"], json!(format!("{BOB_WEB}#key-1")));
+
+    // a commit of Bob's that a hub ordered before the rotation, bringing a leaf under the same delegation: the phone
+    // kept the key it verified as Bob's, so the leaf is his and lapsed, and the commit is merged — also after a restart
+    w.phone.m = Messenger::new(&identity_json("alice-phone", 30 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), w.net.now as f64).unwrap();
+    w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
+    let commit = w.bob.update(LeafNodeParameters::default());
+    let out = w.net.handshake(&mut w.phone, &w.group, &commit);
+    let epochs = ui(&out, "epoch");
+    assert_eq!(epochs.len(), 1, "{out:?}");
+    assert_eq!(epochs[0]["by"], json!(BOB_WEB), "the commit is its identity's: {out:?}");
+    assert!(ui(&out, "dropped").is_empty(), "{out:?}");
+    w.bob.merge();
+    assert_eq!(w.conv().epoch, epoch + 1);
+
+    // the leaf is in the group, Bob's, and unauthenticated: what it says is not shown
+    let leaf = w.bobs_leaf().expect("Bob's leaf is listed");
+    assert_eq!((leaf.authenticated, leaf.identity), (false, Some(BOB_WEB.to_string())));
+    let obj = json!({"object": "content", "id": dsip_core::ulid::Ulid::generate_at(w.net.now as u64 * 1000).as_str(), "conversation": w.conversation,
+                     "sender": BOB_WEB, "sent_at": w.net.now, "kind": "text", "purpose": "message", "content_type": "text/plain", "text": "hello"});
+    let text = b64(&Bob::bytes(&w.bob.group.create_message(w.bob.device.provider(), &w.bob.device.signer(), &serde_json::to_vec(&obj).unwrap()).unwrap()));
+    let seq = w.net.next(&w.group);
+    let item = w.net.item("application", &w.group, &text, Some(seq));
+    let out = w.net.deliver(&mut w.phone, item);
+    assert!(ui(&out, "message").is_empty() && ui(&out, "unauthenticated").len() == 1, "{out:?}");
+
+    // a rotation of minutes ago, with no reason known, is no reason to remove the leaf; one of 7 days ago is
+    assert!(deposits(&out).is_empty() && deposits(&w.net.caught_up(&mut w.phone)).is_empty());
+    w.net.now = NOW + 7 * DAY - 60;
+    assert!(deposits(&w.net.caught_up(&mut w.phone)).is_empty(), "not yet 7 days after the phone found the key gone");
+    w.net.now = NOW + 7 * DAY + 120;
+    let out = w.net.caught_up(&mut w.phone);
+    assert_eq!(deposits(&out).len(), 1, "{out:?}");
+    let told = w.net.run(&mut [&mut w.phone], 0, out);
+    assert_eq!(ui(&told[0], "committed")[0]["op"]["device"], json!(key("bob-phone").did()), "{:?}", told[0]);
+    assert!(w.bobs_leaf().is_none(), "the leaf is gone");
+    // and with Bob in no group of the phone's any more, his retired key is let go
+    w.phone.m.tick(w.net.now as f64 + 1.0);
+    assert_eq!(w.phone.m.state()["verified_keys"]["retired"], json!({}));
+}
+
+#[test]
+fn a_commit_with_a_leaf_under_a_retired_key_is_not_merged_where_the_key_was_never_held() {
+    let mut w = web_world();
+    let epoch = w.conv().epoch;
+
+    // the phone starts again from a state that kept no keys, and resolves Bob's document after he rotated: it holds
+    // `key-2`, and never held `key-1`
+    let mut saved: Value = serde_json::from_str(&w.phone.m.save()).unwrap();
+    saved["state"].as_object_mut().unwrap().remove("verified_keys");
+    w.net.now = NOW + 60;
+    w.phone.m = Messenger::new(&identity_json("alice-phone", 30 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(saved.to_string()), w.net.now as f64).unwrap();
+    w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
+    assert_eq!(w.phone.m.state()["verified_keys"]["retired"], json!({}));
+
+    // the same commit: the phone cannot tell the leaf's delegation from one Bob never signed, and does not merge it
+    let commit = w.bob.update(LeafNodeParameters::default());
+    let out = w.net.handshake(&mut w.phone, &w.group, &commit);
+    let dropped = ui(&out, "dropped");
+    assert!(dropped.len() == 1 && dropped[0]["why"].as_str().unwrap().contains("commit-leaf-unauthenticated"), "{out:?}");
+    assert!(ui(&out, "epoch").is_empty(), "{out:?}");
+    assert_eq!(w.conv().epoch, epoch, "the group is as it was");
+    // nor does it remove the leaf it holds: it has no rotation to count from
+    w.net.now = NOW + 8 * DAY;
+    assert!(deposits(&w.net.caught_up(&mut w.phone)).is_empty());
+}
+
+#[test]
+fn a_key_nobody_resolved_is_not_kept_from_what_a_peer_presents() {
+    let mut w = web_world();
+    let epoch = w.conv().epoch;
+    // a leaf whose delegation is signed as `key-0`, a method Bob's document never named to the phone: no key the
+    // phone holds for Bob signed it, whatever the commit carries
+    let stranger = key("bob-old");
+    let commit = w.bob.update(leaf_with(&bobs_delegation(&key("bob-phone"), &stranger, "key-0", 30 * DAY)));
+    let out = w.net.handshake(&mut w.phone, &w.group, &commit);
+    let dropped = ui(&out, "dropped");
+    assert!(dropped.len() == 1 && dropped[0]["why"].as_str().unwrap().contains("commit-leaf-unauthenticated"), "{out:?}");
+    assert_eq!(w.conv().epoch, epoch);
+    // a rotation record signed by a key the phone never verified as Bob's is not taken
+    assert!(!w.phone.m.hold_key_rotation(&bobs_rotation(&stranger, "compromised", NOW)));
+    assert_eq!(w.phone.m.state()["verified_keys"]["retired"], json!({}));
+}
+
+#[test]
+fn the_leaf_under_a_key_retired_as_compromised_is_removed_at_once() {
+    let mut w = web_world();
+    // Bob's record says his key was compromised; then his document names the new one
+    assert!(w.phone.m.hold_key_rotation(&bobs_rotation(&key("bob"), "compromised", NOW + 2)));
+    w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
+    w.net.now = NOW + 5;
+    assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(false));
+    let kept = w.phone.m.state()["verified_keys"]["retired"][BOB_WEB][0].clone();
+    assert_eq!((&kept["reason"], &kept["since"]), (&json!("compromised"), &json!(NOW + 2)), "{kept}");
+
+    // caught up, the phone proposes the removal at once
+    let out = w.net.caught_up(&mut w.phone);
+    let sent = deposits(&out);
+    assert_eq!(sent.len(), 1, "{out:?}");
+    assert_eq!((sent[0]["class"].as_str(), sent[0]["group"].as_str()), (Some("handshake"), Some(w.group.as_str())));
+    let told = w.net.run(&mut [&mut w.phone], 0, out);
+    let committed = ui(&told[0], "committed");
+    assert_eq!(committed.len(), 1, "{:?}", told[0]);
+    assert_eq!(committed[0]["op"]["device"], json!(key("bob-phone").did()), "{:?}", committed[0]);
+    assert!(w.bobs_leaf().is_none(), "the leaf is gone");
+}
+
+#[test]
+fn a_rotation_record_that_arrives_after_the_document_says_why_and_when() {
+    let mut w = web_world();
+    w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
+    w.net.now = NOW + 5;
+    assert!(deposits(&w.net.caught_up(&mut w.phone)).is_empty(), "a rotation just found, its reason unknown");
+    // the record, signed by the key the phone kept: the key was lost
+    assert!(w.phone.m.hold_key_rotation(&bobs_rotation(&key("bob"), "lost", NOW + 1)));
+    let out = w.net.caught_up(&mut w.phone);
+    assert_eq!(deposits(&out).len(), 1, "{out:?}");
 }

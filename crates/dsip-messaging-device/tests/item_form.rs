@@ -174,12 +174,12 @@ fn a_message_of_the_epoch_before_is_its_senders_in_that_epochs_tree() {
 
     // a message of epoch e from the phone, which has a leaf in both epochs: the phone's
     let m = from_phone.remove(0);
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None }, &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None, kept: None }, &ctx, &alice).unwrap();
     assert!(matches!(&out, Outcome::Object { sender, sender_device, .. } if *sender == bob && *sender_device == w.phone.1.did()), "{out:?}");
 
     // one from the laptop, whose leaf the commit removed: dropped, and never read as from the device at leaf 2 now
     let m = from_laptop.remove(0);
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None }, &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&previous), personal: None, kept: None }, &ctx, &alice).unwrap();
     assert!(dropped_with(&out, "epoch-sender-removed"), "{out:?}");
 
     // the leaves of the epoch before not held, or those of another epoch: dropped, whoever sent it
@@ -188,6 +188,6 @@ fn a_message_of_the_epoch_before_is_its_senders_in_that_epochs_tree() {
     assert!(dropped_with(&out, "epoch-sender-tree-not-held"), "{out:?}");
     let m = from_laptop.remove(0);
     let stale: Value = json!({"epoch": previous["epoch"].as_u64().unwrap() - 1, "leaves": previous["leaves"]});
-    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&stale), personal: None }, &ctx, &alice).unwrap();
+    let out = process_in_epoch(&w.alice.1, Some((&mut w.ag, &conv, "group")), "application", &m, None, Held { previous: Some(&stale), personal: None, kept: None }, &ctx, &alice).unwrap();
     assert!(dropped_with(&out, "epoch-sender-tree-not-held"), "{out:?}");
 }

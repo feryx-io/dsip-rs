@@ -742,17 +742,44 @@ pub fn check_commit_leaves(inp: &Value) -> Value {
 }
 
 /// Whether a member's device proposes the removal of a leaf that is no longer live: `{propose}`, from `state` (`live`,
-/// `expired` or `revoked`) and, for an expired leaf, `expired_for_s`.
+/// `expired`, `revoked` or `rotated`), for an expired leaf `expired_for_s`, and for one whose delegation is under a
+/// key its subject retired `reason` and `rotated_for_s`.
 ///
-/// Spec: M§6.2 (2.0, spec-gap 222) — a leaf of a revoked device (§7.5) is removed at once; one whose delegation expired
-/// [`LAPSED_LEAF_REMOVAL_S`] ago or more SHOULD be. An expiry of unknown age is not yet that old.
+/// Spec: M§6.2 (2.0, spec-gaps 222, 228) — a leaf of a revoked device (§7.5) is removed at once; one whose delegation
+/// expired [`LAPSED_LEAF_REMOVAL_S`] ago or more SHOULD be. A leaf whose delegation is under a key its subject retired
+/// is removed at once when the rotation's reason is `compromised` or `lost`, and otherwise as an expired one, counted
+/// from the rotation. An expiry or a rotation of unknown age is not yet that old; any other reason, or none, counts.
 pub fn lapsed_leaf(inp: &Value) -> Value {
+    let aged = |k: &str| inp[k].as_i64().unwrap_or(0) >= LAPSED_LEAF_REMOVAL_S;
     let propose = match inp["state"].as_str() {
         Some("revoked") => true,
-        Some("expired") => inp["expired_for_s"].as_i64().unwrap_or(0) >= LAPSED_LEAF_REMOVAL_S,
+        Some("expired") => aged("expired_for_s"),
+        Some("rotated") => matches!(inp["reason"].as_str(), Some("compromised" | "lost")) || aged("rotated_for_s"),
         _ => false,
     };
     json!({"propose": propose})
+}
+
+/// How a leaf's delegation stands: `{delegation}`, `valid`, `lapsed` or `invalid`, the value [`check_commit_leaves`]
+/// and [`check_external_join_from`] take. From `binds` (the delegation is a valid compact envelope naming the leaf's
+/// device, carrying `dsip.messaging`, its `mls_key` the leaf's signature key), `signed_by` (`current`: its signature
+/// verifies under the key the subject's document names now; `retired`: under a key this device verified as the
+/// subject's earlier and kept; `unknown`: under neither), `expired` and `revoked`.
+///
+/// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — the first that applies: `binds` not true → `invalid`;
+/// `signed_by` neither `current` nor `retired` → `invalid`; `retired` → `lapsed`, whatever the rotation's reason;
+/// `expired` or `revoked` → `lapsed`; else `valid`. `binds`, `expired` and `revoked` are true only as the JSON value
+/// `true`.
+pub fn leaf_delegation(inp: &Value) -> Value {
+    let is = |k: &str| inp[k] == json!(true);
+    let delegation = match inp["signed_by"].as_str() {
+        _ if !is("binds") => "invalid",
+        Some("retired") => "lapsed",
+        Some("current") if is("expired") || is("revoked") => "lapsed",
+        Some("current") => "valid",
+        _ => "invalid",
+    };
+    json!({"delegation": delegation})
 }
 
 /// Schema plus kind fallback for the `dsip_conversation` GroupContext extension.

@@ -91,8 +91,13 @@ const STATE_FILE: &str = "mailbox-state.json";
 const DB_FILE: &str = "mailbox.sqlite";
 /// `retry_after` on a deposit refused because the state could not be saved (spec-gap 99).
 const SAVE_RETRY_AFTER_S: i64 = 60;
-/// How long a mailbox found through a hint is used before the hint is looked up again, seconds: a member that moves
+/// How long a resolution of a member's mailbox is used again for items with a `seq`, seconds: a member that moves
 /// publishes a newer hint (§8.3), and its deliveries must follow it soon after.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230) — a hub MAY reuse a resolution for a short time (60 s at most is
+/// RECOMMENDED) for items with a `seq`, which the gap rule recovers when one goes to a mailbox the member has left. A
+/// `welcome` and a `group-info` have no `seq` and nothing recovers them: each is delivered on a resolution made for
+/// that attempt ([`own_resolution`]).
 const HINT_REUSE_S: i64 = 60;
 /// Admission codes a device may have refused within [`ADMISSION_WINDOW_S`] before the rest are refused
 /// `policy.rate-limited` unlooked-at (M§14.3, spec-gap 185). Codes are 128-bit random, so this only bounds the work.
@@ -2587,6 +2592,10 @@ fn hub_deposit(
 /// looked up on the hints nodes (DHT Hints Profile §10). The deposit is addressed to the resolved mailbox there —
 /// or, when that mailbox is this service, taken in-process. An identity enrolled here (spec-gap 115) whose hint
 /// names another mailbox is reached there: what it advertises decides, not where it once bound.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230) — that resolution is used again, for at most [`HINT_REUSE_S`], only for
+/// items with a `seq`; a `welcome` and a `group-info` are each delivered on a resolution made when their turn comes
+/// ([`peer_task`]).
 fn federate(service: &Arc<Mutex<Service>>, st: &mut Service, identity: &str, env: Envelope) {
     peer_send(service, st, PeerTarget::Identity(identity.to_string()), PeerMsg::Fanout(env));
 }
@@ -2647,7 +2656,12 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 /// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_with`)
 /// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
 /// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
-async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Option<(String, String, bool)> {
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230) — with `fresh` the resolution is made now: what an earlier one found and
+/// this service remembers for [`HINT_REUSE_S`] is not read. What it finds is remembered for the items that may use it.
+/// Impl: a `did:web` member's document is the one the service holds within the lifetime its operator set for fetched
+/// documents (`--did-web-ttl`, §8.1), with `fresh` too: that lifetime is the document cache's, not this rule's.
+async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str, fresh: bool) -> Option<(String, String, bool)> {
     // M§4.2: the identity's own document first, fetched when it is a did:web the files do not hold.
     let web = {
         let st = service.lock().await;
@@ -2659,7 +2673,7 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str) -> Optio
     let (entries, nodes, ca) = {
         let st = service.lock().await;
         let resolver = st.resolver();
-        if let Some(cached) = st.hinted.get(identity).filter(|(_, _, exp)| *exp > now_s()) {
+        if let Some(cached) = st.hinted.get(identity).filter(|(_, _, exp)| !fresh && *exp > now_s()) {
             return Some((cached.0.clone(), cached.1.clone(), false));
         }
         (document_mailboxes(identity, &resolver), st.hints_nodes.clone(), st.ca.clone())
@@ -2764,10 +2778,28 @@ fn peer_send(service: &Arc<Mutex<Service>>, st: &mut Service, target: PeerTarget
     }
 }
 
+/// Whether a fan-out is delivered on a resolution of the member's mailbox made for it: a `welcome` or a `group-info`.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230) — neither has a `seq` in its group's order, and nothing recovers one that
+/// goes to a mailbox the member has left.
+/// Impl: an `ephemeral` fan-out has no `seq` either, and uses the resolution the connection was made on: it is
+/// never stored and nothing is lost with it but itself (M§11.2).
+fn own_resolution(env: &Envelope) -> bool {
+    wire::payload_of(env).is_some_and(|p| p["type"] == "deposit" && matches!(p["class"].as_str(), Some("welcome" | "group-info")))
+}
+
+/// A member's mailbox as [`resolve_mailbox`] found it, with the fan-out it was resolved for.
+type Moved = (Option<(String, String, bool)>, PeerMsg);
+
 /// One outbound connection to the mailbox of `identity`: send deposits, feed acceptances back to the hub. When it
 /// ends — no mailbox found, a dial that failed, or a connection lost — every deposit a device forwarded through it
 /// and the hub never answered is answered `mailbox.hub-unreachable`, so the device keeps it pending (M§9.4,
 /// spec-gap 72).
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230) — the task of a member identity resolves the member's mailbox again when
+/// it comes to a `welcome` or a `group-info` ([`own_resolution`]), reading nothing remembered, and delivers that
+/// item where the resolution says: on as before when it names the same mailbox, otherwise in-process or on a new
+/// connection, where the items after it follow. The items of one member stay in the order the hub sent them.
 async fn peer_task(
     key: KeyPair,
     ca: Option<PathBuf>,
@@ -2778,10 +2810,63 @@ async fn peer_task(
     // forwarded deposit id → the owner device waiting for the hub's answer (M§5.2)
     let mut forwarded: HashMap<String, String> = HashMap::new();
     let identity = target.key().to_string();
-    let resolved = match target {
-        PeerTarget::Identity(id) => resolve_mailbox(&service, &id).await,
+    // a member's mailbox is resolved, and resolved again for some items; a service is where it was said to be
+    let member = matches!(target, PeerTarget::Identity(_));
+    let mut resolved = match target {
+        PeerTarget::Identity(id) => resolve_mailbox(&service, &id, false).await,
         PeerTarget::Service { did, uri } => Some((did, uri, false)),
     };
+    // the fan-out `resolved` was made for (spec-gap 230): delivered first, on that resolution
+    let mut carry: Option<PeerMsg> = None;
+    let outcome = loop {
+        let (step, moved) = peer_step(&key, ca.clone(), resolved, &mut rx, &mut forwarded, service.clone(), member, identity.clone(), &mut carry).await;
+        match moved {
+            // the item goes where its own resolution says, and what follows it there too
+            Some((found, msg)) if step.is_ok() => (resolved, carry) = (found, Some(msg)),
+            _ => break step,
+        }
+    };
+    let mut lost: Vec<(String, String)> = forwarded.drain().collect();
+    while let Ok(msg) = rx.try_recv() {
+        if let PeerMsg::Forward(env, device) = msg {
+            if let Some(id) = wire::payload_of(&env).and_then(|p| p["id"].as_str().map(String::from)) {
+                lost.push((id, device));
+            }
+        }
+    }
+    if !lost.is_empty() {
+        let st = service.lock().await;
+        let now = now_s();
+        for (id, device) in lost {
+            tracing::info!("hub of {identity} unreachable: answering {device}'s deposit {id} mailbox.hub-unreachable");
+            if let Some(tx) = st.bound.get(&device) {
+                let env = wire::error(&st.key, &device, now, Some(&id), "mailbox.hub-unreachable", Some("the group's hub could not be reached"));
+                let _ = tx.send(env.frame());
+            }
+        }
+    }
+    outcome
+}
+
+/// [`peer_task`] on one resolution: in-process when `resolved` names this service, else on a connection to the
+/// mailbox it names, until the task has nothing more to do there. `carry` is the fan-out the resolution was made
+/// for, if any, delivered first. The second value says where a `welcome` or a `group-info` goes that a resolution
+/// of its own sent elsewhere, or to the same place anew.
+///
+/// Spec: M§6.5 rule 5 (spec-gaps 116, 230).
+#[allow(clippy::too_many_arguments)] // one step of the task, with what the task holds
+async fn peer_step(
+    key: &KeyPair,
+    ca: Option<PathBuf>,
+    resolved: Option<(String, String, bool)>,
+    rx: &mut mpsc::UnboundedReceiver<PeerMsg>,
+    forwarded: &mut HashMap<String, String>,
+    service: Arc<Mutex<Service>>,
+    member: bool,
+    identity: String,
+    carry: &mut Option<PeerMsg>,
+) -> (Result<()>, Option<Moved>) {
+    let mut moved: Option<Moved> = None;
     let outcome = match resolved {
         Some((mailbox_did, _, unsent_only)) if mailbox_did == key.did() => {
             // The member's mailbox is this service: in-process (M§6.5 rule 5). The resolution is re-done when this
@@ -2795,7 +2880,19 @@ async fn peer_task(
             let reuse = if unsent_only { 0 } else { HINT_REUSE_S as u64 };
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(reuse);
             loop {
-                let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
+                let (msg, resolved_for_it) = match carry.take() {
+                    Some(msg) => (msg, true),
+                    None => {
+                        let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
+                        (msg, false)
+                    }
+                };
+                if member && !resolved_for_it && matches!(&msg, PeerMsg::Fanout(env) if own_resolution(env)) {
+                    // M§6.5 rule 5 (2.0, spec-gap 230): a welcome or a group-info is not delivered here on the word
+                    // of an earlier resolution, this mailbox's own included
+                    moved = Some((resolve_mailbox(&service, &identity, true).await, msg));
+                    break;
+                }
                 let mut st = service.lock().await;
                 match msg {
                     PeerMsg::Fanout(env) => {
@@ -2900,31 +2997,13 @@ async fn peer_task(
                 tracing::info!("dropping fan-out to {mailbox_did} (fault injection: --drop-fanout-to)");
                 Err(Error::FanoutDropped)
             } else {
-                peer_run(&key, ca, uri, &mailbox_did, &mut rx, &mut forwarded, &service).await
+                let member = member.then_some(identity.as_str());
+                peer_run(key, ca, uri, &mailbox_did, rx, forwarded, &service, member, carry, &mut moved).await
             }
         }
         None => Err(Error::NoMailbox(identity.clone())),
     };
-    let mut lost: Vec<(String, String)> = forwarded.drain().collect();
-    while let Ok(msg) = rx.try_recv() {
-        if let PeerMsg::Forward(env, device) = msg {
-            if let Some(id) = wire::payload_of(&env).and_then(|p| p["id"].as_str().map(String::from)) {
-                lost.push((id, device));
-            }
-        }
-    }
-    if !lost.is_empty() {
-        let st = service.lock().await;
-        let now = now_s();
-        for (id, device) in lost {
-            tracing::info!("hub of {identity} unreachable: answering {device}'s deposit {id} mailbox.hub-unreachable");
-            if let Some(tx) = st.bound.get(&device) {
-                let env = wire::error(&st.key, &device, now, Some(&id), "mailbox.hub-unreachable", Some("the group's hub could not be reached"));
-                let _ = tx.send(env.frame());
-            }
-        }
-    }
-    outcome
+    (outcome, moved)
 }
 
 /// Deliver hub outs addressed to identities (M§6.5 rule 5): each through its resolved mailbox.
@@ -2936,6 +3015,13 @@ fn route_identities(service: &Arc<Mutex<Service>>, st: &mut Service, outs: Vec<O
     }
 }
 
+/// The connection of [`peer_task`] to another mailbox, `mailbox_did` at `uri`. `member` is the member identity
+/// whose mailbox that is, when it was resolved; `carry` a fan-out to send first, which that resolution was made for.
+/// When a `welcome` or a `group-info` for the member resolves to another mailbox, the connection ends and `moved`
+/// says where the item goes.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 230).
+#[allow(clippy::too_many_arguments)] // one connection, with what its task holds
 async fn peer_run(
     key: &KeyPair,
     ca: Option<PathBuf>,
@@ -2944,6 +3030,9 @@ async fn peer_run(
     rx: &mut mpsc::UnboundedReceiver<PeerMsg>,
     forwarded: &mut HashMap<String, String>,
     service: &Arc<Mutex<Service>>,
+    member: Option<&str>,
+    carry: &mut Option<PeerMsg>,
+    moved: &mut Option<Moved>,
 ) -> Result<()> {
     let tls = tls::client_config(ca.as_deref())?;
     let mut seen = SeenIds::default();
@@ -2968,9 +3057,20 @@ async fn peer_run(
     }
     tracing::info!("federating to {mailbox_did}");
     loop {
+        let resolved_for_it = carry.is_some();
         tokio::select! {
-            next = rx.recv() => match next {
+            next = async { match carry.take() { Some(msg) => Some(msg), None => rx.recv().await } } => match next {
                 Some(PeerMsg::Fanout(env)) => {
+                    if let Some(identity) = member.filter(|_| !resolved_for_it && own_resolution(&env)) {
+                        // M§6.5 rule 5 (2.0, spec-gap 230): a welcome or a group-info goes where a resolution made
+                        // now says; on this connection when that is still the mailbox it reaches
+                        let found = resolve_mailbox(service, identity, true).await;
+                        if found.as_ref().map(|(did, _, _)| did.as_str()) != Some(mailbox_did) {
+                            tracing::info!("{identity}'s mailbox is no longer {mailbox_did}: its deliveries follow it");
+                            *moved = Some((found, PeerMsg::Fanout(env)));
+                            return Ok(());
+                        }
+                    }
                     // The deposit is addressed to the peer mailbox: re-signed with the resolved `to` (M§5.2).
                     let mut env = env;
                     if let Some(mut p) = wire::payload_of(&env) {

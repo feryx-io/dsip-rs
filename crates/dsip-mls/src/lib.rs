@@ -518,26 +518,171 @@ pub fn adopt_group<A: OpenMlsProvider, B: OpenMlsProvider>(from: &A, to: &B, gro
     MlsGroup::load(b, id).map_err(err("load the joined group"))?.ok_or_else(|| MlsError("the joined group did not load".into()))
 }
 
-/// How a leaf's delegation stands (M§6.2), as the pinned check `external-join-from` takes it: `valid` when the leaf
-/// authenticates; `lapsed` when it would but for its delegation being live no longer; `invalid` otherwise.
+/// A verification key an identity's document named earlier and names no longer, as the device that verified it then
+/// keeps it.
 ///
-/// Spec: M§6.8 (2.0, spec-gap 220), M§6.2.
-/// Impl: a delegation that expired or was revoked still verifies as its subject's, so it is `lapsed`. One whose
-/// signature no longer verifies (its subject's key rotated) cannot be told from one its subject never signed, unless
-/// the device saw the same leaf authenticate before: `known` says so (the group state it holds has the same leaf
-/// node), and then it is `lapsed`. Without that it is `invalid`.
-fn delegation_state(leaf: &LeafNode, ctx: &Context, known: bool) -> (&'static str, Option<String>) {
-    let device = BasicCredential::try_from(leaf.credential().clone()).ok().and_then(|b| String::from_utf8(b.identity().to_vec()).ok());
-    match authenticate_leaf_node(leaf, ctx) {
-        Ok(who) => ("valid", Some(who.identity)),
-        // signed by its subject for this device and this key, and live no longer
-        Err("delegation-expired" | "delegation-revoked") if names_leaf_key(leaf) => ("lapsed", leaf_node_subject(leaf)),
-        Err(_) if known && device.is_some() => match leaf_node_subject(leaf) {
-            Some(subject) => ("lapsed", Some(subject)),
-            None => ("invalid", None),
-        },
-        Err(_) => ("invalid", leaf_node_subject(leaf)),
+/// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — a key the device itself verified as the subject's
+/// earlier and has kept; §7.5 — the rotation's `reason` and time are the `key-rotation` record's when the device
+/// holds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeptKey {
+    /// The verification method the key was under, as a DID URL (`did:web:example.com#key-1`).
+    pub kid: String,
+    /// The composite public key, unpadded base64url.
+    pub key: String,
+    /// The rotation's `reason` (§7.5), when the device holds the `key-rotation` record.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When the key was retired: the record's `issued_at` when the device holds it, else the time the device first
+    /// found the subject's document without the key. `None` until the device has had a clock to say so.
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// The retired keys a device keeps, by identity: the only keys besides those the subject's document names now that
+/// a delegation is judged against.
+///
+/// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228); §8.1 — a kept key was verified through the subject's
+/// document when that document named it, and is never one a peer presents: what fills this is the device's own
+/// resolution. A hub keeps none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeptKeys(std::collections::BTreeMap<String, Vec<KeptKey>>);
+
+impl KeptKeys {
+    /// No kept keys.
+    pub fn new() -> KeptKeys {
+        KeptKeys::default()
     }
+
+    /// The keys kept for `identity`, oldest first.
+    pub fn of(&self, identity: &str) -> &[KeptKey] {
+        self.0.get(identity).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Keep `key` for `identity`; a key already kept under the same method is not kept twice.
+    pub fn keep(&mut self, identity: &str, key: KeptKey) {
+        let held = self.0.entry(identity.to_string()).or_default();
+        if !held.iter().any(|k| k.kid == key.kid && k.key == key.key) {
+            held.push(key);
+        }
+    }
+
+    /// The keys kept for `identity`, to change what is known of their rotation.
+    pub fn of_mut(&mut self, identity: &str) -> &mut [KeptKey] {
+        self.0.get_mut(identity).map(Vec::as_mut_slice).unwrap_or(&mut [])
+    }
+
+    /// Every kept key, to change.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut KeptKey> {
+        self.0.values_mut().flatten()
+    }
+
+    /// Keep only the identities `keep` says to.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|identity, _| keep(identity));
+    }
+
+    /// Whether nothing is kept.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The kept key of `subject` that `deleg`'s signature verifies under: the one its `kid` names. The signature is
+    /// over the bytes received (§10.2).
+    fn signed(&self, deleg: &dsip_core::envelope::Envelope, subject: &str) -> Option<&KeptKey> {
+        let (header, _, sig) = dsip_core::envelope::verify_shape_and_header(deleg).ok()?;
+        let input = format!("{}.{}", deleg.protected, deleg.payload);
+        self.of(subject).iter().find(|k| {
+            k.kid == header.kid && dsip_core::b64::decode(&k.key).is_some_and(|pk| dsip_core::keys::verify(&pk, input.as_bytes(), &sig))
+        })
+    }
+}
+
+/// What the pinned check `leaf-delegation` asks of a leaf, with the kept key its delegation is under, if any.
+struct Standing<'k> {
+    binds: bool,
+    signed_by: &'static str,
+    expired: bool,
+    revoked: bool,
+    /// The delegation's `expires_at`.
+    expires_at: Option<i64>,
+    /// The kept key the delegation verifies under, when it does not verify under the current one.
+    under: Option<&'k KeptKey>,
+}
+
+impl Standing<'_> {
+    /// The pinned check's answer: `valid`, `lapsed` or `invalid`.
+    fn delegation(&self) -> &'static str {
+        let inp = json!({"binds": self.binds, "signed_by": self.signed_by, "expired": self.expired, "revoked": self.revoked});
+        match dsip_messaging::checks::leaf_delegation(&inp)["delegation"].as_str() {
+            Some("valid") => "valid",
+            Some("lapsed") => "lapsed",
+            _ => "invalid",
+        }
+    }
+}
+
+/// The inputs of the pinned check `leaf-delegation` for a leaf, computed from the leaf: whether its delegation binds
+/// it, which of the subject's keys signed it, and whether it has run out or been revoked. `known` says the device
+/// holds the same leaf node in the group's state: it authenticated to this device before.
+///
+/// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — `binds`: a valid compact envelope naming the leaf's
+/// device, carrying `dsip.messaging`, its `mls_key` the leaf's `signature_key`; `signed_by`: `current` under the key
+/// the subject's document names now (§8.1), `retired` under a key the device verified as the subject's earlier and
+/// kept, or because the same leaf authenticated to it before, else `unknown`.
+/// Impl: "binds" also takes what §7.4 asks of any delegation and no clock or key changes: the type, a subject that is
+/// the signer's DID, and the `mls_key` rule. A delegation with no readable lifetime counts as expired, as §7.4's
+/// check has it.
+fn leaf_standing<'k>(leaf: &LeafNode, ctx: &Context, kept: &'k KeptKeys, known: bool) -> Standing<'k> {
+    let mut st = Standing { binds: false, signed_by: "unknown", expired: false, revoked: false, expires_at: None, under: None };
+    // the credential itself, and a single delegation that carries `dsip.messaging` for this leaf key
+    let unbound = ["credential-type", "credential-identity", "delegation-missing", "delegation-capability", "credential-key-mismatch"];
+    let authenticated = authenticate_leaf_node(leaf, ctx);
+    if authenticated.is_err_and(|code| unbound.contains(&code)) {
+        return st;
+    }
+    let (Some(deleg), Some(subject)) = (leaf_delegation(leaf), leaf_node_subject(leaf)) else { return st };
+    let Ok((header, payload, _)) = dsip_core::envelope::verify_shape_and_header(&deleg) else { return st };
+    let Ok(p) = serde_json::from_slice::<Value>(&payload) else { return st };
+    let carries = p["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == dsip_core::delegation::MESSAGING_CAPABILITY));
+    st.binds = p["type"] == "DeviceDelegation"
+        && dsip_core::did::split_did_url(&header.kid).is_some_and(|(did, _)| did == subject)
+        && dsip_core::delegation::mls_key_rule_holds(&p)
+        && carries
+        && names_leaf_key(leaf);
+    if !st.binds {
+        return st;
+    }
+    let current = dsip_core::envelope::verify_raw_with(&deleg, ctx, &dsip_core::did::KeyRecords::new(), false).is_ok_and(|v| v.signer_did == subject);
+    if current {
+        st.signed_by = "current";
+    } else {
+        st.under = kept.signed(&deleg, &subject);
+        if st.under.is_some() || known {
+            st.signed_by = "retired";
+        }
+    }
+    let (issued, expires) = (p["issued_at"].as_i64(), p["expires_at"].as_i64());
+    st.expires_at = expires;
+    st.expired = !matches!((issued, expires), (Some(i), Some(e)) if i <= ctx.now && ctx.now < e);
+    // a revocation covers a delegation by when it was issued, run out or not (§7.5)
+    let device = leaf_node_device(leaf);
+    st.revoked = issued.is_some_and(|issued| {
+        dsip_core::delegation::revocations_for(&subject, ctx)
+            .iter()
+            .any(|r| dsip_core::delegation::revokes(r, &subject, &device, issued, ctx, &dsip_core::did::KeyRecords::new()))
+    });
+    st
+}
+
+/// How a leaf's delegation stands (M§6.2), as the pinned checks `commit-leaves` and `external-join-from` take it:
+/// `valid`, `lapsed` or `invalid`, with the identity the leaf names.
+///
+/// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228), the pinned `leaf-delegation` over [`leaf_standing`]:
+/// a delegation under a key its subject retired is `lapsed` at a device that kept that key, or that saw the same
+/// leaf authenticate before (`known`), and `invalid` at one that did neither.
+fn delegation_state(leaf: &LeafNode, ctx: &Context, kept: &KeptKeys, known: bool) -> (&'static str, Option<String>) {
+    (leaf_standing(leaf, ctx, kept, known).delegation(), leaf_node_subject(leaf))
 }
 
 /// Whether a leaf's delegation names the leaf's own signature key in `mls_key` (M§6.2).
@@ -546,26 +691,27 @@ fn names_leaf_key(leaf: &LeafNode) -> bool {
 }
 
 /// One leaf as the pinned check `commit-leaves` takes it: `{identity, device, delegation}`.
-fn described_leaf(leaf: &LeafNode, ctx: &Context, known: bool) -> Value {
-    let (delegation, identity) = delegation_state(leaf, ctx, known);
+fn described_leaf(leaf: &LeafNode, ctx: &Context, kept: &KeptKeys, known: bool) -> Value {
+    let (delegation, identity) = delegation_state(leaf, ctx, kept, known);
     json!({"identity": identity, "device": leaf_node_device(leaf), "delegation": delegation})
 }
 
 /// Describe a member's staged commit the way [`dsip_messaging::checks::check_commit_leaves`] takes it, read before
 /// the commit is merged: `{at, sender, path?, updates, adds, removes}`. `group` is the group before the commit (a
 /// member's [`MlsGroup::public_group`], or the hub's view), `sender` the committing leaf and `at` `hub` or `member`.
-/// Each leaf's `delegation` is `valid`, `lapsed` or `invalid`.
+/// Each leaf's `delegation` is `valid`, `lapsed` or `invalid`; `kept` are the retired keys this device kept (a hub
+/// keeps none).
 ///
 /// Spec: M§6.2 "Leaves a commit brings, and the leaf it comes from" (2.0, spec-gap 222) — the leaf of each Add, the new
-/// leaf of each Update, and the committer's own new leaf when the commit has an update path.
-/// Impl: a leaf already in the tree (the sender's) was authenticated when it entered, so one whose delegation's
-/// signature no longer verifies (its subject's key rotated, M§6.2 "Validation") is `lapsed` as long as it names a
-/// subject for its device; a leaf the commit brings has no such history and is `invalid` then.
-pub fn commit_leaves(group: &PublicGroup, staged: &StagedCommit, sender: LeafNodeIndex, ctx: &Context, at: &str) -> Value {
+/// leaf of each Update, and the committer's own new leaf when the commit has an update path. M§6.2 "How a delegation
+/// stands" (2.0, spec-gap 228) — the sender's leaf is in the tree: the same leaf authenticated to this device before,
+/// so a delegation of its that no longer verifies under the subject's current key is `lapsed`. A leaf the commit
+/// brings has no such history: it is `lapsed` under a key the device kept, and `invalid` under one it never held.
+pub fn commit_leaves(group: &PublicGroup, staged: &StagedCommit, sender: LeafNodeIndex, ctx: &Context, kept: &KeptKeys, at: &str) -> Value {
     let named = |leaf: &LeafNode| json!({"identity": leaf_node_subject(leaf), "device": leaf_node_device(leaf)});
-    let mut out = json!({"at": at, "sender": group.leaf(sender).map(|l| described_leaf(l, ctx, true)).unwrap_or(json!({"delegation": "invalid"}))});
+    let mut out = json!({"at": at, "sender": group.leaf(sender).map(|l| described_leaf(l, ctx, kept, true)).unwrap_or(json!({"delegation": "invalid"}))});
     if let Some(path) = staged.update_path_leaf_node() {
-        out["path"] = described_leaf(path, ctx, false);
+        out["path"] = described_leaf(path, ctx, kept, false);
     }
     let updates: Vec<Value> = staged
         .update_proposals()
@@ -574,10 +720,10 @@ pub fn commit_leaves(group: &PublicGroup, staged: &StagedCommit, sender: LeafNod
                 Sender::Member(i) => group.leaf(*i).map(named),
                 _ => None,
             };
-            json!({"before": before.unwrap_or(json!({})), "after": described_leaf(u.update_proposal().leaf_node(), ctx, false)})
+            json!({"before": before.unwrap_or(json!({})), "after": described_leaf(u.update_proposal().leaf_node(), ctx, kept, false)})
         })
         .collect();
-    let adds: Vec<Value> = staged.add_proposals().map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, false)).collect();
+    let adds: Vec<Value> = staged.add_proposals().map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, kept, false)).collect();
     let removes: Vec<Value> = staged.remove_proposals().filter_map(|r| group.leaf(r.remove_proposal().removed()).map(named)).collect();
     out["updates"] = json!(updates);
     out["adds"] = json!(adds);
@@ -586,53 +732,72 @@ pub fn commit_leaves(group: &PublicGroup, staged: &StagedCommit, sender: LeafNod
 }
 
 /// Every leaf of a group as the pinned check `lapsed-leaf` takes it, with whose it is: `{identity, device, state,
-/// expired_for_s?}`, in leaf order. `state` is `live` when the leaf authenticates, `revoked` when a revocation covers
-/// its delegation (whether or not that delegation has also run out), `expired` with `expired_for_s` when its
-/// delegation ran out that long ago, and `unverified` for a leaf that fails any other way.
+/// expired_for_s?, reason?, rotated_for_s?}`, in leaf order. `state` is `live` when the leaf authenticates, `revoked`
+/// when a revocation covers its delegation (whether or not that delegation has also run out), `expired` with
+/// `expired_for_s` when its delegation ran out that long ago, `rotated` when its delegation is under a key of `kept`
+/// (with the rotation's `reason` and `rotated_for_s` as far as the device knows them), and `unverified` for a leaf
+/// that fails any other way. A leaf whose delegation is under a kept key is listed once for each state that applies
+/// to it: `rotated`, and `revoked` or `expired` as well.
 ///
-/// Spec: M§6.2 (2.0, spec-gap 222) — a leaf of a revoked device (§7.5) is removed at once, one whose delegation
-/// expired 7 days ago or more SHOULD be.
-pub fn lapsed_leaves(group: &MlsGroup, ctx: &Context) -> Vec<Value> {
-    group
-        .members()
-        .filter_map(|m| {
-            let leaf = group.public_group().leaf(m.index)?;
-            let (identity, device) = (leaf_node_subject(leaf), leaf_node_device(leaf));
-            let mut out = json!({"identity": identity, "device": device, "state": "unverified"});
-            match authenticate_leaf_node(leaf, ctx) {
-                Ok(_) => out["state"] = json!("live"),
-                Err("delegation-revoked") => out["state"] = json!("revoked"),
-                Err("delegation-expired") => {
-                    let deleg = leaf_delegation(leaf)?;
-                    let p = dsip_core::b64::decode(&deleg.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
-                    let subject = identity.unwrap_or_default();
-                    // a revocation covers a delegation by when it was issued, run out or not (§7.5)
-                    let revoked = p["issued_at"].as_i64().is_some_and(|issued| {
-                        dsip_core::delegation::revocations_for(&subject, ctx)
-                            .iter()
-                            .any(|r| dsip_core::delegation::revokes(r, &subject, &device, issued, ctx, &dsip_core::did::KeyRecords::new()))
-                    });
-                    out["state"] = json!(if revoked { "revoked" } else { "expired" });
-                    if let Some(expired) = p["expires_at"].as_i64().filter(|e| !revoked && *e <= ctx.now) {
-                        out["expired_for_s"] = json!(ctx.now - expired);
+/// Spec: M§6.2 (2.0, spec-gaps 222, 228) — a leaf of a revoked device (§7.5) is removed at once, one whose delegation
+/// expired 7 days ago or more SHOULD be; one whose delegation is under a key its subject retired is removed at once
+/// when the rotation's reason is `compromised` or `lost`, otherwise as an expired one, counted from the rotation. A
+/// leaf to which several of these apply is proposed for removal as soon as one of them says so.
+/// Impl: a leaf is `rotated` only on the evidence of a kept key. One whose delegation verifies under neither the
+/// current key nor a kept one stays `unverified`, and is not proposed for removal: without the key the device cannot
+/// tell a rotation from a document it does not hold at the moment, and has no time to count from.
+pub fn lapsed_leaves(group: &MlsGroup, ctx: &Context, kept: &KeptKeys) -> Vec<Value> {
+    let mut all = vec![];
+    for m in group.members() {
+        let Some(leaf) = group.public_group().leaf(m.index) else { continue };
+        let st = leaf_standing(leaf, ctx, kept, false);
+        let named = |state: &str| json!({"identity": leaf_node_subject(leaf), "device": leaf_node_device(leaf), "state": state});
+        let expired_for = st.expires_at.filter(|e| *e <= ctx.now).map(|e| ctx.now - e);
+        match (st.delegation(), st.signed_by) {
+            ("valid", _) => all.push(named("live")),
+            ("lapsed", "current") => {
+                let mut out = named(if st.revoked { "revoked" } else { "expired" });
+                if let Some(s) = expired_for.filter(|_| !st.revoked) {
+                    out["expired_for_s"] = json!(s);
+                }
+                all.push(out);
+            }
+            ("lapsed", _) => {
+                let mut out = named("rotated");
+                if let Some(k) = st.under {
+                    if let Some(reason) = &k.reason {
+                        out["reason"] = json!(reason);
+                    }
+                    if let Some(since) = k.since {
+                        out["rotated_for_s"] = json!((ctx.now - since).max(0));
                     }
                 }
-                Err(_) => {}
+                all.push(out);
+                if st.revoked {
+                    all.push(named("revoked"));
+                } else if let Some(s) = expired_for {
+                    let mut out = named("expired");
+                    out["expired_for_s"] = json!(s);
+                    all.push(out);
+                }
             }
-            Some(out)
-        })
-        .collect()
+            _ => all.push(named("unverified")),
+        }
+    }
+    all
 }
 
 /// A TLS-serialized GroupInfo as the pinned check `external-join-from` takes it, without joining:
 /// `{group, conversation, kind, hub, epoch, signer, leaves: [{identity, device, delegation}]}`, with `group` the group
 /// id base64url, `hub` the hub's DID, `signer` the device of the leaf that signed it and `delegation` each leaf's
 /// `valid`, `lapsed` or `invalid`. `tree` is the ratchet tree when the GroupInfo came without it. `held` is the state
-/// the device holds for the group, if any: a leaf it has, unchanged, was authenticated when it entered.
+/// the device holds for the group, if any: a leaf it has, unchanged, was authenticated when it entered. `kept` are
+/// the retired keys this device kept.
 ///
 /// Spec: M§6.8 (2.0, spec-gap 220) — the GroupInfo is checked before an external commit is built; MLS verifies its
-/// signature against the signer's leaf and the tree against the tree hash it signs.
-pub fn describe_group_info(group_info: &[u8], tree: Option<&[u8]>, ctx: &Context, held: Option<&MlsGroup>) -> Result<Value, MlsError> {
+/// signature against the signer's leaf and the tree against the tree hash it signs. M§6.2 "How a delegation stands"
+/// (2.0, spec-gap 228) — each leaf's `delegation` is the pinned `leaf-delegation`'s.
+pub fn describe_group_info(group_info: &[u8], tree: Option<&[u8]>, ctx: &Context, kept: &KeptKeys, held: Option<&MlsGroup>) -> Result<Value, MlsError> {
     let view = HubView::from_group_info_with_tree(group_info, tree)?;
     let conv = view.conversation().ok_or_else(|| MlsError("no dsip_conversation".into()))?;
     let signer = view.signer_index(group_info).ok_or_else(|| MlsError("group info signer".into()))?;
@@ -641,7 +806,7 @@ pub fn describe_group_info(group_info: &[u8], tree: Option<&[u8]>, ctx: &Context
     for m in view.group.members() {
         let leaf = view.group.leaf(m.index).ok_or_else(|| MlsError("missing leaf".into()))?;
         let known = held.is_some_and(|h| h.members().any(|hm| h.public_group().leaf(hm.index) == Some(leaf)));
-        let (delegation, identity) = delegation_state(leaf, ctx, known);
+        let (delegation, identity) = delegation_state(leaf, ctx, kept, known);
         let device = String::from_utf8_lossy(&BasicCredential::try_from(leaf.credential().clone()).map(|b| b.identity().to_vec()).unwrap_or_default()).into_owned();
         if m.index.u32() == signer {
             signer_device = json!(device);
@@ -727,16 +892,19 @@ pub fn external_commit(group: &MlsGroup, staged: &StagedCommit, ctx: &Context) -
 /// its own, the pinned `commit-leaves`).
 ///
 /// Spec: M§7.3 — members enforce the roster rules themselves, the hub's check being defense in depth (spec-gap 126).
-pub fn roster_change(group: &MlsGroup, staged: &StagedCommit, ctx: &Context, committer: &str) -> Value {
+/// M§6.2 (2.0, spec-gap 228) — `kept` are the retired keys this device kept: an added leaf under one is merged, and
+/// is its subject's.
+pub fn roster_change(group: &MlsGroup, staged: &StagedCommit, ctx: &Context, kept: &KeptKeys, committer: &str) -> Value {
     let roster: Vec<Value> = group
         .members()
         .filter_map(|m| member_identity(group, m.index, ctx).ok())
         .map(|w| json!({"identity": w.identity, "device": w.device}))
         .collect();
-    // an added leaf whose delegation has run out is its subject's all the same (M§6.2, spec-gap 222: a member merges it)
+    // an added leaf whose delegation has run out, or is under a key its subject retired and this device kept, is its
+    // subject's all the same (M§6.2, spec-gaps 222, 228: a member merges it)
     let adds: Vec<Value> = staged
         .add_proposals()
-        .map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, false))
+        .map(|a| described_leaf(a.add_proposal().key_package().leaf_node(), ctx, kept, false))
         .filter(|l| l["delegation"] != "invalid")
         .map(|l| json!({"identity": l["identity"], "device": l["device"]}))
         .collect();
@@ -1039,7 +1207,7 @@ impl HubView {
             // M§6.2 (2.0, spec-gap 222): every leaf a member's commit brings validates, a leaf is replaced only by
             // one of the same device and identity, and the commit comes from a leaf whose delegation is live, or
             // does nothing but replace that leaf with a live one; a commit that fails is not ordered
-            let v = dsip_messaging::checks::check_commit_leaves(&commit_leaves(&self.group, &staged, sender, ctx, "hub"));
+            let v = dsip_messaging::checks::check_commit_leaves(&commit_leaves(&self.group, &staged, sender, ctx, &KeptKeys::new(), "hub"));
             if v["verdict"] != "accept" {
                 return Ok(json!({"adds": [], "removes": [], "valid": false, "code": v["code"]}));
             }

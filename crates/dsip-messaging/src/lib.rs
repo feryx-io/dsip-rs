@@ -75,6 +75,7 @@ pub fn run_vector(v: &Value) -> Value {
         "epoch-sender" => checks::epoch_sender(inp),
         "commit-leaves" => checks::check_commit_leaves(inp),
         "lapsed-leaf" => checks::lapsed_leaf(inp),
+        "leaf-delegation" => checks::leaf_delegation(inp),
         "leave-proposals" => checks::leave_proposals(inp),
         "roster-change" => checks::check_roster_change(inp),
         "successor-introduction" => checks::check_successor_introduction(inp),
