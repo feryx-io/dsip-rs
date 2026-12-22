@@ -46,6 +46,7 @@ impl Device {
             device: &k.device,
             on_behalf_of: Some(k.identity.clone()),
             delegations: vec![k.delegation.clone()],
+            revocations: vec![],
             supported: Supported::all_known(),
         };
         let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
@@ -131,4 +132,68 @@ async fn a_revocation_ends_only_its_subjects_own_binding() {
     })
     .await;
     assert!(closed.is_ok(), "the binding of a device its own identity revoked is closed");
+}
+
+/// Keys of a second device of the identity whose seed is `seed`, the device's own seed `device_seed`.
+fn second_device(seed: u8, device_seed: u8, name: &str) -> IdentityKeys {
+    let now = now_s();
+    let controller = KeyPair::from_seed([seed; 32]);
+    let device = KeyPair::from_seed([device_seed; 32]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], None);
+    IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
+}
+
+/// Bind `k` to `relay` over a pipe, its `hello` presenting `revocations`.
+async fn bind_presenting(relay: &RelayServer, k: &IdentityKeys, revocations: Vec<Envelope>) -> Result<Connection, dsip_transport::Error> {
+    let (ours, theirs) = tokio::io::duplex(1 << 17);
+    let r = relay.clone();
+    tokio::spawn(async move {
+        let _ = r.accept(theirs, "device").await;
+    });
+    let params = ConnectParams {
+        url: "wss://relay.test/dsip".into(),
+        tls: None,
+        device: &k.device,
+        on_behalf_of: Some(k.identity.clone()),
+        delegations: vec![k.delegation.clone()],
+        revocations,
+        supported: Supported::all_known(),
+    };
+    Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await
+}
+
+#[tokio::test]
+async fn a_revocation_presented_in_a_hello_ends_the_binding_it_covers() {
+    // §7.4 "Presented alongside" (2.0, spec-gap 232): Bob's second device presents, in its hello, the revocation of
+    // his first. The relay keeps it and ends the first device's binding at once; that device's next hello is refused
+    // (delegation-revoked), with nothing handed to the relay as a frame.
+    let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig::default());
+    relay.spawn_clock();
+    let mut first = Device::bind(&relay, keys(2, "Bob"), AnswerPolicy::Accept).await;
+    let first_device = first.core.keys().device.did();
+    let first_keys = keys(2, "Bob");
+
+    let second = second_device(2, 77, "Bob's other");
+    let _second = bind_presenting(&relay, &second, vec![revocation(2, &first_device)]).await.expect("the presenting device binds");
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = first.conn.recv().await {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the binding of the device the presented revocation covers is closed");
+    match bind_presenting(&relay, &first_keys, vec![]).await {
+        Err(e) => assert!(e.to_string().contains("delegation-revoked"), "refused for the revocation the relay kept: {e}"),
+        Ok(_) => panic!("a device whose delegation a kept revocation covers binds no more"),
+    }
+}
+
+#[tokio::test]
+async fn a_hello_whose_header_revokes_its_own_delegation_is_refused() {
+    // §7.4 "Presented alongside": the revocations a header presents count for that envelope's own verification
+    let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig::default());
+    let k = second_device(4, 88, "Carol");
+    let own = revocation(4, &k.device.did());
+    match bind_presenting(&relay, &k, vec![own]).await {
+        Err(e) => assert!(e.to_string().contains("delegation-revoked"), "{e}"),
+        Ok(_) => panic!("a hello presenting the revocation of its own delegation is refused"),
+    }
 }

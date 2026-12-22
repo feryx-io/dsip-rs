@@ -16,6 +16,9 @@
 //! verified with the bundle the store holds under the name the hint gives. Spec: DHT Hints Profile §4 — a node keeps
 //! a bundle for as long as it holds an unexpired hint that names it, and holds at most [`MAX_BUNDLES_PER_SUBJECT`]
 //! for one subject, dropping the one named by the oldest hint.
+//! Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — the revocations in every bundle held for a subject count
+//! when a hint of that subject is verified, and the ones verified are kept (the `revocations` table) for as long as
+//! a hint of the subject is held, so they outlast the bundle that brought them.
 //! Impl: the `bundles` table keeps, per subject and bundle, the time until which the bundle is wanted: the latest
 //! `expires_at` of a stored hint that named it, and at least [`BUNDLE_GRACE_S`] after it was last stored, since a
 //! publisher puts a bundle before the first hint that names it (§3) and a waker's next scheduled hint may follow the
@@ -37,13 +40,14 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use dsip_core::did::StaticResolver;
-use dsip_core::envelope::Context;
+use dsip_core::envelope::{Context, Envelope};
 use libp2p::kad::store::{Error, MemoryStore, RecordStore, Result};
 use libp2p::kad::{ProviderRecord, Record, RecordKey};
 use libp2p::PeerId;
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
+use sha2::{Digest, Sha256};
 
-use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, evaluate_with, key_for, Evaluation};
+use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, evaluate_held, key_for, Evaluation, HeldBundles};
 
 /// (key, frame) pairs read from the store.
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -56,6 +60,14 @@ const HELD: TableDefinition<&[u8], ()> = TableDefinition::new("held");
 /// (subject's key ‖ bundle's key) → the time until which the bundle is wanted.
 const BUNDLES: TableDefinition<&[u8], i64> = TableDefinition::new("bundles");
 
+/// (subject's key ‖ SHA-256 of the record's frame) → a `delegation-revocation` of the subject, as its frame: the
+/// ones this node verified in the bundles held for the subject, kept while a hint of the subject is held.
+const REVOCATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("revocations");
+
+/// The most revocations a node keeps for one subject. Impl: the profile sets no number; two bundles' worth for
+/// each of the bundles a subject may have here. Past it the one with the earliest `revoked_at` goes.
+pub const MAX_REVOCATIONS_PER_SUBJECT: usize = 8;
+
 /// The most credential bundles a node holds for one subject.
 ///
 /// Spec: DHT Hints Profile §4.
@@ -65,6 +77,23 @@ pub const MAX_BUNDLES_PER_SUBJECT: usize = 4;
 ///
 /// Impl: see the module documentation (spec-gap 205 leaves the time open).
 pub const BUNDLE_GRACE_S: i64 = dsip_core::HINT_MAX_VALIDITY_S;
+
+impl HeldBundles for DiskStore {
+    fn named(&self, name: &str) -> Option<Vec<u8>> {
+        self.bundle(name)
+    }
+
+    fn of_subject(&self, subject: &str) -> Vec<Vec<u8>> {
+        self.bundles_of(subject)
+    }
+}
+
+/// The subject a hint frame's payload names, unchecked.
+fn hint_subject(frame: &[u8]) -> Option<String> {
+    let env: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    let raw = dsip_core::b64::decode(env.get("payload")?.as_str()?)?;
+    serde_json::from_slice::<serde_json::Value>(&raw).ok()?.get("subject")?.as_str().map(String::from)
+}
 
 /// The subject a bundle's bytes name, unchecked.
 fn bundle_subject(bundle: &[u8]) -> Option<String> {
@@ -165,6 +194,7 @@ impl DiskStore {
                 let t = w.open_table(RECORDS).map_err(db_err)?;
                 w.open_table(HELD).map_err(db_err)?;
                 w.open_table(BUNDLES).map_err(db_err)?;
+                w.open_table(REVOCATIONS).map_err(db_err)?;
                 t.len().map_err(db_err)? as usize
             };
             w.commit().map_err(db_err)?;
@@ -231,11 +261,126 @@ impl DiskStore {
         self.raw(&key).filter(|b| bundle_key(b) == key)
     }
 
-    /// Verify a hint frame with the bundles this store holds, against `existing` (§8.3).
+    /// The credential bundles held for `subject`, at most [`MAX_BUNDLES_PER_SUBJECT`].
     ///
-    /// Spec: DHT Hints Profile §4.
-    pub fn evaluate(&self, frame: &str, ctx: &Context, existing: Option<&dsip_core::envelope::Envelope>) -> Evaluation {
-        evaluate_with(frame, ctx, existing, &|name| self.bundle(name))
+    /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — the revocations of every bundle a node holds for a
+    /// subject count when a hint of that subject is verified.
+    pub fn bundles_of(&self, subject: &str) -> Vec<Vec<u8>> {
+        let prefix = key_for(subject);
+        let read = || -> std::result::Result<Vec<Vec<u8>>, redb::Error> {
+            let r = self.db.begin_read()?;
+            let t = r.open_table(BUNDLES)?;
+            let mut keys = vec![];
+            for item in t.range::<&[u8]>(prefix.as_slice()..)? {
+                let (k, _) = item?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                keys.push(k.value()[prefix.len()..].to_vec());
+            }
+            Ok(keys)
+        };
+        read().unwrap_or_default().into_iter().filter_map(|k| self.raw(&k).filter(|b| bundle_key(b) == k)).collect()
+    }
+
+    /// The revocations of `subject` this node keeps: those it verified in the bundles it held for the subject.
+    ///
+    /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — a node SHOULD keep the revocations it has verified
+    /// for as long as it holds any hint of their subject.
+    pub fn revocations_of(&self, subject: &str) -> Vec<Envelope> {
+        self.kept_revocations(&key_for(subject)).into_iter().filter_map(|(_, frame)| Envelope::from_frame(&frame).ok()).collect()
+    }
+
+    /// The kept revocations under `prefix` (a subject's key): each index key and frame.
+    fn kept_revocations(&self, prefix: &[u8]) -> Vec<(Vec<u8>, String)> {
+        let read = || -> std::result::Result<Vec<(Vec<u8>, String)>, redb::Error> {
+            let r = self.db.begin_read()?;
+            let t = r.open_table(REVOCATIONS)?;
+            let mut out = vec![];
+            for item in t.range::<&[u8]>(prefix..)? {
+                let (k, v) = item?;
+                if !k.value().starts_with(prefix) {
+                    break;
+                }
+                out.push((k.value().to_vec(), String::from_utf8_lossy(v.value()).into_owned()));
+            }
+            Ok(out)
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Keep `revocations`, verified as `subject`'s, with what is kept for it already.
+    fn keep_revocations(&self, subject: &str, revocations: &[Envelope]) {
+        let prefix = key_for(subject);
+        let held = self.kept_revocations(&prefix);
+        let index = |frame: &str| [prefix.as_slice(), Sha256::digest(frame.as_bytes()).as_slice()].concat();
+        let new: Vec<(Vec<u8>, String)> =
+            revocations.iter().map(|r| r.frame()).map(|f| (index(&f), f)).filter(|(k, _)| !held.iter().any(|(h, _)| h == k)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let revoked_at = |frame: &str| {
+            Envelope::from_frame(frame)
+                .ok()
+                .and_then(|e| dsip_core::b64::decode(&e.payload))
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .and_then(|p| p.get("revoked_at")?.as_i64())
+                .unwrap_or(0)
+        };
+        let mut all: Vec<(i64, Vec<u8>, String)> = held.into_iter().chain(new.iter().cloned()).map(|(k, f)| (revoked_at(&f), k, f)).collect();
+        all.sort();
+        let drop = all.len().saturating_sub(MAX_REVOCATIONS_PER_SUBJECT);
+        let write = || -> std::result::Result<(), redb::Error> {
+            let mut w = self.db.begin_write()?;
+            w.set_durability(Durability::None);
+            {
+                let mut t = w.open_table(REVOCATIONS)?;
+                for (i, (_, k, f)) in all.iter().enumerate() {
+                    if i < drop {
+                        t.remove(k.as_slice())?;
+                    } else if new.iter().any(|(n, _)| n == k) {
+                        t.insert(k.as_slice(), f.as_bytes())?;
+                    }
+                }
+            }
+            w.commit()?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            tracing::warn!("record store: keeping a revocation failed: {e}");
+        }
+    }
+
+    /// Verify a hint frame with the bundles this store holds, against `existing` (§8.3): with the bundle it names,
+    /// and with the revocations of every bundle held for its subject and those kept of it. The revocations the
+    /// evaluation verified are kept from then on, when the hint is accepted or a hint of the subject is held.
+    ///
+    /// Spec: DHT Hints Profile §4 (step 2: 2.0, spec-gap 232).
+    pub fn evaluate(&self, frame: &str, ctx: &Context, existing: Option<&Envelope>) -> Evaluation {
+        let Some(subject) = hint_subject(frame.as_bytes()) else { return evaluate_held(frame, ctx, existing, self) };
+        let kept = self.revocations_of(&subject);
+        let ev = if kept.is_empty() {
+            evaluate_held(frame, ctx, existing, self)
+        } else {
+            // the node's own held revocations are verified with the records the hint is verified with
+            let with = Context {
+                now: ctx.now,
+                resolver: ctx.resolver,
+                delegations: ctx.delegations.clone(),
+                seen_ids: ctx.seen_ids.clone(),
+                supported: ctx.supported.clone(),
+                revocations: ctx.revocations.iter().cloned().chain(kept).collect(),
+                key_records: ctx.key_records.clone(),
+                addressed_as: ctx.addressed_as.clone(),
+                router: ctx.router,
+                delegation_lifetime: ctx.delegation_lifetime.clone(),
+            };
+            evaluate_held(frame, &with, existing, self)
+        };
+        if !ev.revocations.is_empty() && (ev.hint.is_some() || self.raw(&key_for(&subject)).is_some()) {
+            self.keep_revocations(&subject, &ev.revocations);
+        }
+        ev
     }
 
     /// Whether the value held under `key` still verifies at `ctx.now`: a hint with its bundle, unexpired; a bundle
@@ -452,6 +597,21 @@ impl RecordStore for DiskStore {
                 let value = removed.as_ref().and_then(|v| v.as_deref());
                 if let Some(subject) = value.filter(|v| bundle_key(v) == k.as_ref()).and_then(bundle_subject) {
                     w.open_table(BUNDLES)?.remove([key_for(&subject).as_slice(), k.as_ref()].concat().as_slice())?;
+                } else if value.is_some() {
+                    // a hint: the revocations kept of its subject go with it (Hints Profile §4 step 2: kept for as
+                    // long as a hint of the subject is held). The index begins with the hint's own key.
+                    let mut t = w.open_table(REVOCATIONS)?;
+                    let mut kept = vec![];
+                    for item in t.range::<&[u8]>(k.as_ref()..)? {
+                        let (key, _) = item?;
+                        if !key.value().starts_with(k.as_ref()) {
+                            break;
+                        }
+                        kept.push(key.value().to_vec());
+                    }
+                    for key in kept {
+                        t.remove(key.as_slice())?;
+                    }
                 }
                 removed.is_some()
             };
@@ -536,6 +696,57 @@ mod tests {
 
     fn open(path: Option<&Path>, max: usize) -> DiskStore {
         DiskStore::open(path, PeerId::random(), StaticResolver::default(), max, 16 << 20).unwrap()
+    }
+
+    /// A device of `identity` under a delegation issued a minute before `now`: the device, and its bundle carrying
+    /// `revocations`.
+    fn device_bundle(identity: &KeyPair, now: i64, revocations: &[dsip_core::envelope::Envelope]) -> (KeyPair, Vec<u8>) {
+        let device = KeyPair::generate();
+        let p = dsip_core::delegation::delegation_payload(&identity.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], None);
+        let delegation = dsip_core::envelope::sign(&p, identity, &identity.kid());
+        let keys = [identity.record_b64(), device.record_b64()];
+        (device, crate::record::bundle_bytes_with(&identity.did(), &keys, Some(&delegation), None, revocations))
+    }
+
+    /// `device`'s hint for `identity`, naming `bundle`.
+    fn device_hint(identity: &KeyPair, device: &KeyPair, bundle: &[u8], now: i64) -> String {
+        let p = hint_payload(&identity.did(), &identity.did(), &[Endpoint::signaling("wss://relay.example/dsip")], now, now, 600, Some(&bundle_name(bundle)));
+        sign_hint(&p, device).frame()
+    }
+
+    #[test]
+    fn a_revocation_in_any_bundle_held_for_the_subject_refuses_a_hint_and_is_kept() {
+        // Hints Profile §4 step 2 (2.0, spec-gap 232): the revocation travels in the bundle of the device that
+        // remains; the revoked device's hint names its own bundle, which carries none, and is refused all the same
+        let now = crate::node::now_s();
+        let mut s = open(None, 10);
+        let identity = KeyPair::generate();
+        let (lost, lost_bundle) = device_bundle(&identity, now, &[]);
+        let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
+        let id = dsip_core::ulid::Ulid::generate().to_string();
+        let rev = dsip_core::envelope::sign(&dsip_core::delegation::revocation_payload(dsip, &id, &identity.did(), &lost.did(), now, "lost", now), &identity, &identity.kid());
+        let (kept, kept_bundle) = device_bundle(&identity, now, std::slice::from_ref(&rev));
+        let resolver = StaticResolver::default();
+        let ctx = Context::new(now, &resolver);
+        s.put(rec(&bundle_key(&lost_bundle), &lost_bundle)).unwrap();
+
+        // before the other bundle is held, the lost device's hint verifies
+        assert!(s.evaluate(&device_hint(&identity, &lost, &lost_bundle, now), &ctx, None).hint.is_some());
+
+        s.put(rec(&bundle_key(&kept_bundle), &kept_bundle)).unwrap();
+        let ev = s.evaluate(&device_hint(&identity, &kept, &kept_bundle, now), &ctx, None);
+        assert!(ev.hint.is_some(), "the remaining device's hint verifies: {:?}", ev.verdict);
+        assert_eq!(ev.revocations, vec![rev.clone()]);
+        s.put(rec(&key_for(&identity.did()), device_hint(&identity, &kept, &kept_bundle, now).as_bytes())).unwrap();
+        assert_eq!(s.revocations_of(&identity.did()), vec![rev.clone()], "kept while a hint of the subject is held");
+
+        let ev = s.evaluate(&device_hint(&identity, &lost, &lost_bundle, now), &ctx, None);
+        assert_eq!(ev.verdict.code, Some(dsip_core::RejectCode::DelegationRevoked), "whichever bundle the hint names");
+
+        // the bundle that brought it goes; the kept revocation still counts
+        s.remove(&RecordKey::new(&bundle_key(&kept_bundle)));
+        let ev = s.evaluate(&device_hint(&identity, &lost, &lost_bundle, now), &ctx, None);
+        assert_eq!(ev.verdict.code, Some(dsip_core::RejectCode::DelegationRevoked), "the node's own kept revocation counts");
     }
 
     #[test]

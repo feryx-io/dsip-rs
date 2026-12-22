@@ -154,9 +154,9 @@ pub fn scheduled_hint(hint: &Value, ctx: &Context, bundles: &[Vec<u8>]) -> Optio
         router: false,
         delegation_lifetime: ctx.delegation_lifetime.clone(),
     };
-    let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b) == name).cloned();
     let frame = env.frame();
-    let h = dsip_dht::record::evaluate_with(&frame, &then, None, &held).hint?;
+    // Hints Profile §4 step 2 (2.0, spec-gap 232): with the revocations of every bundle held for the device
+    let h = dsip_dht::record::evaluate_held(&frame, &then, None, bundles).hint?;
     Some((
         ScheduledHint {
             seq: h.seq,

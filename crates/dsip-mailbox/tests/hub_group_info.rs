@@ -47,7 +47,7 @@ async fn dev(server: &MailboxServer, identity: &KeyPair) -> Dev {
         let _ = s.accept(theirs).await;
     });
     let params = ConnectParams { url: "wss://mailbox.invalid/dsip".into(), tls: None, device: &key, on_behalf_of: Some(identity.did()),
-        delegations: vec![delegation.clone()], supported: Supported::all_known() };
+        delegations: vec![delegation.clone()], revocations: vec![], supported: Supported::all_known() };
     let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
     let mls = Device::new(key.clone(), format!("{}.{}.{}", delegation.protected, delegation.payload, delegation.signature));
     Dev { key, delegation, mls, conn }

@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::Connector;
 
 use dsip_core::did::Resolver;
-use dsip_core::envelope::{sign_bytes, Envelope};
+use dsip_core::envelope::{sign_presenting_with, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::Supported;
@@ -65,6 +65,11 @@ pub struct ConnectParams<'a> {
     pub on_behalf_of: Option<String>,
     /// Delegations to present inline in the `hello` header (so the relay can verify `on_behalf_of`).
     pub delegations: Vec<Envelope>,
+    /// `delegation-revocation` records of the identity to present in the `hello` header, the newest first (at most
+    /// [`dsip_core::envelope::MAX_HEADER_REVOCATIONS`] are carried): the relay ends the bindings they cover and
+    /// refuses those devices. Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a device of a `did:dsip`
+    /// identity SHOULD present its identity's revocations in every `hello`.
+    pub revocations: Vec<Envelope>,
     /// Supported versions.
     pub supported: Supported,
 }
@@ -205,7 +210,9 @@ impl Connection {
         if let Some(obo) = &p.on_behalf_of {
             hello["on_behalf_of"] = obo.clone().into();
         }
-        Ok((id, sign_bytes(&serde_json::to_vec(&hello)?, p.device, &p.device.kid(), p.delegations.clone())))
+        // §7.2: the device's own key record, as `sign_bytes` presents it; §7.4 (2.0, spec-gap 232): and the revocations
+        let own = vec![p.device.record_b64()];
+        Ok((id, sign_presenting_with(&serde_json::to_vec(&hello)?, p.device, &p.device.kid(), p.delegations.clone(), own, &p.revocations)))
     }
 
     /// Say `hello` again on this established connection, presenting `p.delegations`: the server replaces the binding,
@@ -310,6 +317,7 @@ mod tests {
             device: &device,
             on_behalf_of: None,
             delegations: vec![],
+            revocations: vec![],
             supported: Supported::default(),
         };
         let started = tokio::time::Instant::now();

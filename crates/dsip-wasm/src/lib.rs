@@ -23,7 +23,7 @@ const DEVICE_CAPABILITIES: &[&str] = &["dsip.signaling", "dsip.media.interactive
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Context, Envelope};
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::hello::{client_hello, verify_relay_hello};
+use dsip_endpoint::hello::{client_hello_presenting, verify_relay_hello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::calls::AcceptPolicy;
 use dsip_endpoint::{AnswerPolicy, CallCommand, Calls, CallsConfig, ContactFile, Core, CoreConfig, CoreEvent, IdentityKeys, Invite,
@@ -225,9 +225,11 @@ pub fn tn_select(tn: &str, bindings: Ts<Json>, documents: Ts<Json>, now: f64, po
 /// advertises this way (Messaging Profile M§4.2). Signed by the device, as the CLI's `--publish-hint` signs; it
 /// names the credential bundle [`hint_credentials`] returns, which the host posts to a node that answers `424`
 /// (`POST /dsip/v1/credentials`) before it posts the hint again. `ttl_s` is clamped to the profile's maximum (§12.9,
-/// spec-gap 96).
+/// spec-gap 96). `revocations` are the `delegation-revocation` frames this identity issued, as the host holds them:
+/// the bundle carries the newest two still within D-Delegation of their `revoked_at` (DHT Hints Profile §2.1; 2.0,
+/// spec-gap 232), and [`hint_credentials`] is then given the same ones and the same `now`.
 #[wasm_bindgen]
-pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, ttl_s: f64, seq: f64, now: f64) -> Result<String, JsValue> {
+pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, ttl_s: f64, seq: f64, now: f64, revocations: Option<Vec<String>>) -> Result<String, JsValue> {
     let id_v: Value = serde_json::from_str(identity_json).map_err(js)?;
     let device = key_of(&id_v, "device_seed_hex")?;
     let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
@@ -243,7 +245,8 @@ pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, t
             serde_json::from_value(e).map_err(js)
         })
         .collect::<Result<_, _>>()?;
-    let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation));
+    let revocations = presentable(subject, revocations, Some(now));
+    let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation, &revocations));
     let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, seq as i64, now as i64, ttl, Some(&credentials), id);
     Ok(dsip_dht::record::sign_hint(&payload, &device).frame())
 }
@@ -252,25 +255,38 @@ pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, t
 /// identity's, which its delegation presents), the device's, and the delegation.
 ///
 /// Impl: as `dsip_transport::hints::credentials` makes it, the delegation goes in as the device holds it.
-fn credential_bundle(subject: &str, device: &KeyPair, delegation: &Envelope) -> Vec<u8> {
+/// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232) — with the identity's `revocations`, newest first.
+fn credential_bundle(subject: &str, device: &KeyPair, delegation: &Envelope, revocations: &[Envelope]) -> Vec<u8> {
     let presented = dsip_core::b64::decode(&delegation.protected)
         .and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok())
         .map(|h| h.key_records())
         .unwrap_or_default();
     let mut keys: Vec<String> = presented.get_b64(subject).into_iter().collect();
     keys.push(device.record_b64());
-    dsip_dht::record::bundle_bytes(subject, &keys, Some(delegation), None)
+    dsip_dht::record::bundle_bytes_with(subject, &keys, Some(delegation), None, revocations)
+}
+
+/// Of the revocation frames a host gives, those `subject` presents at `now` (all of its own, with no `now`), the
+/// newest first (`dsip_endpoint::core::presentable_revocations`).
+///
+/// Spec: §7.4 "Presented alongside", DHT Hints Profile §2.1 (2.0, spec-gap 232).
+fn presentable(subject: &str, frames: Option<Vec<String>>, now: Option<f64>) -> Vec<Envelope> {
+    let held: Vec<Envelope> = frames.unwrap_or_default().iter().filter_map(|f| Envelope::from_frame(f).ok()).collect();
+    dsip_endpoint::core::presentable_revocations(subject, &held, now.map_or(i64::MIN, |n| n as i64))
 }
 
 /// The credential bundle the hints of [`hint_frame`] name, as its text (DHT Hints Profile §2.1, §10): what the host
 /// posts to `POST /dsip/v1/credentials` on a node that answered a hint with `424`. It changes only when the
-/// identity's delegation to this device does.
+/// identity's delegation to this device does, or the revocations it carries. `revocations` and `now` are those
+/// [`hint_frame`] was given (DHT Hints Profile §2.1; 2.0, spec-gap 232).
 #[wasm_bindgen]
-pub fn hint_credentials(identity_json: &str) -> Result<String, JsValue> {
+pub fn hint_credentials(identity_json: &str, revocations: Option<Vec<String>>, now: Option<f64>) -> Result<String, JsValue> {
     let id_v: Value = serde_json::from_str(identity_json).map_err(js)?;
     let device = key_of(&id_v, "device_seed_hex")?;
     let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
-    String::from_utf8(credential_bundle(id_v["identity"].as_str().unwrap_or(""), &device, &delegation)).map_err(js)
+    let subject = id_v["identity"].as_str().unwrap_or("");
+    let revocations = presentable(subject, revocations, now);
+    String::from_utf8(credential_bundle(subject, &device, &delegation, &revocations)).map_err(js)
 }
 
 /// Fold the hint frames a node (or several) returned for `did` down to the winner (§8.3: verified against the
@@ -287,8 +303,10 @@ pub fn hint_select(did: &str, frames: Vec<String>, credentials: Vec<String>, doc
         }
     }
     let ctx = Context::new(now as i64, &resolver);
-    let held = |name: &str| credentials.iter().find(|c| dsip_dht::record::bundle_name(c.as_bytes()) == name).map(|c| c.clone().into_bytes());
-    let (winner, report) = dsip_dht::record::select_with(&frames, &ctx, &held);
+    // each hint with the bundle it names, found by its hash, and the revocations of every bundle returned (profile §4
+    // step 2; 2.0, spec-gap 232)
+    let held: Vec<Vec<u8>> = credentials.iter().map(|c| c.clone().into_bytes()).collect();
+    let (winner, report) = dsip_dht::record::select_held(&frames, &ctx, held.as_slice());
     let hint = winner.filter(|h| h.subject == did).map(|h| {
         // `uri` is the signaling endpoint's (profile §2: `service` absent); every endpoint is in `endpoints`
         let signaling = h.endpoints.iter().find(|e| e.service() == "DSIPSignaling").or(h.endpoints.first());
@@ -669,7 +687,9 @@ impl Endpoint {
     pub fn hello_frame(&mut self, url: &str, now: f64) -> String {
         let id = self.core.new_id(now as i64);
         self.hello_id = Some(id.clone());
-        client_hello(self.core.keys(), &self.supported, &id, url, now as i64).frame()
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): with the identity's revocations this engine holds
+        let revocations = self.core.presented_revocations(now as i64);
+        client_hello_presenting(self.core.keys(), &self.supported, &id, url, now as i64, &revocations).frame()
     }
 
     /// Verify the relay's `hello` (must echo our id, §20.5): its DID and capabilities, or the verdict's code.

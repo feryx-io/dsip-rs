@@ -693,6 +693,7 @@ impl<S: Store> Messenger<S> {
             device: &self.cfg.device,
             on_behalf_of: Some(self.cfg.identity.clone()),
             delegations: vec![self.cfg.delegation.clone()],
+            revocations: vec![],
             supported: Supported::all_known(),
         };
         let conn = {
@@ -986,6 +987,7 @@ impl<S: Store> Messenger<S> {
             device: &self.cfg.device,
             on_behalf_of: Some(self.cfg.identity.clone()),
             delegations: vec![self.cfg.delegation.clone()],
+            revocations: vec![],
             supported: Supported::all_known(),
         };
         let Some(conn) = self.conn.as_mut() else { return };
@@ -1246,6 +1248,7 @@ impl<S: Store> Messenger<S> {
             device: &self.cfg.device,
             on_behalf_of: Some(self.cfg.identity.clone()),
             delegations: vec![self.cfg.delegation.clone()],
+            revocations: vec![],
             supported: Supported::all_known(),
         };
         let conn = Connection::connect(&params, &r, &mut self.seen).await?;

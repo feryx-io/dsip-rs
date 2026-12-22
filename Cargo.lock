@@ -1268,6 +1268,7 @@ dependencies = [
  "dsip-broadcast",
  "dsip-core",
  "dsip-dht",
+ "dsip-endpoint",
  "dsip-events",
  "dsip-gateway",
  "dsip-kt",

@@ -111,12 +111,15 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
             && {
                 // §7.2: the key records the envelope presents serve its delegations too
                 let carried = ver.header.key_records();
+                // §7.4 "Presented alongside" (2.0, spec-gap 232): the revocations a grant presents count for it
+                let shown = ver.header.revocation_envelopes();
                 let candidates = dsip_core::delegation::Candidates {
                     held: &ctx.delegations,
                     header: &ver.header.delegations,
                     beside: &[],
                     carried: &carried,
                     now: ctx.now,
+                    shown: &shown,
                 };
                 dsip_core::delegation::check_binding(from, &ver.signer_did, &candidates, ctx).ok()
             }

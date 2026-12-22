@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use dsip_core::did::Resolver;
-use dsip_core::envelope::{sign_bytes, Envelope};
+use dsip_core::envelope::{sign_presenting_with, Envelope};
 use dsip_core::version::{version_block, Supported};
 use dsip_core::Verdict;
 use dsip_schema::SemanticContext;
@@ -24,13 +24,23 @@ pub const BINDING: &str = "ws/2.0";
 /// Spec: §13.2 — `uri` is the `wss` URI the `hello` is sent to, with no query and no fragment.
 /// Impl (DSIP spec-gap 219): a query or fragment in `url` is left out of `uri` (`dsip_core::hello_uri::dialled_uri`).
 pub fn client_hello(keys: &IdentityKeys, supported: &Supported, id: &str, url: &str, now: i64) -> Envelope {
+    client_hello_presenting(keys, supported, id, url, now, &[])
+}
+
+/// [`client_hello`], presenting `revocations` in its protected header: the identity's `delegation-revocation`
+/// records (`Core::presented_revocations`), so the server ends the bindings they cover and refuses those devices.
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a device of a `did:dsip` identity SHOULD present its
+/// identity's revocations in every `hello`; §13.2.
+pub fn client_hello_presenting(keys: &IdentityKeys, supported: &Supported, id: &str, url: &str, now: i64, revocations: &[Envelope]) -> Envelope {
     let hello = json!({
         "dsip": version_block(supported, &[]),
         "type": "hello", "id": id, "from": keys.device.did(), "on_behalf_of": keys.identity,
         "uri": dsip_core::hello_uri::dialled_uri(url),
         "bindings": [BINDING], "issued_at": now, "expires_at": now + 30,
     });
-    sign_bytes(&serde_json::to_vec(&hello).expect("json"), &keys.device, &keys.device.kid(), vec![keys.delegation.clone()])
+    sign_presenting_with(&serde_json::to_vec(&hello).expect("json"), &keys.device, &keys.device.kid(), vec![keys.delegation.clone()],
+        vec![keys.device.record_b64()], revocations)
 }
 
 /// What a verified relay `hello` tells us.

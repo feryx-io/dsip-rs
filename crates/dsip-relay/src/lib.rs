@@ -664,6 +664,39 @@ impl State {
         if !self.revocations.contains(&inb.envelope) {
             self.revocations.push(inb.envelope.clone());
         }
+        self.revoked(&subject, &revoked);
+    }
+
+    /// Keep the revocations a verified envelope presented in its header (`Verified::revocations`, each verified as
+    /// its subject's), and end the binding of a device one of them covers, as for one handed here as a frame.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep them for every later
+    /// verification, and a link made from a delegation they cover ends; §7.4 — a service handed a revocation for a
+    /// device it has bound MUST end that binding at once. Impl (DSIP spec-gap 232): kept for the identity the sender
+    /// acts for and for one with a device bound here, at most [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`]
+    /// of one.
+    fn keep_presented(&mut self, inb: &Inbound) {
+        let presented = &inb.verified.revocations;
+        if presented.is_empty() {
+            return;
+        }
+        let sender = inb.verified.identity.as_str();
+        let subjects: HashSet<String> = presented
+            .iter()
+            .filter_map(dsip_core::delegation::revocation_unchecked)
+            .map(|r| r.subject)
+            .filter(|s| s == sender || self.tracker.devices.values().any(|i| i == s))
+            .collect();
+        for r in dsip_core::delegation::keep_presented(&mut self.revocations, presented, &|s| subjects.contains(s)) {
+            tracing::info!("delegation of {} revoked by {} (presented)", r.device, r.subject);
+            self.revoked(&r.subject, &r.device);
+        }
+    }
+
+    /// `subject` revoked `revoked`'s delegation, and this relay holds the record: the device's binding ends at once
+    /// and its wake registration goes (§7.4, W§4.3).
+    fn revoked(&mut self, subject: &str, revoked: &str) {
+        let (subject, revoked) = (subject.to_string(), revoked.to_string());
         // §7.4: a revocation ends the subject's own delegation and nothing else. A record naming a device that acts
         // for another identity is kept, and changes nothing here: that device's binding and registration are its
         // own identity's to end.
@@ -1155,6 +1188,8 @@ impl RelayServer {
             let State { resolver, web, seen, revocations, .. } = &mut *st;
             match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], revocations, seen, &sem) {
                 Ok(inb) if inb.verified.msg_type() == "hello" && inb.verified.payload.get("in_reply_to").is_none() => {
+                    // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
+                    st.keep_presented(&inb);
                     let p = &inb.verified.payload;
                     // §7.4, §13.2 (2.0, spec-gap 234): the binding lasts as long as the delegation this hello presented
                     (inb.verified.signer_did.clone(), inb.verified.identity.clone(), p["id"].as_str().unwrap_or("").to_string(), inb.verified.link_until)
@@ -1272,6 +1307,8 @@ impl RelayServer {
                             };
                             match verdict {
                                 Ok(inb) => {
+                                    // §7.4 "Presented alongside" (2.0, spec-gap 232): what the header presented counts
+                                    st.keep_presented(&inb);
                                     if inb.verified.msg_type() == "hello" {
                                         st.hello_again(&device, &identity, &inb, peer);
                                     } else if inb.verified.msg_type() == "delegation-revocation" {

@@ -31,6 +31,7 @@ async fn bind(relay: &RelayServer, seed: u8) -> (Connection, tokio::task::JoinHa
         device: &device,
         on_behalf_of: Some(identity.did()),
         delegations: vec![sign(&p, &identity, &identity.kid())],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
@@ -94,6 +95,7 @@ async fn a_client_whose_relay_went_silent_gives_the_connection_up() {
         device: &device,
         on_behalf_of: Some(identity.did()),
         delegations: vec![sign(&p, &identity, &identity.kid())],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     let mut conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");

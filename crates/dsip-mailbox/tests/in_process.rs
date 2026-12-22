@@ -33,6 +33,7 @@ async fn a_device_binds_to_an_embedded_mailbox() {
         device: &device,
         on_behalf_of: Some(controller.did()),
         delegations: vec![sign(&payload, &controller, &controller.kid())],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
