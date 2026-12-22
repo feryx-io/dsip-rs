@@ -27,17 +27,27 @@ const fileHas = async (path, re) => { for (let i = 0; i < 50; i++) { if (re.test
  *  send is counted, by class. Nothing runs between the last step's end and the hold: a step that begins later finds
  *  its write held. */
 const holdMessengerWrites = async () => {
-  await window.dsip.saved();
   const seen = { writes: 0, deposits: 0, classes: [] };
-  window.__held = seen;
+  let hold = false, started = 0;
   const put = IDBObjectStore.prototype.put;
   IDBObjectStore.prototype.put = function (value, key) {
     if (!/(^|\.)messenger$/.test(String(key))) return put.call(this, value, key);
+    started++;
+    if (!hold) return put.call(this, value, key);
     seen.writes++;
     // host/store.js resolves a write on its transaction's `complete`: the handler it sets is never called
     Object.defineProperty(this.transaction, 'oncomplete', { set() {}, get() { return null; }, configurable: true });
     return /** @type {any} */ ({ result: undefined });
   };
+  // the hold starts with the page at rest: a write that began before it completes, and what was made from that state
+  // goes out as it should, so no write may have begun while the page was last seen to have stored everything
+  for (;;) {
+    const before = started;
+    await window.dsip.saved();
+    if (started === before) break;
+  }
+  hold = true;
+  window.__held = seen;
   const send = WebSocket.prototype.send;
   WebSocket.prototype.send = function (data) {
     try {
