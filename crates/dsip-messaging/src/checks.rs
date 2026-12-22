@@ -1,6 +1,6 @@
 //! Stateless checks on profile messages (M§5) and decrypted content objects (M§8, M§10–M§13).
 //!
-//! Spec: M§5.1 (delivery-envelope lifetimes, `MAX_MLS_BYTES`), M§5.2 (the deposit class table),
+//! Spec: M§5.1 (delivery-envelope lifetimes, `MAX_MLS_BYTES`, the deposit budget `MAX_DEPOSIT_BYTES`), M§5.2 (the deposit class table),
 //! M§5.5, M§4.4/M§16 (mailbox modes), M§8.1–M§8.4 (content objects, kind/purpose fallback,
 //! reactions, blobs), M§10.2–M§10.3 (receipt shapes), M§11.1 (activity fallback), M§12.1 and
 //! M§13.3 (personal-group-only objects), M§6.3 (conversation kind fallback).
@@ -17,6 +17,15 @@ use crate::schemas::schema_ok;
 ///
 /// Spec: M§5.1.
 pub const MAX_MLS_BYTES: usize = 131_072;
+/// The deposit budget: the most the bulk values of one `deposit` may total, in bytes of UTF-8 as they stand in its
+/// payload ([`deposit_bulk`]).
+///
+/// Spec: M§5.1 (2.0, spec-gap 227).
+pub const MAX_DEPOSIT_BYTES: usize = 294_912;
+/// The most `grants`, and the most `blobs`, one deposit carries (the deposit schema's `maxItems`).
+///
+/// Spec: M§5.1 (2.0, spec-gap 227).
+pub const MAX_DEPOSIT_LIST: usize = 16;
 /// Maximum `expires_at − issued_at` of every profile message.
 ///
 /// Spec: M§5.1 — delivery envelopes, not records.
@@ -148,6 +157,17 @@ pub fn check_message(p: &Value) -> Value {
     }
 }
 
+/// What a deposit counts against the deposit budget: the lengths, in bytes of UTF-8, of the string values of `mls`,
+/// `welcome`, `group_info`, `sealed`, `archive`, `origin` and `envelope` and of each entry of `grants`, as they stand
+/// in the payload `p`.
+///
+/// Spec: M§5.1 "The deposit budget" (2.0, spec-gap 227) — the measure is of text a hop copies unchanged, so every hop
+/// computes the same number.
+pub fn deposit_bulk(p: &Value) -> usize {
+    let fields = SIZED_FIELDS.iter().chain(&["origin", "envelope"]).filter_map(|f| p[*f].as_str()).map(str::len).sum::<usize>();
+    fields + p["grants"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::len).sum::<usize>()
+}
+
 fn check_deposit(p: &Value) -> Value {
     let class = p["class"].as_str().unwrap_or("");
     if !DEPOSIT_CLASSES.contains(&class) {
@@ -174,6 +194,10 @@ fn check_deposit(p: &Value) -> Value {
     }
     if SIZED_FIELDS.iter().any(|f| p[*f].as_str().is_some_and(|s| decoded_len(s) > MAX_MLS_BYTES)) {
         return reject("object-too-large", Some("mailbox.object-too-large")); // M§5.1
+    }
+    if deposit_bulk(p) > MAX_DEPOSIT_BYTES {
+        // M§5.1 (2.0, spec-gap 227): what fits here fits at every hop
+        return reject("deposit-too-large", Some("mailbox.object-too-large"));
     }
     accept()
 }
