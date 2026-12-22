@@ -44,7 +44,6 @@ try {
   bob = await person(browser, 'Bob');
   await mailboxBound(alice, MAILBOX_A_DID); await personalUp(alice);
   await mailboxBound(bob, MAILBOX_A_DID); await personalUp(bob);   // his personal group stays hubbed at A
-  const bobAtA = Date.now();
   await bob.page.evaluate(({ uri, did }) => window.dsip.setMailbox({ uri, did }), { uri: `wss://${MBX_C}/dsip`, did: MAILBOX_C_DID });
   await mailboxBound(bob, MAILBOX_C_DID);
   // Alice's threshold is short; Bob's long, so that she creates the successor (both creating converge on the lowest
@@ -77,10 +76,10 @@ try {
   check('Bob: moved to mailbox B, enrolled there, and registered his groups (spec-gap 122)', await fileHas(`${FIXTURE}/mbx-b.log`, new RegExp(`enrolled ${bob.did}`)) && (await logOf(bob)).includes('mailbox-config'));
   await until(bob.page, () => /hint .*published|reachability/.test(document.getElementById('log').textContent), null, 10000).catch(() => {});
   // Mailbox A, the successor's hub, may have looked Bob up while his hint still named A, where he stays enrolled, and
-  // reuses a lookup for 60 s (spec-gap 116). The successor's welcome now carries Bob's own grant (spec-gap 226), so A
-  // would take it for him as his mailbox and never send it to B; before, A refused it there for want of a grant and
-  // the hub sent it again after the next lookup. A real threshold is hours, not seconds: wait the lookup out.
-  await sleep(Math.max(1500, 62000 - (Date.now() - bobAtA)));
+  // reuses a lookup for 60 s (spec-gap 116) — for items with a seq only. The successor's welcome, which carries Bob's
+  // own grant (spec-gap 226) and so would be taken at A as his mailbox, is delivered on a lookup made for it (M§6.5
+  // rule 5, spec-gap 230): it goes to B without waiting the 60 s out, which is what this test pins.
+  await sleep(1500);
 
   // 3. Alice writes: the hub is unreachable, the message waits
   await say(alice, aConv.group, 'while the hub is gone', false);
@@ -96,8 +95,8 @@ try {
     /◇ successor_vouched /.test(bLog) && /grant for .* accepted by their mailbox/.test(bLog) && (await bob.page.evaluate(() => Object.keys(window.dsip.messageRequests()).length)) === 0);
   check('Alice: the grant arrived through her mailbox, and she fetched Bob\'s KeyPackages for the successor presenting it (M§7.5, M§14.2)',
     /◇ granted /.test(aLog) && /key-package-fetch for .*presenting the grant held from them/.test(aLog) && /key packages of .* for the successor: [1-9]/.test(aLog));
-  // the hub finds Bob's new mailbox at its next lookup (spec-gap 116: a lookup is reused at most 60 s) and retries an
-  // unacknowledged welcome with backoff, so this can take a couple of minutes after a move
+  // the hub looks Bob's mailbox up for the welcome itself (spec-gap 230) and finds B; an unacknowledged welcome is
+  // retried with backoff, hence the long bound
   await until(bob.page, () => /◇ successor /.test(document.getElementById('log').textContent), null, 180000);
   check('Bob: checked the successor (creator in the dead group, nobody added who was not) and joined it (M§7.5)', true);
   await until(bob.page, (g) => { const c = window.dsip.conversations().find((x) => x.predecessors?.includes(g)); return c && window.dsip.thread(c.group).some((m) => m.object.text === 'while the hub is gone'); }, bConv.group, 40000);

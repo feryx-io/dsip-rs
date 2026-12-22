@@ -9,6 +9,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A welcome and a group-info are delivered on a resolution of the member's mailbox made for them** (M§6.5 rule 5,
+  DSIP spec-gap 230). `dsip-mailbox`: the hub still uses a resolution of a member's mailbox again for up to 60 s,
+  for items with a `seq`; when a member's delivery comes to a `welcome` or a `group-info` it resolves the mailbox
+  anew, reading nothing it remembered (its own in-process delivery included), and delivers the item, and what
+  follows it for that member, where that resolution says. Before, a member that moved to another mailbox within
+  the 60 s and was still enrolled at the old one had such an item stored at the old one, where its devices no
+  longer sync. The items of one member keep their order. `web/test/messaging-successor.mjs` no longer waits the
+  60 s out; `crates/dsip-mailbox/tests/discovery.rs` has the case between two mailboxes.
+
 - **A delegation under a key its subject retired is lapsed where the key was kept** (M§6.2 "How a delegation
   stands", DSIP spec-gap 228). New pinned check `leaf-delegation` (`dsip_messaging::checks::leaf_delegation`):
   from whether a delegation binds its leaf, which of the subject's keys signed it, and whether it has run out or

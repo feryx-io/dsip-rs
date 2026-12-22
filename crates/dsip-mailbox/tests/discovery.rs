@@ -257,3 +257,70 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
     pump(&mut bob, &mut b_ears, "Bob joins, found through his scheduled hint", |e| e.joined.contains(&group)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// M§6.5 rule 5 (2.0, DSIP spec-gap 230): a hub may reuse a resolution of a member's mailbox for a short time for items
+/// with a `seq`; a `welcome` has none and nothing recovers it, so it is delivered on a resolution made for it. Bob
+/// moves from mailbox A, the hub's own, to B while A still holds the resolution it made for him a moment ago, and
+/// stays enrolled at A: the welcome of the next group goes to B.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_follows_a_member_that_moved_while_its_mailbox_was_still_remembered() {
+    let dir = std::env::temp_dir().join(format!("dsip-discovery-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = dsip_transport::tls::ensure_self_signed(&dir, &["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let tls = dsip_transport::tls::acceptor(&cert, &key).unwrap();
+    let hints = hints_node().await;
+    let a_box = mailbox(&dir, "mailbox-a", &tls, &hints).await;
+    let b_box = mailbox(&dir, "mailbox-b", &tls, &hints).await;
+    let (mut alice, mut a_ears, _alice_did) = device(&dir, "alice", a_box.clone(), &hints).await;
+    // Bob starts at mailbox A, which is also the hub of what Alice creates
+    let (mut bob, mut b_ears, bob_did, bob_id) = device_and_keys(&dir, "bob", a_box.clone(), &hints).await;
+
+    let now = now_s() as f64;
+    let grant = bob.engine_mut().grant(&alice.config().identity.clone(), None, now);
+    alice.engine_mut().set_grants(&BTreeMap::from([(bob_did.clone(), grant)]));
+    let answer = alice.fetch_key_packages(&mut a_ears, &bob_did, None).await.unwrap();
+    alice.engine_mut().key_package_devices(&bob_did, &answer, now).unwrap();
+    let group_of = |frames: &[String]| {
+        frames.first().and_then(|f| dsip_core::envelope::Envelope::from_frame(f).ok()).and_then(|e| dsip_mailbox::wire::payload_of(&e))
+            .and_then(|p| p["groups"][0]["group"].as_str().map(String::from)).expect("a group")
+    };
+    // a direct conversation: the hub resolves Bob's mailbox, itself, and delivers the welcome in-process
+    let frames = alice.engine_mut().create_direct(&bob_did, &answer, None, now).unwrap();
+    let direct = group_of(&frames);
+    alice.send_frames(&mut a_ears, &frames).await.unwrap();
+    alice.settle(&mut a_ears).await;
+    pump(&mut bob, &mut b_ears, "Bob joins at mailbox A", |e| e.joined.contains(&direct)).await;
+
+    // Bob moves to mailbox B with everything his device holds, and his newer hint names B; he is still enrolled at A
+    let saved = bob.engine().save();
+    drop(bob);
+    let engine_identity = dsip_messenger::engine_identity(&bob_did, &bob_id.device, bob_id.identity_key().unwrap(), &bob_id.delegation, "bob");
+    let engine = Engine::new(&engine_identity, &b_box.0, &b_box.1, Some(saved), now_s() as f64).unwrap();
+    let cfg = Config { identity: bob_did.clone(), device: bob_id.device.clone(), delegation: bob_id.delegation.clone(), mailbox: b_box.clone(),
+                       resolver_files: vec![], ca: Some(dir.join("cert.pem")), media_dir: dir.join("bob").join("media"), host_key: "test".into() };
+    let pem = std::fs::read(dir.join("cert.pem")).unwrap();
+    let mut bob = Messenger::new(engine, cfg, vec![]).unwrap().with_hints(HintsClient::new(vec![hints.clone()], Some(&pem)).unwrap());
+    let mut b_ears = Ears::default();
+    bob.connect(&mut b_ears).await.unwrap();
+    bob.settle(&mut b_ears).await;
+    bob.sync(&mut b_ears, true).await.unwrap();
+    bob.settle(&mut b_ears).await;
+    let advertised = dsip_transport::hints::endpoints(None, Some((&b_box.0, &b_box.1)));
+    let at = now_s() + 1;
+    let hint = dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, now_s(), 3600);
+    let published = HintsClient::new(vec![hints.clone()], None).unwrap().publish(&hint).await;
+    assert!(matches!(published[0].1, Published::Accepted { .. }), "{published:?}");
+
+    // within the time the hub may reuse what it resolved, Alice creates a group with Bob: its welcome is delivered on a
+    // resolution of its own, at mailbox B
+    let answer = alice.fetch_key_packages(&mut a_ears, &bob_did, None).await.unwrap();
+    alice.engine_mut().key_package_devices(&bob_did, &answer, now_s() as f64).unwrap();
+    let targets = BTreeMap::from([(bob_did.clone(), answer)]);
+    let frames = alice.engine_mut().create_group(&targets, None, now_s() as f64).unwrap();
+    let group = group_of(&frames);
+    alice.send_frames(&mut a_ears, &frames).await.unwrap();
+    alice.settle(&mut a_ears).await;
+    pump(&mut bob, &mut b_ears, "Bob joins the group through mailbox B, where he moved", |e| e.joined.contains(&group)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
