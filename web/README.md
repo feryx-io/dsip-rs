@@ -110,9 +110,14 @@ outbox (M§9.4): new content queues behind the pending head, the head is re-depo
 default; `setHubTimeout` changes it), the device re-forms the group. A mailbox gives `successor_of` no weight
 (spec-gap 226), so each of the dead group's other identities the device holds no live grant from is first sent a
 sealed introduction naming the dead group, deposited at its mailbox; that member's device, which knows the roster,
-answers with a grant without asking its user and deposits it at the creator's mailbox. With every grant held the
-device fetches their KeyPackages, creates the successor at its own mailbox for the same conversation, and
-re-encrypts the pending items into it once it holds its members. A device welcomed to a successor checks it by the pinned tracker (its creator, leaf 0, was in
+answers with a grant without asking its user and deposits it at the creator's mailbox. With every grant held, or
+30 s after its first introduction with at least one (the Messenger's `successor_grants` says when; DSIP spec-gap
+229), the device fetches the KeyPackages of the members that granted, creates the successor at its own mailbox for
+the same conversation, and re-encrypts the pending items into it once it holds those members. A member it was
+created without is remembered with the Messenger's state and added by an ordinary commit when its grant arrives
+(`successor_add`; tried again with the outage backoff, and at once on a `granted`): it reads what is sent from then
+on. With no grant from anyone the device keeps waiting. No browser test covers a successor created without a member
+(`crates/dsip-messaging-device/tests/successor_vouch.rs` does, on real MLS). A device welcomed to a successor checks it by the pinned tracker (its creator, leaf 0, was in
 the dead group, and it adds nobody new) and joins, declines, or leaves a higher one so that everyone converges on
 the lowest group id (M§7.5). The thread keeps the dead group's history before the successor's, and the dead group is
 no longer listed. An identity that moves to another mailbox registers every group it is in there and syncs it from

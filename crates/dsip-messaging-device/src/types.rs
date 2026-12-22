@@ -293,8 +293,9 @@ pub struct Introduction {
     pub send: String,
 }
 
-/// What creating a successor still waits for: the members it re-adds that this identity holds no live grant from
-/// (M§7.5, spec-gap 226).
+/// Where a successor stands with the members it re-adds, each of which this identity needs a live grant from
+/// (M§7.5, spec-gap 226): before it is created, over the dead group's last roster; once this device created it,
+/// over the members it was created without.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(tsify::Tsify), tsify(hashmap_as_object, missing_as_null))]
 pub struct SuccessorGrants {
@@ -302,6 +303,17 @@ pub struct SuccessorGrants {
     pub ask: Vec<String>,
     /// Members already sent one that has not expired, whose grant has not arrived.
     pub waiting: Vec<String>,
+    /// Members a live grant is held from: fetch their KeyPackages with it, then create the successor with them
+    /// ([`crate::messenger::Messenger::create_successor`], when `create`) or add them to the one this device created
+    /// ([`crate::messenger::Messenger::successor_add`]). Empty for a successor already created while a commit of this
+    /// device's is on its way there.
+    pub granted: Vec<String>,
+    /// Whether to create the successor now, with the members of `granted` ([`crate::messenger::SUCCESSOR_WAIT_S`]).
+    /// Never for a dead group this device already converged on a successor for.
+    pub create: bool,
+    /// The members the successor this device created still lacks: while there are any, the host tries again when a
+    /// grant arrives and with the outage backoff ([`crate::messenger::Messenger::successor_failed`]).
+    pub left_out: Vec<String>,
 }
 
 /// A request answered with a grant (M§14.1).

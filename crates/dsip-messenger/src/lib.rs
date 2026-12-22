@@ -42,7 +42,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
-use dsip_messaging_device::{blob, Event, Store, TreeFetch, Ui};
+use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
 use dsip_transport::verify::SeenIds;
@@ -190,12 +190,24 @@ pub enum Output {
         of: String,
     },
     /// The successor waits for grants: its creator holds none from these members of the dead group, and each was
-    /// sent a sealed introduction naming it (M§7.5, spec-gap 226). It is created once they have granted.
+    /// sent a sealed introduction naming it (M§7.5, spec-gap 226). It is created once they have granted, or after
+    /// [`dsip_messaging_device::messenger::SUCCESSOR_WAIT_S`] with those that have; said again after it was created
+    /// without some, which are added as they grant.
     SuccessorWaiting {
         /// The dead group.
         of: String,
         /// The members whose grant has not arrived.
         on: Vec<String>,
+    },
+    /// Members the successor this device created had been created without are being added to it: their grants
+    /// arrived (M§7.5: "a member whose devices are all away is re-added when one returns").
+    SuccessorAdding {
+        /// The successor.
+        group: String,
+        /// The dead group.
+        of: String,
+        /// The members added.
+        members: Vec<String>,
     },
     /// Creating the successor failed; it is retried with backoff and the items stay pending (M§9.4, spec-gap 72).
     SuccessorRetry {
@@ -1057,46 +1069,28 @@ impl<S: Store> Messenger<S> {
     ///
     /// A mailbox gives `successor_of` no weight (M§7.5, spec-gap 226): a member this identity holds no live grant from
     /// is first sent a sealed introduction naming the dead group, which its device answers with a grant of its own
-    /// accord. Until every such grant is held the successor is not created ([`Output::SuccessorWaiting`]); it is tried
-    /// again when a grant arrives, and with the §13.2 backoff.
-    ///
-    /// Impl (DSIP spec-gap 226): the successor is created once every member it re-adds has granted, not with those that
-    /// have and the others added as their grants come.
+    /// accord. The successor is created when the engine says so ([`dsip_messaging_device::messenger::Messenger::successor_grants`]:
+    /// every member has granted, or some have and the wait is over); until then [`Output::SuccessorWaiting`]. It is
+    /// tried again when a grant arrives, and with the §13.2 backoff. Members it was created without are added when
+    /// their grants arrive, by the same two triggers ([`Output::SuccessorAdding`]).
     pub async fn successor(&mut self, host: &mut impl Host<S>, dead: &str) -> Result<()> {
         let now = Self::now();
         if let Some(w) = self.m.successor(dead) {
-            host.output(&self.m, Output::SuccessorExists { group: w, of: dead.into() }).await;
+            host.output(&self.m, Output::SuccessorExists { group: w.clone(), of: dead.into() }).await;
             let frames = self.m.create_successor(dead, &BTreeMap::new(), now)?;
-            return self.send_frames(host, &frames).await;
+            self.send_frames(host, &frames).await?;
+            return self.successor_rest(host, dead, &w).await;
         }
         let grants = self.m.successor_grants(dead, now);
-        let mut waiting = grants.waiting;
-        for peer in grants.ask {
-            let made = self.m.introduce_successor(&peer, dead, SUCCESSOR_PURPOSE, Self::now()).map_err(Error::from);
-            let sent = match made {
-                Ok(intro) => {
-                    // M§14.1 (spec-gap 81): our own mailbox is told first, so the grant that answers is not rate-limited
-                    let _ = self.send_frame(host, &intro.send).await;
-                    self.deposit_first_contact(&peer, "introduction", &intro.envelope).await
-                }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = sent {
-                self.m.successor_ask_failed(dead, &peer);
-                host.output(&self.m, Output::Error(format!("the introduction to {peer} for the successor of {dead}: {e}"))).await;
-            }
-            waiting.push(peer);
-        }
-        if !waiting.is_empty() {
+        let waiting = self.successor_ask(host, dead, &grants).await;
+        if !grants.create {
             self.m.successor_failed(dead);
             self.save(host)?;
             host.output(&self.m, Output::SuccessorWaiting { of: dead.into(), on: waiting }).await;
             return Ok(());
         }
-        let me = self.cfg.identity.clone();
-        let members: Vec<String> = self.m.conversations(now).into_iter().find(|c| c.group == dead).map(|c| c.members).unwrap_or_default();
         let mut answers = BTreeMap::new();
-        for peer in members.into_iter().filter(|p| *p != me) {
+        for peer in grants.granted {
             // M§7.5 (spec-gap 226): served on the terms of any fetch, with the grant held from the member
             let a = self.fetch_key_packages(host, &peer, Some(dead)).await.map_err(|e| Error::Refused(format!("{peer}'s KeyPackages: {e}")))?;
             answers.insert(peer, a);
@@ -1105,8 +1099,69 @@ impl<S: Store> Messenger<S> {
         let gid = frames.first().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e))
             .and_then(|p| p["groups"][0]["group"].as_str().map(String::from)).unwrap_or_default();
         host.output(&self.m, Output::SuccessorCreated { group: gid, of: dead.into() }).await;
+        let left_out = self.m.successor_grants(dead, Self::now()).left_out;
+        if !left_out.is_empty() {
+            // M§7.5: created without them; they are added as they grant, at the next attempt
+            self.m.successor_failed(dead);
+            host.output(&self.m, Output::SuccessorWaiting { of: dead.into(), on: left_out }).await;
+        }
         self.save(host)?;
         self.send_frames(host, &frames).await
+    }
+
+    /// Send the members of `grants.ask` the sealed introduction naming `dead` (M§7.5, spec-gap 226): the members
+    /// whose grant is waited for after that.
+    async fn successor_ask(&mut self, host: &mut impl Host<S>, dead: &str, grants: &SuccessorGrants) -> Vec<String> {
+        let mut waiting = grants.waiting.clone();
+        for peer in &grants.ask {
+            let made = self.m.introduce_successor(peer, dead, SUCCESSOR_PURPOSE, Self::now()).map_err(Error::from);
+            let sent = match made {
+                Ok(intro) => {
+                    // M§14.1 (spec-gap 81): our own mailbox is told first, so the grant that answers is not rate-limited
+                    let _ = self.send_frame(host, &intro.send).await;
+                    self.deposit_first_contact(peer, "introduction", &intro.envelope).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
+                self.m.successor_ask_failed(dead, peer);
+                host.output(&self.m, Output::Error(format!("the introduction to {peer} for the successor of {dead}: {e}"))).await;
+            }
+            waiting.push(peer.clone());
+        }
+        waiting
+    }
+
+    /// The members the successor `group`, which this device created for `dead`, was created without (M§7.5): those
+    /// whose grant is held now are fetched and added in one commit; the others are asked when they have not been.
+    /// While any is left out it is tried again with the backoff. Nothing when nobody is left out, or when this
+    /// device converged on another successor.
+    async fn successor_rest(&mut self, host: &mut impl Host<S>, dead: &str, group: &str) -> Result<()> {
+        let grants = self.m.successor_grants(dead, Self::now());
+        if grants.left_out.is_empty() {
+            return Ok(());
+        }
+        self.successor_ask(host, dead, &grants).await;
+        let mut answers = BTreeMap::new();
+        for peer in &grants.granted {
+            match self.fetch_key_packages(host, peer, Some(dead)).await {
+                Ok(a) => drop(answers.insert(peer.clone(), a)),
+                Err(e) => host.output(&self.m, Output::Error(format!("{peer}'s KeyPackages for the successor of {dead}: {e}"))).await,
+            }
+        }
+        self.m.successor_failed(dead); // until every member is in: the next attempt finds who is still left out
+        if !answers.is_empty() {
+            let members: Vec<String> = answers.keys().cloned().collect();
+            match self.m.successor_add(dead, &answers, Self::now()) {
+                Ok(frame) => {
+                    host.output(&self.m, Output::SuccessorAdding { group: group.into(), of: dead.into(), members }).await;
+                    self.save(host)?;
+                    return self.send_frame(host, &frame).await;
+                }
+                Err(e) => host.output(&self.m, Output::Error(format!("adding {} to the successor of {dead}: {e}", members.join(", ")))).await,
+            }
+        }
+        self.save(host)
     }
 
     /// Deposit an introduction or a grant (`class`) for `recipient` at its mailbox (M§14.1, spec-gap 54).

@@ -527,6 +527,7 @@ impl Host<Db> for Console {
                 self.active = Some(group);
             }
             Output::SuccessorWaiting { of, on } => println!("SUCCESSOR waiting of={of} for grants from {}", on.join(",")),
+            Output::SuccessorAdding { group, of, members } => println!("SUCCESSOR adding group={group} of={of} members={}", members.join(",")),
             Output::SuccessorRetry { of, error } => println!("SUCCESSOR-RETRY of={of}: {error}"),
             other => println!("?? {other:?}"),
         }

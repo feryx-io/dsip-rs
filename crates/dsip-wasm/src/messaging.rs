@@ -151,12 +151,21 @@ impl Messenger {
         self.0.successor_failed(dead)
     }
 
-    /// What creating the successor of `dead` still waits for (M§7.5, spec-gap 226): `{ask, waiting}`, the members
-    /// this identity holds no live grant from. Each of `ask` is sent a sealed introduction
-    /// ([`Messenger::introduce_successor`]); those of `waiting` were sent one whose grant has not arrived. Both empty:
-    /// the successor can be created.
+    /// Where the successor of `dead` stands with the members it re-adds (M§7.5, spec-gap 226): `{ask, waiting,
+    /// granted, create, left_out}`. Each of `ask` is sent a sealed introduction ([`Messenger::introduce_successor`]);
+    /// those of `waiting` were sent one whose grant has not arrived; a live grant is held from those of `granted`.
+    /// `create`: create the successor now with the members of `granted` (every member has granted, or the wait from
+    /// the first introduction is over and some have). Once this device created it, the same over `left_out`, the
+    /// members it was created without: those of `granted` are added with [`Messenger::successor_add`].
     pub fn successor_grants(&mut self, dead: &str, now: f64) -> Result<Ts<SuccessorGrants>, JsValue> {
         obj(&self.0.successor_grants(dead, now))
+    }
+
+    /// Add members left out of the successor this device created for `dead` (M§7.5: "a member whose devices are all
+    /// away is re-added when one returns"), from `key_packages` (`{identity: key-packages answer}`, each fetched with
+    /// the grant held from that member): an ordinary Add commit in the successor. The commit to deposit.
+    pub fn successor_add(&mut self, dead: &str, key_packages: Ts<ByIdentity>, now: f64) -> Result<String, JsValue> {
+        self.0.successor_add(dead, &lenient(&key_packages).0, now).map_err(js_err)
     }
 
     /// A sealed introduction to `target`, a member of the dead group `dead`, whose sealed plaintext names that group
