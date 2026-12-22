@@ -15,6 +15,10 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 #                                                  #   its `uri` is one of them (§13.2); unset: any uri, with a warning
 # hello_uri = "required"                           # "optional": also accept a hello with no uri (clients released
 #                                                  #   before DSIP spec-gap 219), while they are still in use
+# delegation_lifetime = "required"                 # "optional": also accept a device delegation that lasts longer than
+#                                                  #   30 days (§7.4; clients released before DSIP spec-gap 231 issued
+#                                                  #   them for a year), while they are still in use; each is counted
+#                                                  #   in the log
 # ca = "/etc/dsip-mailbox/peers-ca.pem"            # trust anchor for dialling peer mailboxes
 
 # --- whom it serves (M§4.1)

@@ -18,7 +18,7 @@
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
 // stored together at each step, before what the step made is sent).
 
-import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
+import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
 import { Engine } from './host/engine.js';
 import { Relay, FINAL_REJECTIONS } from './host/relay.js';
@@ -79,6 +79,7 @@ let served = {};      // the operator's defaults, `config.json` beside this page
 const callRelays = new Map();   // session → a Relay opened to the peer's own relay for that call (their hint named it, §8.1)
 let ice = null;       // {servers, until}: ICE servers in effect, from Settings, the operator, or the relay's /turn (short-lived)
 let hintTimer = null; // re-signs the published reachability hint at ⅔ of its life
+let delegationWarned = 0;                     // when this device last said it cannot renew its delegation (§7.4)
 let hintBusy = false, hintAgain = false; // a publish is in flight; another was asked for meanwhile
 let hintSeq = 0;      // the last `seq` this browser published (§8.3: newer wins; a re-sign within the same second must still be newer)
 /** @type {Messenger | null} */
@@ -1237,6 +1238,40 @@ async function acceptRecording(gid) {
   renderMessages();
 }
 
+/** Renew this device's delegation when it is due (§7.4 "Lifetime"; 2.0, spec-gap 231): a delegation lasts 30 days at
+ *  most, and a device that holds its identity's key renews its own at half that (or at once, when the one it holds
+ *  was issued for longer, before the bound: verifiers refuse it). The renewed delegation is kept with the identity
+ *  and takes the place of the old one where this device presents it: the header of what it signs and its next hello
+ *  (the engine), its hint's credential bundle (published again now), its mailbox binding, its KeyPackages and its
+ *  leaves (the messenger commits an Update in each group on its ticks, M§6.2 "Renewal").
+ *  A device enrolled from an identity file holds no identity key and cannot renew: it says so, once a day, and is
+ *  enrolled again from the identity file (a new delegation) before the one it holds runs out.
+ *  Run when the client starts, before it binds, and every hour. Returns whether a delegation was issued. */
+async function renewDelegation() {
+  if (!identity) return false;
+  let st;
+  try { st = JSON.parse(delegation_status(JSON.stringify(identity), now())); } catch (e) { log(`delegation: ${e.message || e}`, '§7.4'); return false; }
+  if (!st.due) return false;
+  if (!st.can_renew) {
+    if (now() - delegationWarned < 86400) return false;
+    delegationWarned = now();
+    const ends = st.expires_at ? new Date(st.expires_at * 1000).toISOString().slice(0, 10) : 'an unknown date';
+    const why = st.over_bound ? 'lasts longer than 30 days, which relays and contacts no longer accept'
+      : st.expires_at && st.expires_at <= now() ? `ran out on ${ends}` : `runs out on ${ends}`;
+    log(`this device's delegation ${why}; it holds no identity key and cannot renew it: enrol it again from the identity file`, '§7.4');
+    notify(`This device's delegation ${why}. Enrol it again from the identity file to keep using it.`);
+    return false;
+  }
+  identity = JSON.parse(redelegate(JSON.stringify(identity), now()));
+  await store.set(key('identity'), identity);
+  // in place: what this device signs from now on, its next hello to the relay and to the mailbox, and its leaves
+  if (engine && !engine.ep.set_delegation(identity.delegation)) log('the engine did not take the renewed delegation', '§7.4');
+  try { messenger?.set_delegation(identity.delegation); } catch (e) { log(`messaging did not take the renewed delegation: ${e.message || e}`, 'M§6.2'); }
+  log(`delegation renewed for 30 days${st.over_bound ? ' (the one before lasted longer than §7.4 allows)' : ''}: presented from now on, its hint and leaves follow`, '§7.4');
+  if (relay?.bound) publishReachability().catch(() => {});   // the bundle the hint names holds the delegation (profile §2.1)
+  return true;
+}
+
 /** Make this identity a record-keeper: its device re-delegated with `dsip.record` (C§5, C§9). */
 async function becomeRecordKeeper() {
   if (!identity.controller_seed_hex) return notify('only a device holding the identity key can re-delegate itself (§7.4)');
@@ -2042,7 +2077,7 @@ function onMessagingUi(e) {
     key_packages_uploaded: 'M§5.5', archive_key: 'M§12.1', archive_key_created: 'M§12.1', granted: 'M§14.1', request: 'M§14.1', duplicate: 'M§8.5', self: 'spec-gap 47', hold: 'M§6.5', released: 'M§6.5', conflict: 'M§6.5',
     archive: 'M§12.2', archived: 'M§12.2', archive_held: 'M§12.3', history: 'M§12.3', history_receipt: 'M§12.2', history_applied: 'M§12.2', read_private_kept: 'M§10.5',
     call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_vouched: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
-    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4' }[e.ui] || 'M§';
+    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4', delegation_expiring: '§7.4' }[e.ui] || 'M§';
   const fields = Object.entries(e).filter(([k]) => k !== 'ui' && k !== 'text' && k !== 'object').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v) : JSON.stringify(v)}`).join(' ');
   log(`◇ ${e.ui} ${fields}`, sec);
   if (e.ui === 'message') { if (!activeConv) activeConv = e.group; notify(`Message from ${nameOf(e.from) || short(e.from)}`); }
@@ -2768,6 +2803,9 @@ function renderMessages() {
     history.replaceState(null, '', location.pathname + (slot ? `?as=${slot}` : ''));
     onBound = async () => { await addContact(name, to); await sendIntroduction(to, `opened your contact link`, token); };
   }
+  // §7.4 "Lifetime": a delegation due for renewal is renewed before this device binds anywhere, and hourly after
+  await renewDelegation();
+  setInterval(() => { renewDelegation().catch((e) => log(`delegation: ${e.message || e}`, '§7.4')); }, 3600 * 1000);
   await startEngine();
   renderContacts();
   renderLinks();
@@ -2933,6 +2971,19 @@ function renderMessages() {
     sendText,
     setRecordKeeper,
     becomeRecordKeeper,
+    // delegation renewal (§7.4 "Lifetime"): the status, a renewal now if one is due, and, for the tests, this
+    // device's delegation issued again as of `days` ago, as a device that has held it that long has it
+    delegation: () => identity.delegation,
+    delegationStatus: () => JSON.parse(delegation_status(JSON.stringify(identity), now())),
+    renewDelegation,
+    leavesToRenew: () => (messenger ? messenger.leaves_to_renew() : []),
+    backdateDelegation: async (days) => {
+      identity = JSON.parse(redelegate(JSON.stringify(identity), now() - days * 86400));
+      await store.set(key('identity'), identity);
+      engine?.ep.set_delegation(identity.delegation);
+      messenger?.set_delegation(identity.delegation);
+      return identity.delegation;
+    },
     isRecorder: () => !!messenger?.is_recorder(),
     records: () => (messenger ? messenger.records() : []),
     heldRecords: () => (messenger ? messenger.held_records() : 0),

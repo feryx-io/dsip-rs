@@ -19,6 +19,10 @@ status_listen = "127.0.0.1:9102"                   # `dsip-mailbox admin --confi
 # serve_uri = ["wss://mailbox.example.com:9443/dsip"]
 # hello_uri = "required"
 
+# A device delegation lasts 30 days at most (§7.4). `delegation_lifetime = "optional"` also accepts a longer one, while
+# clients released before that rule (theirs last a year) are in use; the mailbox counts them in its log.
+# delegation_lifetime = "required"
+
 # Whom it serves (M§4.1): the identities whose documents name this mailbox, and how many more may enrol. As
 # installed it serves no one: its service DID (/var/lib/dsip-mailbox/service.did) and certificate are made, and
 # enrolment is closed. List owners, or open enrolment, then `systemctl restart dsip-mailbox`.

@@ -216,6 +216,9 @@ pub struct Context<'a> {
     pub addressed_as: Option<Vec<String>>,
     /// This receiver routes what is not addressed to it (§13.3): stage 7b does not concern it (§10.2).
     pub router: bool,
+    /// How the lifetime rule of §7.4 is applied (2.0, spec-gap 231). The default refuses a delegation over the bound;
+    /// a service in transition may let it through (`dsip_core::delegation::DelegationLifetime`).
+    pub delegation_lifetime: crate::delegation::LifetimePolicy,
 }
 
 /// Credentials presented beside an envelope and not in its header: a reachability hint's credential bundle.
@@ -244,6 +247,7 @@ impl<'a> Context<'a> {
             key_records: KeyRecords::new(),
             addressed_as: None,
             router: false,
+            delegation_lifetime: Default::default(),
         }
     }
 
@@ -294,6 +298,7 @@ impl<'a> Context<'a> {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()),
             router: ctx.get("router").and_then(Value::as_bool).unwrap_or(false),
+            delegation_lifetime: Default::default(),
         }
     }
 }

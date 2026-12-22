@@ -72,7 +72,8 @@ pub fn create_identity(controller_seed_hex: Option<String>, device_seed_hex: Opt
         DEVICE_CAPABILITIES,
         Some(&device.mls_public()),
         now - 60,
-        now + 365 * 86_400,
+        // §7.4 "Lifetime" (2.0, spec-gap 231): for D-Delegation, the longest
+        dsip_core::delegation::longest_expiry(now - 60),
     );
     Ok(json!({
         "controller_seed_hex": controller.secret_hex(), "device_seed_hex": device.secret_hex(),
@@ -80,6 +81,30 @@ pub fn create_identity(controller_seed_hex: Option<String>, device_seed_hex: Opt
         "display_name": display_name, "delegation": delegation.frame(),
     })
     .to_string())
+}
+
+/// How the delegation in `identity_json` stands at `now`, as JSON: `{issued_at, expires_at, renew_at, due, over_bound,
+/// can_renew}`. `renew_at` is half its lifetime after `issued_at`; `due` says `now` has reached it or the delegation
+/// lasts longer than D-Delegation (`over_bound`: one issued before the bound, which verifiers refuse); `can_renew`
+/// says the identity key is here, so [`redelegate`] renews it. A delegation whose times cannot be read is due.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a delegation lasts 2,592,000 s at most; renewal at half its lifetime is
+/// RECOMMENDED; a device that holds its identity's controller key renews its own.
+#[wasm_bindgen]
+pub fn delegation_status(identity_json: &str, now: f64) -> Result<String, JsValue> {
+    let id: Value = serde_json::from_str(identity_json).map_err(js)?;
+    let d = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
+    let can_renew = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex).is_some();
+    let out = match dsip_core::delegation::times(&d) {
+        Some((issued, expires)) => {
+            let renew_at = dsip_core::delegation::renewal_due_at(issued, expires);
+            let over_bound = expires > dsip_core::delegation::longest_expiry(issued);
+            json!({"issued_at": issued, "expires_at": expires, "renew_at": renew_at, "due": over_bound || now as i64 >= renew_at,
+                   "over_bound": over_bound, "can_renew": can_renew})
+        }
+        None => json!({"issued_at": null, "expires_at": null, "renew_at": null, "due": true, "over_bound": false, "can_renew": can_renew}),
+    };
+    Ok(out.to_string())
 }
 
 /// Sign a `delegation-revocation` for `device` with the identity key in `identity_json` (§7.4, v0.8; spec-gap 57):
@@ -115,7 +140,8 @@ pub fn rehome(identity_json: &str, did_web: &str, now: f64) -> Result<String, Js
         DEVICE_CAPABILITIES,
         Some(&device.mls_public()),
         now - 60,
-        now + 365 * 86_400,
+        // §7.4 "Lifetime" (2.0, spec-gap 231): for D-Delegation, the longest
+        dsip_core::delegation::longest_expiry(now - 60),
     );
     id["identity"] = json!(did_web);
     id["delegation"] = json!(delegation.frame());
@@ -630,6 +656,13 @@ impl Endpoint {
         let me = &self.core.keys().identity;
         let all = self.watches.values().filter(|w| w.target() != me && w.notified()).map(|w| presence_of(&self.core, w, now as i64));
         Ok(Presences(all.collect()).into_ts()?)
+    }
+
+    /// Present `delegation` (an envelope frame), the renewal of this device's delegation, in every header from now on
+    /// and in the next `hello`; `false`, and nothing changes, unless it names this identity and device (§7.4
+    /// "Lifetime", 2.0, spec-gap 231).
+    pub fn set_delegation(&mut self, delegation: &str) -> bool {
+        Envelope::from_frame(delegation).is_ok_and(|d| self.core.set_delegation(d))
     }
 
     /// The client `hello` frame to send first on the connection dialled at `url`, which it names as its `uri` (§13.2).

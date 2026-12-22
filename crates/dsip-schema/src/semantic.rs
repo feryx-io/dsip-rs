@@ -54,6 +54,10 @@ pub struct SemanticContext {
     /// (`dsip-endpoint`'s `verify_frame`) put it in the core context. `None`: the stage does not run. Not read from a
     /// vector's context: the envelope stage is `dsip-core`'s.
     pub addressed_as: Option<Vec<String>>,
+    /// How the lifetime rule of §7.4 is applied (2.0, spec-gap 231), carried here as `addressed_as` is, for the core
+    /// context. The default is the rule; `Optional` is a service's transition setting
+    /// (`dsip_core::delegation::DelegationLifetime`). Not read from a vector's context.
+    pub delegation_lifetime: dsip_core::delegation::LifetimePolicy,
 }
 
 impl SemanticContext {
@@ -84,6 +88,7 @@ impl SemanticContext {
                 .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()),
             hello_uri_optional: false,
             addressed_as: None,
+            delegation_lifetime: Default::default(),
         }
     }
 }

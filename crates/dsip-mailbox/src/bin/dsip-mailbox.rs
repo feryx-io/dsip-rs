@@ -137,6 +137,11 @@ struct Args {
     /// sent is checked in both.
     #[arg(long, default_value_t)]
     hello_uri: dsip_core::hello_uri::HelloUriMode,
+    /// Whether a device delegation that lasts longer than 30 days is refused (§7.4 "Lifetime"): `required`, or
+    /// `optional` while clients that issued longer ones are still in use (mailboxes are upgraded before clients, DSIP
+    /// spec-gap 231): such a delegation is then judged as before the rule, and counted in the log.
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_core::delegation::DelegationLifetime,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -183,6 +188,7 @@ async fn main() -> Result<ExitCode> {
     cfg.drop_fanout_to = args.drop_fanout_to;
     cfg.serve_uris = args.serve_uri.clone();
     cfg.hello_uri = args.hello_uri;
+    cfg.delegation_lifetime = args.delegation_lifetime;
     if args.wake {
         // a gateway's document: the --resolver-file documents, then (unless fetching is off) its did:web document
         let held: Arc<dyn dsip_transport::DidResolver> = Arc::new(dsip_transport::resolver::build_resolver(&cfg.resolver_files, &[]).await?);

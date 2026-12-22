@@ -59,6 +59,14 @@ pub struct LimitsSection {
 pub struct NodeSection {
     /// Where the overlay identity, learned peers and held records live.
     pub state_dir: Option<PathBuf>,
+    /// Whether a device delegation that lasts longer than D-Delegation (30 days) is refused in a credential bundle
+    /// (§7.4 "Lifetime", 2.0): `required` (the default) or `optional`.
+    ///
+    /// Impl (DSIP spec-gap 231): a transition setting. `optional` takes such a bundle as before the rule, which is
+    /// what clients released before it publish (their delegations last a year), and counts it in a rate-limited log
+    /// line. It exists so that nodes can be upgraded before clients, and goes when the clients in use issue within
+    /// the bound.
+    pub delegation_lifetime: Option<String>,
 }
 
 /// `[overlay]`: the DSIP overlay (libp2p Kademlia).

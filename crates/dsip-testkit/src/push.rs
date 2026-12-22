@@ -49,6 +49,7 @@ impl PushGateway {
             resolver: StaticResolver::default(),
             web: None,
             limits: Limits::default(),
+            delegation_lifetime: Default::default(),
         }));
         let mut docs = StaticResolver::default();
         docs.insert(gateway.document(&endpoint));

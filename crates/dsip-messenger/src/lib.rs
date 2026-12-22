@@ -66,7 +66,8 @@ pub struct Config {
     pub identity: String,
     /// The device key: signs everything on the wire.
     pub device: KeyPair,
-    /// The identity's delegation to the device (§7.4), presented in every `hello`.
+    /// The identity's delegation to the device (§7.4), presented in every `hello`. It lasts 30 days at most (2.0,
+    /// spec-gap 231): the host gives each renewal to [`Messenger::set_delegation`].
     pub delegation: Envelope,
     /// The device's mailbox: `(DID, wss URI)` ([`mailbox_of`]).
     pub mailbox: (String, String),
@@ -936,6 +937,20 @@ impl<S: Store> Messenger<S> {
         if let Err(e) = self.handle(host, out).await {
             host.output(&self.m, Output::Error(e.to_string())).await;
         }
+    }
+
+    /// Hold `delegation`, the renewal of this device's delegation (its host issued it with the identity key, as
+    /// `dsip_transport::identity::Identity::renew_delegation` does, or was given it): the next `hello` to the mailbox
+    /// and to other identities' mailboxes presents it, and so does every deposit from now on. On its ticks the engine
+    /// then uploads fresh KeyPackages and commits an Update in each group whose leaf of this device carries the
+    /// delegation before ([`Engine::set_delegation`], [`Engine::leaves_to_renew`]). The host keeps the delegation with
+    /// the identity it opens the engine from.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§6.2 "Renewal".
+    pub fn set_delegation(&mut self, delegation: Envelope) -> Result<()> {
+        self.m.set_delegation(&delegation.frame())?;
+        self.cfg.delegation = delegation;
+        Ok(())
     }
 
     /// The engine's clock (M§9.4 retries and outages, M§10.3, M§11.2, M§6.5 gaps), and blob fetches that are due again

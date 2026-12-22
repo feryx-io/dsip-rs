@@ -97,7 +97,7 @@ pub struct Bundle {
 /// `credential-bundle`, its `subject` is the hint's, and every entry of `keys` is a key record of that subject or of
 /// the `device` its `delegation` names; `delegation-invalid` unless `delegation`, when present, passes stages 2–6
 /// with the bundle's `keys` presented, is a `DeviceDelegation` for the subject signed by a key of the subject, and
-/// keeps §7.4's `mls_key` rule; `key-agreement-invalid` unless `key_agreement`, when present, verifies as a key
+/// keeps §7.4's `mls_key` rule and its lifetime rule (2.0, spec-gap 231); `key-agreement-invalid` unless `key_agreement`, when present, verifies as a key
 /// agreement delegation of the subject with the clock at its own `issued_at`. Capability, expiry and revocation of
 /// the delegation are judged when a hint binds.
 ///
@@ -136,6 +136,8 @@ pub fn check_bundle(bundle: &[u8], subject: &str, ctx: &Context) -> Result<Bundl
                 || !p["device"].is_string()
                 || ver.signer_did != subject
                 || !dsip_core::delegation::mls_key_rule_holds(p)
+                // §7.4 "Lifetime" (2.0, spec-gap 231): one that lasts longer than D-Delegation is no delegation
+                || !ctx.delegation_lifetime.admits(p)
             {
                 return Err(invalid());
             }

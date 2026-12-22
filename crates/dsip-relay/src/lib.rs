@@ -41,6 +41,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
+use dsip_core::delegation::{DelegationLifetime, LifetimePolicy};
 use dsip_core::hello_uri::{HelloUriMode, Served};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
@@ -116,6 +117,13 @@ pub struct RelayConfig {
     /// the rule send; a `uri` that is carried is checked all the same. It exists so that relays can be upgraded
     /// before clients, and goes when the clients in use send `uri`.
     pub hello_uri: HelloUriMode,
+    /// Whether a device delegation that lasts longer than D-Delegation (30 days) is refused (§7.4 "Lifetime", 2.0):
+    /// `Required` by default.
+    ///
+    /// Impl (DSIP spec-gap 231): a transition setting. `Optional` judges such a delegation as before the rule, which
+    /// is what clients released before it present (theirs last a year), and counts it in a rate-limited log line. It
+    /// exists so that relays can be upgraded before clients, and goes when the clients in use issue within the bound.
+    pub delegation_lifetime: DelegationLifetime,
 }
 
 impl Default for RelayConfig {
@@ -136,6 +144,7 @@ impl Default for RelayConfig {
             liveness: dsip_transport::liveness::LivenessConfig::default(),
             serve_uris: vec![],
             hello_uri: HelloUriMode::Required,
+            delegation_lifetime: DelegationLifetime::Required,
         }
     }
 }
@@ -175,6 +184,13 @@ impl RelayServer {
         if hello_served.mode == HelloUriMode::Optional {
             tracing::warn!("hello_uri is optional: a hello that names no `uri` is accepted (a transition setting, §13.2)");
         }
+        if cfg.delegation_lifetime == DelegationLifetime::Optional {
+            tracing::warn!("delegation_lifetime is optional: a device delegation that lasts longer than 30 days is accepted (a transition setting, §7.4)");
+        }
+        // Impl (DSIP spec-gap 231): what `Optional` lets through is counted, one line a minute at most
+        let delegation_lifetime = LifetimePolicy::reporting(cfg.delegation_lifetime, now_s, |total| {
+            tracing::warn!("accepted a device delegation that lasts longer than 30 days (delegation_lifetime = optional, §7.4): {total} so far")
+        });
         let mut authority = Authority::new(now_s(), HashMap::new());
         authority.presence_grace = cfg.presence_grace;
         for d in &cfg.presence_public {
@@ -212,6 +228,7 @@ impl RelayServer {
             wakes,
             hints: cfg.hints,
             hello_served,
+            delegation_lifetime,
             key,
             supported: Supported::all_known(),
             resolver,
@@ -350,6 +367,8 @@ struct State {
     hints: Option<dsip_transport::hints::HintsClient>,
     /// The URIs a client `hello` may name, and whether it must name one (§13.2).
     hello_served: Served,
+    /// How the lifetime rule of §7.4 is applied ([`RelayConfig::delegation_lifetime`]).
+    delegation_lifetime: LifetimePolicy,
     key: KeyPair,
     supported: Supported,
     resolver: StaticResolver,
@@ -467,6 +486,7 @@ impl State {
         let resolver = Over(&self.resolver, self.web.as_deref());
         let mut ctx = dsip_core::envelope::Context::new(now_s(), &resolver);
         ctx.revocations = self.revocations.clone();
+        ctx.delegation_lifetime = self.delegation_lifetime.clone();
         let out: Vec<Value> = p["claims"]
             .as_array()
             .into_iter()
@@ -873,9 +893,9 @@ impl State {
     fn wake_register(&mut self, device: &str, identity: &str, frame: &str) {
         let now = now_s();
         let verdict = {
-            let State { resolver, web, seen, revocations, key, .. } = &mut *self;
+            let State { resolver, web, seen, revocations, key, delegation_lifetime, .. } = &mut *self;
             let own = [key.did()];
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own))
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own), delegation_lifetime)
         };
         let inb = match verdict {
             Ok(inb) => inb,
@@ -919,9 +939,9 @@ impl State {
     fn hint_schedule(&mut self, device: &str, identity: &str, frame: &str) {
         let now = now_s();
         let verdict = {
-            let State { resolver, web, seen, revocations, key, .. } = &mut *self;
+            let State { resolver, web, seen, revocations, key, delegation_lifetime, .. } = &mut *self;
             let own = [key.did()];
-            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own))
+            dsip_transport::verify::verify_profile_frame(frame, now, &Over(resolver, web.as_deref()), revocations, seen, Some(&own), delegation_lifetime)
         };
         let inb = match verdict {
             Ok(inb) => inb,
@@ -949,11 +969,12 @@ impl State {
             return;
         }
         let kept = {
-            let State { resolver, web, revocations, wakes, .. } = &mut *self;
+            let State { resolver, web, revocations, wakes, delegation_lifetime, .. } = &mut *self;
             let Some(w) = wakes.as_mut() else { return };
             let over = Over(resolver, web.as_deref());
             let mut ctx = dsip_core::envelope::Context::new(now, &over);
             ctx.revocations = revocations.clone();
+            ctx.delegation_lifetime = delegation_lifetime.clone();
             w.schedule(p, device, identity, &ctx)
         };
         let relay = self.key.did();
@@ -1038,6 +1059,7 @@ impl RelayServer {
                 hello_uris: st.hello_served.hello_uris(),
                 hello_uri_optional: st.hello_served.mode == HelloUriMode::Optional,
                 addressed_as: Some(vec![st.key.did()]),
+                delegation_lifetime: st.delegation_lifetime.clone(),
                 ..Default::default()
             };
             let State { resolver, web, seen, revocations, .. } = &mut *st;
@@ -1162,6 +1184,7 @@ impl RelayServer {
                             let sem = dsip_schema::SemanticContext {
                                 supported: st.supported.clone(),
                                 addressed_as: acted_on.then(|| vec![st.key.did()]),
+                                delegation_lifetime: st.delegation_lifetime.clone(),
                                 ..Default::default()
                             };
                             let verdict = {

@@ -712,6 +712,7 @@ impl Console {
             // C§5: a recorder is receive-only — its content is treated as from an unauthenticated leaf
             Ui::RecorderContent { device, .. } => println!("DROP recorder content from {device} (C§5: a recorder is receive-only)"),
             Ui::SiblingWelcome { cursor } => println!("SIBLING welcome {}", cursor.as_deref().unwrap_or("")),
+            Ui::DelegationExpiring { expires_at } => println!("DELEGATION-EXPIRING at {expires_at}: not renewed (§7.4)"),
             Ui::GapTimeout { group, held } => println!("GAP-TIMEOUT group={group} held={held}: re-joining by external commit"),
             Ui::Resync => println!("RESYNC from null"),
             Ui::ArchiveKey { akid, from, fresh: true } => println!("ARCHIVE-KEY {akid} from {from}"),
@@ -1458,9 +1459,32 @@ async fn main() -> Result<()> {
     if args.is_gateway() {
         caps.push("dsip.events");
     }
-    // §7.4: it grants `dsip.messaging`, so it names the device's MLS leaf key
-    let delegation = dsip_core::delegation::issue(&keys.controller, &format!("{}#key-1", args.identity), &args.identity, &keys.device.did(), &caps,
-                                                   Some(&keys.device.mls_public()), now - 60, now + 365 * 86_400);
+    // §7.4: it grants `dsip.messaging`, so it names the device's MLS leaf key; it lasts D-Delegation, the longest
+    // (2.0, spec-gap 231), and is renewed at half its lifetime.
+    // Impl: the delegation is kept with the device's state and renewed when the tool starts (one issued for other
+    // capabilities, or for longer than the bound, is replaced then too); a process that runs past half its
+    // delegation's lifetime says DELEGATION-EXPIRING and renews when it is started again.
+    let kid = format!("{}#key-1", args.identity);
+    let kept_at = args.state.join("delegation.json");
+    let kept = std::fs::read_to_string(&kept_at).ok().and_then(|f| Envelope::from_frame(f.trim()).ok()).filter(|d| {
+        let Some(p) = wire::payload_of(d) else { return false };
+        let want: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+        p["subject"] == json!(args.identity)
+            && p["device"] == json!(keys.device.did())
+            && dsip_core::delegation::capabilities(d) == want
+            && dsip_core::delegation::mls_key(d) == Some(keys.device.mls_public())
+            && dsip_core::delegation::lifetime_rule_holds(&p)
+            && dsip_core::delegation::times(d).is_some_and(|(issued, expires)| now < dsip_core::delegation::renewal_due_at(issued, expires))
+    });
+    let delegation = match kept {
+        Some(d) => d,
+        None => {
+            let d = dsip_core::delegation::issue(&keys.controller, &kid, &args.identity, &keys.device.did(), &caps, Some(&keys.device.mls_public()),
+                                                 now - 60, dsip_core::delegation::longest_expiry(now - 60));
+            std::fs::write(&kept_at, d.frame()).with_context(|| format!("writing {}", kept_at.display()))?;
+            d
+        }
+    };
     let r = resolver(&args.resolver_files);
     let mailbox = mailbox_of(&args.identity, &r)?;
     println!("DEVICE {}", keys.device.did());

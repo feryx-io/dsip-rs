@@ -135,6 +135,20 @@ impl<P: OpenMlsProvider> Device<P> {
         Device { key, delegation: delegation_compact, provider }
     }
 
+    /// Hold `delegation_compact` in place of the delegation held: every leaf this device makes from now on (a
+    /// KeyPackage, an Update, a commit's own leaf) carries it. The leaves it has in groups keep the one they were made
+    /// with until an Update replaces them ([`Device::leaf_parameters`]).
+    ///
+    /// Spec: M§6.2 "Renewal"; §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn set_delegation(&mut self, delegation_compact: String) {
+        self.delegation = delegation_compact;
+    }
+
+    /// The compact delegation this device puts in the leaves it makes.
+    pub fn delegation(&self) -> &str {
+        &self.delegation
+    }
+
     /// The device DID (the credential identity).
     pub fn did(&self) -> String {
         self.key.did()
@@ -419,6 +433,14 @@ pub fn leaf_subject(group: &MlsGroup, index: LeafNodeIndex) -> Option<String> {
     leaf_node_subject(group.public_group().leaf(index)?)
 }
 
+/// The compact delegation this device's own leaf in `group` carries; `None` when it carries no single one.
+///
+/// Spec: M§6.2 "Renewal" — a device whose leaf carries another delegation than the one it holds now commits an Update.
+pub fn own_leaf_delegation(group: &MlsGroup) -> Option<String> {
+    let d = leaf_delegation(group.own_leaf()?)?;
+    Some(format!("{}.{}.{}", d.protected, d.payload, d.signature))
+}
+
 /// [`leaf_subject`] of a leaf node.
 fn leaf_node_subject(leaf: &LeafNode) -> Option<String> {
     let device = BasicCredential::try_from(leaf.credential().clone()).ok().map(|b| b.identity().to_vec())?;
@@ -631,8 +653,9 @@ impl Standing<'_> {
 /// the subject's document names now (§8.1), `retired` under a key the device verified as the subject's earlier and
 /// kept, or because the same leaf authenticated to it before, else `unknown`.
 /// Impl: "binds" also takes what §7.4 asks of any delegation and no clock or key changes: the type, a subject that is
-/// the signer's DID, and the `mls_key` rule. A delegation with no readable lifetime counts as expired, as §7.4's
-/// check has it.
+/// the signer's DID, the `mls_key` rule, and the longest lifetime (§7.4 "Lifetime"; 2.0, spec-gap 231: a delegation
+/// that lasts longer than D-Delegation does not bind). A delegation with no readable lifetime counts as expired, as
+/// §7.4's check has it.
 fn leaf_standing<'k>(leaf: &LeafNode, ctx: &Context, kept: &'k KeptKeys, known: bool) -> Standing<'k> {
     let mut st = Standing { binds: false, signed_by: "unknown", expired: false, revoked: false, expires_at: None, under: None };
     // the credential itself, and a single delegation that carries `dsip.messaging` for this leaf key
@@ -648,6 +671,8 @@ fn leaf_standing<'k>(leaf: &LeafNode, ctx: &Context, kept: &'k KeptKeys, known: 
     st.binds = p["type"] == "DeviceDelegation"
         && dsip_core::did::split_did_url(&header.kid).is_some_and(|(did, _)| did == subject)
         && dsip_core::delegation::mls_key_rule_holds(&p)
+        // §7.4 "Lifetime" (2.0, spec-gap 231): one that lasts longer than D-Delegation binds nothing
+        && ctx.delegation_lifetime.admits(&p)
         && carries
         && names_leaf_key(leaf);
     if !st.binds {

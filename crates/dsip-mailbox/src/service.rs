@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use dsip_core::envelope::{self, Context, Envelope};
+use dsip_core::delegation::{DelegationLifetime, LifetimePolicy};
 use dsip_core::hello_uri::{HelloUriMode, Served};
 use dsip_core::keys::KeyPair;
 use dsip_core::did::{DidDocument, Resolver, StaticResolver};
@@ -200,6 +201,8 @@ struct Service {
     drop_fanout_to: Option<String>,
     /// The URIs a client `hello` may name, and whether it must name one (§13.2).
     hello_served: Served,
+    /// How the lifetime rule of §7.4 is applied ([`MailboxConfig::delegation_lifetime`]).
+    delegation_lifetime: LifetimePolicy,
     /// `--release-idle` and `--mls-retention`, as the status page reports them.
     release_idle: bool,
     /// Refused admission codes per device: when its window began and how many (M§14.3: rate-limited, spec-gap 185).
@@ -225,8 +228,10 @@ enum PeerMsg {
     Forward(Envelope, String),
 }
 
-fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, revocations: &[Envelope]) -> Context<'a> {
+fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, revocations: &[Envelope], delegation_lifetime: &LifetimePolicy) -> Context<'a> {
     let mut ctx = Context::new(now_s(), resolver);
+    // §7.4 "Lifetime" (2.0, spec-gap 231): the rule, or the transition setting [`MailboxConfig::delegation_lifetime`]
+    ctx.delegation_lifetime = delegation_lifetime.clone();
     ctx.seen_ids = seen.set();
     ctx.supported = supported.clone();
     // spec-gap 57: revocations the owner sent are applied to every binding, beside those in DID documents
@@ -239,8 +244,15 @@ fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, re
 /// M§5.2) nor for the credentials it reads inside messages, which are addressed to others by nature.
 ///
 /// Spec: §10.2 ("Addressed to the receiver").
-fn ctx_for<'a>(own: &KeyPair, resolver: &'a Documents, seen: &SeenIds, supported: &Supported, revocations: &[Envelope]) -> Context<'a> {
-    ctx_of(resolver, seen, supported, revocations).addressed_as([own.did()])
+fn ctx_for<'a>(
+    own: &KeyPair,
+    resolver: &'a Documents,
+    seen: &SeenIds,
+    supported: &Supported,
+    revocations: &[Envelope],
+    delegation_lifetime: &LifetimePolicy,
+) -> Context<'a> {
+    ctx_of(resolver, seen, supported, revocations, delegation_lifetime).addressed_as([own.did()])
 }
 
 /// The `id` a frame's payload carries, for answering a frame refused after its signer was bound.
@@ -970,7 +982,7 @@ impl Service {
     /// by [`Wakes::register`]; answered `wake-accepted` or a signed `error`. Returns the frames for this connection.
     fn wake_register(&mut self, frame: &str, device: &str, identity: &str, resolver: &Documents, now: i64) -> Vec<String> {
         let verdict = {
-            let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations);
+            let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations, &self.delegation_lifetime);
             Envelope::from_frame(frame).and_then(|env| envelope::verify(&env, &ctx, Some(frame)))
         };
         let verified = match verdict {
@@ -1010,7 +1022,7 @@ impl Service {
     /// (M§4.1), then the profile's checks by [`Wakes::schedule`]; answered `wake-accepted` or a signed `error`. Returns
     /// the frames for this connection.
     fn hint_schedule(&mut self, frame: &str, device: &str, identity: &str, resolver: &Documents, now: i64) -> Vec<String> {
-        let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations);
+        let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations, &self.delegation_lifetime);
         let verified = match Envelope::from_frame(frame).and_then(|env| envelope::verify(&env, &ctx, Some(frame))) {
             Ok(v) => v,
             Err(v) => {
@@ -1165,6 +1177,14 @@ pub struct MailboxConfig {
     /// the rule send; a `uri` that is carried is checked all the same. It exists so that mailboxes can be upgraded
     /// before clients, and goes when the clients in use send `uri`.
     pub hello_uri: HelloUriMode,
+    /// Whether a device delegation that lasts longer than D-Delegation (30 days) is refused (§7.4 "Lifetime", 2.0):
+    /// `Required` by default.
+    ///
+    /// Impl (DSIP spec-gap 231): a transition setting. `Optional` judges such a delegation as before the rule, which
+    /// is what clients released before it present (theirs last a year), and counts it in a rate-limited log line. It
+    /// exists so that mailboxes can be upgraded before clients, and goes when the clients in use issue within the
+    /// bound.
+    pub delegation_lifetime: DelegationLifetime,
 }
 
 impl MailboxConfig {
@@ -1195,6 +1215,7 @@ impl MailboxConfig {
             liveness: LivenessConfig::default(),
             serve_uris: vec![],
             hello_uri: HelloUriMode::Required,
+            delegation_lifetime: DelegationLifetime::Required,
         }
     }
 }
@@ -1310,6 +1331,13 @@ impl MailboxServer {
         if hello_served.mode == HelloUriMode::Optional {
             tracing::warn!("hello_uri is optional: a hello that names no `uri` is accepted (a transition setting, §13.2)");
         }
+        if cfg.delegation_lifetime == DelegationLifetime::Optional {
+            tracing::warn!("delegation_lifetime is optional: a device delegation that lasts longer than 30 days is accepted (a transition setting, §7.4)");
+        }
+        // Impl (DSIP spec-gap 231): what `Optional` lets through is counted, one line a minute at most
+        let delegation_lifetime = LifetimePolicy::reporting(cfg.delegation_lifetime, now_s, |total| {
+            tracing::warn!("accepted a device delegation that lasts longer than 30 days (delegation_lifetime = optional, §7.4): {total} so far")
+        });
         let mut st = Service {
             key,
             configured: cfg.owners.clone(),
@@ -1355,6 +1383,7 @@ impl MailboxServer {
             welcomes_sent: HashMap::new(),
             drop_fanout_to: cfg.drop_fanout_to,
             hello_served,
+            delegation_lifetime,
             release_idle: cfg.release_idle,
             admission_refusals: HashMap::new(),
             mls_retention: cfg.mls_retention,
@@ -1527,7 +1556,7 @@ async fn blob_request<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<
             let (authorization, mbx, stored) = {
                 let mut st = service.lock().await;
                 let resolver = st.resolver();
-                let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations);
+                let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
                 let auth = credential.as_ref().and_then(|env| {
                     let ver = envelope::verify(env, &ctx, None).ok()?;
                     if ver.msg_type() != "blob-put" || dsip_messaging::checks::check_message(&ver.payload)["verdict"] != "accept" {
@@ -1700,7 +1729,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         let resolver = st.resolver();
         // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
         // mailbox serves. Either refusal is `transport.hello-rejected`, answered and closed as for any hello.
-        let ctx = ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations);
+        let ctx = ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
         let served = |inb: crate::verify::Inbound| {
             // anything but a client hello is refused below as not a hello
             let client_hello = inb.msg_type() == "hello" && inb.payload().get("in_reply_to").is_none();
@@ -1903,9 +1932,9 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         // verified payload's own.
         let routed = claimed_type(&frame).as_deref() == Some("deposit");
         let ctx = if routed {
-            ctx_of(&resolver, &st.seen, &st.supported, &st.revocations)
+            ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime)
         } else {
-            ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations)
+            ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime)
         };
         match verify_frame(&frame, &ctx) {
             Ok(i) => i,
@@ -2072,7 +2101,7 @@ fn dispatch(
     let identity = if device == hello_device {
         bound_identity.to_string()
     } else {
-        let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+        let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
         delegated_identity(&inb.verified, &ctx).unwrap_or_else(|| device.clone())
     };
     let id = p["id"].as_str().unwrap_or("").to_string();
@@ -2086,7 +2115,7 @@ fn dispatch(
             let here = p["to"].as_str() == Some(st.key.did().as_str());
             if here && matches!(class, "introduction" | "grant") {
                 // First contact (M§14.1, spec-gap 54): a signed introduction or grant for an identity, under §19.4's rules.
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
                 let (sender, to, expires_at, answers) = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
                     Ok(v) => v,
                     Err(why) => {
@@ -2125,7 +2154,7 @@ fn dispatch(
             }
             let recipient = s_of(&p["recipient"]);
             if here && class == "welcome" && st.serves(&recipient) {
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
                 // M§14.2: the deposit carries a grant from each identity it adds; the one for this mailbox is its owner's
                 let grant = p["grants"].as_array().into_iter().flatten().filter_map(Value::as_str)
                     .filter_map(|g| grant_payload(g, &ctx)).find(|g| g["from"] == recipient.as_str()).unwrap_or(Value::Null);
@@ -2239,7 +2268,7 @@ fn dispatch(
             st.mailbox_out(&identity, emissions, now)
         }
         "key-package-fetch" => {
-            let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+            let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
             let grant = p["grant"].as_str().and_then(|g| grant_payload(g, &ctx)).unwrap_or(Value::Null);
             tracing::info!("key-package-fetch from {identity} for {}: grant {}", p["target"],
                 if p["grant"].is_null() { "none" } else if grant.is_null() { "presented, does not verify as the target's consent (M§14.2)" } else { "verified" });
@@ -2279,7 +2308,7 @@ fn dispatch(
                 let mut parts = c.split('.');
                 let mut next = || parts.next().unwrap_or("").to_string();
                 let rev = Envelope { protected: next(), payload: next(), signature: next() };
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
                 let device_of = envelope::verify_raw(&rev, &ctx, false).ok().and_then(|ver| {
                     let q = &ver.payload;
                     (q["type"] == "delegation-revocation" && q["subject"] == json!(identity) && q["from"] == json!(identity)
@@ -2390,7 +2419,7 @@ fn hub_deposit(
     let id = p["id"].as_str().unwrap_or("").to_string();
     let mls = p["mls"].as_str().unwrap_or("");
     let bytes = dsip_core::b64::decode(mls).unwrap_or_default();
-    let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations);
+    let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
     // Spec: M§9.3 (spec-gap 99) — what a deposit may change here, restored if it cannot be made durable
     let before = HubSnapshot {
         hub: st.hubs.get(&group).map(Hub::full_state),
@@ -2670,13 +2699,13 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str, fresh: b
     if let Some(web) = web {
         web.fetch(&[identity.to_string()]).await;
     }
-    let (entries, nodes, ca) = {
+    let (entries, nodes, ca, delegation_lifetime) = {
         let st = service.lock().await;
         let resolver = st.resolver();
         if let Some(cached) = st.hinted.get(identity).filter(|(_, _, exp)| !fresh && *exp > now_s()) {
             return Some((cached.0.clone(), cached.1.clone(), false));
         }
-        (document_mailboxes(identity, &resolver), st.hints_nodes.clone(), st.ca.clone())
+        (document_mailboxes(identity, &resolver), st.hints_nodes.clone(), st.ca.clone(), st.delegation_lifetime.clone())
     };
     let (source, entries) = match entries {
         Some(e) => ("document_entries", e),
@@ -2717,7 +2746,8 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str, fresh: b
                 }
             }
             let resolver = StaticResolver::default();
-            let ctx = Context::new(now_s(), &resolver);
+            let mut ctx = Context::new(now_s(), &resolver);
+            ctx.delegation_lifetime = delegation_lifetime;
             // a bundle is found by hashing what was received, so a node cannot pass one off as another
             let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b.as_bytes()) == name).map(|b| b.clone().into_bytes());
             let (winner, _) = dsip_dht::record::select_with(&frames, &ctx, &held);
@@ -2913,7 +2943,7 @@ async fn peer_step(
                         let resolver = st.resolver();
                         let me = st.key.did();
                         let inb = {
-                            let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations);
+                            let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
                             match verify_frame(&frame, &ctx) {
                                 Ok(i) => i,
                                 Err(r) => {

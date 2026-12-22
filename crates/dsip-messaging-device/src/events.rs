@@ -408,6 +408,13 @@ pub enum Ui {
         /// `identity#device` of each leaf removed.
         removed: Vec<String>,
     },
+    /// This device's delegation is past the time it was due for renewal and has not been renewed, or has run out
+    /// (`expires_at` is then in the past): a device that does not hold its identity's key needs a new delegation from
+    /// one that does (§7.4 "Lifetime"; 2.0, spec-gap 231). Said once a day.
+    DelegationExpiring {
+        /// When the delegation held runs out.
+        expires_at: i64,
+    },
     /// A seq gap did not fill in time: this device re-joins (M§6.5, spec-gap 69).
     GapTimeout {
         /// The group.

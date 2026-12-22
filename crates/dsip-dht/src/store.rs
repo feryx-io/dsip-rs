@@ -130,6 +130,8 @@ fn decode(stored: &[u8]) -> Option<Vec<u8>> {
 pub struct DiskStore {
     db: Database,
     resolver: StaticResolver,
+    /// How the lifetime rule of §7.4 is applied to what the store returns (2.0, spec-gap 231).
+    lifetime: dsip_core::delegation::LifetimePolicy,
     max_records: usize,
     count: usize,
     providers: MemoryStore,
@@ -140,6 +142,13 @@ fn db_err<E: std::fmt::Display>(e: E) -> String {
 }
 
 impl DiskStore {
+    /// The same store applying the lifetime rule of §7.4 under `lifetime` to what it returns (2.0, spec-gap 231); a
+    /// store opened without this refuses a bundle whose delegation lasts longer than D-Delegation.
+    pub fn with_delegation_lifetime(mut self, lifetime: dsip_core::delegation::LifetimePolicy) -> DiskStore {
+        self.lifetime = lifetime;
+        self
+    }
+
     /// Open (or create) the store at `path`, or in memory without one. `max_records` bounds what it holds: a store
     /// at the bound refuses new keys (libp2p's `MaxRecords`), and replacing a held key is always allowed.
     /// `cache_bytes` is the page cache's size: the store's memory, however much it holds.
@@ -165,7 +174,7 @@ impl DiskStore {
             at: path.map(|p| p.display().to_string()).unwrap_or_else(|| "(memory)".into()),
             detail,
         })?;
-        Ok(DiskStore { db, resolver, max_records, count, providers: MemoryStore::new(local) })
+        Ok(DiskStore { db, resolver, lifetime: Default::default(), max_records, count, providers: MemoryStore::new(local) })
     }
 
     /// Records held.
@@ -387,7 +396,8 @@ impl RecordStore for DiskStore {
     /// bundle is returned when it hashes to its key and passes §2.1's check.
     fn get(&self, k: &RecordKey) -> Option<Cow<'_, Record>> {
         let value = self.raw(k.as_ref())?;
-        let ctx = Context::new(crate::node::now_s(), &self.resolver);
+        let mut ctx = Context::new(crate::node::now_s(), &self.resolver);
+        ctx.delegation_lifetime = self.lifetime.clone();
         if bundle_key(&value) == k.as_ref() {
             check_bundle_alone(&value, &ctx).ok()?;
         } else {

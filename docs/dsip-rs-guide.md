@@ -47,6 +47,17 @@ dsip identity init --dir bob-laptop --controller-from bob                    # a
 
 In code, `Identity::load(dir)` reads one, and `Identity::init(dir, name, None, None)` makes one.
 
+A delegation lasts 30 days at most (§7.4; `dsip_core::delegation::DELEGATION_MAX_LIFETIME_S`), and every verifier
+refuses one that lasts longer (`delegation-invalid`). A device that holds its identity's key renews its own at half
+that: `Agent` does it before it binds and while it runs (`Identity::renew_delegation`), and reports
+`AgentEvent::DelegationRenewed` (`Phone::delegation()` is the same as a watch). The host then carries the renewed
+delegation where it publishes one: `Messenger::set_delegation` (the device's KeyPackages and its leaves follow by
+themselves), its hint's credential bundle, a hint schedule it gave a relay. A device that joined an identity holds no
+identity key: it reports `AgentEvent::DelegationExpiring` (and `Ui::DelegationExpiring`) from half the lifetime on,
+and needs a new delegation from a device that holds the key (`Identity::delegate_device`, then
+`Identity::adopt_delegation` or `Agent::adopt_delegation` on the device). The services take
+`delegation_lifetime = "optional"` while clients that issued longer delegations are in use.
+
 Which kind of DID you need:
 - **Calls** need only the DID. A `did:key` resolves from itself.
 - **Messaging** needs a `did:web` (or any DID with a document): the document names the identity's mailbox

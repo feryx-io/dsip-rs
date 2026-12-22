@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use dsip_core::delegation::{issue, MESSAGING_CAPABILITY};
+use dsip_core::delegation::{issue, longest_expiry, renewal_due_at, MESSAGING_CAPABILITY};
 use dsip_core::envelope::{encode_payload, sign_presenting, Envelope};
 use dsip_core::keys::KeyPair;
 
@@ -111,7 +111,8 @@ fn write_key(path: &Path, key: &KeyPair) -> Result<()> {
 }
 
 impl Identity {
-    /// Create a new identity directory with fresh keys and a one-year delegation.
+    /// Create a new identity directory with fresh keys and a delegation that lasts D-Delegation, 30 days, the longest
+    /// (§7.4 "Lifetime", 2.0, spec-gap 231); [`Identity::renew_delegation`] renews it.
     pub fn init(dir: &Path, display_name: &str, fixture: Option<&str>, controller_from: Option<&Path>) -> Result<Identity> {
         Identity::init_with(dir, display_name, fixture, controller_from, &[])
     }
@@ -139,7 +140,7 @@ impl Identity {
                 .collect::<Vec<_>>(),
             Some(&device.mls_public()),
             now - 60,
-            now + 365 * 86_400,
+            longest_expiry(now - 60),
         );
         let meta = IdentityMeta { identity: controller.did(), device: device.did(), display_name: display_name.into() };
         write_key(&dir.join("controller.key"), &controller)?;
@@ -155,7 +156,9 @@ impl Identity {
     }
 
     /// The identity's delegation of `device` (another device joining it, §7.4), with the capabilities this device's own
-    /// delegation grants, for a year: signed by the identity key, so only a device holding it gives one. `mls_key`
+    /// delegation grants, for D-Delegation (30 days, the longest; 2.0, spec-gap 231): signed by the identity key, so
+    /// only a device holding it gives one, and gives the next before this one runs out (a device that joined cannot
+    /// renew its own). `mls_key`
     /// is the joining device's ML-DSA-44 public key ([`KeyPair::mls_public`]), which it gives with its DID when it
     /// asks to be delegated: a delegation granting `dsip.messaging` names it, and without it none is issued
     /// ([`Error::NoMlsKey`]).
@@ -168,7 +171,7 @@ impl Identity {
         if caps_ref.contains(&MESSAGING_CAPABILITY) && mls_key.is_none_or(|k| k.len() != dsip_core::delegation::MLS_KEY_LEN) {
             return Err(Error::NoMlsKey);
         }
-        Ok(issue(key, &self.identity_kid(), &self.meta.identity, device, &caps_ref, mls_key, now - 60, now + 365 * 86_400))
+        Ok(issue(key, &self.identity_kid(), &self.meta.identity, device, &caps_ref, mls_key, now - 60, longest_expiry(now - 60)))
     }
 
     /// The key records this device presents with what it signs (§7.2), unpadded base64url: its identity's, as the
@@ -218,6 +221,66 @@ impl Identity {
         Ok(id)
     }
 
+    /// `(issued_at, expires_at)` of this device's delegation; `None` when it cannot be read.
+    ///
+    /// Spec: §7.4.
+    pub fn delegation_times(&self) -> Option<(i64, i64)> {
+        dsip_core::delegation::times(&self.delegation)
+    }
+
+    /// When this device's delegation is due for renewal: at half its lifetime. A delegation whose times cannot be read
+    /// is due now.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — renewing at half its lifetime is RECOMMENDED.
+    pub fn delegation_renewal_due_at(&self) -> i64 {
+        self.delegation_times().map(|(issued, expires)| renewal_due_at(issued, expires)).unwrap_or(i64::MIN)
+    }
+
+    /// Renew this device's own delegation when it is due at `now` ([`Identity::delegation_renewal_due_at`]), or when it
+    /// lasts longer than D-Delegation (one issued before the bound, which verifiers now refuse): the same
+    /// capabilities, issued at `now` − 60 for D-Delegation, signed by the identity key, written to `delegation.json`
+    /// and held. Returns the new delegation, or `None` when none was due. A device that joined without the identity
+    /// key cannot renew its own ([`Error::NoIdentityKey`], whether or not one is due): it needs a new delegation from
+    /// a device that holds the key ([`Identity::delegate_device`], then [`Identity::adopt_delegation`]).
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that holds its identity's controller key renews its own.
+    /// Impl: whoever holds this identity re-publishes what carries the delegation (its `hello`, its hint's credential
+    /// bundle, its MLS leaves); `dsip_transport::Agent::renew_delegation` and the `dsip-messenger` facade do.
+    pub fn renew_delegation(&mut self, now: i64) -> Result<Option<Envelope>> {
+        let key = self.identity_key()?.clone();
+        let over = self.delegation_times().is_some_and(|(issued, expires)| expires > longest_expiry(issued));
+        if !over && now < self.delegation_renewal_due_at() {
+            return Ok(None);
+        }
+        let caps = self.capabilities();
+        let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
+        let renewed = issue(&key, &self.identity_kid(), &self.meta.identity, &self.device.did(), &caps_ref, Some(&self.device.mls_public()), now - 60, longest_expiry(now - 60));
+        write(&self.dir.join("delegation.json"), renewed.frame())?;
+        self.delegation = renewed.clone();
+        Ok(Some(renewed))
+    }
+
+    /// Hold `delegation`, a renewal of this device's delegation that a device holding the identity key issued
+    /// ([`Identity::delegate_device`]), in place of the one held: it must name this identity and this device, and
+    /// end later than the one held. Written to `delegation.json`.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that does not hold the controller key needs a renewal
+    /// from one that does. Impl: how the renewal reaches the device is not specified; this only keeps one that did.
+    pub fn adopt_delegation(&mut self, delegation: Envelope) -> Result<()> {
+        let names = dsip_core::delegation::names(&delegation);
+        let later = match (dsip_core::delegation::times(&delegation), self.delegation_times()) {
+            (Some((_, new)), Some((_, held))) => new > held,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if names != Some((self.meta.identity.clone(), self.device.did())) || !later {
+            return Err(Error::Envelope(Some(dsip_core::RejectCode::DelegationInvalid)));
+        }
+        write(&self.dir.join("delegation.json"), delegation.frame())?;
+        self.delegation = delegation;
+        Ok(())
+    }
+
     /// Keep `ka` in `key-agreement.json` (its owner's alone), and hold it.
     fn keep_key_agreement(&mut self, ka: KeyAgreement) -> Result<()> {
         let f = KeyAgreementFile { secret: hex(&ka.secret), delegation: ka.delegation.frame() };
@@ -247,7 +310,7 @@ impl Identity {
         let caps = self.capabilities();
         let now = crate::now_s();
         let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
-        self.delegation = issue(&key, &kid, did, &self.device.did(), &caps_ref, Some(&self.device.mls_public()), now - 60, now + 365 * 86_400);
+        self.delegation = issue(&key, &kid, did, &self.device.did(), &caps_ref, Some(&self.device.mls_public()), now - 60, longest_expiry(now - 60));
         self.meta.identity = did.to_string();
         write(&self.dir.join("delegation.json"), self.delegation.frame())?;
         write(&self.dir.join("identity.json"), serde_json::to_string_pretty(&self.meta)?)?;
@@ -460,6 +523,62 @@ mod tests {
         }
         assert_eq!(Identity::load(&dir).unwrap().device.did(), made.device.did(), "and still read back");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_holding_the_identity_key_renews_its_delegation_at_half_its_lifetime() {
+        // §7.4 "Lifetime" (2.0, spec-gap 231)
+        let base = std::env::temp_dir().join(format!("dsip-identity-renew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut id = Identity::init(&base.join("first"), "Ann", None, None).unwrap();
+        let (issued, expires) = id.delegation_times().unwrap();
+        assert_eq!(expires - issued, dsip_core::delegation::DELEGATION_MAX_LIFETIME_S, "issued for D-Delegation, 30 days");
+        let half = issued + 15 * 86_400;
+        assert_eq!(id.delegation_renewal_due_at(), half);
+        let first = id.delegation.frame();
+        // not before half its lifetime
+        assert!(id.renew_delegation(issued + 60).unwrap().is_none());
+        assert!(id.renew_delegation(half - 1).unwrap().is_none());
+        assert_eq!(id.delegation.frame(), first);
+        // at half: a new one, issued then for D-Delegation, with the capabilities and the MLS key of the one before
+        let renewed = id.renew_delegation(half).unwrap().expect("due");
+        assert_ne!(renewed.frame(), first);
+        assert_eq!(id.delegation.frame(), renewed.frame(), "held");
+        assert_eq!(id.delegation_times(), Some((half - 60, half - 60 + dsip_core::delegation::DELEGATION_MAX_LIFETIME_S)));
+        assert_eq!(dsip_core::delegation::capabilities(&renewed), ["dsip.signaling", "dsip.media.interactive", "dsip.messaging"]);
+        assert_eq!(dsip_core::delegation::mls_key(&renewed), Some(id.device.mls_public()));
+        assert_eq!(Identity::load(&base.join("first")).unwrap().delegation.frame(), renewed.frame(), "and kept in delegation.json");
+        // it verifies as the identity's of this device at that time
+        let resolver = dsip_core::did::StaticResolver::default();
+        let ctx = dsip_core::envelope::Context::new(half, &resolver);
+        assert!(dsip_core::delegation::verify_delegation(&renewed, &id.meta.identity, &id.device.did(), &ctx).ok());
+        // and is not renewed again until half of its own lifetime
+        assert!(id.renew_delegation(half + 86_400).unwrap().is_none());
+        assert!(id.renew_delegation(half + 15 * 86_400).unwrap().is_some());
+
+        // one issued for longer than the bound (before the rule) is renewed at once
+        let key = id.identity_key().unwrap().clone();
+        let now = crate::now_s();
+        id.delegation = issue(&key, &key.kid(), &id.meta.identity, &id.device.did(), &["dsip.signaling", "dsip.messaging"], Some(&id.device.mls_public()), now - 60, now + 365 * 86_400);
+        let within = id.renew_delegation(now).unwrap().expect("over the bound: due");
+        assert_eq!(dsip_core::delegation::times(&within), Some((now - 60, now - 60 + dsip_core::delegation::DELEGATION_MAX_LIFETIME_S)));
+        assert_eq!(dsip_core::delegation::capabilities(&within), ["dsip.signaling", "dsip.messaging"]);
+
+        // a device that joined holds no identity key: it cannot renew its own, and takes a renewal from one that does
+        let device = KeyPair::generate();
+        id.issue_key_agreement(id.derived_key_agreement_secret(0).unwrap(), now).unwrap();
+        let given = id.delegate_device(&device.did(), Some(&device.mls_public()), now).unwrap();
+        assert_eq!(dsip_core::delegation::times(&given).map(|(i, e)| e - i), Some(dsip_core::delegation::DELEGATION_MAX_LIFETIME_S));
+        let mut joined = Identity::join(&base.join("second"), &id.meta.identity, "Ann", device.clone(), given.clone(), id.key_agreement.clone().unwrap()).unwrap();
+        assert!(matches!(joined.renew_delegation(now + 20 * 86_400), Err(Error::NoIdentityKey)));
+        assert_eq!(joined.delegation.frame(), given.frame());
+        let next = id.delegate_device(&device.did(), Some(&device.mls_public()), now + 15 * 86_400).unwrap();
+        joined.adopt_delegation(next.clone()).unwrap();
+        assert_eq!(Identity::load(&base.join("second")).unwrap().delegation.frame(), next.frame());
+        assert!(joined.adopt_delegation(given).is_err(), "not one that ends sooner");
+        let other = KeyPair::generate();
+        assert!(joined.adopt_delegation(id.delegate_device(&other.did(), Some(&other.mls_public()), now + 16 * 86_400).unwrap()).is_err(), "nor another device's");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

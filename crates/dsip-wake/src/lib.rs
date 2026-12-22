@@ -152,6 +152,7 @@ pub fn scheduled_hint(hint: &Value, ctx: &Context, bundles: &[Vec<u8>]) -> Optio
         key_records: ctx.key_records.clone(),
         addressed_as: None,
         router: false,
+        delegation_lifetime: ctx.delegation_lifetime.clone(),
     };
     let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b) == name).cloned();
     let frame = env.frame();
