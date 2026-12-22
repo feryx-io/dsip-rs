@@ -41,7 +41,7 @@ pub use events::{Event, OpInfo, Ui};
 pub use history::History;
 pub use inbound::{Inbound, Route};
 pub use outbox::{Deposit, Outbox};
-pub use process::{process, process_with_tree, Outcome};
+pub use process::{epoch_leaves, process, process_in_epoch, process_with_tree, Outcome};
 pub use receipts::Receipts;
 pub use store::{MemoryStore, Store};
 pub use successors::Successors;

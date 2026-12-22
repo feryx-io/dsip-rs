@@ -107,6 +107,9 @@ try {
 
   // 5. Alice-2 reloads: the thread, its history and the MLS state survive
   const before = await texts(alice2, a2Conv.group);
+  // what the page last sent is in storage first: a held read (M§10.3) can go out at any moment, and a page reloaded
+  // between that send and its save comes back a message behind, to send its next one under a key already used
+  await alice2.page.evaluate(() => window.dsip.saved());
   await alice2.page.reload();
   await ready(alice2.page);
   await mailboxBound(alice2, MAILBOX_A_DID);

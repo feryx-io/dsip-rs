@@ -31,6 +31,11 @@ pub struct Hub {
     epoch: i64,
     next_seq: i64,
     roster: BTreeMap<String, BTreeSet<String>>,
+    /// The roster the last ordered commit replaced: the leaves of the epoch before, for as long as its application
+    /// messages are taken. `None` before any commit and after a return, when only the current roster is tested
+    /// (spec-gap 223). Kept across a restart; not part of the snapshot.
+    #[serde(default)]
+    previous: Option<BTreeMap<String, BTreeSet<String>>>,
     digests: HashMap<String, i64>,
     seq_class: HashMap<i64, String>,
     pending: BTreeMap<String, Vec<i64>>,
@@ -73,7 +78,8 @@ fn roster_of(v: &Value) -> BTreeMap<String, BTreeSet<String>> {
 }
 
 impl Hub {
-    /// A hub from a vector `context`: `now`, `kind`, `owner`, `group`, `epoch`, `next_seq`, `roster`.
+    /// A hub from a vector `context`: `now`, `kind`, `owner`, `group`, `epoch`, `next_seq`, `roster`,
+    /// `previous_roster`.
     pub fn new(ctx: &Value) -> Hub {
         let roster = ctx["roster"]
             .as_object()
@@ -87,6 +93,7 @@ impl Hub {
             epoch: ctx["epoch"].as_i64().unwrap_or(0),
             next_seq: ctx["next_seq"].as_i64().unwrap_or(1),
             roster,
+            previous: ctx.get("previous_roster").filter(|p| p.is_object()).map(roster_of),
             digests: HashMap::new(),
             seq_class: HashMap::new(),
             pending: BTreeMap::new(),
@@ -226,6 +233,13 @@ impl Hub {
         self.moved_to.is_some()
     }
 
+    /// Whether the depositing device of `d` is listed under its identity in `roster`.
+    ///
+    /// Spec: M§6.5 rules 1 and 3 (2.0, spec-gap 223) — membership is of the device, for every class.
+    fn has_leaf(roster: &BTreeMap<String, BTreeSet<String>>, d: &Value) -> bool {
+        roster.get(&s(&d["identity"])).is_some_and(|devs| devs.contains(&s(&d["device"])))
+    }
+
     fn error(d: &Value, reason: &str) -> Vec<Value> {
         vec![json!({"error": {"to": d["device"], "in_reply_to": d["id"], "reason": reason}})]
     }
@@ -246,8 +260,8 @@ impl Hub {
         if class == "group-info" {
             // M§6.5 rule 6 / M§6.8: the hub keeps the latest GroupInfo so a returning device can
             // external-join, and forwards it to the members' mailboxes. Never sequenced.
-            if !self.roster.contains_key(&ident) {
-                return Self::error(d, "policy.blocked");
+            if !Self::has_leaf(&self.roster, d) {
+                return Self::error(d, "policy.blocked"); // of the device (spec-gap 223); its signer is the depositor's leaf
             }
             // M§6.5 rule 1 (2.0, spec-gap 221): the GroupInfo describes the group as this hub has it. `view` is what
             // the daemon read of it: its group id, its epoch, and its leaves, which stand for the tree hash and the
@@ -262,9 +276,6 @@ impl Hub {
             if roster_of(&view["roster"]) != self.roster {
                 return Self::error(d, "policy.blocked");
             }
-            if !self.roster.get(&ident).is_some_and(|devs| devs.contains(&s(&d["device"]))) {
-                return Self::error(d, "policy.blocked"); // its signer is a current leaf: the depositor's own
-            }
             self.group_info = true;
             let mut out = vec![json!({"accepted": {"to": d["device"], "in_reply_to": d["id"]}})];
             out.extend(self.roster.keys().map(|i| json!({"fanout": {"to": i, "class": "group-info"}})));
@@ -275,7 +286,7 @@ impl Hub {
             if d["expires_at"].as_i64().unwrap_or(0) <= self.now {
                 return vec![];
             }
-            if !self.roster.contains_key(&ident) {
+            if !Self::has_leaf(&self.roster, d) {
                 return Self::error(d, "policy.blocked");
             }
             return self
@@ -300,14 +311,19 @@ impl Hub {
             if v["verdict"] != "accept" {
                 return Self::error(d, "policy.blocked");
             }
-        } else if !self.roster.contains_key(&ident) {
-            return Self::error(d, "policy.blocked"); // M§6.5 rule 1
+        } else if !Self::has_leaf(&self.roster, d) {
+            return Self::error(d, "policy.blocked"); // M§6.5 rule 1, of the device (2.0, spec-gap 223)
         }
         let e = d["epoch"].as_i64().unwrap_or(i64::MIN);
         let targets: Vec<String> = self.roster.keys().cloned().collect();
         if class == "application" {
             if e != self.epoch && e != self.epoch - 1 {
                 return Self::error(d, "mailbox.stale-epoch"); // M§6.5 rule 3
+            }
+            // M§6.5 rule 3 (2.0, spec-gap 223): a message of the epoch before only from a device that had a leaf then
+            // (that it has one now is rule 1)
+            if e == self.epoch - 1 && self.previous.as_ref().is_some_and(|p| !Self::has_leaf(p, d)) {
+                return Self::error(d, "policy.blocked");
             }
             return self.sequence(d, &targets);
         }
@@ -344,6 +360,7 @@ impl Hub {
         }
         let mut out = self.sequence(d, &targets);
         let before = self.roster.clone();
+        self.previous = Some(before.clone()); // spec-gap 223: every ordered commit replaces it
         for r in &removes {
             let x = s(&r["identity"]);
             if let Some(devs) = self.roster.get_mut(&x) {
@@ -401,9 +418,11 @@ impl Hub {
         if self.names_another_group(&d["view"]) {
             return Self::error(d, "mailbox.unknown-group"); // spec-gap 221: the GroupInfo is of the group the deposit names
         }
+        // spec-gap 223: the hub did not see the epoch before the one it is handed
+        self.previous = None;
         let roster = roster_of(&d["view"]["roster"]);
-        if !roster.contains_key(&s(&d["identity"])) {
-            return Self::error(d, "policy.blocked");
+        if !Self::has_leaf(&roster, d) {
+            return Self::error(d, "policy.blocked"); // of the device, as everywhere (spec-gap 223)
         }
         let Some(handover) = d["handover_seq"].as_i64().filter(|h| *h >= self.next_seq) else {
             return Self::error(d, "policy.blocked"); // M§12.2: (group, seq) is unique
@@ -515,5 +534,22 @@ mod tests {
         assert!(r.step(&json!({"advance": 99})).is_empty());
         let out = r.step(&json!({"advance": 1}));
         assert!(out.iter().any(|e| e["dropped"]["identity"] == "b"), "{out:?}");
+    }
+
+    #[test]
+    fn the_roster_a_commit_replaced_is_kept_across_a_restart_and_is_not_in_the_snapshot() {
+        let ctx = json!({"now": 1000, "kind": "group", "epoch": 1, "roster": {"a": ["da"], "b": ["db"]}});
+        let mut h = Hub::new(&ctx);
+        let add = json!({"deposit": {"id": "c", "device": "db", "identity": "b", "class": "handshake", "epoch": 1, "digest": "c1",
+            "commit": {"adds": [{"identity": "b", "device": "db2"}], "removes": []}}});
+        assert!(h.step(&add).iter().any(|e| e.get("accepted").is_some()));
+        assert!(h.snapshot().get("previous_roster").is_none() && h.snapshot().get("previous").is_none());
+        h.step(&json!({"restart": {}}));
+        let app = |device: &str, digest: &str| {
+            json!({"deposit": {"id": digest, "device": device, "identity": "b", "class": "application", "epoch": 1, "digest": digest}})
+        };
+        // the device the commit added had no leaf in epoch 1; its sibling had
+        assert_eq!(h.step(&app("db2", "m1"))[0]["error"]["reason"], "policy.blocked");
+        assert!(h.step(&app("db", "m2"))[0].get("accepted").is_some());
     }
 }
