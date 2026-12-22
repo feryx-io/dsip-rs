@@ -549,6 +549,22 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     json!({"verdict": "accept", "hub": gi["hub"], "added": added, "removed": removed})
 }
 
+/// Whether a proposal may travel on its own: `proposer {identity, device}`, `type` (`remove`, `add`, `update`, `psk`,
+/// `reinit`, `external-init`, `group-context-extensions`, or any other name) and `target? {identity, device}` (the leaf
+/// a `remove` names).
+///
+/// Spec: M§6.5 rule 2, M§7.3 (2.0, spec-gap 224) — the one standalone proposal is a leave: a Remove of a leaf of the
+/// proposer's own identity. Any other is `proposal-not-a-leave`: a hub refuses it `policy.blocked` and sequences
+/// nothing, a member's device drops it and keeps no proposal from it. Only the identity is compared; whether the
+/// target has a leaf is the removing commit's question ([`leave_proposals`]).
+pub fn check_standalone_proposal(inp: &Value) -> Value {
+    let target = inp["target"]["identity"].as_str();
+    if inp["type"] != "remove" || target.is_none() || target != inp["proposer"]["identity"].as_str() {
+        return reject("proposal-not-a-leave", None);
+    }
+    accept()
+}
+
 /// What makes a group an identity's personal group, asked of a Welcome, of a GroupInfo a device would join from and of
 /// every commit in one: `identity` (this device's), `kind`, `via` (`welcome`, `group-info` or `commit`), `group`,
 /// `leaves [{identity, device}]` (of the Welcome's or the GroupInfo's tree, or before the commit), `adds?` (a
