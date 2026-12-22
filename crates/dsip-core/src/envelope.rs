@@ -519,6 +519,11 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         if ea - ia > HINT_MAX_VALIDITY_S {
             return Err(Verdict::reject(RejectCode::HintValidity));
         }
+        // Spec: DHT Hints Profile §2 (2.0, spec-gap 233) — `seq` is the hint's `issued_at`; a `seq` that is absent
+        // or no integer is left to the schema
+        if p.get("seq").filter(|s| s.is_i64() || s.is_u64()).is_some_and(|s| s.as_i64() != Some(ia)) {
+            return Err(Verdict::reject(RejectCode::HintSeq));
+        }
         if ia > ctx.now + REPLAY_WINDOW_S {
             return Err(Verdict::reject(RejectCode::ReplayWindow));
         }

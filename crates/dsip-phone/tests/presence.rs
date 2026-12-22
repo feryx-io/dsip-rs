@@ -217,7 +217,7 @@ async fn a_did_key_bound_elsewhere_is_watched_at_the_relay_its_hint_names() {
     let bob_id = theirs.identity("Bob");
     let now = dsip_transport::now_s();
     let endpoints = dsip_transport::hints::endpoints(Some(theirs.url()), None);
-    hints.publish(&dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, now, 3600)).await;
+    hints.publish(&dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, 3600)).await;
     let bob = Phone::builder().identity(bob_id).relay(theirs.url()).dialer(theirs.dialer()).build().await.unwrap();
     let peers = Network::peers(&[&mine, &theirs]);
     let alice = Phone::builder()
@@ -283,7 +283,7 @@ async fn a_watch_through_another_relay_is_asked_again_when_the_network_is_back()
     let bob_id = theirs.identity("Bob");
     let now = dsip_transport::now_s();
     let endpoints = dsip_transport::hints::endpoints(Some(theirs.url()), None);
-    hints.publish(&dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, now, 3600)).await;
+    hints.publish(&dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, 3600)).await;
     let bob = Phone::builder().identity(bob_id).relay(theirs.url()).dialer(theirs.dialer()).build().await.unwrap();
     let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
     let through = |to| Cut { to, down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };

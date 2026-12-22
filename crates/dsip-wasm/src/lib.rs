@@ -219,7 +219,8 @@ pub fn tn_select(tn: &str, bindings: Ts<Json>, documents: Ts<Json>, now: f64, po
     Ok(dsip_number::select(tn, &bindings, &docs, now as i64, &policy_of(policy.to_rust()?)).map(|s| s.into_ts()).transpose()?)
 }
 
-/// A signed reachability hint for this identity (DHT Hints Profile §2; §8.3: `seq` is the publisher's, newer wins):
+/// A signed reachability hint for this identity (DHT Hints Profile §2; §8.3: the higher `seq` wins), issued at `now`,
+/// which is its `seq` (2.0, spec-gap 233): a hint that is to replace one published before is issued later:
 /// the frame to `POST /dsip/v1/hints` on a node (§10). `endpoints` are `{uri, bindings?, service?, …}`: the
 /// signaling relay (`service` absent) and, with `"service": "DSIPMailbox"`, the mailbox entry a `did:dsip` identity
 /// advertises this way (Messaging Profile M§4.2). Signed by the device, as the CLI's `--publish-hint` signs; it
@@ -229,7 +230,7 @@ pub fn tn_select(tn: &str, bindings: Ts<Json>, documents: Ts<Json>, now: f64, po
 /// the bundle carries the newest two still within D-Delegation of their `revoked_at` (DHT Hints Profile §2.1; 2.0,
 /// spec-gap 232), and [`hint_credentials`] is then given the same ones and the same `now`.
 #[wasm_bindgen]
-pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, ttl_s: f64, seq: f64, now: f64, revocations: Option<Vec<String>>) -> Result<String, JsValue> {
+pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, ttl_s: f64, now: f64, revocations: Option<Vec<String>>) -> Result<String, JsValue> {
     let id_v: Value = serde_json::from_str(identity_json).map_err(js)?;
     let device = key_of(&id_v, "device_seed_hex")?;
     let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
@@ -247,7 +248,7 @@ pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, t
         .collect::<Result<_, _>>()?;
     let revocations = presentable(subject, revocations, Some(now));
     let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation, &revocations));
-    let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, seq as i64, now as i64, ttl, Some(&credentials), id);
+    let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, now as i64, ttl, Some(&credentials), id);
     Ok(dsip_dht::record::sign_hint(&payload, &device).frame())
 }
 

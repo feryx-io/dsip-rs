@@ -680,7 +680,7 @@ mod tests {
     fn hint(issued_at: i64, ttl: i64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let kp = KeyPair::generate();
         let bundle = bundle_bytes(&kp.did(), &[kp.record_b64()], None, None);
-        let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], issued_at, issued_at, ttl, Some(&bundle_name(&bundle)));
+        let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], issued_at, ttl, Some(&bundle_name(&bundle)));
         (key_for(&kp.did()), sign_hint(&p, &kp).frame().into_bytes(), bundle)
     }
 
@@ -710,7 +710,7 @@ mod tests {
 
     /// `device`'s hint for `identity`, naming `bundle`.
     fn device_hint(identity: &KeyPair, device: &KeyPair, bundle: &[u8], now: i64) -> String {
-        let p = hint_payload(&identity.did(), &identity.did(), &[Endpoint::signaling("wss://relay.example/dsip")], now, now, 600, Some(&bundle_name(bundle)));
+        let p = hint_payload(&identity.did(), &identity.did(), &[Endpoint::signaling("wss://relay.example/dsip")], now, 600, Some(&bundle_name(bundle)));
         sign_hint(&p, device).frame()
     }
 
@@ -812,7 +812,7 @@ mod tests {
             // five bundles of one subject, each named by a hint that expires later than the one before
             let b = bundle_bytes(&kp.did(), &[kp.record_b64()], None, Some(&ka(n)));
             let at = now + n;
-            let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], at, at, 3600, Some(&bundle_name(&b)));
+            let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], at, 3600, Some(&bundle_name(&b)));
             put(&mut s, &key_for(&kp.did()), sign_hint(&p, &kp).frame().as_bytes(), &b);
             bundles.push(b);
         }

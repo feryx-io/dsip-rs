@@ -42,6 +42,9 @@ pub enum RejectCode {
     IntroductionValidity,
     /// A `reachability-hint` whose `expires_at − issued_at` exceeds 3,600 s (§12.9, v0.8; spec-gap 96).
     HintValidity,
+    /// A `reachability-hint` whose `seq` is an integer other than its `issued_at` (DHT Hints Profile §2; 2.0,
+    /// spec-gap 233).
+    HintSeq,
     /// A `presence` record whose `expires_at − issued_at` exceeds 3,600 s (§12.9, P§3, v0.17; spec-gap 134).
     PresenceValidity,
     Expired,
