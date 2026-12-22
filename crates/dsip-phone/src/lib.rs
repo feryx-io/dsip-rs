@@ -246,6 +246,8 @@ pub struct Phone {
     issued: Mutex<mpsc::UnboundedReceiver<IssuedGrant>>,
     ended: Mutex<mpsc::UnboundedReceiver<ShareEnded>>,
     presence: watch::Receiver<std::collections::BTreeMap<String, Presence>>,
+    /// The delegation this device presents: it changes when the phone renews it (§7.4 "Lifetime").
+    delegation: watch::Receiver<dsip_core::envelope::Envelope>,
     identity: String,
     device: String,
     relay_did: String,
@@ -270,6 +272,19 @@ impl Phone {
     /// The device DID.
     pub fn device(&self) -> &str {
         &self.device
+    }
+
+    /// The delegation this device presents, as it is now and as it changes: a phone that holds its identity's key
+    /// renews its delegation at half its lifetime (30 days at most), keeps it in the identity directory, and presents
+    /// it to its relay from then on. A host that carries the delegation elsewhere follows this: its reachability
+    /// hint's credential bundle and hint schedule (W§4.5: a schedule is replaced when the bundle its hints name
+    /// changes), and its messaging device (`dsip-messenger`'s `Messenger::set_delegation`). A phone that does not
+    /// hold the identity key cannot renew: it logs a warning once a day from half the delegation's lifetime on, and
+    /// its relay refuses it once the delegation has run out.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn delegation(&self) -> watch::Receiver<dsip_core::envelope::Envelope> {
+        self.delegation.clone()
     }
 
     /// Call `to` (an identity, ringing every device it has bound, or one device).
@@ -749,9 +764,10 @@ impl PhoneBuilder {
         let (issued_tx, issued) = mpsc::unbounded_channel();
         let (ended_tx, ended) = mpsc::unbounded_channel();
         let (presence_tx, presence) = watch::channel(Default::default());
+        let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx), (self.media, self.turn)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, identity, device,
+        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx), (self.media, self.turn)).run());
+        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }

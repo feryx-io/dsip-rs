@@ -4,6 +4,9 @@
 
 [node]
 state_dir = "/var/lib/dsip-node"
+# A device delegation lasts 30 days at most (DSIP core §7.4). "optional" also takes a credential bundle holding a
+# longer one, while clients released before that rule (theirs last a year) are in use; the node counts them in its log.
+# delegation_lifetime = "required"
 
 [overlay]
 listen = ["/ip4/0.0.0.0/tcp/4610"]

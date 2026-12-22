@@ -90,6 +90,19 @@ impl Messenger {
         self.0.delegation_ok()
     }
 
+    /// Hold `delegation` (an envelope frame), the renewal of this device's delegation, in place of the one held: every
+    /// `hello`, deposit and leaf from now on carries it, and on its ticks the device commits an Update in each group
+    /// whose leaf of its own carries the one before, and uploads fresh KeyPackages. The page keeps the identity JSON
+    /// with the new delegation (§7.4 "Lifetime", 2.0, spec-gap 231; M§6.2 "Renewal").
+    pub fn set_delegation(&mut self, delegation: &str) -> Result<(), JsValue> {
+        self.0.set_delegation(delegation).map_err(js_err)
+    }
+
+    /// The groups whose leaf of this device still carries another delegation than the one held (M§6.2 "Renewal").
+    pub fn leaves_to_renew(&self) -> Vec<String> {
+        self.0.leaves_to_renew()
+    }
+
     /// The identity's mailbox `{did, uri}`.
     pub fn mailbox(&self) -> Result<Ts<Hub>, JsValue> {
         obj(&self.0.mailbox())
@@ -594,7 +607,8 @@ impl Messenger {
 
 /// Re-issue this identity's delegation to its device with `dsip.messaging`, and `extra` when given (`dsip.record` for
 /// a record-keeper, C§9), beside the capabilities it has (M§4.3, §7.4), signed by the identity key this browser
-/// holds. The identity JSON with the new delegation, or an error when the identity key is not here (a device enrolled
+/// holds, for D-Delegation (30 days, the longest; §7.4 "Lifetime", 2.0, spec-gap 231): this is also how a device
+/// renews its own delegation ([`crate::delegation_status`] says when). The identity JSON with the new delegation, or an error when the identity key is not here (a device enrolled
 /// from a file holds only its own key).
 pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<String, JsValue> {
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
@@ -612,7 +626,7 @@ pub fn redelegate(identity_json: &str, now: i64, extra: Option<&str>) -> Result<
     let identity = id["identity"].as_str().unwrap_or("").to_string();
     let kid = if identity.starts_with("did:web:") { format!("{identity}#key-1") } else { controller.kid() };
     let subject = if identity.starts_with("did:web:") { identity } else { controller.did() };
-    let delegation = dsip_core::delegation::issue(&controller, &kid, &subject, &device.did(), &caps_ref, Some(&device.mls_public()), now - 60, now + 365 * 86_400);
+    let delegation = dsip_core::delegation::issue(&controller, &kid, &subject, &device.did(), &caps_ref, Some(&device.mls_public()), now - 60, dsip_core::delegation::longest_expiry(now - 60));
     id["delegation"] = json!(delegation.frame());
     Ok(id.to_string())
 }

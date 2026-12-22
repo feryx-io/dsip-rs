@@ -5,6 +5,10 @@
 [node]
 # Identity, learned peers and held records. Without it, nothing survives a restart.
 state_dir = "/var/lib/dsip-node"
+# A device delegation lasts 30 days at most (DSIP core §7.4), and a credential bundle holding a longer one is refused.
+# "optional" also takes such a bundle, while clients released before that rule (DSIP spec-gap 231; their delegations
+# last a year) are in use; the node counts them in its log.
+# delegation_lifetime = "required"
 
 [overlay]
 # The DSIP overlay (libp2p Kademlia, /dsip/hints/2.0). Leave `listen` empty to stay out of it.

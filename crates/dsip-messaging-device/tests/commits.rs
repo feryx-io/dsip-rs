@@ -137,7 +137,7 @@ fn a_lapsed_leaf_is_still_a_member() {
     assert!(!commits::has_member(&g, &later, &bob, None));
     // M§6.5: an Add of the phone is not needed; one beside its lapsed leaf would repeat its signature key, refused
     assert!(!commits::add_needed(&g, &later, &bob, Some(&bob_phone)));
-    let (_, _, renewed) = device_for("bob", "bob-phone", 30);
+    let (_, _, renewed) = device_for("bob", "bob-phone", 29);
     let kp = authenticate_key_package(&renewed.key_package().unwrap(), alice_dev.provider(), &later).unwrap().0;
     assert!(commits::build(&alice_dev, &mut g, Change::Add(&[kp])).is_err(), "MLS refuses a second leaf with one signature key");
     // M§7.5 (spec-gap 139): Bob stays in the roster recorded for successor checks

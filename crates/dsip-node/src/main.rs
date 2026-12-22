@@ -22,6 +22,12 @@ struct Args {
     /// State directory (identity, peers, held records). Without one, nothing survives a restart.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Whether a credential bundle whose device delegation lasts longer than 30 days is refused (§7.4 "Lifetime"):
+    /// `required` (the default), or `optional` while clients that issued longer ones are still in use (nodes are
+    /// upgraded before clients, DSIP spec-gap 231): such a bundle is then taken as before the rule, and counted in the
+    /// log.
+    #[arg(long)]
+    delegation_lifetime: Option<dsip_core::delegation::DelegationLifetime>,
     /// HTTP hints API listen address [default: 127.0.0.1:8080].
     #[arg(long)]
     http: Option<String>,
@@ -88,6 +94,22 @@ async fn main() -> Result<()> {
         Some(p) => Some(StateDir::open(&p).with_context(|| format!("state directory {}", p.display()))?),
         None => None,
     };
+    // Impl (DSIP spec-gap 231): a transition setting; the default is the rule of §7.4
+    let mode: dsip_core::delegation::DelegationLifetime = match (a.delegation_lifetime, cfg.node.delegation_lifetime.as_deref()) {
+        (Some(m), _) => m,
+        (None, Some(s)) => s.parse().map_err(|e| anyhow::anyhow!("node.delegation_lifetime: {e}"))?,
+        (None, None) => Default::default(),
+    };
+    if mode == dsip_core::delegation::DelegationLifetime::Optional {
+        tracing::warn!("delegation_lifetime is optional: a credential bundle whose device delegation lasts longer than 30 days is accepted (a transition setting, §7.4)");
+    }
+    let delegation_lifetime = dsip_core::delegation::LifetimePolicy::reporting(
+        mode,
+        || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+        |total| {
+            tracing::warn!("accepted a device delegation that lasts longer than 30 days (delegation_lifetime = optional, §7.4): {total} so far")
+        },
+    );
     let http = a.http.clone().or(cfg.http.listen.clone()).unwrap_or_else(|| "127.0.0.1:8080".into());
     let overlay_listen =
         if a.overlay_listen.is_empty() { parse_addrs(&cfg.overlay.listen.clone().unwrap_or_default(), "overlay.listen")? } else { a.overlay_listen.clone() };
@@ -105,6 +127,7 @@ async fn main() -> Result<()> {
         };
         let ncfg = dsip_dht::node::NodeConfig {
             keypair,
+            delegation_lifetime: delegation_lifetime.clone(),
             listen: overlay_listen,
             bootstrap: overlay_bootstrap,
             peers_file: state.as_ref().map(StateDir::overlay_peers),

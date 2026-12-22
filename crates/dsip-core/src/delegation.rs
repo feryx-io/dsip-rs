@@ -30,6 +30,173 @@ pub const MESSAGING_CAPABILITY: &str = "dsip.messaging";
 /// Spec: §7.4, M§6.1.
 pub const MLS_KEY_LEN: usize = 1312;
 
+/// D-Delegation: the longest a device delegation lasts, `expires_at` − `issued_at`, in seconds (30 days).
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — `expires_at` MUST NOT be greater than `issued_at` + D-Delegation; an
+/// issuer stays within it, and a verifier refuses one that does not ([`lifetime_rule_holds`]).
+pub const DELEGATION_MAX_LIFETIME_S: i64 = 2_592_000;
+
+/// The `expires_at` of a delegation issued at `issued_at` for the longest §7.4 allows.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+pub fn longest_expiry(issued_at: i64) -> i64 {
+    issued_at.saturating_add(DELEGATION_MAX_LIFETIME_S)
+}
+
+/// When a delegation with these times is due for renewal: half its lifetime after `issued_at`.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — an identity renews a delegation it means to keep before it expires;
+/// at half its lifetime is RECOMMENDED.
+pub fn renewal_due_at(issued_at: i64, expires_at: i64) -> i64 {
+    issued_at.saturating_add(expires_at.saturating_sub(issued_at) / 2)
+}
+
+/// `(issued_at, expires_at)` of a delegation, without verifying it; `None` when either is not an integer.
+///
+/// Spec: §7.4.
+pub fn times(deleg: &Envelope) -> Option<(i64, i64)> {
+    let p = parse_payload(&crate::b64::decode(&deleg.payload)?, false).ok()?;
+    Some((p.get("issued_at")?.as_i64()?, p.get("expires_at")?.as_i64()?))
+}
+
+/// The lifetime rule: a delegation whose `issued_at` and `expires_at` are integers lasts at most D-Delegation
+/// ([`DELEGATION_MAX_LIFETIME_S`]). One that lasts longer is no delegation, whatever the clock says and whatever it is
+/// used for. A delegation whose times are not integers, or whose `expires_at` is not after its `issued_at`, keeps the
+/// rule: its times fail `delegation-expired`.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+pub fn lifetime_rule_holds(p: &Value) -> bool {
+    let int = |k: &str| p.get(k).and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+    match (int("issued_at"), int("expires_at")) {
+        (Some(issued), Some(expires)) => expires <= issued + i128::from(DELEGATION_MAX_LIFETIME_S),
+        _ => true,
+    }
+}
+
+/// Whether a verifier holds a delegation to the lifetime rule of §7.4.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a delegation that lasts longer than D-Delegation fails
+/// `delegation-invalid` wherever a delegation is verified.
+/// Impl (DSIP spec-gap 231): `Optional` is a deployment transition setting, for services only (relay, mailbox, hints
+/// node, push gateway), so that they can be upgraded before the clients they serve: clients released before the rule
+/// issued delegations that last a year. `Required`, the default and what an endpoint always uses, is the rule of the
+/// spec; `Optional` goes once the clients in use issue within the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DelegationLifetime {
+    /// A delegation that lasts longer than D-Delegation is refused (§7.4).
+    #[default]
+    Required,
+    /// A delegation that lasts longer than D-Delegation is judged as it was before the rule, and counted.
+    Optional,
+}
+
+impl std::str::FromStr for DelegationLifetime {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<DelegationLifetime, String> {
+        match s {
+            "required" => Ok(DelegationLifetime::Required),
+            "optional" => Ok(DelegationLifetime::Optional),
+            other => Err(format!("`{other}` is neither `required` nor `optional`")),
+        }
+    }
+}
+
+impl std::fmt::Display for DelegationLifetime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DelegationLifetime::Required => "required",
+            DelegationLifetime::Optional => "optional",
+        })
+    }
+}
+
+/// How a verifier applies the lifetime rule: the mode, and a hook told of each delegation over the bound that
+/// [`DelegationLifetime::Optional`] let through.
+///
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+/// Impl (DSIP spec-gap 231): a transition setting, see [`DelegationLifetime`]. The default is the rule of the spec.
+#[derive(Clone, Default)]
+pub struct LifetimePolicy {
+    /// Whether a delegation over the bound is refused.
+    pub mode: DelegationLifetime,
+    /// Called for each delegation over the bound that was let through.
+    pub seen: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for LifetimePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifetimePolicy").field("mode", &self.mode).field("seen", &self.seen.is_some()).finish()
+    }
+}
+
+impl LifetimePolicy {
+    /// The policy of `mode`, counting what `Optional` lets through in `seen` (see [`LongDelegations`]).
+    pub fn counting(mode: DelegationLifetime, seen: impl Fn() + Send + Sync + 'static) -> LifetimePolicy {
+        LifetimePolicy { mode, seen: Some(std::sync::Arc::new(seen)) }
+    }
+
+    /// The policy a service runs with: under `Optional`, `line` is called with the count so far for the first
+    /// delegation over the bound that is let through and then at most once in [`LongDelegations::LOG_EVERY_S`]
+    /// seconds of `now`, to write one log line.
+    pub fn reporting(mode: DelegationLifetime, now: impl Fn() -> i64 + Send + Sync + 'static, line: impl Fn(u64) + Send + Sync + 'static) -> LifetimePolicy {
+        let seen = LongDelegations::default();
+        LifetimePolicy::counting(mode, move || {
+            if let Some(total) = seen.note(now()) {
+                line(total);
+            }
+        })
+    }
+
+    /// Does the delegation payload `p` pass the lifetime rule under this policy? Under `Optional` one over the bound
+    /// passes and is reported to the hook.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn admits(&self, p: &Value) -> bool {
+        if lifetime_rule_holds(p) {
+            return true;
+        }
+        if self.mode == DelegationLifetime::Required {
+            return false;
+        }
+        if let Some(seen) = &self.seen {
+            seen();
+        }
+        true
+    }
+}
+
+/// A count of the delegations over the bound a service let through, and when it last said so: what a rate-limited
+/// log line needs. Time comes in as an argument.
+///
+/// Spec: none (infrastructure).
+/// Impl (DSIP spec-gap 231): part of the transition setting [`DelegationLifetime::Optional`].
+#[derive(Debug, Default)]
+pub struct LongDelegations {
+    count: std::sync::atomic::AtomicU64,
+    /// The second after which the next line is due (0: none written yet).
+    next: std::sync::atomic::AtomicI64,
+}
+
+impl LongDelegations {
+    /// Seconds between two log lines.
+    pub const LOG_EVERY_S: i64 = 60;
+
+    /// Count one more. Returns the total when a log line is due: on the first, and then at most once in
+    /// [`LongDelegations::LOG_EVERY_S`].
+    pub fn note(&self, now: i64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total = self.count.fetch_add(1, Relaxed) + 1;
+        let next = self.next.load(Relaxed);
+        (now >= next && self.next.compare_exchange(next, now + Self::LOG_EVERY_S, Relaxed, Relaxed).is_ok()).then_some(total)
+    }
+
+    /// How many were counted.
+    pub fn total(&self) -> u64 {
+        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Build the `DeviceDelegation` payload (§7.4 shape). `mls_key` is the device's ML-DSA-44 MLS leaf key: it is
 /// written when the capabilities hold `dsip.messaging` and left out otherwise, as §7.4 requires, so a caller that
 /// grants messaging MUST pass it.
@@ -142,7 +309,8 @@ pub fn capabilities(deleg: &Envelope) -> Vec<String> {
 /// Verify that `deleg` authorizes `device` to act for `subject` at `ctx.now`.
 ///
 /// Spec: §7.4. Checks, in order: envelope validity (signature over bytes), `type`/`subject`/`device` match, signer
-/// is the subject itself, and the `mls_key` rule (`delegation-invalid`); `dsip.signaling` present
+/// is the subject itself, the `mls_key` rule and then the lifetime rule ([`lifetime_rule_holds`], 2.0, spec-gap 231;
+/// under `ctx.delegation_lifetime`), neither reading the clock (`delegation-invalid`); `dsip.signaling` present
 /// (`delegation-capability`); `issued_at ≤ now < expires_at` (`delegation-expired`); no revocation covers it
 /// (`delegation-revoked`). A malformed member fails the check that reads it.
 /// §7.5 — a delegation signed by a key the subject's document no longer lists fails the
@@ -179,6 +347,7 @@ pub fn verify_delegation_at(
     if s("type") != Some("DeviceDelegation") || s("subject") != Some(subject) || s("device") != Some(device)
         || ver.signer_did != subject
         || !mls_key_rule_holds(p)
+        || !ctx.delegation_lifetime.admits(p)
     {
         return Verdict::reject(RejectCode::DelegationInvalid);
     }
@@ -301,4 +470,107 @@ pub fn check_binding_for(subject: &str, device: &str, capability: &str, candidat
         consider(v);
     }
     furthest.unwrap_or_else(|| Verdict::reject(RejectCode::SignerMismatch))
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use crate::did::StaticResolver;
+    use crate::keys::KeyPair;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn delegated(issued_at: i64, expires_at: i64) -> (KeyPair, KeyPair, Envelope) {
+        let (identity, device) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([2; 32]));
+        let d = issue(&identity, &identity.kid(), &identity.did(), &device.did(), &[SIGNALING_CAPABILITY], None, issued_at, expires_at);
+        (identity, device, d)
+    }
+
+    #[test]
+    fn a_delegation_lasts_d_delegation_at_most() {
+        // §7.4 "Lifetime" (2.0, spec-gap 231)
+        let resolver = StaticResolver::default();
+        let ctx = Context::new(NOW, &resolver);
+        let issued = NOW - 60;
+        let (identity, device, at_the_cap) = delegated(issued, issued + DELEGATION_MAX_LIFETIME_S);
+        assert!(verify_delegation(&at_the_cap, &identity.did(), &device.did(), &ctx).ok(), "exactly D-Delegation is allowed");
+        assert_eq!(longest_expiry(issued), issued + 2_592_000);
+        let (_, _, over) = delegated(issued, issued + DELEGATION_MAX_LIFETIME_S + 1);
+        assert_eq!(verify_delegation(&over, &identity.did(), &device.did(), &ctx).code, Some(RejectCode::DelegationInvalid), "one second more is no delegation");
+        let (_, _, a_year) = delegated(issued, issued + 365 * 86_400);
+        assert_eq!(verify_delegation(&a_year, &identity.did(), &device.did(), &ctx).code, Some(RejectCode::DelegationInvalid));
+        // with no clock: one that has also run out, or is not yet valid, is still `delegation-invalid`
+        let (_, _, long_ago) = delegated(NOW - 400 * 86_400, NOW - 86_400);
+        assert_eq!(verify_delegation(&long_ago, &identity.did(), &device.did(), &ctx).code, Some(RejectCode::DelegationInvalid));
+        // before the capability
+        assert_eq!(verify_delegation_for(&a_year, &identity.did(), &device.did(), "dsip.record", &ctx).code, Some(RejectCode::DelegationInvalid));
+        // one that ends before it starts is left to `delegation-expired`
+        let (_, _, backwards) = delegated(issued, issued - 1);
+        assert_eq!(verify_delegation(&backwards, &identity.did(), &device.did(), &ctx).code, Some(RejectCode::DelegationExpired));
+    }
+
+    #[test]
+    fn the_rule_reads_integers_only() {
+        let p = |issued: Value, expires: Value| serde_json::json!({"issued_at": issued, "expires_at": expires});
+        assert!(lifetime_rule_holds(&p(0.into(), 2_592_000.into())));
+        assert!(!lifetime_rule_holds(&p(0.into(), 2_592_001.into())));
+        assert!(lifetime_rule_holds(&p("0".into(), 9_999_999_999i64.into())), "times that are not integers are `delegation-expired`'s");
+        assert!(lifetime_rule_holds(&serde_json::json!({"expires_at": 9_999_999_999i64})));
+        assert!(lifetime_rule_holds(&p(10.into(), 5.into())));
+        // no overflow at the ends of the range
+        assert!(!lifetime_rule_holds(&p(i64::MIN.into(), i64::MAX.into())));
+        assert!(!lifetime_rule_holds(&p(0.into(), u64::MAX.into())));
+        assert!(lifetime_rule_holds(&p(i64::MAX.into(), i64::MIN.into())));
+    }
+
+    #[test]
+    fn a_service_in_transition_takes_a_longer_delegation_and_counts_it() {
+        // Impl (DSIP spec-gap 231): the transition setting
+        let resolver = StaticResolver::default();
+        let issued = NOW - 60;
+        let (identity, device, a_year) = delegated(issued, issued + 365 * 86_400);
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&seen);
+        let mut ctx = Context::new(NOW, &resolver);
+        ctx.delegation_lifetime = LifetimePolicy::counting(DelegationLifetime::Optional, move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(verify_delegation(&a_year, &identity.did(), &device.did(), &ctx).ok(), "optional: judged as before the rule");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // the rest of §7.4 is as ever: the capability, the clock
+        assert_eq!(verify_delegation_for(&a_year, &identity.did(), &device.did(), "dsip.record", &ctx).code, Some(RejectCode::DelegationCapability));
+        let later = Context { now: issued + 366 * 86_400, delegation_lifetime: ctx.delegation_lifetime.clone(), ..Context::new(0, &resolver) };
+        assert_eq!(verify_delegation(&a_year, &identity.did(), &device.did(), &later).code, Some(RejectCode::DelegationExpired));
+        // one within the bound is not counted
+        let (_, _, within) = delegated(issued, issued + DELEGATION_MAX_LIFETIME_S);
+        let before = seen.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(verify_delegation(&within, &identity.did(), &device.did(), &ctx).ok());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), before);
+        // required, the default, with a hook: refused and not counted
+        ctx.delegation_lifetime.mode = DelegationLifetime::Required;
+        assert_eq!(verify_delegation(&a_year, &identity.did(), &device.did(), &ctx).code, Some(RejectCode::DelegationInvalid));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), before);
+        assert_eq!("optional".parse::<DelegationLifetime>(), Ok(DelegationLifetime::Optional));
+        assert_eq!("required".parse::<DelegationLifetime>(), Ok(DelegationLifetime::Required));
+        assert!("sometimes".parse::<DelegationLifetime>().is_err());
+        assert_eq!(DelegationLifetime::default().to_string(), "required");
+    }
+
+    #[test]
+    fn the_log_line_is_rate_limited() {
+        let seen = LongDelegations::default();
+        assert_eq!(seen.note(1_000), Some(1), "the first is said");
+        assert_eq!(seen.note(1_001), None);
+        assert_eq!(seen.note(1_059), None);
+        assert_eq!(seen.note(1_060), Some(4), "then once a minute, with the count so far");
+        assert_eq!(seen.total(), 4);
+    }
+
+    #[test]
+    fn renewal_is_due_at_half_a_delegations_lifetime() {
+        assert_eq!(renewal_due_at(1_000, 1_000 + DELEGATION_MAX_LIFETIME_S), 1_000 + 1_296_000);
+        assert_eq!(renewal_due_at(1_000, 1_000 + 7 * 86_400), 1_000 + 302_400);
+        let (_, _, d) = delegated(NOW - 60, longest_expiry(NOW - 60));
+        assert_eq!(times(&d), Some((NOW - 60, NOW - 60 + DELEGATION_MAX_LIFETIME_S)));
+    }
 }

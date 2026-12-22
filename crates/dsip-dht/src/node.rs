@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use dsip_core::did::StaticResolver;
+use dsip_core::delegation::LifetimePolicy;
 use dsip_core::envelope::{Context, Envelope};
 
 use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, key_for, select_with, Hint};
@@ -71,6 +72,12 @@ pub struct NodeConfig {
     /// DID documents for `did:web` subjects/signers (hints for `did:dsip` need none: their bundles carry the key
     /// records).
     pub resolver: StaticResolver,
+    /// How the lifetime rule of §7.4 is applied to a bundle's delegation (2.0, spec-gap 231). The default refuses one
+    /// that lasts longer than D-Delegation.
+    ///
+    /// Impl (DSIP spec-gap 231): `Optional` is a transition setting for a deployed hints node, while clients released
+    /// before the rule publish bundles whose delegation lasts a year (`dsip_core::delegation::DelegationLifetime`).
+    pub delegation_lifetime: LifetimePolicy,
     /// How often held records are re-announced.
     pub republish_interval: Duration,
     /// How often the node does its housekeeping and saves its peers and records.
@@ -125,6 +132,7 @@ impl Default for NodeConfig {
             listen: vec!["/ip4/127.0.0.1/tcp/0".parse().expect("multiaddr")],
             bootstrap: vec![],
             resolver: StaticResolver::default(),
+            delegation_lifetime: LifetimePolicy::default(),
             republish_interval: Duration::from_secs(60),
             maintain_interval: Duration::from_secs(60),
             query_timeout: Duration::from_secs(10),
@@ -321,9 +329,11 @@ fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
 pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
     let peer_id = cfg.keypair.public().to_peer_id();
     let resolver = cfg.resolver.clone();
+    let lifetime = cfg.delegation_lifetime.clone();
     let mut store = Some(
         DiskStore::open(cfg.records_db.as_deref(), peer_id, cfg.resolver.clone(), cfg.max_records, cfg.store_cache_bytes)
-            ?,
+            ?
+            .with_delegation_lifetime(lifetime.clone()),
     );
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(cfg.keypair.clone())
         .with_tokio()
@@ -365,7 +375,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
     // records kept before a restart, verified again before they are served or re-announced
     let mut restored_held: HashMap<Vec<u8>, (String, i64)> = HashMap::new();
     if let Some(f) = records_file.as_ref().filter(|f| f.exists()) {
-        let ctx = Context::new(now_s(), &cfg.resolver);
+        let ctx = context(now_s(), &cfg.resolver, &cfg.delegation_lifetime);
         let (mut kept, mut dropped) = (0usize, 0usize);
         for line in std::fs::read_to_string(f).unwrap_or_default().lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { dropped += 1; continue };
@@ -395,7 +405,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
     }
     {
         let st = swarm.behaviour_mut().kad.store_mut();
-        let ctx = Context::new(now_s(), &cfg.resolver);
+        let ctx = context(now_s(), &cfg.resolver, &cfg.delegation_lifetime);
         for key in st.held_keys() {
             let frame = st.raw(&key).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
             match st.evaluate(&frame, &ctx, None).hint {
@@ -493,7 +503,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                 continue;
                             }
                         }
-                        let ctx = Context::new(now_s(), &resolver);
+                        let ctx = context(now_s(), &resolver, &lifetime);
                         // DHT Hints Profile §3: a bundle is the value that hashes to its key, checked as §2.1 requires
                         if bundle_key(&record.value) == record.key.as_ref() {
                             match check_bundle_alone(&record.value, &ctx) {
@@ -554,7 +564,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                     g.frames.push(String::from_utf8_lossy(&pr.record.value).into_owned());
                                 } else if bundle_queries.contains_key(&id) {
                                     // a bundle: bytes that hash to the key asked for and pass §2.1's check, or nothing
-                                    let ctx = Context::new(now_s(), &resolver);
+                                    let ctx = context(now_s(), &resolver, &lifetime);
                                     let good = bundle_key(&pr.record.value) == pr.record.key.as_ref() && check_bundle_alone(&pr.record.value, &ctx).is_ok();
                                     if !good {
                                         continue;
@@ -568,7 +578,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                             });
                                             if done == Some(true) {
                                                 if let Some(g) = gets.remove(&get) {
-                                                    finish_get(g, &resolver);
+                                                    finish_get(g, &resolver, &lifetime);
                                                 }
                                             }
                                         }
@@ -630,7 +640,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                         }
                                         if g.waiting == 0 {
                                             if let Some(g) = gets.remove(&id) {
-                                                finish_get(g, &resolver);
+                                                finish_get(g, &resolver, &lifetime);
                                             }
                                         }
                                     } else {
@@ -643,7 +653,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                                 });
                                                 if done == Some(true) {
                                                     if let Some(g) = gets.remove(&get) {
-                                                        finish_get(g, &resolver);
+                                                        finish_get(g, &resolver, &lifetime);
                                                     }
                                                 }
                                             }
@@ -682,7 +692,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                             .and_then(|p| p.get("subject").and_then(|s| s.as_str()).map(key_for));
                         let existing = probe.as_ref().and_then(|k| swarm.behaviour_mut().kad.store_mut().get(&RecordKey::new(k))
                             .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok()));
-                        let ctx = Context::new(now_s(), &resolver);
+                        let ctx = context(now_s(), &resolver, &lifetime);
                         let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
                         let Some(h) = ev.hint.as_ref() else {
                             let _ = reply.send(Err(if ev.verdict.code == Some(dsip_core::RejectCode::CredentialsMissing) {
@@ -716,7 +726,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         }
                     }
                     Some(Command::PublishBundle(bundle, reply)) => {
-                        let ctx = Context::new(now_s(), &resolver);
+                        let ctx = context(now_s(), &resolver, &lifetime);
                         if let Err(v) = check_bundle_alone(&bundle, &ctx) {
                             let _ = reply.send(Err(Error::Unverifiable(v.to_expect().to_string())));
                             continue;
@@ -785,7 +795,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     let batch = swarm.behaviour_mut().kad.store_mut().batch_after(cursor.as_deref(), share);
                     cursor = if batch.len() < share { None } else { batch.last().map(|(k, _)| k.clone()) };
                     let now = now_s();
-                    let ctx = Context::new(now, &resolver);
+                    let ctx = context(now, &resolver, &lifetime);
                     for (key, value) in batch {
                         if held.contains_key(&key) {
                             continue; // re-announced on the republish tick
@@ -992,8 +1002,15 @@ fn charge(rejections: &mut HashMap<PeerId, (std::time::Instant, u32)>, peer: Pee
     }
 }
 
-fn finish_get(g: PendingGet, resolver: &StaticResolver) {
-    let ctx = Context::new(now_s(), resolver);
+/// A verification context at `now` under the node's lifetime policy (§7.4 "Lifetime", 2.0, spec-gap 231).
+fn context<'r>(now: i64, resolver: &'r StaticResolver, lifetime: &LifetimePolicy) -> Context<'r> {
+    let mut ctx = Context::new(now, resolver);
+    ctx.delegation_lifetime = lifetime.clone();
+    ctx
+}
+
+fn finish_get(g: PendingGet, resolver: &StaticResolver, lifetime: &LifetimePolicy) {
+    let ctx = context(now_s(), resolver, lifetime);
     let returned = g.frames.len();
     let held = |name: &str| g.bundles.iter().find(|b| crate::record::bundle_name(b) == name).cloned();
     let (winner, candidates) = select_with(&g.frames, &ctx, &held);

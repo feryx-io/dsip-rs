@@ -144,6 +144,11 @@ struct Args {
     /// is checked in both.
     #[arg(long, default_value_t)]
     hello_uri: dsip_core::hello_uri::HelloUriMode,
+    /// Whether a device delegation that lasts longer than 30 days is refused (§7.4 "Lifetime"): `required`, or
+    /// `optional` while clients that issued longer ones are still in use (relays are upgraded before clients, DSIP
+    /// spec-gap 231): such a delegation is then judged as before the rule, and counted in the log.
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_core::delegation::DelegationLifetime,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -245,6 +250,7 @@ async fn main() -> Result<ExitCode> {
         liveness: Default::default(),
         serve_uris: args.serve_uri.clone(),
         hello_uri: args.hello_uri,
+        delegation_lifetime: args.delegation_lifetime,
     };
     let relay = RelayServer::new(key, resolver, cfg);
     relay.spawn_clock();

@@ -470,6 +470,14 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// (M§6.2, spec-gap 222): proposed once an epoch, so a removal the hub refuses is not made again until the group
     /// has moved on. Not saved.
     lapsed_proposed: BTreeMap<(String, String), u64>,
+    /// The epoch at which this device last committed an Update to put its renewed delegation in its leaf, by group
+    /// (M§6.2 "Renewal"): once an epoch, as a removal is. Not saved.
+    renewal_proposed: BTreeMap<String, u64>,
+    /// The delegation was renewed since KeyPackages were last made: fresh ones are uploaded once the device has caught
+    /// up (M§5.5; a KeyPackage's leaf carries the delegation held when it was made). Not saved.
+    key_packages_due: bool,
+    /// When [`Ui::DelegationExpiring`] was last said. Not saved.
+    expiring_said: Option<i64>,
     /// Whether a sync has caught this device up with its mailbox since it last bound: until then the groups it holds
     /// may be behind, and it proposes no removal of a lapsed leaf. Not saved.
     caught_up: bool,
@@ -606,6 +614,9 @@ impl<S: Store> Messenger<S> {
             adds_waiting: st["adds_waiting"].as_object().into_iter().flatten()
                 .filter_map(|(g, op)| Some((g.clone(), Op::from_json(op)?))).collect(),
             lapsed_proposed: BTreeMap::new(),
+            renewal_proposed: BTreeMap::new(),
+            key_packages_due: false,
+            expiring_said: None,
             caught_up: false,
         };
         if let Some(t) = st["hub_timeout"].as_i64() {
@@ -785,7 +796,122 @@ impl<S: Store> Messenger<S> {
             out.extend(self.start_join(&gid, now_i));
         }
         out.extend(self.remove_lapsed_leaves(now_i));
+        out.extend(self.renew_own_leaves(now_i));
         out.extend(self.recording_changes(now_i));
+        out
+    }
+
+    /// Hold `delegation` (an envelope frame) in place of this device's delegation: the renewal its host issued with
+    /// the identity key, or was given. It must name this identity and this device and carry `dsip.messaging` with
+    /// this device's `mls_key`. From now on every `hello`, deposit and leaf this device makes carries it; on its ticks
+    /// the device then commits an Update in each group whose leaf of its own carries another, and uploads fresh
+    /// KeyPackages ([`Messenger::leaves_to_renew`]). The host keeps the delegation with the identity it opens this
+    /// device from: the engine does not save it.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§6.2 "Renewal" — a device commits an Update carrying a renewed
+    /// delegation before its current one expires.
+    pub fn set_delegation(&mut self, delegation: &str) -> Result<(), Error> {
+        let d = Envelope::from_frame(delegation).map_err(|v| Error::from(format!("{:?}", v.code)))?;
+        if dsip_core::delegation::names(&d) != Some((self.keys.identity.clone(), self.keys.device.did())) {
+            return Err(Error::from("the delegation names another identity or device"));
+        }
+        if !dsip_core::delegation::capabilities(&d).iter().any(|c| c == dsip_core::delegation::MESSAGING_CAPABILITY)
+            || dsip_core::delegation::mls_key(&d) != Some(self.keys.device.mls_public())
+        {
+            return Err(Error::from("the delegation does not carry dsip.messaging for this device's MLS key (§7.4)"));
+        }
+        if compact(&d) == compact(&self.keys.delegation) {
+            return Ok(());
+        }
+        self.mls.set_delegation(compact(&d));
+        self.keys.delegation = d;
+        self.key_packages_due = true;
+        self.renewal_proposed.clear();
+        self.expiring_said = None;
+        Ok(())
+    }
+
+    /// `(issued_at, expires_at)` of the delegation this device holds; `None` when they cannot be read.
+    ///
+    /// Spec: §7.4.
+    pub fn delegation_times(&self) -> Option<(i64, i64)> {
+        dsip_core::delegation::times(&self.keys.delegation)
+    }
+
+    /// The groups in which this device's own leaf carries another delegation than the one it holds, of the same
+    /// identity: where an Update is still to be committed (M§6.2 "Renewal").
+    ///
+    /// Impl: a leaf whose delegation names another subject (the identity was re-homed since, §7.2) is not renewed
+    /// this way: an Update does not move a leaf to another identity.
+    pub fn leaves_to_renew(&self) -> Vec<String> {
+        let held = compact(&self.keys.delegation);
+        let names = dsip_core::delegation::names(&self.keys.delegation);
+        let stale = |d: String| {
+            let [protected, payload, signature] = d.split('.').collect::<Vec<_>>()[..] else { return false };
+            let leaf = Envelope { protected: protected.into(), payload: payload.into(), signature: signature.into() };
+            d != held && dsip_core::delegation::names(&leaf) == names
+        };
+        self.convs.iter().filter(|(_, c)| dsip_mls::own_leaf_delegation(&c.group).is_some_and(stale)).map(|(g, _)| g.clone()).collect()
+    }
+
+    /// Put a renewed delegation where this device's leaves carry the one before it: an Update commit in each group
+    /// whose leaf of its own carries another delegation than the one held, and fresh KeyPackages once after a
+    /// renewal. Also says, once a day, that the delegation held is past its renewal time or has run out.
+    ///
+    /// Spec: M§6.2 "Renewal" — a device MUST commit an Update carrying a renewed delegation before its current one
+    /// expires; §7.4 "Lifetime" (2.0, spec-gap 231) — renewal at half a delegation's lifetime is RECOMMENDED.
+    /// Impl: under the conditions a lapsed leaf is removed under ([`Messenger::remove_lapsed_leaves`]): caught up, the
+    /// group not busy, once an epoch; this device's own leaf live, or run out (the late renewal a hub still orders). A recorder device commits nothing (C§5). Impl: "past its renewal time" is a day after half the
+    /// delegation's lifetime: a host that renews does so at half, so a day later the device cannot (it does not hold
+    /// its identity's key) or its host does not.
+    fn renew_own_leaves(&mut self, now: i64) -> Vec<Event> {
+        let mut out = vec![];
+        if let Some((issued, expires)) = self.delegation_times() {
+            let late = now >= dsip_core::delegation::renewal_due_at(issued, expires).saturating_add(86_400);
+            if late && self.expiring_said.is_none_or(|t| now - t >= 86_400) {
+                self.expiring_said = Some(now);
+                out.push(Ui::DelegationExpiring { expires_at: expires }.into());
+            }
+        }
+        if self.recorder || !self.caught_up {
+            return out;
+        }
+        if self.key_packages_due {
+            // M§5.5: the KeyPackages at the mailbox carry the delegation before this one
+            if let Ok(f) = self.key_packages_frame(2, now as f64) {
+                self.key_packages_due = false;
+                out.push(Event::send(f));
+            }
+        }
+        let me = self.keys.device.did();
+        self.renewal_proposed.retain(|g, _| self.convs.contains_key(g));
+        let mut due = vec![];
+        for gid in self.leaves_to_renew() {
+            let Some(c) = self.convs.get(&gid) else { continue };
+            let busy = self.leaving.contains(&gid) || self.joining.contains_key(&gid) || self.retries.contains_key(&gid) || self.adds_waiting.contains_key(&gid)
+                || self.outbox.is_down(&gid) || self.successors.successor(&gid).is_some_and(|w| w != gid.as_str())
+                || self.pending.iter().any(|(_, p)| matches!(p, Pending::Commit { gid: g, .. } if *g == gid));
+            let epoch = c.group.epoch().as_u64();
+            if busy || self.renewal_proposed.get(&gid) == Some(&epoch) {
+                continue;
+            }
+            let ctx = Context::new(now, &self.resolver);
+            // a hub orders a commit from a leaf that ran out when it replaces nothing but that leaf (the late renewal,
+            // M§6.2); a revoked device's leaf is not renewed
+            let renewable = dsip_mls::lapsed_leaves(&c.group, &ctx, self.verified.retired())
+                .iter()
+                .any(|l| l["device"] == json!(me) && (l["state"] == "live" || l["state"] == "expired"));
+            if renewable {
+                due.push((gid, epoch));
+            }
+        }
+        for (gid, epoch) in due {
+            self.renewal_proposed.insert(gid.clone(), epoch);
+            match self.propose(&gid, &Op::Update, now) {
+                Ok(f) => out.push(Event::send(f)),
+                Err(e) => out.push(Event::refused(format!("renew this device's leaf in {gid}: {}", e.0))),
+            }
+        }
         out
     }
 
@@ -2261,6 +2387,8 @@ impl<S: Store> Messenger<S> {
         }
         // M§6.2 (2.0, spec-gap 222): a leaf that is no longer live is removed, whatever this frame was
         out.extend(self.remove_lapsed_leaves(now_i));
+        // M§6.2 "Renewal": a renewed delegation goes into this device's leaves
+        out.extend(self.renew_own_leaves(now_i));
         out.extend(self.recording_changes(now_i));
         out
     }

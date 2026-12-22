@@ -74,6 +74,14 @@ pub struct GatewayConfig {
     pub web: Option<Arc<WebDocuments>>,
     /// Rate limits.
     pub limits: Limits,
+    /// Whether a device delegation that lasts longer than D-Delegation (30 days) is refused (§7.4 "Lifetime", 2.0):
+    /// `Required` is the rule.
+    ///
+    /// Impl (DSIP spec-gap 231): a transition setting. `Optional` judges such a delegation as before the rule, which
+    /// is what devices released before it present with a `wake-enrol` (theirs last a year), and counts it in a
+    /// rate-limited log line. It exists so that gateways can be upgraded before clients, and goes when the clients in
+    /// use issue within the bound.
+    pub delegation_lifetime: dsip_core::delegation::DelegationLifetime,
 }
 
 struct State {
@@ -87,6 +95,8 @@ struct State {
 /// A push gateway: the requests of W§3 and W§5.3, answered with signed envelopes.
 pub struct Gateway {
     cfg: GatewayConfig,
+    /// How the lifetime rule of §7.4 is applied ([`GatewayConfig::delegation_lifetime`]).
+    delegation_lifetime: dsip_core::delegation::LifetimePolicy,
     state: Mutex<State>,
 }
 
@@ -103,7 +113,14 @@ pub enum Reply {
 impl Gateway {
     /// A gateway.
     pub fn new(cfg: GatewayConfig) -> Gateway {
-        Gateway { cfg, state: Mutex::new(State { seen: SeenIds::default(), ended: HashSet::new(), per_handle: HashMap::new(), per_waker: HashMap::new() }) }
+        if cfg.delegation_lifetime == dsip_core::delegation::DelegationLifetime::Optional {
+            tracing::warn!("delegation_lifetime is optional: a device delegation that lasts longer than 30 days is accepted (a transition setting, §7.4)");
+        }
+        // Impl (DSIP spec-gap 231): what `Optional` lets through is counted, one line a minute at most
+        let delegation_lifetime = dsip_core::delegation::LifetimePolicy::reporting(cfg.delegation_lifetime, dsip_transport::now_s, |total| {
+            tracing::warn!("accepted a device delegation that lasts longer than 30 days (delegation_lifetime = optional, §7.4): {total} so far")
+        });
+        Gateway { cfg, delegation_lifetime, state: Mutex::new(State { seen: SeenIds::default(), ended: HashSet::new(), per_handle: HashMap::new(), per_waker: HashMap::new() }) }
     }
 
     /// The gateway's DID.
@@ -197,6 +214,7 @@ impl Gateway {
             // its signer is bound and before the replay stages, so its id is not remembered
             let mut ctx = Context::new(now, &resolver).addressed_as([self.cfg.did.clone()]);
             ctx.seen_ids = st.seen.set();
+            ctx.delegation_lifetime = self.delegation_lifetime.clone();
             match envelope::verify(&env, &ctx, None) {
                 Ok(v) => {
                     st.seen.insert(v.payload["id"].as_str().unwrap_or(""), now, now);
@@ -319,6 +337,7 @@ mod tests {
             resolver: StaticResolver::default(),
             web: None,
             limits: Limits::default(),
+            delegation_lifetime: Default::default(),
         })
     }
 
@@ -337,6 +356,33 @@ mod tests {
     fn a_token_too_long_for_a_handle_is_refused() {
         let h = Handle { key: "did:key:z6Mk".into(), provider: "fcm".into(), app: "p".into(), token: "x".repeat(400), environment: None };
         assert!(gateway().seal_handle(&h).is_none());
+    }
+
+    /// A `wake` signed by a device for its identity under a delegation that lasts `lasts` seconds: what the gateway
+    /// answers under `mode`.
+    async fn delegated_request(mode: dsip_core::delegation::DelegationLifetime, lasts: i64) -> Reply {
+        let now = dsip_transport::now_s();
+        let (identity, device) = (KeyPair::from_seed([5; 32]), KeyPair::from_seed([6; 32]));
+        let d = dsip_core::delegation::issue(&identity, &identity.kid(), &identity.did(), &device.did(), &["dsip.signaling"], None, now - 60, now - 60 + lasts);
+        let g = Gateway::new(GatewayConfig { delegation_lifetime: mode, ..gateway().cfg });
+        let p = serde_json::json!({
+            "dsip": dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]),
+            "type": "wake", "id": dsip_core::ulid::Ulid::generate().as_str(), "from": identity.did(), "to": g.did(),
+            "issued_at": now, "expires_at": now + 30,
+        });
+        let frame = dsip_core::envelope::sign_bytes(&serde_json::to_vec(&p).unwrap(), &device, &device.kid(), vec![d]).frame();
+        g.handle(&frame, now).await
+    }
+
+    #[tokio::test]
+    async fn a_request_under_a_delegation_that_lasts_too_long_does_not_verify_unless_in_transition() {
+        // §7.4 "Lifetime" (2.0, spec-gap 231); Impl (DSIP spec-gap 231): `Optional` is the transition setting
+        use dsip_core::delegation::{DelegationLifetime, DELEGATION_MAX_LIFETIME_S};
+        let unverified = Reply::Status(400, "the request does not verify");
+        assert_ne!(delegated_request(DelegationLifetime::Required, DELEGATION_MAX_LIFETIME_S).await, unverified, "30 days verifies");
+        assert_eq!(delegated_request(DelegationLifetime::Required, DELEGATION_MAX_LIFETIME_S + 1).await, unverified);
+        assert_eq!(delegated_request(DelegationLifetime::Required, 365 * 86_400).await, unverified);
+        assert!(matches!(delegated_request(DelegationLifetime::Optional, 365 * 86_400).await, Reply::Answer(_)), "optional: verified, and answered");
     }
 
     #[test]

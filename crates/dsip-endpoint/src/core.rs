@@ -1126,6 +1126,24 @@ impl Core {
         self.sign_payload(p, now, 30)
     }
 
+    /// Present `delegation` in every header from now on, in place of the one held: the renewal of this device's
+    /// delegation (the host issued it, or was given it). Refused, and `false`, unless it names this identity and this
+    /// device. What was signed before keeps the delegation it was signed with.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — an identity renews a delegation it means to keep before it expires.
+    pub fn set_delegation(&mut self, delegation: Envelope) -> bool {
+        if dsip_core::delegation::names(&delegation) != Some((self.keys.identity.clone(), self.keys.device.did())) {
+            return false;
+        }
+        self.keys.delegation = delegation;
+        true
+    }
+
+    /// The delegation this endpoint presents (§7.4).
+    pub fn delegation(&self) -> &Envelope {
+        &self.keys.delegation
+    }
+
     /// Our presence authority from now on (the relay we are bound to), or none. With one, ending or changing a share
     /// ([`LocalEvent::Revoke`], [`LocalEvent::Regrant`]) sends a `grant-revocation` there for the grant and each grant
     /// of its rotation chain, before the grant that changes it; without one the host sends them

@@ -47,8 +47,8 @@ fn the_sizes_of_an_introduction_and_an_invite_from_a_delegated_device() {
     let (identity, device, bob) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"), KeyPair::from_fixture_name("bob"));
     let caps_messaging = ["dsip.signaling", "dsip.media.interactive", "dsip.messaging"];
     let caps_calls = ["dsip.signaling", "dsip.media.interactive"];
-    let with_mls = issue(&identity, &identity.kid(), &identity.did(), &device.did(), &caps_messaging, Some(&device.mls_public()), NOW - 60, NOW + 365 * 86_400);
-    let without = issue(&identity, &identity.kid(), &identity.did(), &device.did(), &caps_calls, None, NOW - 60, NOW + 365 * 86_400);
+    let with_mls = issue(&identity, &identity.kid(), &identity.did(), &device.did(), &caps_messaging, Some(&device.mls_public()), NOW - 60, NOW - 60 + 30 * 86_400);
+    let without = issue(&identity, &identity.kid(), &identity.did(), &device.did(), &caps_calls, None, NOW - 60, NOW - 60 + 30 * 86_400);
     eprintln!("key record: {} bytes, {} characters in dsip_keys", device.record().len(), device.record_b64().len());
     eprintln!("delegation (frame) with mls_key: {} bytes; without: {} bytes", with_mls.frame().len(), without.frame().len());
 

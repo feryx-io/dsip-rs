@@ -33,6 +33,10 @@ app = ["apns:com.example.dsip.voip", "fcm:example-project"]   # provider:app; an
 # did_document = ["/etc/dsip-push/docs/relay.example.com.json"]
 # no_fetch_did_web = false                         # true: never fetch did:web documents, only the files above verify
 # did_web_ca = "/etc/dsip-push/did-web-ca.pem"     # PEM roots trusted for did:web hosts, besides the public web PKI
+# delegation_lifetime = "required"                 # "optional": also accept a device delegation that lasts longer than
+#                                                  #   30 days (§7.4; clients released before DSIP spec-gap 231 issued
+#                                                  #   them for a year), while they are still in use; each is counted
+#                                                  #   in the log
 
 # --- operating
 # log = "auto"                                     # auto (journald under systemd, else stderr), journald, stderr

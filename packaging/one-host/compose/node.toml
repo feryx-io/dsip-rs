@@ -2,6 +2,7 @@
 # A hints node is never authoritative (DSIP core §8.1).
 [node]
 state_dir = "/var/lib/dsip-node"
+# delegation_lifetime = "optional"      # while clients whose device delegation lasts longer than 30 days are in use
 
 [overlay]
 listen = ["/ip4/0.0.0.0/tcp/4610"]

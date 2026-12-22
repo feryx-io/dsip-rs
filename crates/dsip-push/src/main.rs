@@ -74,6 +74,11 @@ struct Args {
     /// PEM roots trusted, besides the public web PKI, for fetching did:web documents.
     #[arg(long)]
     did_web_ca: Option<PathBuf>,
+    /// Whether a device delegation that lasts longer than 30 days is refused (§7.4 "Lifetime"): `required`, or
+    /// `optional` while clients that issued longer ones are still in use (gateways are upgraded before clients, DSIP
+    /// spec-gap 231): such a delegation is then judged as before the rule, and counted in the log.
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_core::delegation::DelegationLifetime,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
@@ -163,7 +168,7 @@ async fn main() -> Result<ExitCode> {
     let resolver = dsip_transport::resolver::build_resolver(&args.did_document, &[]).await?;
     let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref())?;
     let limits = Limits { per_handle: args.per_handle, per_waker: args.per_waker, ..Limits::default() };
-    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits }));
+    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, delegation_lifetime: args.delegation_lifetime }));
 
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     hosts.push(host.split(':').next().unwrap_or(&host).to_string());

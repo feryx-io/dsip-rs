@@ -78,6 +78,23 @@ pub enum AgentEvent {
     /// through [`MediaKeys::mix`] when both carried a contribution, as DTLS exports them otherwise. Only with
     /// [`AgentConfig::pq_media`].
     MediaKeys(MediaKeys),
+    /// This device's delegation was renewed (§7.4 "Lifetime"; 2.0, spec-gap 231): the agent holds its identity's key
+    /// and issued the next one at half the lifetime of the one before, kept it in the identity directory, and presents
+    /// it from now on (every header, the next `hello`). The host re-publishes what else carries the delegation: its
+    /// reachability hint's credential bundle and its hint schedule (W§4.5), and its messaging device
+    /// (`dsip-messenger`'s `Messenger::set_delegation`, whose leaves and KeyPackages follow, M§6.2).
+    DelegationRenewed {
+        /// The delegation held now.
+        delegation: dsip_core::envelope::Envelope,
+    },
+    /// This device's delegation is past the time it was due for renewal and the agent cannot renew it: the device
+    /// does not hold its identity's key, and needs a new delegation from a device that does
+    /// ([`Agent::adopt_delegation`]) before `expires_at`; after it, relays and peers refuse what the device signs
+    /// (`delegation-expired`). Said once a day (§7.4 "Lifetime"; 2.0, spec-gap 231).
+    DelegationExpiring {
+        /// When the delegation held runs out.
+        expires_at: i64,
+    },
     /// Connection dropped and was re-established after `attempts` tries.
     Reconnected {
         /// Attempts.
@@ -216,13 +233,32 @@ pub struct Agent {
     kept: std::collections::HashSet<String>,
     /// The ids of requests sent with [`Agent::request`] whose answers go to the host, not the engine.
     awaiting: std::collections::HashSet<String>,
+    /// When the delegation is next looked at for renewal ([`Agent::check_delegation`]).
+    delegation_check_at: i64,
+    /// When [`AgentEvent::DelegationExpiring`] was last said.
+    delegation_warned_at: Option<i64>,
 }
 
 impl Agent {
     /// Connect and bind.
-    pub async fn connect(id: Identity, cfg: AgentConfig, resolver: StaticResolver) -> Result<Agent> {
+    ///
+    /// A delegation that is due for renewal is renewed first, when this device holds its identity's key (§7.4
+    /// "Lifetime"; 2.0, spec-gap 231): the `hello` then carries the new one, and the first [`Agent::next`] says so
+    /// ([`AgentEvent::DelegationRenewed`]). One issued for longer than D-Delegation, before the bound, is due.
+    pub async fn connect(mut id: Identity, cfg: AgentConfig, resolver: StaticResolver) -> Result<Agent> {
         let supported = Supported::all_known();
         let mut seen = SeenIds::default();
+        let mut events = vec![];
+        if id.controller.is_some() {
+            match id.renew_delegation(now_s()) {
+                Ok(Some(delegation)) => {
+                    tracing::info!("this device's delegation was renewed (§7.4)");
+                    events.push(AgentEvent::DelegationRenewed { delegation });
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("this device's delegation is due for renewal and could not be renewed: {e}"),
+            }
+        }
         let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported), &resolver, &mut seen).await?;
         let keys = IdentityKeys {
             identity: id.meta.identity.clone(),
@@ -257,9 +293,9 @@ impl Agent {
         let did_resolver = cfg.did_resolver.clone().unwrap_or_else(|| Arc::new(DidWebResolver::new()));
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
-        Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events: vec![], did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
+        Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
                    wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), routes: Default::default(),
-                   kept: Default::default(), awaiting: Default::default() })
+                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None })
     }
 
     fn params<'a>(id: &'a Identity, cfg: &AgentConfig, supported: &Supported) -> ConnectParams<'a> {
@@ -270,6 +306,76 @@ impl Agent {
             on_behalf_of: Some(id.meta.identity.clone()),
             delegations: vec![id.delegation.clone()],
             supported: supported.clone(),
+        }
+    }
+
+    /// The delegation this device presents (§7.4).
+    pub fn delegation(&self) -> &dsip_core::envelope::Envelope {
+        &self.id.delegation
+    }
+
+    /// Renew this device's delegation if it is due at `now` (half its lifetime has passed, or it lasts longer than
+    /// D-Delegation), with the identity key this device holds: issued, written to the identity directory
+    /// ([`Identity::renew_delegation`]), and presented from now on in every header and in the next `hello` to our
+    /// relay and to any other. Returns the new delegation, `None` when none was due. A connection already bound
+    /// stays bound: what is sent on it carries the new delegation in its header.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that holds its identity's controller key renews its own,
+    /// at half its lifetime (RECOMMENDED).
+    pub fn renew_delegation(&mut self, now: i64) -> Result<Option<dsip_core::envelope::Envelope>> {
+        let Some(renewed) = self.id.renew_delegation(now)? else { return Ok(None) };
+        self.present_delegation(renewed.clone());
+        Ok(Some(renewed))
+    }
+
+    /// Hold `delegation`, a renewal a device holding the identity key issued for this one
+    /// ([`Identity::delegate_device`]), and present it from now on ([`Identity::adopt_delegation`]).
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that does not hold the controller key needs a renewal
+    /// from one that does.
+    pub fn adopt_delegation(&mut self, delegation: dsip_core::envelope::Envelope) -> Result<()> {
+        self.id.adopt_delegation(delegation.clone())?;
+        self.present_delegation(delegation);
+        Ok(())
+    }
+
+    /// The engine presents `delegation` from now on; a redial in flight is begun again so that its `hello` does too.
+    fn present_delegation(&mut self, delegation: dsip_core::envelope::Envelope) {
+        self.core.set_delegation(delegation);
+        self.delegation_warned_at = None;
+        if let Some(old) = self.redial.take() {
+            old.abort();
+            self.redial = Some(self.redial());
+        }
+    }
+
+    /// Look at the delegation once in ten minutes: renew it when it is due and this device holds the identity key
+    /// ([`AgentEvent::DelegationRenewed`]); otherwise say, once a day, that it is past its renewal time
+    /// ([`AgentEvent::DelegationExpiring`]).
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    fn check_delegation(&mut self, now: i64) {
+        if now < self.delegation_check_at {
+            return;
+        }
+        self.delegation_check_at = now + 600;
+        if self.id.controller.is_some() {
+            match self.renew_delegation(now) {
+                Ok(Some(delegation)) => {
+                    tracing::info!("this device's delegation was renewed (§7.4): presented from now on");
+                    self.events.push(AgentEvent::DelegationRenewed { delegation });
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("this device's delegation is due for renewal and could not be renewed: {e}"),
+            }
+        } else if now >= self.id.delegation_renewal_due_at() && self.delegation_warned_at.is_none_or(|t| now - t >= 86_400) {
+            self.delegation_warned_at = Some(now);
+            let expires_at = self.id.delegation_times().map(|(_, e)| e).unwrap_or(now);
+            tracing::warn!(
+                "this device's delegation runs out at {expires_at} and this device holds no identity key to renew it (§7.4): \
+                 it needs a new one from a device that does"
+            );
+            self.events.push(AgentEvent::DelegationExpiring { expires_at });
         }
     }
 
@@ -810,6 +916,8 @@ impl Agent {
     pub async fn next(&mut self) -> Result<Vec<AgentEvent>> {
         let mut stop = self.stop.subscribe();
         loop {
+            // §7.4 "Lifetime": a delegation due for renewal is renewed before the next thing is signed with it
+            self.check_delegation(now_s());
             if !self.routes.is_empty() || !self.peers.is_empty() {
                 self.prune_routes().await;
             }
@@ -819,7 +927,8 @@ impl Agent {
             if self.replaced_closed {
                 return Err(crate::Error::Replaced { relay: self.conn.relay.did.clone() });
             }
-            let wait = self.core.next_deadline().map(|d| (d - now_s()).max(0) as u64).unwrap_or(3600);
+            // at most an hour, so that the delegation is looked at again ([`Agent::check_delegation`])
+            let wait = self.core.next_deadline().map(|d| (d - now_s()).clamp(0, 3600) as u64).unwrap_or(3600);
             tokio::select! {
                 // Impl: a host that is closing does not wait for a relay that is away
                 _ = async { let _ = stop.wait_for(|closing| *closing).await; }, if self.redial.is_some() => return Err(crate::Error::Closing),

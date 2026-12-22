@@ -277,12 +277,12 @@ fn bobs_document_revoking_his_device() -> DidDocument {
 
 #[test]
 fn a_commit_with_a_leaf_its_subject_did_not_sign_is_not_merged_and_the_commits_after_it_are_followed() {
-    let mut w = world(30 * DAY, 30 * DAY);
+    let mut w = world(29 * DAY, 29 * DAY);
     let epoch = w.conv().epoch;
 
     // Bob's commit replaces his leaf with one whose delegation his device signed for itself; the hub here orders it
     let (bob, bob_phone) = (key("bob"), key("bob-phone"));
-    let unsigned = w.bob.update(leaf_with(&delegation(&bob, &bob_phone, &bob_phone, 30 * DAY)));
+    let unsigned = w.bob.update(leaf_with(&delegation(&bob, &bob_phone, &bob_phone, 29 * DAY)));
     let out = w.net.handshake(&mut w.phone, &w.group, &unsigned);
     let dropped = ui(&out, "dropped");
     assert!(dropped.len() == 1 && dropped[0]["why"].as_str().unwrap().contains("commit-leaf-unauthenticated"), "{out:?}");
@@ -307,7 +307,7 @@ fn a_commit_with_a_leaf_its_subject_did_not_sign_is_not_merged_and_the_commits_a
 #[test]
 fn a_commit_with_a_leaf_whose_delegation_ran_out_is_merged_and_the_leaf_is_flagged() {
     // Bob's delegation runs out in a hundred seconds
-    let mut w = world(30 * DAY, 100);
+    let mut w = world(29 * DAY, 100);
     let epoch = w.conv().epoch;
     w.net.now = NOW + 200;
     assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(false));
@@ -340,13 +340,13 @@ fn a_commit_with_a_leaf_whose_delegation_ran_out_is_merged_and_the_leaf_is_flagg
 #[test]
 fn a_device_renews_the_delegation_in_its_leaf_after_it_ran_out() {
     // the phone's delegation runs out in a hundred seconds
-    let mut w = world(100, 30 * DAY);
+    let mut w = world(100, 29 * DAY);
     w.net.now = NOW + 200;
     let own = |w: &World| w.conv().leaves.into_iter().find(|l| l.device == key("alice-phone").did()).unwrap().authenticated;
     assert!(!own(&w));
 
     // it starts again under a renewed delegation and commits an Update
-    w.phone.m = Messenger::new(&identity_json("alice-phone", 30 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), w.net.now as f64).unwrap();
+    w.phone.m = Messenger::new(&identity_json("alice-phone", 29 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), w.net.now as f64).unwrap();
     assert!(!own(&w), "the leaf still carries the delegation that ran out");
     let out = json!([w.phone.m.rekey(&w.group, w.net.now as f64).unwrap()]);
     let told = w.net.run(&mut [&mut w.phone], 0, out);
@@ -362,8 +362,100 @@ fn a_device_renews_the_delegation_in_its_leaf_after_it_ran_out() {
 }
 
 #[test]
+fn a_renewed_delegation_goes_into_the_devices_key_packages_and_leaves() {
+    // §7.4 "Lifetime" (2.0, spec-gap 231): renewed at half its lifetime; M§6.2 "Renewal": an Update carries it
+    let mut w = world(29 * DAY, 29 * DAY);
+    assert!(deposits(&w.net.caught_up(&mut w.phone)).is_empty());
+    assert!(w.phone.m.leaves_to_renew().is_empty(), "the leaf carries the delegation held");
+    let (issued, expires) = w.phone.m.delegation_times().unwrap();
+    assert_eq!((issued, expires), (NOW - 3600, NOW + 29 * DAY));
+
+    // half its lifetime on, its host issues the next one, for D-Delegation, and hands it over
+    w.net.now = dsip_core::delegation::renewal_due_at(issued, expires);
+    let (alice, phone) = (key("alice"), key("alice-phone"));
+    let at = w.net.now - 60;
+    let renewed = sign(&delegation_payload(&alice.did(), &phone.did(), at, dsip_core::delegation::longest_expiry(at), CAPS, Some(&phone.mls_public())), &alice, &alice.kid());
+    assert!(w.phone.m.set_delegation(&delegation(&alice, &key("alice-laptop"), &alice, DAY).frame()).is_err(), "another device's is refused");
+    let no_messaging = sign(&delegation_payload(&alice.did(), &phone.did(), at, at + DAY, &["dsip.signaling"], None), &alice, &alice.kid());
+    assert!(w.phone.m.set_delegation(&no_messaging.frame()).is_err(), "one without dsip.messaging is refused");
+    w.phone.m.set_delegation(&renewed.frame()).unwrap();
+    assert_eq!(w.phone.m.delegation_times(), Some((at, at + 30 * DAY)));
+    assert_eq!(w.phone.m.leaves_to_renew(), vec![w.group.clone()], "its leaf still carries the one before");
+
+    // what it signs from now on presents the renewed delegation
+    let hello = Envelope::from_frame(&w.phone.m.hello_frame("wss://mbx.example/dsip", w.net.now as f64)).unwrap();
+    let header: Value = serde_json::from_slice(&dsip_core::b64::decode(&hello.protected).unwrap()).unwrap();
+    assert_eq!(header["delegations"], json!([serde_json::to_value(&renewed).unwrap()]));
+
+    // on its next tick: fresh KeyPackages, and an Update in the group
+    let out = events(w.phone.m.tick(w.net.now as f64));
+    let sent: Vec<Value> = out.iter().filter_map(|e| e["send"].as_str()).filter_map(|f| wire::payload_of(&Envelope::from_frame(f).ok()?)).collect();
+    let uploads: Vec<&Value> = sent.iter().filter(|p| p["type"] == "key-packages").collect();
+    assert_eq!(uploads.len(), 1, "{out:?}");
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(w.net.now, &resolver);
+    for kp in uploads[0]["key_packages"].as_array().unwrap().iter().chain([&uploads[0]["last_resort"]]) {
+        let bytes = dsip_core::b64::decode(kp.as_str().unwrap()).unwrap();
+        let (kp, who) = dsip_mls::authenticate_key_package(&bytes, w.bob.device.provider(), &ctx).expect("it authenticates");
+        assert_eq!(who.device, phone.did());
+        assert_eq!(carried(kp.leaf_node()), compact(&renewed), "a KeyPackage's leaf carries the renewed delegation");
+    }
+    assert_eq!(deposits(&out).len(), 1, "one Update: {out:?}");
+    let told = w.net.run(&mut [&mut w.phone], 0, out);
+    assert_eq!(ui(&told[0], "committed").len(), 1, "{:?}", told[0]);
+    assert!(w.phone.m.leaves_to_renew().is_empty(), "its leaf carries the renewed delegation");
+
+    // the other member follows the commit: nothing but that leaf replaced, and the leaf carries the renewed delegation
+    let deposit = w.net.last("handshake", &w.group).clone();
+    let described = w.bob.follow(&deposit, w.net.now);
+    assert_eq!((&described["sender"]["delegation"], &described["path"]["delegation"]), (&json!("valid"), &json!("valid")));
+    assert!(["adds", "removes", "updates"].iter().all(|k| described[*k] == json!([])), "{described}");
+    assert_eq!(dsip_messaging::checks::check_commit_leaves(&described)["verdict"], "accept");
+    let member = w.bob.group.members().find(|m| BasicCredential::try_from(m.credential.clone()).unwrap().identity() == phone.did().as_bytes()).unwrap();
+    assert_eq!(carried(w.bob.group.public_group().leaf(member.index).unwrap()), compact(&renewed));
+
+    // and nothing more is committed, on later ticks or when the same delegation is handed over again
+    w.phone.m.set_delegation(&renewed.frame()).unwrap();
+    let out = events(w.phone.m.tick(w.net.now as f64 + 5.0));
+    assert!(out.iter().all(|e| e["send"].as_str().is_none_or(str::is_empty)), "{out:?}");
+}
+
+/// The compact delegation a leaf node carries.
+fn carried(leaf: &LeafNode) -> String {
+    leaf.extensions()
+        .iter()
+        .find_map(|e| match e {
+            Extension::Unknown(t, UnknownExtension(d)) if *t == EXT_DSIP_DELEGATION => Some(String::from_utf8(d.clone()).unwrap()),
+            _ => None,
+        })
+        .expect("a leaf carries its delegation")
+}
+
+#[test]
+fn a_device_whose_delegation_is_not_renewed_says_so_once_a_day() {
+    // §7.4 "Lifetime" (2.0, spec-gap 231): a device that does not hold its identity's key needs a renewal from one
+    // that does; until it has one it says so
+    let mut w = world(29 * DAY, 29 * DAY);
+    let (issued, expires) = w.phone.m.delegation_times().unwrap();
+    let half = dsip_core::delegation::renewal_due_at(issued, expires);
+    let said = |w: &mut World, at: i64| {
+        w.net.now = at;
+        let out = events(w.phone.m.tick(at as f64));
+        ui(&out, "delegation_expiring").into_iter().cloned().collect::<Vec<_>>()
+    };
+    assert!(said(&mut w, half).is_empty(), "at half its lifetime a host that can renew does");
+    assert!(said(&mut w, half + DAY - 1).is_empty());
+    let late = said(&mut w, half + DAY);
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0]["expires_at"], json!(expires));
+    assert!(said(&mut w, half + DAY + 3600).is_empty(), "once a day");
+    assert_eq!(said(&mut w, half + 2 * DAY).len(), 1);
+    assert_eq!(said(&mut w, expires + DAY)[0]["expires_at"], json!(expires), "and after it has run out");
+}
+
+#[test]
 fn the_leaf_of_a_revoked_device_is_removed_by_another_members_device() {
-    let mut w = world(30 * DAY, 30 * DAY);
+    let mut w = world(29 * DAY, 29 * DAY);
     w.phone.m.add_document(bobs_document_revoking_his_device());
     // Bob revoked his device, and Alice's phone holds his document. Before it has caught up with its mailbox it
     // proposes nothing: what it holds of the group may be behind
@@ -395,9 +487,9 @@ fn the_leaf_of_a_revoked_device_is_removed_by_another_members_device() {
 fn a_removal_another_device_made_first_is_not_proposed_again() {
     // Alice's phone and laptop in a group with Bob
     let mut net = Net::new();
-    let (mut phone, mut laptop) = (net.device("alice-phone", 30 * DAY), net.device("alice-laptop", 30 * DAY));
+    let (mut phone, mut laptop) = (net.device("alice-phone", 29 * DAY), net.device("alice-laptop", 29 * DAY));
     let (bob, bob_phone) = (key("bob"), key("bob-phone"));
-    let device = Device::new(bob_phone.clone(), compact(&delegation(&bob, &bob_phone, &bob, 30 * DAY)));
+    let device = Device::new(bob_phone.clone(), compact(&delegation(&bob, &bob_phone, &bob, 29 * DAY)));
     let frame = laptop.m.key_packages_frame(1, NOW as f64).unwrap();
     let uploaded = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
     net.run(&mut [&mut phone, &mut laptop], 1, json!([frame]));
@@ -437,7 +529,7 @@ fn a_removal_another_device_made_first_is_not_proposed_again() {
 #[test]
 fn a_leaf_whose_delegation_ran_out_is_removed_after_seven_days_and_not_before() {
     // Bob's delegation runs out a hundred seconds from now
-    let mut w = world(30 * DAY, 100);
+    let mut w = world(29 * DAY, 100);
     let expired = NOW + 100;
     assert!(deposits(&w.net.caught_up(&mut w.phone)).is_empty(), "nothing to remove while every leaf is live");
 
@@ -498,10 +590,10 @@ fn bobs_rotation(signer: &KeyPair, reason: &str, issued_at: i64) -> String {
 /// device joined under a delegation that key signed.
 fn web_world() -> World {
     let mut net = Net::new();
-    let mut phone = net.device("alice-phone", 30 * DAY);
+    let mut phone = net.device("alice-phone", 29 * DAY);
     phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
     let bob_phone = key("bob-phone");
-    let device = Device::new(bob_phone.clone(), compact(&bobs_delegation(&bob_phone, &key("bob"), "key-1", 30 * DAY)));
+    let device = Device::new(bob_phone.clone(), compact(&bobs_delegation(&bob_phone, &key("bob"), "key-1", 29 * DAY)));
     let out = phone.m.create_direct(BOB_WEB, &key_packages_of(&device), None, NOW as f64).unwrap();
     let told = net.run(&mut [&mut phone], 0, out);
     let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
@@ -525,7 +617,7 @@ fn a_commit_with_a_leaf_under_a_key_its_subject_retired_is_merged_where_the_key_
 
     // a commit of Bob's that a hub ordered before the rotation, bringing a leaf under the same delegation: the phone
     // kept the key it verified as Bob's, so the leaf is his and lapsed, and the commit is merged — also after a restart
-    w.phone.m = Messenger::new(&identity_json("alice-phone", 30 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), w.net.now as f64).unwrap();
+    w.phone.m = Messenger::new(&identity_json("alice-phone", 29 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), w.net.now as f64).unwrap();
     w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
     let commit = w.bob.update(LeafNodeParameters::default());
     let out = w.net.handshake(&mut w.phone, &w.group, &commit);
@@ -572,7 +664,7 @@ fn a_commit_with_a_leaf_under_a_retired_key_is_not_merged_where_the_key_was_neve
     let mut saved: Value = serde_json::from_str(&w.phone.m.save()).unwrap();
     saved["state"].as_object_mut().unwrap().remove("verified_keys");
     w.net.now = NOW + 60;
-    w.phone.m = Messenger::new(&identity_json("alice-phone", 30 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(saved.to_string()), w.net.now as f64).unwrap();
+    w.phone.m = Messenger::new(&identity_json("alice-phone", 29 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(saved.to_string()), w.net.now as f64).unwrap();
     w.phone.m.add_document(bobs_document(&[("key-2", &key("bob-next"))]));
     assert_eq!(w.phone.m.state()["verified_keys"]["retired"], json!({}));
 
@@ -595,7 +687,7 @@ fn a_key_nobody_resolved_is_not_kept_from_what_a_peer_presents() {
     // a leaf whose delegation is signed as `key-0`, a method Bob's document never named to the phone: no key the
     // phone holds for Bob signed it, whatever the commit carries
     let stranger = key("bob-old");
-    let commit = w.bob.update(leaf_with(&bobs_delegation(&key("bob-phone"), &stranger, "key-0", 30 * DAY)));
+    let commit = w.bob.update(leaf_with(&bobs_delegation(&key("bob-phone"), &stranger, "key-0", 29 * DAY)));
     let out = w.net.handshake(&mut w.phone, &w.group, &commit);
     let dropped = ui(&out, "dropped");
     assert!(dropped.len() == 1 && dropped[0]["why"].as_str().unwrap().contains("commit-leaf-unauthenticated"), "{out:?}");

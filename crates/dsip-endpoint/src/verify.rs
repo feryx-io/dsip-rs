@@ -105,6 +105,8 @@ pub fn verify_frame_with(
     ctx.supported = sem.supported.clone();
     // §10.2 (stage 7b): a receiver that states who it is acts only on what is addressed to it
     ctx.addressed_as = sem.addressed_as.clone();
+    // §7.4 "Lifetime" (2.0, spec-gap 231): the rule, unless a service in transition says otherwise
+    ctx.delegation_lifetime = sem.delegation_lifetime.clone();
     let mut verified = envelope::verify(&envelope, &ctx, Some(frame))?;
     let mut sem = sem.clone();
     sem.encoded_size = Some(frame.len());
@@ -134,6 +136,7 @@ pub fn verify_frame_with(
 ///
 /// `addressed_as` is who the receiver is (stage 7b, §10.2): a profile message is for the service it is sent to, and
 /// one addressed to another is `misdirected` before the replay stages, so its id is not remembered.
+/// `delegation_lifetime` is how the lifetime rule of §7.4 is applied (2.0, spec-gap 231): the default is the rule.
 ///
 /// Spec: §10.2, §12.9, §13.2; §11.4 (a 1.x profile adds message types the core pipeline does not schema-check).
 pub fn verify_profile_frame(
@@ -143,6 +146,7 @@ pub fn verify_profile_frame(
     revocations: &[Envelope],
     seen: &mut SeenIds,
     addressed_as: Option<&[String]>,
+    delegation_lifetime: &dsip_core::delegation::LifetimePolicy,
 ) -> Result<Inbound, Verdict> {
     let envelope = Envelope::from_frame(frame)?;
     seen.sweep(now);
@@ -150,6 +154,7 @@ pub fn verify_profile_frame(
     ctx.revocations = revocations.to_vec();
     ctx.seen_ids = seen.set();
     ctx.addressed_as = addressed_as.map(<[String]>::to_vec);
+    ctx.delegation_lifetime = delegation_lifetime.clone();
     let verified = envelope::verify(&envelope, &ctx, Some(frame))?;
     seen.insert(verified.payload["id"].as_str().unwrap_or(""), now, now);
     Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic: Verdict::accept(), sealed: vec![] })

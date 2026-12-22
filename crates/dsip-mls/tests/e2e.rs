@@ -674,21 +674,21 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
     assert_eq!((&described["sender"]["delegation"], &described["sender"]["identity"]), (&json!("lapsed"), &json!(bob)));
 
     // a new leaf whose delegation the device signed for itself: refused by both, whatever the time
-    let unsigned = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_key, NOW + 30 * 86400)));
+    let unsigned = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_key, NOW + 29 * 86400)));
     for at in [&ctx, &later] {
         let (hub, member, _) = judged(&unsigned, at);
         assert_eq!((hub, member), (json!("commit-leaf-unauthenticated"), json!("commit-leaf-unauthenticated")));
     }
 
     // the renewal, late: a live delegation in the new leaf of a leaf that has run out
-    let renewal = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 30 * 86400)));
+    let renewal = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 29 * 86400)));
     let (hub, member, described) = judged(&renewal, &later);
     assert_eq!((hub, member), (json!("accept"), json!("accept")));
     assert_eq!((&described["sender"]["delegation"], &described["path"]["delegation"]), (&json!("lapsed"), &json!("valid")));
 
     // from the leaf that has run out, a commit that removes someone, with a live new leaf or not
     let alices = bg.members().find(|m| member_identity(&bg, m.index, &ctx).unwrap().identity == alice).unwrap().index;
-    let removing = bg.commit_builder().propose_removals([alices]).leaf_node_parameters(leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 30 * 86400)))
+    let removing = bg.commit_builder().propose_removals([alices]).leaf_node_parameters(leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 29 * 86400)))
         .load_psks(bob_dev.provider().storage()).unwrap()
         .build(bob_dev.provider().rand(), bob_dev.provider().crypto(), &bob_dev.signer(), |_| true).unwrap()
         .stage_commit(bob_dev.provider()).unwrap();
@@ -702,7 +702,7 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
 
     // a new leaf that names another device, which Bob delegated to the same key: it authenticates, as another device
     let other = KeyPair::from_fixture_name("bob-laptop").did();
-    let mut params = leaf(&delegate(&other, &bob_id, NOW + 30 * 86400));
+    let mut params = leaf(&delegate(&other, &bob_id, NOW + 29 * 86400));
     params = LeafNodeParameters::builder()
         .with_credential_with_key(CredentialWithKey { credential: BasicCredential::new(other.clone().into_bytes()).into(), signature_key: bob_key.mls_public().into() })
         .with_extensions(params.extensions().cloned().unwrap())

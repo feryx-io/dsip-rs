@@ -9,6 +9,56 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A device delegation lasts 30 days at most, and a device renews its own** (§7.4 "Lifetime", DSIP spec-gap 231).
+  `dsip-core`: a delegation whose `expires_at` is greater than its `issued_at` + 2,592,000
+  (`delegation::DELEGATION_MAX_LIFETIME_S`) fails `delegation-invalid` wherever a delegation is verified: an
+  envelope's `delegations` header, a hint's credential bundle (`dsip-dht`), an MLS leaf and a KeyPackage
+  (`dsip-mls`: the leaf is `invalid`), a hint schedule (`dsip-wake`). It is judged with the `mls_key` rule, before
+  the capability, with no clock. Before, any lifetime verified.
+  - **Issuance.** Every place that issues a delegation issues it for 30 days (`delegation::longest_expiry`):
+    `Identity::init`, `Identity::delegate_device`, the `did:web` re-homing, the browser client and `dsip-wasm`
+    (`create_identity`, `rehome`, `redelegate`), `dsip-msg`. Before, 365 days.
+  - **Renewal.** A device that holds its identity's key issues itself a new delegation at half the lifetime of the
+    one it holds (`delegation::renewal_due_at`), or at once when the one it holds lasts longer than the bound.
+    `dsip-transport`: `Identity::renew_delegation(now)`, `delegation_times`, `delegation_renewal_due_at`,
+    `adopt_delegation`; `Agent` renews before its first `hello` and checks every 10 minutes while it runs, presents
+    the renewed delegation in what it signs from then on (its next `hello` included), keeps it in
+    `delegation.json`, and reports `AgentEvent::DelegationRenewed`; `Agent::delegation`, `renew_delegation`,
+    `adopt_delegation`. `dsip-phone`: `Phone::delegation()` watches it. `dsip-endpoint`: `Core::set_delegation`,
+    `Core::delegation`. `dsip-messaging-device`: `Messenger::set_delegation`, `delegation_times`,
+    `leaves_to_renew`; after a new delegation is set the device uploads fresh KeyPackages and commits an Update in
+    each group where its leaf carries another delegation of the same identity (M§6.2 "Renewal"), on its ticks,
+    once caught up, also when the leaf's delegation has run out. `dsip-messenger`: `Messenger::set_delegation`.
+    `dsip-mls`: `Device::set_delegation`, `Device::delegation`, `own_leaf_delegation`. `dsip-wasm`:
+    `delegation_status`, `Endpoint.set_delegation`, `Messenger.set_delegation`, `Messenger.leaves_to_renew`. The
+    browser client renews when it starts and every hour, publishes its hint's credential bundle again, and its
+    leaves follow. `dsip-msg` keeps its delegation in `delegation.json` in its state directory and renews it
+    when it starts (before: a new delegation at every start, kept nowhere).
+  - **A device that does not hold its identity's key** cannot renew. `Agent` reports
+    `AgentEvent::DelegationExpiring` and logs a warning once a day from half the lifetime on; the messaging
+    engine reports `Ui::DelegationExpiring` (`delegation_expiring`) once a day from a day after that; the browser
+    client logs and notifies once a day. Such a device takes a delegation a device with the key issued
+    (`Identity::delegate_device`) through `Identity::adopt_delegation` or `Agent::adopt_delegation`; this
+    repository has no message that carries it there.
+  - **Services.** `dsip-relay`, `dsip-mailbox`, `dsip-node` and `dsip-push` have the setting
+    `delegation_lifetime` (`--delegation-lifetime`; in the config file at the top level, for `dsip-node` under
+    `[node]`): `"required"`, the default, applies the rule; `"optional"` accepts a delegation that lasts longer as
+    before the rule, and logs a count of those it let through, at most once a minute
+    (`delegation::DelegationLifetime`, `LifetimePolicy`, `LongDelegations`; `RelayConfig`, `MailboxConfig`,
+    `GatewayConfig::delegation_lifetime`, `dsip_dht::node::NodeConfig::delegation_lifetime`,
+    `DiskStore::with_delegation_lifetime`). With the default, a client released before this is refused
+    `transport.hello-rejected` (`delegation-invalid`) and the hints it publishes are not held: set
+    `delegation_lifetime = "optional"` until the clients in use are upgraded. An endpoint has no such setting.
+  - **Breaking:** `dsip_core::envelope::Context` and `SemanticContext` have the field `delegation_lifetime`;
+    `RelayConfig`, `MailboxConfig`, `GatewayConfig` and `NodeConfig` have it too (struct literals);
+    `dsip_endpoint::verify::verify_profile_frame` takes one more argument; `AgentEvent` and `Ui` have new variants
+    (exhaustive matches); `dsip_phone::run::Runner`'s presence tuple has a third element. A messaging device now
+    commits an Update by itself when its leaf carries another delegation than the one it holds.
+  - Tests: `crates/dsip-relay/tests/delegation_lifetime.rs`, `crates/dsip-mailbox/tests/delegation_lifetime.rs`,
+    `crates/dsip-testkit/tests/delegation_renewal.rs`, `web/test/delegation-renewal.mjs`, and cases in
+    `dsip-core`, `dsip-push`, `dsip-node`, `dsip-transport` and `dsip-messaging-device`.
+  - `spec/` moves to the DSIP commit with the spec-gap 231 vectors (3,029).
+
 - **A welcome and a group-info are delivered on a resolution of the member's mailbox made for them** (M§6.5 rule 5,
   DSIP spec-gap 230). `dsip-mailbox`: the hub still uses a resolution of a member's mailbox again for up to 60 s,
   for items with a `seq`; when a member's delivery comes to a `welcome` or a `group-info` it resolves the mailbox

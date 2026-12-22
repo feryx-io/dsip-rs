@@ -39,6 +39,8 @@ pub(crate) struct Runner {
     line: Line,
     incoming: mpsc::UnboundedSender<IncomingCall>,
     issued: mpsc::UnboundedSender<IssuedGrant>,
+    /// The delegation this device presents, for [`crate::Phone::delegation`].
+    delegation: watch::Sender<dsip_core::envelope::Envelope>,
     calls: HashMap<String, Track>,
     presence: Presence,
     /// Requests to our relay waiting on its answer, by id (W§4.2).
@@ -74,7 +76,8 @@ struct Batch {
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      (presence, ended): (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>),
+                      (presence, ended, delegation): (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>,
+                                                      watch::Sender<dsip_core::envelope::Envelope>),
                       (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -86,6 +89,7 @@ impl Runner {
             line,
             incoming,
             issued,
+            delegation,
             calls: HashMap::new(),
             presence: Presence::new(presence, ended),
             requests: HashMap::new(),
@@ -358,6 +362,10 @@ impl Runner {
             match ev {
                 AgentEvent::Received { payload, .. } if self.presence.received(&self.agent, &payload) => {}
                 AgentEvent::Reconnected { .. } => self.presence.bound(&mut self.agent).await,
+                // §7.4 "Lifetime": the host follows a renewed delegation where it carries it ([`crate::Phone::delegation`])
+                AgentEvent::DelegationRenewed { delegation } => {
+                    let _ = self.delegation.send(delegation);
+                }
                 AgentEvent::Reply { in_reply_to, frame } => {
                     if let Some(reply) = self.requests.remove(&in_reply_to) {
                         let _ = reply.send(self.agent.read_reply(&in_reply_to, &frame).map_err(Into::into));
