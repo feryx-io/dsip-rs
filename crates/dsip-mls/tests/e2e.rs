@@ -546,7 +546,7 @@ fn roster_rules_enforced_by_members_on_real_mls() {
         let ProcessedMessageContent::StagedCommitMessage(staged) = ag.process_message(alice_dev.provider(), pm).unwrap().into_content() else {
             panic!("not a commit")
         };
-        check_roster_change(&dsip_mls::roster_change(&ag, &staged, &ctx, &carol))
+        check_roster_change(&dsip_mls::roster_change(&ag, &staged, &ctx, &dsip_mls::KeptKeys::new(), &carol))
     };
 
     let laptop = index_of(&cg, &bob_laptop.did());
@@ -566,7 +566,7 @@ fn roster_rules_enforced_by_members_on_real_mls() {
         let ProcessedMessageContent::StagedCommitMessage(staged) = ag.process_message(alice_dev.provider(), pm).unwrap().into_content() else {
             panic!("not a commit")
         };
-        dsip_mls::roster_change(&ag, &staged, &ctx, &carol)
+        dsip_mls::roster_change(&ag, &staged, &ctx, &dsip_mls::KeptKeys::new(), &carol)
     };
     assert_eq!(described["removes"].as_array().unwrap().iter().filter(|r| r["identity"] == json!(bob)).count(), 2);
     assert_eq!(check_roster_change(&described)["verdict"], "accept", "removing all of Bob is any member's to do");
@@ -646,7 +646,7 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
         let processed = ag.process_message(alice_dev.provider(), pm).unwrap();
         let Sender::Member(sender) = *processed.sender() else { panic!("a member's commit") };
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { panic!("not a commit") };
-        let described = dsip_mls::commit_leaves(ag.public_group(), &staged, sender, at, "member");
+        let described = dsip_mls::commit_leaves(ag.public_group(), &staged, sender, at, &dsip_mls::KeptKeys::new(), "member");
         let member = check_commit_leaves(&described);
         (if hub["valid"] == true { json!("accept") } else { hub["code"].clone() }, member.get("code").cloned().unwrap_or(json!("accept")), described)
     };
@@ -722,7 +722,7 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
     let processed = bg.process_message(bob_dev.provider(), pm).unwrap();
     let Sender::Member(sender) = *processed.sender() else { panic!("a member's commit") };
     let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { panic!("not a commit") };
-    let described = dsip_mls::commit_leaves(bg.public_group(), &staged, sender, &ctx, "member");
+    let described = dsip_mls::commit_leaves(bg.public_group(), &staged, sender, &ctx, &dsip_mls::KeptKeys::new(), "member");
     assert_eq!(described["updates"][0]["before"], json!({"identity": bob, "device": bob_dev.did()}));
     assert_eq!(described["updates"][0]["after"], json!({"identity": bob, "device": other, "delegation": "valid"}));
     assert_eq!(check_commit_leaves(&described)["code"], "commit-leaf-replaced");
@@ -743,7 +743,7 @@ fn leaves_that_are_no_longer_live_are_told_apart_on_real_mls() {
     ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
     let bobs = |at: i64, resolver: &StaticResolver| {
-        dsip_mls::lapsed_leaves(&ag, &Context::new(at, resolver)).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap()
+        dsip_mls::lapsed_leaves(&ag, &Context::new(at, resolver), &dsip_mls::KeptKeys::new()).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap()
     };
     let expires = NOW + 7 * 86400;
 
@@ -762,7 +762,7 @@ fn leaves_that_are_no_longer_live_are_told_apart_on_real_mls() {
         &ulid(72), &bob, &bob_dev.did(), NOW + 10, "lost", NOW + 10), &bob_id, &bob_id.kid());
     let mut ctx = Context::new(NOW + 20, &resolver);
     ctx.revocations = vec![revocation.clone()];
-    let of = |ctx: &Context| dsip_mls::lapsed_leaves(&ag, ctx).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap();
+    let of = |ctx: &Context| dsip_mls::lapsed_leaves(&ag, ctx, &dsip_mls::KeptKeys::new()).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap();
     assert_eq!(of(&ctx)["state"], "revoked");
     assert_eq!(lapsed_leaf(&of(&ctx))["propose"], true);
     let mut ctx = Context::new(expires + 60, &resolver);

@@ -150,6 +150,8 @@ pub struct Held<'a> {
     pub previous: Option<&'a Value>,
     /// The group id (base64url) of the personal group this device holds (M§7.1, spec-gap 225).
     pub personal: Option<&'a str>,
+    /// The retired keys this device kept for the identities of its groups (M§6.2, spec-gap 228): `None` is none.
+    pub kept: Option<&'a dsip_mls::KeptKeys>,
 }
 
 /// [`process_with_tree()`], with what the host holds: the leaves of the epoch before, and its personal group.
@@ -284,7 +286,10 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 // subject did not sign for that device and key, that replaces a leaf with another's, or that comes
                 // from such a leaf. A delegation that has run out is no reason: members share no clock, and the hub
                 // ordered the commit. Such a leaf is in the group, unauthenticated
-                let described = dsip_mls::commit_leaves(group.public_group(), &staged, idx, ctx, "member");
+                // (2.0, spec-gap 228) a delegation under a key its subject retired is judged against the keys this device
+                // kept: lapsed under one of them, and not its subject's under a key the device never held
+                let no_keys = dsip_mls::KeptKeys::new();
+                let described = dsip_mls::commit_leaves(group.public_group(), &staged, idx, ctx, held.kept.unwrap_or(&no_keys), "member");
                 let v = dsip_messaging::checks::check_commit_leaves(&described);
                 if v["verdict"] != "accept" {
                     return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
@@ -306,7 +311,7 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                     return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
                 }
             }
-            let rc = dsip_messaging::checks::check_roster_change(&dsip_mls::roster_change(group, &staged, ctx, &sender));
+            let rc = dsip_messaging::checks::check_roster_change(&dsip_mls::roster_change(group, &staged, ctx, held.kept.unwrap_or(&dsip_mls::KeptKeys::new()), &sender));
             if rc["verdict"] != "accept" {
                 // M§7.3 (spec-gap 126): every member enforces the roster rules itself; a commit failing them is not merged
                 return Ok(Outcome::Dropped(format!("commit refused: {}", rc["code"])));

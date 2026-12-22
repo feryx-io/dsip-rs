@@ -9,6 +9,23 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A delegation under a key its subject retired is lapsed where the key was kept** (M§6.2 "How a delegation
+  stands", DSIP spec-gap 228). New pinned check `leaf-delegation` (`dsip_messaging::checks::leaf_delegation`):
+  from whether a delegation binds its leaf, which of the subject's keys signed it, and whether it has run out or
+  been revoked, it gives the `valid`, `lapsed` or `invalid` that `commit-leaves` and `external-join-from` take.
+  `lapsed-leaf` gains the state `rotated`: removal at once when the rotation's reason is `compromised` or `lost`,
+  otherwise 7 days after the rotation. `dsip-mls`: `KeptKey` and `KeptKeys` are the retired keys a device kept;
+  `commit_leaves`, `roster_change`, `describe_group_info` and `lapsed_leaves` take them (breaking: one more
+  argument), and a leaf's standing goes through the pinned check. A leaf a commit brings whose delegation is under
+  a kept key is `lapsed` (before: `invalid`, so the commit was not merged); one under a key the device never held
+  stays `invalid`. `lapsed_leaves` lists a leaf under a kept key as `rotated`, and once more as `revoked` or
+  `expired` when that applies too. `dsip-messaging-device`: new module `verified_keys`; `Messenger::add_document`
+  keeps a signing key the document held before named and the new one does not, with the device's state
+  (`verified_keys` in `Messenger::state`), for as long as the device holds a group the identity is in;
+  `Messenger::hold_key_rotation` takes a `key-rotation` record signed by a key the device verified for its
+  subject, for the rotation's reason and time; the device proposes the removal of a leaf under a retired key as the
+  check says. `Held` gains `kept` (breaking for a struct literal). A hub keeps no retired keys.
+
 - **A successor group does not wait for every member** (M§7.5: "a successor may omit members"; "a member whose
   devices are all away is re-added when one returns"; DSIP spec-gap 229). A successor is created once every member
   has granted, or 30 s after the creator's first introduction with at least one grant held

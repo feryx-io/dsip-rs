@@ -55,7 +55,7 @@ fn personal(by: &Device, id: u8, successor_of: Option<&str>, others: &[&Device],
 }
 
 fn welcome(d: &Device, me: &str, w: &[u8], held: Option<&str>, ctx: &Context) -> Outcome {
-    process_in_epoch(d, None, "welcome", w, None, Held { previous: None, personal: held }, ctx, me).unwrap()
+    process_in_epoch(d, None, "welcome", w, None, Held { previous: None, personal: held, kept: None }, ctx, me).unwrap()
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn a_commit_that_adds_another_identitys_leaf_to_the_personal_group_is_not_merged
 
     let kp = authenticate_key_package(&alice.key_package().unwrap(), phone.provider(), &ctx).unwrap().0;
     let (commit, _, _) = pg.add_members(phone.provider(), &phone.signer(), &[kp]).unwrap();
-    let h = Held { previous: None, personal: Some(&held) };
+    let h = Held { previous: None, personal: Some(&held), kept: None };
     let out = process_in_epoch(&laptop, Some((&mut lg, &conversation, "personal")), "handshake", &bytes(&commit), None, h, &ctx, &bob).unwrap();
     assert!(dropped_with(&out, "personal-foreign-leaf"), "{out:?}");
     assert_eq!(lg.epoch(), epoch, "the commit is not merged");
