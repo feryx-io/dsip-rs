@@ -179,9 +179,8 @@ impl Wakes {
             !of.is_empty()
         });
         let Some(path) = self.schedule_store() else { return };
-        let tmp = path.with_extension("tmp");
         let v = serde_json::json!({"schedules": self.schedules.to_json(), "identities": self.schedule_of, "credentials": self.bundles});
-        let write = serde_json::to_vec(&v).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, &path));
+        let write = serde_json::to_vec(&v).map_err(std::io::Error::other).and_then(|b| crate::files::write_atomically(&path, &b));
         if let Err(e) = write {
             tracing::warn!("wake: writing {}: {e}", path.display());
         }
@@ -244,8 +243,7 @@ impl Wakes {
 
     fn persist(&self) {
         let Some(path) = &self.store else { return };
-        let tmp = path.with_extension("tmp");
-        let write = serde_json::to_vec(&self.records).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, path));
+        let write = serde_json::to_vec(&self.records).map_err(std::io::Error::other).and_then(|b| crate::files::write_atomically(path, &b));
         if let Err(e) = write {
             tracing::warn!("wake: writing {}: {e}", path.display());
         }

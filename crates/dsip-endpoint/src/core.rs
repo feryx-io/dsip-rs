@@ -188,7 +188,20 @@ pub struct ContactFile {
     /// Spec: P§12.1, P§12.5. Impl: see [`Core::load_contacts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_secret: Option<String>,
+    /// The ids of introductions received → their `expires_at`: each is received once, across a restart too.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235). A file written before it was kept has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub introductions_seen: BTreeMap<String, i64>,
+    /// The ids tracked for the replay window, each with when it may be forgotten ([`Core::replay_ids`]).
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235). A file written before it was kept has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay_ids: Vec<(String, i64)>,
 }
+
+/// How many replay ids [`Core::replay_ids`] gives; past it the ones to be forgotten first are left out.
+const REPLAY_IDS_KEPT: usize = 10_000;
 
 /// What the core hands back to its host.
 #[derive(Debug, serde::Serialize)]
@@ -841,6 +854,10 @@ impl Core {
         self.ep.contacts.requests = file.requests.clone();
         self.ep.contacts.pending_sent = file.pending_sent.clone();
         self.ep.contacts.tokens = file.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        // §12.9 (2.0, spec-gap 235): what this endpoint refuses a second time, it refuses after a restart too
+        self.ep.contacts.introductions_seen = file.introductions_seen.clone();
+        self.ep.contacts.forget_introductions(self.ep.now);
+        self.restore_replay_ids(file.replay_ids.clone());
         self.grant_frames = file.grant_frames.clone();
         if let Some(k) = &file.presence_keys {
             self.ep.keys = k.clone();
@@ -962,7 +979,47 @@ impl Core {
                 Some(_) => self.presence_secret_mark(),
                 None => self.presence_secret.clone(),
             },
+            introductions_seen: self.ep.contacts.introductions_seen.iter().filter(|(_, until)| **until > self.ep.now).map(|(k, t)| (k.clone(), *t)).collect(),
+            replay_ids: self.replay_ids(),
         }
+    }
+
+    /// The ids tracked for the replay window, each with when it may be forgotten, for a host that keeps them across a
+    /// restart: in [`ContactFile::replay_ids`], or on their own where that file is not written after every frame.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
+    /// Impl (DSIP spec-gap 235): kept, rather than refusing for 300 s what was issued before the start: a device that a
+    /// wake started is there to take an invite issued before it.
+    pub fn replay_ids(&self) -> Vec<(String, i64)> {
+        let mut ids: Vec<(String, i64)> = self.seen.entries().into_iter().filter(|(_, forget_at)| *forget_at >= self.ep.now).collect();
+        if ids.len() > REPLAY_IDS_KEPT {
+            ids.sort_by_key(|(_, forget_at)| std::cmp::Reverse(*forget_at));
+            ids.truncate(REPLAY_IDS_KEPT);
+        }
+        ids
+    }
+
+    /// Take back [`Core::replay_ids`].
+    pub fn restore_replay_ids(&mut self, ids: Vec<(String, i64)>) {
+        let now = self.ep.now;
+        self.seen.restore(ids.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
+    }
+
+    /// The replay ids were kept and cannot be read: for 300 s, what was issued before now is refused `replay-window`.
+    ///
+    /// Spec: §12.9 (2.0, spec-gap 235).
+    pub fn replay_ids_lost(&mut self) {
+        self.seen.start_again_at(self.ep.now);
+    }
+
+    /// Start telling, by [`Core::replay_ids_changed`], when the replay ids changed.
+    pub fn follow_replay_ids(&mut self) {
+        self.seen.follow_new();
+    }
+
+    /// Whether an id was recorded since the last call (after [`Core::follow_replay_ids`]).
+    pub fn replay_ids_changed(&mut self) -> bool {
+        !self.seen.take_new().is_empty()
     }
 
     // ------------------------------------------------------------ driving
@@ -975,6 +1032,7 @@ impl Core {
             return Ok(vec![]);
         }
         let em = self.ep.step(&Event::Advance { advance: delta });
+        self.ep.contacts.forget_introductions(now);
         let mut out = self.handle(em, now)?;
         // Frames that waited too long are verified with what the core holds.
         let (late, waiting): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held).into_iter().partition(|h| now - h.since >= RESOLVE_WAIT_S);
