@@ -227,7 +227,8 @@ fn first_contact_and_any_object_sent() {
     assert!(m.hold_key_record(&bob.record_b64()));
     let intro: Value = serde_json::to_value(m.introduce(&bob.did(), "lunch?", false, NOW as f64).unwrap()).unwrap();
     let notice = wire::payload_of(&Envelope::from_frame(intro["send"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(notice["introductions_sent"], json!([intro["id"]]));
+    assert_eq!(notice["introductions"], json!([{"id": intro["id"], "to": bob.did()}]), "M§5.7: with the identity it goes to");
+    assert!(notice.get("introductions_sent").is_none());
     let deposit = m.first_contact_frame("did:key:bobs-mailbox", "introduction", &bob.did(), intro["envelope"].as_str().unwrap(), NOW as f64);
     let item = json!({"cursor": "c1", "class": "introduction", "envelope": wire::payload_of(&Envelope::from_frame(&deposit).unwrap()).unwrap()["envelope"]});
     // bob's side reads it as a request, its purpose opened with his identity key

@@ -1226,7 +1226,13 @@ impl Endpoint {
         let by = self.identity_of(&m.from).to_string();
         let session = m.session.clone().unwrap_or_default();
         let follows = self.contacts.grants_held.get(&session).is_some_and(|g| g.identity == by && g.valid_until > self.now);
-        if self.contacts.pending_sent.remove(&session).is_none() {
+        // §19.4 (spec-gap 239): the answer to an introduction is the introduced identity's: the identity the
+        // introduction was sent to, or the one the device it was sent to acts for. From anyone else the grant names
+        // nothing, and the request stays pending.
+        let answers = self.contacts.pending_sent.get(&session).is_some_and(|to| self.identity_of(to) == by);
+        if answers {
+            self.contacts.pending_sent.remove(&session);
+        } else {
             if !follows {
                 self.emit(Emission::Drop(DropReason::UnknownIntroduction));
                 return;
