@@ -235,7 +235,7 @@ pub fn check_semantic(payload: &Value, ctx: &SemanticContext) -> Verdict {
 
 /// Check 5 — registry membership with fallback. Never rejects; yields `effective` and `warnings`.
 ///
-/// Spec: §15.1, §14.3, §12.10.
+/// Spec: §15.1, §14.3, §12.10, §9.3.
 pub fn registry_effects(payload: &Value) -> Map<String, Value> {
     let t = payload.get("type").and_then(Value::as_str).unwrap_or("");
     let mut eff = Map::new();
@@ -267,6 +267,14 @@ pub fn registry_effects(payload: &Value) -> Map<String, Value> {
             if !PRESENCE_STATES.contains(&st) {
                 warnings.push("presence-state-unknown".into());
             }
+        }
+    }
+    if t == "subscribe" {
+        // §9.3 (spec-gap 238): a class not in the registry is accepted (registries grow) and contributes nothing;
+        // one warning however many are named
+        let events = payload.get("events").and_then(Value::as_array);
+        if events.into_iter().flatten().filter_map(Value::as_str).any(|e| !SUBSCRIPTION_EVENTS.iter().any(|(n, _)| *n == e)) {
+            warnings.push("event-unknown".into());
         }
     }
     if t == "publish" {
