@@ -16,7 +16,7 @@
 // a call to someone bound elsewhere goes through the relay their hint names), Messaging Profile M§4.2 (the mailbox a
 // did:dsip identity names in its hint, and the peer's found the same way), M§4.3 (bound with a verified hello), M§7.2
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
-// saved together after each step).
+// stored together at each step, before what the step made is sent).
 
 import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
@@ -483,8 +483,9 @@ function renderRelay(text, state) {
 // ---------------------------------------------------------------- persistence
 
 let lastPersist = Promise.resolve();
-/** The latest write of the Messenger's state after a step (for tests: `window.dsip.saved`). */
-let lastMessengerSave = Promise.resolve();
+/** The Messenger's steps, one after another ([`driveMailbox`]): each stores the Messenger's state, then sends. It
+ *  settles once every step asked for so far is done, and never rejects (for tests: `window.dsip.saved`). */
+let messengerQueue = Promise.resolve();
 /** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. */
 function persist() {
   lastPersist = store.set(key('engine.contacts'), engine.contactsFile());
@@ -1195,8 +1196,7 @@ async function recordLeg(leg) {
     reason: end ? end.reason : leg.uiReason, media: leg.answered ? leg.media : undefined, evidence };
   try {
     const out = messenger.call_record(keeper, input, now());
-    if (out.frames.length) await driveMailbox(out.frames.map((f) => ({ send: f })));
-    else await store.set(key('messenger'), JSON.parse(messenger.save()));
+    await driveMailbox(out.frames.map((f) => ({ send: f })));   // with no frame, the held record is stored
     const record = /** @type {CallRecord} */ (out.record);
     log(`call record for ${short(leg.session)}: ${record.outcome}, ended ${record.ended_by}${record.reason ? ` (${record.reason})` : ''}, ${evidence.length} frame hashes; ${out.frames.length ? 'sent to the record-keeper' : `held (${messenger.held_records()}): no conversation with the record-keeper yet`}`, 'C§9');
   } catch (e) { log(`✗ call record for ${short(leg.session)}: ${e.message || e}`, 'C§9'); }
@@ -1818,7 +1818,7 @@ function heldGrantFrames() {
 }
 
 /** Start (or restart) the messaging device: a `Messenger` on this identity's mailbox (M§4.2), bound with our hello
- *  (M§4.3); its state is restored from storage and saved after every step (spec-gap 44). */
+ *  (M§4.3); its state is restored from storage and stored at every step, before the step's frames go (spec-gap 44). */
 let messagingStart = null;   // a restart asked for twice in quick succession (relay and mailbox settings) starts once
 function startMessaging() {
   clearTimeout(messagingStart);
@@ -1902,17 +1902,43 @@ async function startMessagingNow() {
   log(`messaging: mailbox ${mb.uri} (${short(mb.did)})`, 'M§4.2');
 }
 
-/** Act on what the Messenger returned (its emissions, or frames): send frames to the mailbox, log and render
- *  events, then save its state (MLS and delivery state together, spec-gap 44). */
-async function driveMailbox(list) {
+/** Act on what the Messenger returned (its emissions, or frames): store its state (MLS and delivery state together,
+ *  spec-gap 44), then send the frames to the mailbox, and log and render the events. Resolves once that is done.
+ *
+ *  Impl: the state is stored before anything the Messenger made from it is sent. A page that goes away between the
+ *  two comes back holding what it had sent: an MLS state one message behind what left would encrypt the next message
+ *  under a ratchet generation already used, and its receivers drop that. So the frames wait for the write, and the
+ *  calls are served one at a time, in the order they were made: a caller's frames go out in the order it made them,
+ *  and after those of every call made before it. A write is of the Messenger's state when its turn comes, never of
+ *  an earlier one, so storage never goes back. A Messenger stopped while a call waited (messaging restarted, or the
+ *  device became a recorder) is not stored over its successor, and neither its frames nor its events are acted on.
+ *  A page that goes away after the write and before the send holds a deposit its mailbox never saw: the next
+ *  binding sends what is pending again (M§9.3). */
+function driveMailbox(list) {
   const m = messenger;
-  // M§6.4: a ratchet tree goes up before the deposit that names it; a deposit whose tree did not go up is not sent
-  // Impl: with nothing to upload this stays synchronous up to the sends, as it was before trees: a caller's frames
-  // go out in the order it made them, and the Messenger cannot be stopped between its emissions and their sending
+  const step = messengerQueue.then(() => driveNow(m, list));
+  messengerQueue = step.catch(() => {});
+  return step;
+}
+
+/** Store the state of the Messenger `m`, if it is still the one running: whether it is. Every write of the
+ *  Messenger's state is made here, from the queue, one at a time. */
+async function storeMessenger(m) {
+  if (m !== messenger) return false;
+  if (m) await store.set(key('messenger'), JSON.parse(m.save()));
+  return m === messenger;
+}
+
+/** One step of [`driveMailbox`], at its turn. */
+async function driveNow(m, list) {
+  if (!(await storeMessenger(m))) return;
+  // M§6.4: a ratchet tree goes up before the deposit that names it; a deposit whose tree did not go up is not sent.
+  // What the uploads changed (a tree that went up, a commit discarded because its tree did not) is stored before
+  // the deposits go
   let trees = { skip: new Set(), events: [] };
   if (m?.tree_uploads().length) {
     trees = await uploadTrees();
-    if (m !== messenger) return;   // stopped while a tree went up: its deposits are not sent
+    if (!(await storeMessenger(m))) return;   // stopped while a tree went up: its deposits are not sent
   }
   const unsent = (frame) => trees.skip.has(payloadOf(frame).id);
   list = [...list, ...trees.events];
@@ -1934,8 +1960,6 @@ async function driveMailbox(list) {
     else if (e.successor_due) successorDue(e.successor_due);
     for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i].pred(e)) waiters.splice(i, 1)[0].resolve(e);
   }
-  // a messenger stopped meanwhile (messaging restarted, or the device became a recorder) is not saved over its successor
-  if (m && m === messenger) { lastMessengerSave = store.set(key('messenger'), JSON.parse(m.save())); await lastMessengerSave; }
   // M§6.4: a welcome or a GroupInfo that named its ratchet tree waits for it
   if (m && m === messenger) for (const f of m.tree_fetches()) if (!treeFetching.has(f.sha256)) fetchTree(f);
   renderMessages();
@@ -2764,7 +2788,7 @@ function renderMessages() {
   }
   $('set-record-keeper-save').onclick = () => setRecordKeeper($('set-record-keeper').value.trim());
   $('btn-become-keeper').onclick = becomeRecordKeeper;
-  $('set-read-disclosed').onchange = async (e) => { settings.read_disclosed = e.target.checked; await saveSettings(); if (messenger) { messenger.set_read_disclosed(settings.read_disclosed, now()); await store.set(key('messenger'), JSON.parse(messenger.save())); } log(`read receipts ${settings.read_disclosed ? 'disclosed to the conversation' : 'kept to your own devices'}`, 'M§10.5'); };
+  $('set-read-disclosed').onchange = async (e) => { settings.read_disclosed = e.target.checked; await saveSettings(); if (messenger) { messenger.set_read_disclosed(settings.read_disclosed, now()); await driveMailbox([]); } log(`read receipts ${settings.read_disclosed ? 'disclosed to the conversation' : 'kept to your own devices'}`, 'M§10.5'); };
   $('set-network-save').onclick = async () => {
     settings.relay = $('set-relay').value.trim();
     try { settings.ice = $('set-ice').value.trim() ? JSON.parse($('set-ice').value) : undefined; } catch { return alert('ICE servers must be a JSON array'); }
@@ -2844,8 +2868,9 @@ function renderMessages() {
     contactStatus: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.status').textContent || null,
     requests: () => engine.requests(),
     messageRequests: () => (messenger ? messenger.requests() : {}),   // M§14.1: introductions delivered through the mailbox
-    // resolves once the latest contact-file write and the Messenger's latest state are in storage
-    saved: () => Promise.all([lastPersist, lastMessengerSave]).then(() => {}),
+    // resolves once the latest contact-file write is in storage and every step of the Messenger asked for so far is
+    // done: its state stored, then its frames sent
+    saved: () => Promise.all([lastPersist, messengerQueue]).then(() => {}),
     links: () => links.map((l) => l.url),
     note: () => $('call-note').textContent,
     mode: () => $('call-mode').textContent,

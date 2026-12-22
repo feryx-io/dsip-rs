@@ -9,6 +9,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The browser client stores its messaging state before it sends** (`web/app.js`, spec-gap 44). `driveMailbox`
+  serves its calls one at a time, in the order they were made: each stores the `Messenger`'s state, waits for the
+  write, and only then sends the frames and acts on the events. A stopped `Messenger` is neither stored nor sent
+  for. `window.dsip.saved()` resolves once every step asked for so far is done. `web/test/messaging.mjs` holds the
+  write back and checks that nothing is deposited meanwhile, and that the peer reads what is sent after a reload.
+
 - **The member's device vouches for a successor's creator, not its mailbox** (M§7.5, M§14.2, DSIP spec-gap 226,
   replacing spec-gap 61's exemption). The mailbox machine gives `successor_of` no weight on a `welcome` or a
   `key-package-fetch`: a successor's creator presents a grant, as for any add, and so `dsip-mailbox` answers
