@@ -31,6 +31,17 @@ try {
   await alice.page.fill('#contact-did', bob.did);
   await submit(alice.page, 'contact-add');
   await alice.page.waitForSelector('#contact-list li .name:text("Bob")');
+  // §7.2 (DSIP spec-gap 246): a did:dsip has one spelling; what a person types in another case is lowercased before
+  // it is a DID, and what is not a did:dsip in any case is not added
+  const typed = async (did) => {
+    await alice.page.fill('#contact-name', 'Bob');
+    await alice.page.fill('#contact-did', did);
+    await submit(alice.page, 'contact-add');
+    await alice.page.waitForFunction(() => document.getElementById('contact-did').value === '');
+    return JSON.stringify(await alice.page.evaluate(() => window.dsip.contacts()));
+  };
+  check('a did:dsip typed in upper case is the same contact, in its one spelling', (await typed(`  did:dsip:${bob.did.slice(9).toUpperCase()} `)) === JSON.stringify([bob.did]));
+  check('a did:dsip of another length is not added', (await typed(bob.did.slice(0, -1))) === JSON.stringify([bob.did]));
   await alice.page.click('#contact-list li button:text("Call")');
   await alice.page.waitForSelector('#view-call:not(.hidden)');
   check('Alice: call screen names the callee and shows a basis line', (await alice.page.textContent('#call-peer-did')) === bob.did && (await alice.page.textContent('#call-basis')).length > 0,

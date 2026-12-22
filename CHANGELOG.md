@@ -9,6 +9,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A `did:dsip` has one spelling** (§7.2, §10.2, DSIP spec-gap 246): `did:dsip:`, 52 characters of `a`–`z` and
+  `2`–`7`, then any number of `:`-separated extensions, each one or more of `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `%`,
+  `_`, `-`. `dsip-core`: `did::did_dsip_spelling_holds` is that test, of the string as written (other methods are
+  not judged). `did::split_did_url` refuses a `kid` whose DID begins `did:dsip:` in another spelling, so the
+  envelope is `kid-invalid` at stage 3 wherever an envelope is verified (relay, mailbox, node, push, endpoint, the
+  credentials a message carries). `did::record_keys` and `KeyRecords::get` compare the DID with the base32
+  computed from the record as strings. Before, both lowercased the DID first, and an envelope whose `kid` and
+  `from` were consistently in upper case verified, its identity reported as written. The schemas' `did` (core,
+  messaging, wake) and the wake key refuse another spelling in every DID-valued member (`schema-invalid`); they
+  come with `spec/`. An ill-spelled `from` under a well-spelled `kid` stays `signer-mismatch`.
+  - Browser client: a DID typed or pasted as a contact, a device or the mailbox's DID is trimmed and, when it is a
+    `did:dsip` in any case, lowercased (its prefix and 52 characters) before it is used (§8.1 rule 1: input is
+    normalized). A `did:dsip` contact or device that is not in the one spelling after that is not added.
+  - `spec/` moves to the DSIP commit with the spec-gap 246 vectors (3,064).
 - **The answer to an introduction is the introduced identity's** (§19.4 "Outcomes", M§5.7, M§14.1, DSIP spec-gap
   239). `dsip-session`: a `grant` whose `session` names an introduction this endpoint sent answers it only when its
   signer acts for the identity the introduction was sent to (its `to`, or the identity the device in `to` acts
