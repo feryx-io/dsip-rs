@@ -9,6 +9,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A successor group does not wait for every member** (M§7.5: "a successor may omit members"; "a member whose
+  devices are all away is re-added when one returns"; DSIP spec-gap 229). A successor is created once every member
+  has granted, or 30 s after the creator's first introduction with at least one grant held
+  (`dsip_messaging_device::messenger::SUCCESSOR_WAIT_S`); with no grant from anyone it keeps waiting.
+  `dsip-messaging-device`: `SuccessorGrants` gains `granted`, `create` and `left_out`; `Messenger::create_successor`
+  remembers, with the state, the members of the last roster it had no KeyPackage for; `Messenger::successor_grants`
+  reports on those once the successor exists, and `Messenger::successor_add` adds the ones that granted with an
+  ordinary Add commit. A member found in the successor is not added again, and a device that converged on another
+  successor adds no one and forgets the list. `successors_waiting_on` names such a successor too. `dsip-messenger`:
+  `Messenger::successor` creates the successor when the engine says so, then adds the rest when a grant arrives and
+  with the outage backoff (`Output::SuccessorAdding`; `Output::SuccessorWaiting` is said again for the members left
+  out). `dsip-msg` prints `SUCCESSOR adding group=… of=… members=…`. `dsip-wasm` binds `successor_add`; the browser
+  client (`web/app.js`) does the same as `dsip-messenger`, and acts on a grant for a successor after a reload too.
+
 - **The browser client stores its messaging state before it sends** (`web/app.js`, spec-gap 44). `driveMailbox`
   serves its calls one at a time, in the order they were made: each stores the `Messenger`'s state, waits for the
   write, and only then sends the frames and acts on the events. A stopped `Messenger` is neither stored nor sent

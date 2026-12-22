@@ -393,6 +393,12 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// M§7.5 (spec-gap 226): per dead group this device re-forms, the members it sent a sealed introduction naming
     /// the group, with the introduction's `expires_at`.
     successor_asked: BTreeMap<String, BTreeMap<String, i64>>,
+    /// M§7.5: per dead group this device re-forms, when its first introduction naming the group was made
+    /// ([`SUCCESSOR_WAIT_S`] counts from it).
+    successor_first_ask: BTreeMap<String, i64>,
+    /// M§7.5: per dead group, the successor this device created without some members of the last roster, and those
+    /// members ("a member whose devices are all away is re-added when one returns").
+    successor_left_out: BTreeMap<String, LeftOut>,
     want_live: bool,
     gap_timeout: i64,
     /// History (M§12): archive keys and join epochs, what to archive, records held until their key arrives.
@@ -559,6 +565,8 @@ impl<S: Store> Messenger<S> {
             vouched: serde_json::from_value(st["vouched"].clone()).unwrap_or_default(),
             blocked: serde_json::from_value(st["blocked"].clone()).unwrap_or_default(),
             successor_asked: serde_json::from_value(st["successor_asked"].clone()).unwrap_or_default(),
+            successor_first_ask: serde_json::from_value(st["successor_first_ask"].clone()).unwrap_or_default(),
+            successor_left_out: serde_json::from_value(st["successor_left_out"].clone()).unwrap_or_default(),
             want_live: false,
             gap_timeout: dsip_messaging::client::GAP_TIMEOUT_S,
             history: History::default(),
@@ -646,7 +654,7 @@ impl<S: Store> Messenger<S> {
         let tree_uploads: serde_json::Map<String, Value> =
             self.tree_uploads.iter().map(|(sha, u)| (sha.clone(), json!({"tree": b64(&u.tree), "uri": u.uri, "deposits": u.deposits}))).collect();
         let adds_waiting: serde_json::Map<String, Value> = self.adds_waiting.iter().map(|(g, op)| (g.clone(), op.to_json())).collect();
-        json!({
+        let mut st = json!({
             "adds_waiting": adds_waiting,
             "tree_uploads": tree_uploads, "trees_uploaded": self.trees_uploaded,
             "tree_wait": self.tree_wait, "rejoin_wait": self.rejoin_wait, "group_info_tree": self.group_info_tree,
@@ -661,7 +669,11 @@ impl<S: Store> Messenger<S> {
             "records_held": self.records_held, "records": self.records, "recording_accepted": self.recording_accepted, "leaving": self.leaving,
             "roster_log": self.roster_log, "forgotten": self.forgotten, "group_records": self.group_records, "rejoin_held": self.rejoin_held,
             "joining": self.joining.iter().map(|(g, j)| (g.clone(), j.to_json())).collect::<serde_json::Map<_, _>>(),
-        })
+        });
+        // M§7.5: a successor waited for, and the members one was created without (set apart: `json!` takes no more keys)
+        st["successor_first_ask"] = json!(self.successor_first_ask);
+        st["successor_left_out"] = json!(self.successor_left_out);
+        st
     }
 
     /// Seconds a seq gap may stay open before the group counts as lost (M§6.5, spec-gap 69).
@@ -841,6 +853,10 @@ impl<S: Store> Messenger<S> {
     /// group's last roster from `key_packages` (`{identity: key-packages answer}`, each fetched with the grant held
     /// from that member, M§7.5 spec-gap 226: [`Messenger::successor_grants`] says which are still to come). When this device already converged on a successor, that one is used. The pending items
     /// follow once the successor holds its members (M§9.4). Frames.
+    ///
+    /// A member of the last roster that `key_packages` has nothing usable for is left out (M§7.5: a successor may omit
+    /// members) and remembered with the state: [`Messenger::successor_grants`] names it from then on, and
+    /// [`Messenger::successor_add`] adds it.
     pub fn create_successor(&mut self, dead: &str, key_packages: &BTreeMap<String, Value>, now: f64) -> Result<Vec<String>, Error> {
         let now_i = now as i64;
         self.track_rosters();
@@ -858,11 +874,17 @@ impl<S: Store> Messenger<S> {
         let (conversation, kind) = self.convs.get(dead).map(|c| (c.conversation.clone(), c.kind.clone())).ok_or_else(|| Error::from("not a member of that group"))?;
         let mut kps = vec![];
         let mut grants = vec![];
+        let mut left_out = BTreeSet::new();
+        let mut first = None;
         for peer in &peers {
-            if let Some(answer) = key_packages.get(peer) {
-                kps.extend(self.pick_key_packages(peer, answer, now_i).unwrap_or_default());
-                grants.extend(self.grants_held.get(peer).cloned());
+            let picked = key_packages.get(peer).map(|answer| self.pick_key_packages(peer, answer, now_i).unwrap_or_default()).unwrap_or_default();
+            if picked.is_empty() {
+                left_out.insert(peer.clone()); // M§7.5: omitted, and added when a device of it can be
+                continue;
             }
+            first.get_or_insert_with(|| peer.clone());
+            kps.extend(picked);
+            grants.extend(self.grants_held.get(peer).cloned());
         }
         let (gid, frames) = self.new_group_for(Some(conversation), &kind, Some(dead), now_i)?;
         let peer = self.convs.get(dead).and_then(|c| c.peer.clone());
@@ -870,13 +892,22 @@ impl<S: Store> Messenger<S> {
             c.peer = peer;
         }
         let decisions = self.successors.created(&gid, dead);
-        self.successor_asked.remove(dead);
+        self.successor_first_ask.remove(dead);
+        if left_out.is_empty() {
+            self.successor_asked.remove(dead);
+        } else {
+            // what the members left out were asked stays: they are not asked again while it lives
+            if let Some(asked) = self.successor_asked.get_mut(dead) {
+                asked.retain(|peer, _| left_out.contains(peer));
+            }
+            self.successor_left_out.insert(dead.to_string(), LeftOut { group: gid.clone(), members: left_out });
+        }
         let moved = self.handover.remove(dead).unwrap_or_default();
         self.handover.entry(gid.clone()).or_default().extend(moved);
         if kind == "personal" {
             self.personal = Some(gid.clone());
         }
-        let op = (!kps.is_empty()).then(|| Op::Add { peer: peers.first().cloned().unwrap_or_default(), kps, grants, device: None });
+        let op = (!kps.is_empty()).then(|| Op::Add { peer: first.unwrap_or_default(), kps, grants, device: None });
         let gi_id = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
         self.pending.insert(gi_id, Pending::GroupInfo { gid: gid.clone(), then: op });
         if kind == "personal" {
@@ -892,28 +923,100 @@ impl<S: Store> Messenger<S> {
         Ok(out)
     }
 
-    /// What creating the successor of `dead` still waits for (M§7.5, spec-gap 226): a mailbox gives `successor_of` no
-    /// weight, so each member the successor re-adds is fetched and welcomed with a live grant from it. Members this
-    /// identity holds none from are in `ask` (send each a sealed introduction, [`Messenger::introduce_successor`]) or,
-    /// once sent one that has not expired, in `waiting`. Both empty: the successor can be created.
+    /// Where the successor of `dead` stands with the members it re-adds (M§7.5, spec-gap 226): a mailbox gives
+    /// `successor_of` no weight, so each is fetched and welcomed with a live grant from it. Members this identity
+    /// holds none from are in `ask` (send each a sealed introduction, [`Messenger::introduce_successor`]) or, once
+    /// sent one that has not expired, in `waiting`; those it holds one from are in `granted`. `create` says whether
+    /// to create the successor now, with the members of `granted`.
+    ///
+    /// Once this device has created the successor, the same over the members it was created without (`left_out`):
+    /// those of `granted` are added with [`Messenger::successor_add`]. A member found in the successor is no longer
+    /// left out. When the device is no longer in the successor it created, or converged on another one, nobody is
+    /// left out any more and the list is forgotten.
+    ///
+    /// Impl: a successor is created once every member has granted, or 30 s after the first ask with at least one grant held; the rest are added as they grant (M§7.5 leaves when to create it to the creator; DSIP spec-gap 229).
     ///
     /// Impl (DSIP spec-gap 226): a grant counts as live while its `valid_until` is more than a minute ahead.
     pub fn successor_grants(&mut self, dead: &str, now: f64) -> SuccessorGrants {
         let now = now as i64;
         self.track_rosters();
         let mut out = SuccessorGrants::default();
-        if self.successors.successor(dead).is_some() {
-            return out;
-        }
-        let peers: Vec<String> = self.successors.roster(dead).into_iter().flatten().filter(|p| **p != self.keys.identity).cloned().collect();
+        let created = self.successors.successor(dead).is_some();
+        let peers: Vec<String> = if created {
+            let Some(group) = self.successor_created(dead, now) else { return out };
+            out.left_out = self.successor_left_out.get(dead).map(|l| l.members.iter().cloned().collect()).unwrap_or_default();
+            if self.committing(&group) {
+                return out; // one commit of this device's at a time in a group (M§6.5): asked again after it
+            }
+            out.left_out.clone()
+        } else {
+            self.successors.roster(dead).into_iter().flatten().filter(|p| **p != self.keys.identity).cloned().collect()
+        };
         for peer in peers {
             if self.grant_live(&peer, now + 60) {
+                out.granted.push(peer);
                 continue;
             }
             let asked = self.successor_asked.get(dead).and_then(|a| a.get(&peer)).is_some_and(|until| *until > now);
             if asked { out.waiting.push(peer) } else { out.ask.push(peer) }
         }
+        let waited = self.successor_first_ask.get(dead).is_some_and(|first| now >= first + SUCCESSOR_WAIT_S);
+        out.create = !created && ((out.ask.is_empty() && out.waiting.is_empty()) || (waited && !out.granted.is_empty()));
         out
+    }
+
+    /// The successor of `dead` this device created without some members, while it is the one the device converged on
+    /// and is in; the members now in it are no longer left out. Otherwise (M§7.5 "Converging": the device left it for
+    /// a lower one, or nobody is left out any more) the list is forgotten.
+    fn successor_created(&mut self, dead: &str, now: i64) -> Option<String> {
+        let group = self.successor_left_out.get(dead)?.group.clone();
+        let mine = self.successors.successor(dead) == Some(group.as_str()) && self.convs.contains_key(&group);
+        let members = self.member_identities(&group, now);
+        if let Some(l) = self.successor_left_out.get_mut(dead) {
+            l.members.retain(|m| mine && !members.contains(m));
+            if l.members.is_empty() {
+                self.successor_left_out.remove(dead);
+                self.successor_asked.remove(dead);
+                return None;
+            }
+        }
+        Some(group)
+    }
+
+    /// Whether a commit of this device's in `gid` is on its way or waits its turn (M§6.5): the group's GroupInfo
+    /// with what follows it, a commit not answered yet, or the rest of an add made over several commits.
+    fn committing(&self, gid: &str) -> bool {
+        self.adds_waiting.contains_key(gid)
+            || self.pending.iter().any(|(_, p)| matches!(p, Pending::Commit { gid: g, .. } | Pending::GroupInfo { gid: g, then: Some(_) } if g == gid))
+    }
+
+    /// Add members left out of the successor this device created for `dead` (M§7.5: "a member whose devices are all
+    /// away is re-added when one returns"), from `key_packages` (`{identity: key-packages answer}`, each fetched with
+    /// the grant held from that member): an ordinary Add commit in the successor, whose welcome the hub hands on with
+    /// the group's `successor_of` as it did the first ones. Only members [`Messenger::successor_grants`] names as
+    /// left out are added, and none that is in the successor already. The commit to deposit.
+    pub fn successor_add(&mut self, dead: &str, key_packages: &BTreeMap<String, Value>, now: f64) -> Result<String, Error> {
+        let now_i = now as i64;
+        let group = self.successor_created(dead, now_i).ok_or_else(|| Error::from("no member is left out of a successor this device created for that group"))?;
+        if self.committing(&group) {
+            return Err(Error::from("a commit of this device's is on its way in the successor"));
+        }
+        let left: Vec<String> = self.successor_left_out.get(dead).map(|l| l.members.iter().cloned().collect()).unwrap_or_default();
+        let mut kps = vec![];
+        let mut grants = vec![];
+        let mut first = None;
+        for peer in left {
+            let Some(answer) = key_packages.get(&peer) else { continue };
+            let picked = self.pick_key_packages(&peer, answer, now_i).unwrap_or_default();
+            if picked.is_empty() {
+                continue;
+            }
+            kps.extend(picked);
+            grants.extend(self.grants_held.get(&peer).cloned());
+            first.get_or_insert(peer);
+        }
+        let peer = first.ok_or_else(|| Error::from("no KeyPackage of a member left out"))?;
+        self.propose_add(&group, &Op::Add { peer, kps, grants, device: None }, now_i)
     }
 
     /// A sealed introduction to `target`, a member of the dead group `dead`, whose sealed plaintext names that group
@@ -923,6 +1026,7 @@ impl<S: Store> Messenger<S> {
     pub fn introduce_successor(&mut self, target: &str, dead: &str, purpose: &str, now: f64) -> Result<Introduction, Error> {
         let intro = self.introduce_sealing(target, purpose, false, None, Some(dead), now)?;
         self.successor_asked.entry(dead.to_string()).or_default().insert(target.to_string(), now as i64 + INTRODUCTION_TTL_S);
+        self.successor_first_ask.entry(dead.to_string()).or_insert(now as i64);
         Ok(intro)
     }
 
@@ -930,13 +1034,20 @@ impl<S: Store> Messenger<S> {
     pub fn successor_ask_failed(&mut self, dead: &str, target: &str) {
         if let Some(a) = self.successor_asked.get_mut(dead) {
             a.remove(target);
+            if a.is_empty() {
+                // nothing has gone out for this group after all: the wait starts with the first that does
+                self.successor_first_ask.remove(dead);
+            }
         }
     }
 
-    /// The dead groups whose successor waits for a grant from `by` (M§7.5, spec-gap 226): a grant from it arrived, so
-    /// the host tries each again.
+    /// The dead groups whose successor waits for a grant from `by` (M§7.5, spec-gap 226): not created yet and `by`
+    /// was asked, or created by this device without `by`. A grant from it arrived, so the host tries each again.
     pub fn successors_waiting_on(&self, by: &str) -> Vec<String> {
-        self.successor_asked.iter().filter(|(dead, a)| a.contains_key(by) && self.successors.successor(dead).is_none()).map(|(d, _)| d.clone()).collect()
+        let mut out: Vec<String> = self.successor_asked.iter().filter(|(dead, a)| a.contains_key(by) && self.successors.successor(dead).is_none()).map(|(d, _)| d.clone()).collect();
+        let more: Vec<String> = self.successor_left_out.iter().filter(|(dead, l)| l.members.contains(by) && !out.contains(dead)).map(|(d, _)| d.clone()).collect();
+        out.extend(more);
+        out
     }
 
     /// The grant [`Ui::SuccessorVouched`] carried for `to` could not be deposited: `to` is no longer recorded as
@@ -963,7 +1074,8 @@ impl<S: Store> Messenger<S> {
     }
 
     /// The hand-over to a successor could not be done (the peers' KeyPackages could not be fetched, or their grants
-    /// have not arrived): retried with the §13.2 backoff (M§9.4, spec-gap 72).
+    /// have not arrived), or is not complete (the successor was created without some members): retried with the
+    /// §13.2 backoff (M§9.4, spec-gap 72).
     pub fn successor_failed(&mut self, dead: &str) {
         if let Some(o) = self.outbox.outages.get_mut(dead) {
             o.handover_failed();
@@ -4087,6 +4199,22 @@ impl<S: Store> Messenger<S> {
 
 /// How long an introduction lives (§19.4: until its `expires_at`), in seconds.
 const INTRODUCTION_TTL_S: i64 = 7 * 86_400;
+
+/// How long a successor's creator waits for every member's grant, from its first introduction naming the dead
+/// group, before it creates the successor with the members that have granted, in seconds.
+///
+/// Spec: M§7.5 ("a successor may omit members"; "a member whose devices are all away is re-added when one returns").
+/// The rule, and the decision it records, are [`Messenger::successor_grants`]'s.
+pub const SUCCESSOR_WAIT_S: i64 = 30;
+
+/// A successor this device created without some members of the dead group's last roster (M§7.5).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LeftOut {
+    /// The successor.
+    group: String,
+    /// The members of the last roster it does not hold yet, by identity.
+    members: BTreeSet<String>,
+}
 
 /// How long the grant a device gives a successor's creator of its own accord is valid, in seconds.
 ///
