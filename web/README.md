@@ -55,8 +55,10 @@ media path in use (candidate types, TURN or direct) is shown once connected. Run
 (on its rust-crypto provider, `js` for the browser's randomness) and the profile's vector-pinned client rules behind a
 `Messenger` driven like the §12 engine — frames in, frames and events out — and the Messages screen renders what it
 returns. Its MLS state (OpenMLS's memory storage) and its delivery state (the ack cursor and seq positions, the
-outbox, the thread) are one record the host saves after every step and restores on load (spec-gap 44): a reload
-keeps the groups, the KeyPackages' private halves and the history. The identity's mailbox comes from Settings → Network
+outbox, the thread) are one record the host stores at every step and restores on load (spec-gap 44): a reload
+keeps the groups, the KeyPackages' private halves and the history. The record is stored before the step's frames are
+sent, one step at a time in the order the steps were made, so a page that goes away never comes back behind what it
+sent (`driveMailbox` in `app.js`); what was stored and not yet sent goes at the next binding (M§9.3). The identity's mailbox comes from Settings → Network
 or the operator's `config.json` (`mailbox: {uri, did}`); the device binds there with the same `hello` (the mailbox's
 is verified under the DID the entry names, M§4.2), the mailbox enrols the identity on its first owner operation
 (`dsip-mailbox --serve-any`, spec-gap 115), fresh KeyPackages go up on every bind (M§5.5), the personal group is

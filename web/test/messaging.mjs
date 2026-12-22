@@ -4,7 +4,9 @@
 // Bob's mailbox found through the hint (hint-sourced), his KeyPackages fetched with the grant he issued (M§5.5, M§14.2),
 // the group created at Alice's mailbox and the add committed on the hub's accepted (M§7.2, M§6.5); the welcome reaches
 // Bob through hub fan-out to a mailbox found through the hint; text both ways, delivered receipts (M§10.2); Bob reloads
-// and the conversation, its history and the MLS state survive (spec-gap 44), with nothing shown twice (M§8.5).
+// and the conversation, its history and the MLS state survive (spec-gap 44), with nothing shown twice (M§8.5). Last,
+// the write of Alice's messaging state is held back while she sends: nothing is deposited until it is stored, so the
+// page that goes away then comes back to a state Bob can still read from.
 import { readFileSync } from 'node:fs';
 import { launch, person, ready, until, addContact, rowButton, checker, dump, logOf, sleep, submit } from './lib.mjs';
 
@@ -20,6 +22,31 @@ const personalUp = (p) => until(p.page, () => /◇ personal /.test(document.getE
 const convWith = (p, did) => p.page.evaluate((d) => window.dsip.conversations().find((c) => c.kind === 'direct' && c.peer === d) || null, did);
 /** A service log line may land a moment after the browser saw the effect: poll the file for it. */
 const fileHas = async (path, re) => { for (let i = 0; i < 50; i++) { if (re.test(readFileSync(path, 'utf8'))) return true; await sleep(200); } return false; };
+/** Once every step the page's Messenger was asked for is done, and from then on in this page (until it reloads): a
+ *  write of the Messenger's record to storage is counted and never completes, and every `deposit` the page's sockets
+ *  send is counted, by class. Nothing runs between the last step's end and the hold: a step that begins later finds
+ *  its write held. */
+const holdMessengerWrites = async () => {
+  await window.dsip.saved();
+  const seen = { writes: 0, deposits: 0, classes: [] };
+  window.__held = seen;
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (!/(^|\.)messenger$/.test(String(key))) return put.call(this, value, key);
+    seen.writes++;
+    // host/store.js resolves a write on its transaction's `complete`: the handler it sets is never called
+    Object.defineProperty(this.transaction, 'oncomplete', { set() {}, get() { return null; }, configurable: true });
+    return /** @type {any} */ ({ result: undefined });
+  };
+  const send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {
+    try {
+      const p = typeof data === 'string' && JSON.parse(atob(JSON.parse(data).payload.replace(/-/g, '+').replace(/_/g, '/')));
+      if (p && p.type === 'deposit') { seen.deposits++; seen.classes.push(p.class); }
+    } catch { /* not an envelope */ }
+    return send.call(this, data);
+  };
+};
 const texts = (p, gid) => p.page.evaluate((g) => window.dsip.thread(g).map((m) => [m.mine ? 'me' : 'them', m.object.text, m.seq]), gid);
 try {
   // 1. Alice on operator A: the served mailbox is bound, this identity enrolled there, the personal group created
@@ -62,6 +89,8 @@ try {
   // 4. Alice opens the conversation: Bob's mailbox through his hint, KeyPackages fetched there, group at mailbox A
   await rowButton(alice, bob, 'Message');
   await until(alice.page, (did) => window.dsip.conversations().some((c) => c.kind === 'direct' && c.peer === did && c.members.includes(did)), bob.did, 30000);
+  // the conversation shows the member as soon as the commit is merged; its events are logged once that state is stored
+  await until(alice.page, () => /◇ committed .*added=/.test(document.getElementById('log').textContent), null, 10000).catch(() => {});
   const aLog = await logOf(alice);
   check('Alice: Bob\'s mailbox came from his hint, said so (§8.1 rule 6)', /mailbox of .*HINT-SOURCED, NOT AUTHORITATIVE/.test(aLog));
   check('Alice: his mailbox bound her for the fetch and the grant was presented (M§5.5, M§14.2)', /their mailbox .* bound us/.test(aLog) && /presenting their grant/.test(aLog));
@@ -111,6 +140,24 @@ try {
   await until(bob.page, (n) => window.dsip.thread(window.dsip.conversations().find((c) => c.kind === 'direct').group).length === n + 1, before.length, 20000);
   check('Bob: a message after the reload decrypts with the restored MLS state', JSON.stringify(await texts(bob, bConv.group)).includes('still there?'));
   check('Bob: no duplicate or undecryptable items', !/undecryptable|◇ duplicate_content/.test(await logOf(bob)));
+
+  // 7. Alice's page goes away while the write of her messaging state is still out. Nothing she made from that state
+  // may have left: a message that left under a state never stored would have its ratchet generation used again by
+  // the next one, and Bob would drop that (MLS refuses a generation twice)
+  await alice.page.evaluate(holdMessengerWrites);
+  await alice.page.evaluate(() => { window.dsip.sendText('gone with the page'); });   // not awaited: its write never completes
+  await sleep(1500);
+  const held = await alice.page.evaluate(() => window.__held);
+  check('Alice: sending asked for her messaging state to be stored', held.writes > 0, JSON.stringify(held));
+  check('Alice: while that write is out, no deposit leaves the page', held.deposits === 0, JSON.stringify(held));
+  await alice.page.reload();
+  await ready(alice.page);
+  await mailboxBound(alice, MAILBOX_A_DID);
+  await until(alice.page, (g) => window.dsip.conversations().some((c) => c.group === g), conv.group, 20000);
+  await alice.page.evaluate(async (g) => { window.dsip.openConversation(g); await window.dsip.sendText('back again'); }, conv.group);
+  const read = await until(bob.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'back again'), bConv.group, 20000).then(() => true, () => false);
+  check('Bob: reads what Alice sends after the reload (her state was never behind what she had sent)', read, JSON.stringify(await texts(bob, bConv.group)));
+  check('Bob: the message whose state was never stored never reached him', !JSON.stringify(await texts(bob, bConv.group)).includes('gone with the page'));
 } catch (err) {
   check.fail(`exception: ${err.message}`);
   await dump(alice, bob);
