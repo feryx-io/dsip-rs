@@ -9,6 +9,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A `subscribe` is answered by the classes its authority serves** (§9.3, DSIP spec-gap 238). `dsip-broadcast`
+  (`Authority`, and so `dsip-relay`): the classes served are `presence` and `publication`; any other entry of
+  `events` contributes nothing: it admits nothing, caps nothing and has no body. A `subscribe` is admitted when it
+  names at least one served class and every served class it names admits it by its own rule, `presence` by P§6
+  with the presence target test and `publication` by §22 with the publication one; otherwise the answer is the
+  uniform `reject policy.blocked` and no subscription is kept. Before, a `subscribe` naming neither class was
+  answered with a presence body, and one naming both took the presence admission and the publication target test.
+  A subscription has one body, the publication's when `publication` is named and else the presence one; one with
+  the publication body is notified when the publication changes and not when presence does. `events` is kept as
+  sent. `dsip-schema`: a `subscribe` naming a class that is not in the `dsip-subscription-event` registry is
+  accepted with the warning `event-unknown`, once however many it names.
+  - `spec/` moves to the DSIP commit with the spec-gap 238 vectors (3,038).
 - **A device delegation lasts 30 days at most, and a device renews its own** (§7.4 "Lifetime", DSIP spec-gap 231).
   `dsip-core`: a delegation whose `expires_at` is greater than its `issued_at` + 2,592,000
   (`delegation::DELEGATION_MAX_LIFETIME_S`) fails `delegation-invalid` wherever a delegation is verified: an

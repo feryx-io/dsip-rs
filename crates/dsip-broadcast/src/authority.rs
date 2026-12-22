@@ -2,7 +2,8 @@
 //!
 //! Spec: §9.3 (authorization is the authority's policy; anti-enumeration:
 //! identical `reject policy.blocked` for unauthorized and nonexistent targets;
-//! per-event caps; renewal replaces and `expires_in: 0` terminates the same device's subscription (spec-gap 177); the first
+//! per-event caps; a class this authority does not serve contributes nothing, each served class named admits by its own
+//! rule, and a subscription has one body (spec-gap 238); renewal replaces and `expires_in: 0` terminates the same device's subscription (spec-gap 177); the first
 //! notify carries current state; terminal notifies carry a reason), §22.1
 //! (the publisher's record, keyed by stream), §22.3 (statements attached, never
 //! overwriting), §8.3 (newer replaces older; expired records are invalid); Presence Profile P§3 (a device's own
@@ -491,11 +492,19 @@ impl Authority {
     }
 
     /// P§6 (spec-gap 146): each presence subscription to the subject is notified exactly when its own body changed.
+    ///
+    /// Spec: §9.3 (spec-gap 238) — a subscription has one body: one that also names `publication` carries the
+    /// publication body, and is notified when the publication changes and not when presence does.
     fn presence_changed(&mut self, subject: &str) {
         let changed: Vec<String> = self
             .subscriptions
             .iter()
-            .filter(|(_, s)| s.target == subject && s.events.iter().any(|e| e == "presence") && self.body_for(s) != s.body)
+            .filter(|(_, s)| {
+                s.target == subject
+                    && s.events.iter().any(|e| e == "presence")
+                    && !s.events.iter().any(|e| e == "publication")
+                    && self.body_for(s) != s.body
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for sid in changed {
@@ -544,10 +553,11 @@ impl Authority {
         }
     }
 
-    /// §9.3: a target this authority has seen (spec-gap 149 (a)): for presence, an identity it holds a device for, one
-    /// with a bound device, or one it holds a policy or an issued capability for; for publication, a published stream.
-    fn target_exists(&self, target: &str, events: &[String]) -> bool {
-        if events.iter().any(|e| e == "publication") {
+    /// §9.3: a target this authority has seen (spec-gap 149 (a)), by class: for `publication`, a published stream; for
+    /// `presence`, an identity it holds a device for, one with a bound device, or one it holds a policy or an issued
+    /// capability for.
+    fn target_exists(&self, target: &str, class: &str) -> bool {
+        if class == "publication" {
             return self.publications.contains_key(target);
         }
         self.identities.values().any(|i| i == target)
@@ -580,15 +590,27 @@ impl Authority {
             return;
         }
         // §9.3 anti-enumeration: unauthorized and nonexistent targets get the identical reject
-        let presence = events.iter().any(|e| e == "presence");
-        let admitted = if presence { self.admit_presence(&target, identity, m) } else { Some((false, None, None)) };
+        // §9.3 (spec-gap 238): a class this authority does not serve, an unregistered one included, contributes
+        // nothing: it admits nothing, caps nothing and has no body. The subscribe is admitted only when it names a
+        // served class and every served class named admits it by its own rule (presence: P§6; publication: §22), each
+        // with its own target test; otherwise the same uniform reject.
+        let named = |class: &str| events.iter().any(|e| e == class);
+        let (presence, publication) = (named("presence"), named("publication"));
+        let admitted = if presence {
+            self.admit_presence(&target, identity, m).filter(|_| self.target_exists(&target, "presence"))
+        } else {
+            Some((false, None, None))
+        };
         let Some((own, grant, audience)) = admitted.filter(|_| {
-            self.target_exists(&target, &events) && (presence || self.authorized(&target, identity, m["capability"].as_str()))
+            (presence || publication)
+                && (!publication
+                    || (self.target_exists(&target, "publication") && self.authorized(&target, identity, m["capability"].as_str())))
         }) else {
             self.send(SendMsg { msg_type: "reject".into(), to: from, session: Some(id), reason: Some("policy.blocked".into()), ..Default::default() });
             return;
         };
-        let cap = events.iter().map(|e| SUBSCRIPTION_EVENTS.iter().find(|(n, _)| n == e).map(|(_, c)| *c).unwrap_or(86_400)).min().unwrap_or(86_400);
+        // §9.3: the tightest cap among the served classes named (the semantic stage has refused a longer request)
+        let cap = SUBSCRIPTION_EVENTS.iter().filter(|(n, _)| events.iter().any(|e| e == n)).map(|(_, c)| *c).min().unwrap_or(0);
         let lifetime = expires_in.min(cap);
         if let Some(sid) = existing {
             self.subscriptions.remove(&sid);
