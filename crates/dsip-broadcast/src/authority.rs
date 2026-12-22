@@ -12,7 +12,9 @@
 //! per `(subject, device)`), P§6 (who may watch: the subject's own devices, a presented grant, a capability, the
 //! authority's policy, private by default; audiences; a body per subscription), P§7 (a grant's `valid_until` and a
 //! `grant-revocation` end the subscriptions it admitted), P§8 (lifetime bounds, T-Presence-Grace, the publish interval),
-//! P§12.6 (sealed records kept and routed as any other, given only to subscriptions that listed `presence/0.2`).
+//! P§12.6 (sealed records kept and routed as any other, given only to subscriptions that listed `presence/0.2`);
+//! §12.9 "What survives a restart" (2.0, spec-gap 235: [`AuthorityEvent::Restart`]; a host that keeps an authority on
+//! disk follows it with [`Authority::take_changes`] and starts it again with [`Authority::restore`]).
 //!
 //! Impl (spec-gap 18): `publisher` MUST equal the verified identity; `stream_id`
 //! is namespaced under it. Impl (spec-gap 19): presence derives from device
@@ -34,18 +36,116 @@ pub const PRESENCE_GRACE_S: i64 = 60;
 /// The shortest interval between two accepted records of one device (P§8).
 pub const PUBLISH_INTERVAL_S: i64 = 5;
 
+/// How many grant revocations are kept for one granting identity; past it the ones whose grants end first go.
+///
+/// Spec: §19.4 (the authority keeps a revocation until the grant's `valid_until`).
+/// Impl (DSIP spec-gap 235): what is held outlasts a restart, so it is bounded. The bound is per identity, so that no
+/// identity's revocations displace another's.
+pub const REVOCATIONS_PER_IDENTITY: usize = 4096;
+
 /// A device's current presence record for one audience, as the authority holds it (P§3, P§6).
-#[derive(Debug, Clone, PartialEq)]
-struct PresenceRecord {
-    id: String,
-    device: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresenceRecord {
+    /// The record's id.
+    pub id: String,
+    /// The device that signed it.
+    pub device: String,
     /// The state of a plain record; a sealed one carries `kid` and `sealed_state` instead (P§12.2).
-    state: Option<String>,
-    kid: Option<String>,
-    sealed_state: Option<String>,
-    seq: i64,
-    expires_at: i64,
-    audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The key id of a sealed record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// The sealed state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_state: Option<String>,
+    /// Its `seq`, ordered per `(subject, device, audience)` (P§4, P§6).
+    pub seq: i64,
+    /// Its `expires_at`.
+    pub expires_at: i64,
+    /// Its audience, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+}
+
+/// Names one thing an authority keeps across a restart ([`Kept`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeptKey {
+    /// A grant revocation, by the granting identity and the grant's id.
+    Revocation(String, String),
+    /// When a device's last record was accepted, by device and audience (`""`: none).
+    Accepted(String, String),
+    /// A presence record, by subject, device and audience (`""`: none).
+    Record(String, String, String),
+    /// A publication, by stream.
+    Publication(String),
+}
+
+/// One thing an authority keeps across a restart.
+///
+/// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235) — grant revocations until the grant's `valid_until`
+/// (§19.4), the last accepted time of each record's device (P§8), and with them what the authority answers from: the
+/// records it holds (P§3) and the publications (§22.1). Subscriptions and bindings end with the process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kept", rename_all = "snake_case")]
+pub enum Kept {
+    /// A revoked grant (P§7).
+    Revocation {
+        /// The granting identity.
+        identity: String,
+        /// The grant's id.
+        grant: String,
+        /// The grant's `valid_until`: the revocation is kept until then.
+        valid_until: i64,
+    },
+    /// A record was accepted (P§8).
+    Accepted {
+        /// The device.
+        device: String,
+        /// The audience (`""`: none).
+        audience: String,
+        /// When.
+        at: i64,
+    },
+    /// A presence record held (P§3).
+    Record {
+        /// The subject identity.
+        subject: String,
+        /// The record.
+        record: PresenceRecord,
+        /// When it is dropped, once its device unbound; `None` while the device is bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_until: Option<i64>,
+    },
+    /// A publication held (§22.1).
+    Publication {
+        /// The stream id.
+        stream: String,
+        /// The publication.
+        publication: Publication,
+    },
+}
+
+impl Kept {
+    /// Its name.
+    pub fn key(&self) -> KeptKey {
+        match self {
+            Kept::Revocation { identity, grant, .. } => KeptKey::Revocation(identity.clone(), grant.clone()),
+            Kept::Accepted { device, audience, .. } => KeptKey::Accepted(device.clone(), audience.clone()),
+            Kept::Record { subject, record, .. } => KeptKey::Record(subject.clone(), record.device.clone(), record.audience.clone().unwrap_or_default()),
+            Kept::Publication { stream, .. } => KeptKey::Publication(stream.clone()),
+        }
+    }
+
+    /// When it stops mattering: from then on it refuses nothing and is valid nowhere.
+    pub fn until(&self) -> i64 {
+        match self {
+            Kept::Revocation { valid_until, .. } => *valid_until,
+            Kept::Accepted { at, .. } => at + PUBLISH_INTERVAL_S,
+            Kept::Record { record, .. } => record.expires_at,
+            Kept::Publication { publication, .. } => publication.expires_at,
+        }
+    }
 }
 
 /// Records are kept per `(subject, device, audience)`; `""` is the record without an audience (P§6).
@@ -140,6 +240,13 @@ pub enum AuthorityEvent {
     Local(LocalPolicy),
     /// Device binding (presence).
     Relay(Binding),
+    /// The authority stopped and started again; nothing is emitted.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
+    Restart {
+        /// Always `true`.
+        restart: bool,
+    },
 }
 
 /// Local policy actions.
@@ -209,6 +316,8 @@ pub struct Authority {
     last_accepted: HashMap<(String, String), i64>,
     /// (granting identity, grant id) → the grant's `valid_until`, until which the revocation is kept (P§7).
     revoked: HashMap<(String, String), i64>,
+    /// What changed since [`Authority::take_changes`]; `None` while nobody asked for it.
+    touched: Option<BTreeSet<KeptKey>>,
     /// T-Presence-Grace, the authority's choice within P§8's bounds.
     pub presence_grace: i64,
     out: Vec<Emission>,
@@ -231,6 +340,7 @@ impl Authority {
             grace_until: BTreeMap::new(),
             last_accepted: HashMap::new(),
             revoked: HashMap::new(),
+            touched: None,
             presence_grace: PRESENCE_GRACE_S,
             out: vec![],
             events: vec![],
@@ -264,6 +374,99 @@ impl Authority {
         self.capabilities.insert(token.into(), target.into());
     }
 
+    fn touch(&mut self, key: impl FnOnce() -> KeptKey) {
+        if let Some(t) = &mut self.touched {
+            t.insert(key());
+        }
+    }
+
+    /// Every record of `device` changed: its grace began or ended.
+    fn touch_records(&mut self, device: &str) {
+        if let Some(t) = &mut self.touched {
+            t.extend(self.records.keys().filter(|(_, d, _)| d == device).map(|(s, d, a)| KeptKey::Record(s.clone(), d.clone(), a.clone())));
+        }
+    }
+
+    /// Start following what a restart must not lose, for [`Authority::take_changes`].
+    ///
+    /// Spec: §12.9 (2.0, spec-gap 235).
+    pub fn follow_changes(&mut self) {
+        self.touched.get_or_insert_default();
+    }
+
+    /// What changed of the things kept across a restart since the last call: each with its present value, or `None`
+    /// when it is no longer held or has run out. Empty without [`Authority::follow_changes`].
+    ///
+    /// Spec: §12.9 (2.0, spec-gap 235).
+    pub fn take_changes(&mut self) -> Vec<(KeptKey, Option<Kept>)> {
+        let touched = self.touched.as_mut().map(std::mem::take).unwrap_or_default();
+        touched.into_iter().map(|k| (k.clone(), self.kept(&k).filter(|v| v.until() > self.now))).collect()
+    }
+
+    fn kept(&self, key: &KeptKey) -> Option<Kept> {
+        Some(match key {
+            KeptKey::Revocation(identity, grant) => {
+                let valid_until = *self.revoked.get(&(identity.clone(), grant.clone()))?;
+                Kept::Revocation { identity: identity.clone(), grant: grant.clone(), valid_until }
+            }
+            KeptKey::Accepted(device, audience) => {
+                let at = *self.last_accepted.get(&(device.clone(), audience.clone()))?;
+                Kept::Accepted { device: device.clone(), audience: audience.clone(), at }
+            }
+            KeptKey::Record(subject, device, audience) => {
+                let record = self.records.get(&(subject.clone(), device.clone(), audience.clone()))?.clone();
+                Kept::Record { subject: subject.clone(), record, grace_until: self.grace_until.get(device).copied() }
+            }
+            KeptKey::Publication(stream) => Kept::Publication { stream: stream.clone(), publication: self.publications.get(stream)?.clone() },
+        })
+    }
+
+    /// Take back what an authority kept across a restart, at the present clock. No device is bound: a record whose
+    /// device had unbound keeps the grace it had, and for one whose device was bound the restart is its unbind (P§3).
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235); P§3.
+    /// Impl (DSIP spec-gap 235): that unbind is counted from the start, not from the stop, which a process that was
+    /// killed did not record; no record outlives its own `expires_at` by it.
+    pub fn restore(&mut self, kept: impl IntoIterator<Item = Kept>) {
+        for k in kept {
+            match k {
+                Kept::Revocation { identity, grant, valid_until } => {
+                    self.revoked.insert((identity, grant), valid_until);
+                }
+                Kept::Accepted { device, audience, at } => {
+                    self.last_accepted.insert((device, audience), at);
+                }
+                Kept::Record { subject, record, grace_until } => {
+                    if let Some(g) = grace_until {
+                        self.grace_until.insert(record.device.clone(), g);
+                    }
+                    self.records.insert((subject, record.device.clone(), record.audience.clone().unwrap_or_default()), record);
+                }
+                Kept::Publication { stream, publication } => {
+                    self.publications.insert(stream, publication);
+                }
+            }
+        }
+        let held: BTreeSet<(String, String)> = self.records.keys().map(|(s, d, _)| (s.clone(), d.clone())).collect();
+        for (subject, device) in held {
+            self.start_grace(&subject, &device);
+        }
+    }
+
+    /// P§3: `device` unbound, or the authority restarted. Its records outlive the binding by T-Presence-Grace, from the
+    /// first unbind; 0 drops them now.
+    fn start_grace(&mut self, subject: &str, device: &str) {
+        if !self.holds_record(subject, device) || self.grace_until.contains_key(device) {
+            return;
+        }
+        if self.presence_grace == 0 {
+            self.drop_device(subject, device);
+        } else {
+            self.grace_until.insert(device.to_string(), self.now + self.presence_grace);
+            self.touch_records(device);
+        }
+    }
+
     fn identity_of(&self, did: &str) -> String {
         self.identities.get(did).cloned().unwrap_or_else(|| did.to_string())
     }
@@ -289,23 +492,28 @@ impl Authority {
             AuthorityEvent::Relay(Binding::Bind { device, identity }) => {
                 self.learn_identity(device, identity);
                 self.bound.entry(identity.clone()).or_default().insert(device.clone());
-                self.grace_until.remove(device); // P§3: back within the grace, the record stays
+                if self.grace_until.remove(device).is_some() {
+                    self.touch_records(device); // P§3: back within the grace, the record stays
+                }
                 self.presence_changed(identity);
             }
             AuthorityEvent::Relay(Binding::Unbind { device, identity }) => {
                 if let Some(b) = self.bound.get_mut(identity) {
                     b.remove(device);
                 }
-                if self.holds_record(identity, device) && !self.grace_until.contains_key(device) {
-                    // P§3: the records outlive the binding by T-Presence-Grace, from the first unbind; 0 drops them now
-                    if self.presence_grace == 0 {
-                        self.drop_device(identity, device);
-                    } else {
-                        self.grace_until.insert(device.clone(), self.now + self.presence_grace);
-                    }
-                }
+                self.start_grace(identity, device);
                 // P§3, P§6: a binding change notifies only the subscriptions whose body it changes
                 self.presence_changed(identity);
+            }
+            AuthorityEvent::Restart { .. } => {
+                // §12.9 (2.0, spec-gap 235): subscriptions and bindings end with the process, silently; what the
+                // authority holds to refuse, and what it answers from, is kept. For a device's records it is an unbind
+                self.subscriptions.clear();
+                for (identity, devices) in std::mem::take(&mut self.bound) {
+                    for device in devices {
+                        self.start_grace(&identity, &device);
+                    }
+                }
             }
         }
         std::mem::take(&mut self.events)
@@ -356,6 +564,7 @@ impl Authority {
                         frame: m.get("_frame").and_then(Value::as_str).map(String::from),
                     },
                 );
+                self.touch(|| KeptKey::Publication(stream.clone()));
                 self.event(json!({"publication": {"stream": stream, "state": state}}));
                 self.notify_all("publication", &stream);
             }
@@ -369,6 +578,7 @@ impl Authority {
                     return self.event(json!({"drop": "publisher-mismatch"}));
                 }
                 cur.state = "withdrawn".into();
+                self.touch(|| KeptKey::Publication(stream.clone()));
                 self.event(json!({"publication": {"stream": stream, "state": "withdrawn"}}));
                 self.notify_all("publication", &stream);
             }
@@ -387,6 +597,7 @@ impl Authority {
                     return self.event(json!({"drop": "provenance-variant-unknown"}));
                 }
                 cur.provenance.push(processor.clone());
+                self.touch(|| KeptKey::Publication(stream.clone()));
                 self.event(json!({"provenance": {"stream": stream, "processor": processor}}));
                 self.notify_all("publication", &stream);
             }
@@ -428,6 +639,8 @@ impl Authority {
         let field = |k: &str| m[k].as_str().map(String::from);
         let (state, kid, sealed_state) = (field("state"), field("kid"), field("sealed_state"));
         let expires_at = m["expires_at"].as_i64().unwrap_or(0);
+        self.touch(|| KeptKey::Record(key.0.clone(), key.1.clone(), key.2.clone()));
+        self.touch(|| KeptKey::Accepted(last_key.0.clone(), last_key.1.clone()));
         self.records.insert(key, PresenceRecord { id, device, state, kid, sealed_state, seq, expires_at, audience });
         self.last_accepted.insert(last_key, self.now);
         self.presence_changed(identity);
@@ -437,6 +650,8 @@ impl Authority {
     fn recv_revocation(&mut self, m: &Value, identity: &str) {
         let grant = m["grant"].as_str().unwrap_or("").to_string();
         self.revoked.insert((identity.to_string(), grant.clone()), m["valid_until"].as_i64().unwrap_or(0));
+        self.touch(|| KeptKey::Revocation(identity.to_string(), grant.clone()));
+        self.bound_revocations(identity);
         let ended: Vec<String> = self
             .subscriptions
             .iter()
@@ -448,12 +663,26 @@ impl Authority {
         }
     }
 
+    /// Keep at most [`REVOCATIONS_PER_IDENTITY`] of `identity`'s revocations: the ones whose grants end first go.
+    fn bound_revocations(&mut self, identity: &str) {
+        let mut own: Vec<(i64, String)> = self.revoked.iter().filter(|((i, _), _)| i == identity).map(|((_, g), t)| (*t, g.clone())).collect();
+        if own.len() <= REVOCATIONS_PER_IDENTITY {
+            return;
+        }
+        own.sort();
+        for (_, grant) in own.iter().take(own.len() - REVOCATIONS_PER_IDENTITY) {
+            self.revoked.remove(&(identity.to_string(), grant.clone()));
+            self.touch(|| KeptKey::Revocation(identity.to_string(), grant.clone()));
+        }
+    }
+
     fn holds_record(&self, subject: &str, device: &str) -> bool {
         self.records.keys().any(|(s, d, _)| s == subject && d == device)
     }
 
     /// P§3: a device whose grace ran out loses every record, and their seqs are forgotten.
     fn drop_device(&mut self, subject: &str, device: &str) {
+        self.touch_records(device);
         self.records.retain(|(s, d, _), _| !(s == subject && d == device));
         self.grace_until.remove(device);
     }
@@ -704,7 +933,22 @@ impl Authority {
         }
         // P§7: a revocation is kept until the revoked grant's valid_until
         let now = self.now;
-        self.revoked.retain(|_, until| *until > now);
+        let touched = &mut self.touched;
+        self.revoked.retain(|(identity, grant), until| {
+            let keep = *until > now;
+            if let (false, Some(t)) = (keep, touched.as_mut()) {
+                t.insert(KeptKey::Revocation(identity.clone(), grant.clone()));
+            }
+            keep
+        });
+        // P§8: past the publish interval a last accepted time refuses nothing
+        self.last_accepted.retain(|(device, audience), at| {
+            let keep = now - *at < PUBLISH_INTERVAL_S;
+            if let (false, Some(t)) = (keep, touched.as_mut()) {
+                t.insert(KeptKey::Accepted(device.clone(), audience.clone()));
+            }
+            keep
+        });
         let expired: Vec<String> = self
             .publications
             .iter()
@@ -713,6 +957,7 @@ impl Authority {
             .collect();
         for stream in expired {
             self.publications.get_mut(&stream).expect("exists").state = "expired".into();
+            self.touch(|| KeptKey::Publication(stream.clone()));
             self.event(json!({"publication": {"stream": stream, "state": "expired"}}));
             self.notify_all("publication", &stream);
         }
@@ -721,9 +966,13 @@ impl Authority {
         let mut changed = BTreeSet::new();
         let graced: Vec<String> = self.grace_until.iter().filter(|(_, g)| **g <= self.now).map(|(d, _)| d.clone()).collect();
         let now = self.now;
-        self.records.retain(|(subject, device, _), r| {
+        let touched = &mut self.touched;
+        self.records.retain(|(subject, device, audience), r| {
             let keep = r.expires_at > now && !graced.contains(device);
             if !keep {
+                if let Some(t) = touched.as_mut() {
+                    t.insert(KeptKey::Record(subject.clone(), device.clone(), audience.clone()));
+                }
                 changed.insert(subject.clone());
             }
             keep

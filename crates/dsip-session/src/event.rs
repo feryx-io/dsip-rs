@@ -249,6 +249,13 @@ pub enum Event {
     },
     /// A local request.
     Local(LocalEvent),
+    /// The endpoint stopped and started again; nothing is emitted.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
+    Restart {
+        /// Always `true`.
+        restart: bool,
+    },
 }
 
 /// An outbound message the engine wants sent (abbreviated; the transport builds the payload).

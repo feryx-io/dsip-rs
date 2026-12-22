@@ -8,7 +8,7 @@
 //!
 //! Every `Impl (spec-gap N)` comment has an entry in `impl/docs/spec-gaps.md`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -316,8 +316,12 @@ fn split_kid(kid: &str) -> Option<(&str, i64)> {
     Some((scope, epoch.parse().ok()?))
 }
 
+/// How many ids of introductions received [`Contacts::forget_introductions`] keeps. A relay admits a few an hour for one
+/// recipient (§19.4), so an endpoint is far below it.
+pub const INTRODUCTIONS_KEPT: usize = 10_000;
+
 /// First-contact state (§19.4): allowlist, grants, requests, pending introductions, tokens.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Contacts {
     /// Identities admitted without a grant.
     pub allow: BTreeSet<String>,
@@ -334,7 +338,9 @@ pub struct Contacts {
     pub pending_sent: BTreeMap<String, String>,
     /// Contact tokens we issued: token → grant id.
     pub tokens: HashMap<String, String>,
-    seen_introductions: HashSet<String>,
+    /// The ids of introductions received → when each may be forgotten, its `expires_at` (§12.9: an introduction's id is
+    /// deduplicated until then; 2.0, spec-gap 235: across a restart too). In no snapshot.
+    pub introductions_seen: BTreeMap<String, i64>,
 }
 
 impl Contacts {
@@ -355,6 +361,21 @@ impl Contacts {
         self.grants_issued
             .values()
             .any(|g| g.identity == identity && g.valid_until > now && g.scope.iter().any(|s| s == "dsip.invite"))
+    }
+
+    /// Forget the ids of introductions that have expired at `now`, and beyond [`INTRODUCTIONS_KEPT`] the ones that
+    /// expire first: a host does this as its clock moves, since an expired introduction is refused before it gets here.
+    ///
+    /// Spec: §12.9 (an introduction's `id` is deduplicated until its `expires_at`).
+    pub fn forget_introductions(&mut self, now: i64) {
+        self.introductions_seen.retain(|_, until| *until > now);
+        if self.introductions_seen.len() > INTRODUCTIONS_KEPT {
+            let mut by_end: Vec<(i64, String)> = self.introductions_seen.iter().map(|(id, t)| (*t, id.clone())).collect();
+            by_end.sort();
+            for (_, id) in by_end.iter().take(self.introductions_seen.len() - INTRODUCTIONS_KEPT) {
+                self.introductions_seen.remove(id);
+            }
+        }
     }
 
     /// A live grant we hold from `identity`, if any (lowest id first).
@@ -500,6 +521,12 @@ impl Endpoint {
             Event::Advance { advance } => self.advance(*advance),
             Event::Recv { recv } => self.recv(recv),
             Event::Local(l) => self.local(l),
+            Event::Restart { .. } => {
+                // §12.9 (2.0, spec-gap 235): sessions and their timers end with the process, silently; the contact
+                // store, the links and the presence keys are kept
+                self.sessions.clear();
+                self.timers.clear();
+            }
         }
         std::mem::take(&mut self.out)
     }
@@ -1258,10 +1285,13 @@ impl Endpoint {
     }
 
     fn recv_introduction(&mut self, m: &Message) {
-        if !self.contacts.seen_introductions.insert(m.id.clone()) {
+        if self.contacts.introductions_seen.contains_key(&m.id) {
             self.emit(Emission::Drop(DropReason::DuplicateIntroduction));
             return;
         }
+        // a message view without an `expires_at` is tracked for the longest an introduction lasts (§19.4)
+        let until = m.expires_at.unwrap_or(self.now + dsip_core::INTRODUCTION_MAX_VALIDITY_S);
+        self.contacts.introductions_seen.insert(m.id.clone(), until);
         let identity = self.identity_of(&m.from).to_string();
         if let Some(gid) = m.contact_token.as_ref().and_then(|t| self.contacts.tokens.remove(t)) {
             // §19.4: a valid out-of-band contact token MAY be auto-granted per recipient policy (single use)

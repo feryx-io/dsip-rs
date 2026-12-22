@@ -15,6 +15,10 @@
 //!
 //! §13.3 (v0.16, spec-gap 131): what the relay stops holding, so its memory follows live traffic rather than every call
 //! and device it has ever seen — see [`Relay::forget`].
+//!
+//! §13.3 "What a relay holds outlasts a restart", §12.9 (2.0, spec-gap 235): [`RelayEvent::Restart`] ends the attempts
+//! and the bindings and nothing else; [`Relay::restore`] is the same for a relay that starts again from what it kept. A
+//! relay whose retention is 0 holds nothing and says so to the sender.
 
 use std::collections::BTreeMap;
 
@@ -91,6 +95,13 @@ pub enum RelayEvent {
     },
     /// A relay-internal action.
     Relay(RelayAction),
+    /// The relay stopped and started again; nothing is emitted.
+    ///
+    /// Spec: §12.9 "What survives a restart", §13.3 (2.0, spec-gap 235).
+    Restart {
+        /// Always `true`.
+        restart: bool,
+    },
 }
 
 /// Relay-internal actions.
@@ -287,13 +298,61 @@ impl Relay {
         }
     }
 
+    /// Hold `m` for its recipient, or say that this relay holds nothing.
+    ///
+    /// Spec: §13.3 "What a relay holds outlasts a restart" (2.0, spec-gap 235) — a relay that advertises
+    /// `offline_retention_s: 0` refuses at once, whatever the type, so that the sender knows; an `introduction` is
+    /// never refused (§19.4) and is dropped silently.
     fn enqueue(&mut self, m: &Message) {
+        if self.retention == 0 {
+            if m.msg_type != "introduction" {
+                self.refuse(m, "transport.routing-refused");
+            }
+            return;
+        }
         let to = m.to.clone().unwrap_or_default();
         let deadline = m.expires_at.unwrap_or(self.now + self.retention).min(self.now + self.retention);
         self.arrivals += 1;
         let arrival = self.arrivals;
         self.inbox.entry(to.clone()).or_default().push(Queued { message: m.clone(), deadline, arrival });
         self.out.push(Emission::Queue { to, msg_type: m.msg_type.clone() });
+    }
+
+    /// The relay's own signed `error` to the sender of `m`, in reply to it (§13.2).
+    fn refuse(&mut self, m: &Message, reason: &str) {
+        self.out.push(Emission::Send(crate::event::SendMsg {
+            msg_type: "error".into(),
+            to: m.from.clone(),
+            reason: Some(reason.into()),
+            in_reply_to: Some(m.id.clone()),
+            ..Default::default()
+        }));
+    }
+
+    /// Give up envelope `id`, held for `to`, which could not be kept: whether it was held.
+    ///
+    /// Spec: §13.3 (2.0, spec-gap 235) — what a relay holds outlasts a restart. A host that cannot write an envelope to
+    /// its store takes it back here and refuses it to its sender, as at any bound.
+    pub fn give_up(&mut self, to: &str, id: &str) -> bool {
+        let Some(q) = self.inbox.get_mut(to) else { return false };
+        let before = q.len();
+        q.retain(|e| e.message.id != id);
+        let gone = q.len() != before;
+        if q.is_empty() {
+            self.inbox.remove(to);
+        }
+        gone
+    }
+
+    /// Spec: §12.9, §13.3 (2.0, spec-gap 235) — attempts end with the process and every binding ends as an unbind at
+    /// this instant does; the queues, with their order and their instants, and the known recipients stay.
+    fn restart(&mut self) {
+        self.attempts.clear();
+        self.invites.clear();
+        let bound: Vec<(String, String)> = self.bindings.iter().flat_map(|(i, ds)| ds.iter().map(|d| (d.clone(), i.clone()))).collect();
+        for (device, identity) in bound {
+            self.unbind(&device, &identity);
+        }
     }
 
     fn flush_to(&mut self, device: &str, m: Message) {
@@ -336,11 +395,16 @@ impl Relay {
     }
 
     /// Take back what a relay kept across a restart: its queues and the recipients it knew. Nothing is bound after a
-    /// restart, so a recipient bound when the relay stopped counts as unbound from now: it stays known for the
-    /// retention window (§13.3, spec-gap 131), and its queue is flushed when it binds again. Queues past their
-    /// deadline are dropped at the next clock advance ([`Relay::expire_queues`]).
+    /// restart: a recipient whose last binding ended before the stop keeps that time, and one that was bound when the
+    /// relay stopped counts as unbound from now. It stays known for the retention window (§13.3, spec-gap 131), and its
+    /// queue is flushed when it binds again. Queues past their deadline are dropped at the next clock advance
+    /// ([`Relay::expire_queues`]).
     ///
-    /// Spec: §13.3 (store-and-forward until `min(expires_at, offline_retention_s)`; spec-gap 98: arrival order).
+    /// Spec: §13.3 (store-and-forward until `min(expires_at, offline_retention_s)`; spec-gap 98: arrival order; "What a
+    /// relay holds outlasts a restart", 2.0, spec-gap 235).
+    /// Impl (DSIP spec-gap 235): a binding that was live at the stop ended at the stop, but a process that was killed
+    /// left no record of when that was. The start is used in its place: it is never earlier, so no recipient is
+    /// forgotten before its window has run.
     pub fn restore(&mut self, inbox: BTreeMap<String, Vec<Queued>>, known: impl IntoIterator<Item = Known>) {
         let now = self.now;
         for k in known {
@@ -439,6 +503,7 @@ impl Relay {
             }
             RelayEvent::Relay(a) => self.action(a),
             RelayEvent::Recv { recv } => self.recv(recv),
+            RelayEvent::Restart { .. } => self.restart(),
         }
         std::mem::take(&mut self.out)
     }
@@ -579,13 +644,7 @@ impl Relay {
                     self.enqueue(m); // §13.3: known but offline → store-and-forward
                 } else {
                     // Session traffic to an identity this relay has never seen is refused with a signed error (§13.2).
-                    self.out.push(Emission::Send(crate::event::SendMsg {
-                        msg_type: "error".into(),
-                        to: m.from.clone(),
-                        reason: Some("transport.unknown-recipient".into()),
-                        in_reply_to: Some(m.id.clone()),
-                        ..Default::default()
-                    }));
+                    self.refuse(m, "transport.unknown-recipient");
                 }
                 return;
             }
@@ -700,13 +759,7 @@ impl Relay {
         } else {
             // spec-gap 82: §13.2 — a relay MUST NOT silently drop an envelope on a live connection. Traffic for a
             // session it holds no attempt for is routed like any envelope; with no route, the sender is told so.
-            self.out.push(Emission::Send(crate::event::SendMsg {
-                msg_type: "error".into(),
-                to: m.from.clone(),
-                reason: Some("transport.unknown-recipient".into()),
-                in_reply_to: Some(m.id.clone()),
-                ..Default::default()
-            }));
+            self.refuse(m, "transport.unknown-recipient");
         }
     }
 
