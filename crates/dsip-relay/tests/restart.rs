@@ -1,0 +1,373 @@
+//! A relay stopped without a word and started again from its store: every task of the first one is ended where it is, as
+//! when the process is killed, the file is closed, and a second relay with the same key opens it.
+//!
+//! Spec: §13.3 "What a relay holds outlasts a restart", §12.9 "What survives a restart" (2.0, spec-gap 235); P§3, P§7,
+//! P§8 for the presence authority. A relay with no store: §13.3 (`offline_retention_s: 0`), §12.9 (the replay window
+//! floor).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use dsip_core::did::StaticResolver;
+use dsip_core::envelope::{sign, Envelope};
+use dsip_core::keys::KeyPair;
+use dsip_core::ulid::Ulid;
+use dsip_core::version::{version_block, Supported};
+use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_relay::store::QueueStore;
+use dsip_relay::{RelayConfig, RelayServer};
+use dsip_session::LocalEvent;
+use dsip_transport::conn::{ConnectParams, Connection};
+use dsip_transport::now_s;
+use dsip_transport::verify::SeenIds;
+use tokio::task::JoinHandle;
+
+fn keys(seed: u8, name: &str) -> IdentityKeys {
+    let now = now_s();
+    let controller = KeyPair::from_seed([seed; 32]);
+    let device = KeyPair::from_seed([seed.wrapping_add(100); 32]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400,
+                                                            &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
+    IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() }
+}
+
+fn payload(frame: &str) -> Value {
+    let env = Envelope::from_frame(frame).unwrap();
+    serde_json::from_slice(&dsip_core::b64::decode(&env.payload).unwrap()).unwrap()
+}
+
+/// A relay as a process: its clock and connections are tasks that end with it.
+struct Process {
+    relay: RelayServer,
+    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Process {
+    fn start(store: Option<&Path>, cfg: RelayConfig) -> Process {
+        let queue_store = store.map(|p| Arc::new(QueueStore::open(p).expect("the store opens")));
+        let relay = RelayServer::new(KeyPair::from_seed([77; 32]), StaticResolver::default(), RelayConfig { queue_store, ..cfg });
+        let clock = relay.spawn_clock();
+        Process { relay, tasks: std::sync::Mutex::new(vec![clock]) }
+    }
+
+    /// End every task where it is: no connection is closed first and nothing is written on the way out.
+    async fn kill(self) {
+        for t in self.tasks.into_inner().unwrap() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+
+    async fn bind(&self, k: &IdentityKeys) -> Device {
+        let (ours, theirs) = tokio::io::duplex(1 << 18);
+        let (r, name) = (self.relay.clone(), k.display_name.clone());
+        self.tasks.lock().unwrap().push(tokio::spawn(async move {
+            let _ = r.accept(theirs, &name).await;
+        }));
+        let params = ConnectParams {
+            url: "wss://relay.test/dsip".into(),
+            tls: None,
+            device: &k.device,
+            on_behalf_of: Some(k.identity.clone()),
+            delegations: vec![k.delegation.clone()],
+            supported: Supported::all_known(),
+        };
+        let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
+        Device { core: Core::new(k.clone(), CoreConfig::default(), StaticResolver::default(), now_s()), conn }
+    }
+}
+
+struct Device {
+    core: Core,
+    conn: Connection,
+}
+
+impl Device {
+    async fn send(&mut self, frame: &str) {
+        self.conn.send(&Envelope::from_frame(frame).unwrap()).await.unwrap();
+    }
+
+    /// Sign `body` with the fields every message has, now; the frame.
+    fn signed(&mut self, mut body: Value, ttl: i64) -> String {
+        body["dsip"] = version_block(&Supported::all_known(), &[]);
+        self.core.sign_payload(body, now_s(), ttl).unwrap()
+    }
+
+    /// An `error` about a session, to `to`: the smallest message a relay routes.
+    fn note(&mut self, to: &str) -> String {
+        self.signed(json!({"type": "error", "to": to, "session": Ulid::generate().as_str(), "reason": "session.unknown"}), 300)
+    }
+
+    fn introduction(&mut self, to: &str) -> String {
+        let id = self.core.new_id(now_s());
+        let out = self.core.local(LocalEvent::Introduce { id, to: to.into(), purpose: None, contact_token: None }, now_s()).unwrap();
+        out.into_iter().find_map(|e| if let CoreEvent::Send { frame, .. } = e { Some(frame) } else { None }).expect("an introduction")
+    }
+
+    fn presence(&mut self, relay: &str, state: &str, seq: i64) -> String {
+        let k = self.core.keys();
+        let body = json!({"type": "presence", "to": relay, "subject": k.identity, "device": k.device.did(), "state": state, "seq": seq});
+        self.signed(body, 600)
+    }
+
+    fn subscribe(&mut self, relay: &str, target: &str, claims: Vec<Value>) -> String {
+        let mut body = json!({"type": "subscribe", "to": relay, "target": target, "events": ["presence"], "expires_in": 600});
+        if !claims.is_empty() {
+            body["claims"] = claims.into();
+        }
+        self.signed(body, 30)
+    }
+
+    /// The next payload `want` picks, the ones before it passed over.
+    async fn next(&mut self, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let p = payload(&self.conn.recv().await.unwrap().expect("open"));
+                if want(&p) {
+                    return p;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {what}"))
+    }
+
+    /// Everything that arrives until the relay has answered a message sent now.
+    async fn settled(&mut self) -> Vec<Value> {
+        let probe = self.note(&KeyPair::from_seed([250; 32]).did());
+        self.send(&probe).await;
+        let id = payload(&probe)["id"].clone();
+        let mut out = vec![];
+        loop {
+            let p = self.next("answer to the probe", |_| true).await;
+            if p["in_reply_to"] == id {
+                assert_eq!(p["reason"], "transport.unknown-recipient");
+                return out;
+            }
+            out.push(p);
+        }
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("dsip-relay-restart-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+    fn store(&self) -> PathBuf {
+        self.0.join("queue.redb")
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn what_was_held_is_delivered_in_order_and_who_was_known_still_is() {
+    let dir = Dir::new("held");
+    let (alice, bob, carol) = (keys(1, "Alice"), keys(2, "Bob"), keys(3, "Carol"));
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    drop(first.bind(&bob).await); // known, then away
+    let _carol = first.bind(&carol).await; // bound when the relay stops
+    let mut a = first.bind(&alice).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut held = vec![];
+    for _ in 0..3 {
+        let f = a.note(&bob.identity);
+        a.send(&f).await;
+        held.push(payload(&f)["id"].clone());
+    }
+    assert!(a.settled().await.is_empty(), "nothing is said about an envelope that is held");
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut a = second.bind(&alice).await;
+    // §13.3: known until the retention window after the last binding has run, for one bound at the stop too
+    for who in [&bob, &carol] {
+        let f = a.note(&who.identity);
+        a.send(&f).await;
+        if who.identity == bob.identity {
+            held.push(payload(&f)["id"].clone());
+        }
+    }
+    assert!(a.settled().await.is_empty(), "both are known: held, not refused");
+    let mut b = second.bind(&bob).await;
+    let got: Vec<Value> = b.settled().await.into_iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(got, held, "in the order they arrived, before the restart and after");
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn an_envelope_from_before_the_restart_is_refused_a_second_time_and_one_not_yet_seen_is_taken() {
+    let dir = Dir::new("replay");
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    let _bob = first.bind(&bob).await;
+    let mut a = first.bind(&alice).await;
+    let (sent, unsent) = (a.note(&bob.identity), a.note(&bob.identity));
+    a.send(&sent).await;
+    a.settled().await;
+    first.kill().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // the second start is a later second than what was signed
+
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut b = second.bind(&bob).await;
+    let mut a = second.bind(&alice).await;
+    a.send(&sent).await;
+    let refused = a.next("refusal", |p| p["type"] == "error").await;
+    assert_eq!(refused["detail"], "duplicate-id", "{refused}");
+    // what a client held while the relay was away is not refused for having been signed before the start
+    a.send(&unsent).await;
+    let id = payload(&unsent)["id"].clone();
+    b.next("envelope signed before the restart", |p| p["id"] == id).await;
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn the_introduction_window_outlasts_a_restart() {
+    let dir = Dir::new("intro");
+    let cfg = || RelayConfig { intro_limit: 2, ..RelayConfig::default() };
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), cfg());
+    let mut a = first.bind(&alice).await;
+    for _ in 0..2 {
+        let f = a.introduction(&bob.identity);
+        a.send(&f).await;
+    }
+    assert!(a.settled().await.is_empty());
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), cfg());
+    let mut a = second.bind(&alice).await;
+    let f = a.introduction(&bob.identity);
+    a.send(&f).await;
+    let refused = a.next("refusal", |p| p["type"] == "error").await;
+    assert_eq!(refused["reason"], "policy.rate-limited");
+    assert!((3000..=3600).contains(&refused["retry_after"].as_i64().unwrap()), "the window runs from before the restart: {refused}");
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn a_revoked_grant_stays_revoked_and_a_record_stays_through_its_grace() {
+    let dir = Dir::new("authority");
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    let here = first.relay.did().to_string();
+    let mut b = first.bind(&bob).await;
+    let mut a = first.bind(&alice).await;
+
+    // Bob grants Alice his presence twice, and takes one back
+    let now = now_s();
+    let mut grant = || {
+        let id = b.core.new_id(now);
+        let intro = b.core.new_id(now);
+        let (g, _) = b.core.grant_request(&intro, &alice.identity, id.clone(), vec!["dsip.subscribe".into()], now + 86_400, None, now).unwrap();
+        let g = g.expect("a grant");
+        let mut parts = g.split('.');
+        let env = json!({"protected": parts.next(), "payload": parts.next(), "signature": parts.next()});
+        (id, json!({"type": "dsip-grant", "grant": env}))
+    };
+    let ((revoked, presented), (_, kept)) = (grant(), grant());
+    let f = b.core.grant_revocation(&revoked, &here, now_s()).unwrap().expect("a revocation");
+    b.send(&f).await;
+    let record = b.presence(&here, "busy", 1);
+    b.send(&record).await;
+    assert!(b.settled().await.is_empty());
+    let f = a.subscribe(&here, &bob.identity, vec![presented.clone()]);
+    a.send(&f).await;
+    assert_eq!(a.next("answer", |p| p["type"] == "reject").await["reason"], "policy.blocked");
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut a = second.bind(&alice).await;
+    // P§7, §19.4: kept until the grant's valid_until
+    let f = a.subscribe(&here, &bob.identity, vec![presented]);
+    a.send(&f).await;
+    assert_eq!(a.next("answer", |p| p["type"] == "reject" || p["type"] == "notify").await["type"], "reject", "the grant is still revoked");
+    // P§3: the restart is the unbind of Bob's device; its record, as he signed it, is there through the grace
+    let f = a.subscribe(&here, &bob.identity, vec![kept]);
+    a.send(&f).await;
+    let n = a.next("notify", |p| p["type"] == "notify").await;
+    assert_eq!((n["body"]["records"][0]["state"].as_str(), n["body"]["records"][0]["frame"].as_str()), (Some("busy"), Some(record.as_str())), "{n}");
+    // P§8: the last record was accepted within the publish interval, before the restart
+    let mut b = second.bind(&bob).await;
+    let f = b.presence(&here, "away", 2);
+    b.send(&f).await;
+    let refused = b.next("refusal", |p| p["type"] == "error").await;
+    assert_eq!(refused["reason"], "policy.rate-limited", "{refused}");
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn a_record_with_no_grace_is_gone_after_a_restart() {
+    let dir = Dir::new("no-grace");
+    let cfg = |who: &IdentityKeys| RelayConfig { presence_grace: 0, presence_public: vec![who.identity.clone()], ..RelayConfig::default() };
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), cfg(&bob));
+    let here = first.relay.did().to_string();
+    let mut b = first.bind(&bob).await;
+    let f = b.presence(&here, "busy", 1);
+    b.send(&f).await;
+    assert!(b.settled().await.is_empty());
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), cfg(&bob));
+    let mut a = second.bind(&alice).await;
+    let f = a.subscribe(&here, &bob.identity, vec![]);
+    a.send(&f).await;
+    let n = a.next("notify", |p| p["type"] == "notify").await;
+    assert!(n["body"]["records"].as_array().is_none_or(Vec::is_empty), "{n}");
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn a_relay_with_no_store_says_it_holds_nothing_and_holds_nothing() {
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let early = {
+        // signed before this relay starts
+        let mut core = Core::new(alice.clone(), CoreConfig::default(), StaticResolver::default(), now_s());
+        let body = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "error", "to": bob.identity, "reason": "session.unknown",
+                          "session": Ulid::generate().as_str()});
+        core.sign_payload(body, now_s(), 300).unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let relay = Process::start(None, RelayConfig { presence_public: vec![bob.identity.clone()], ..RelayConfig::default() });
+    let b = relay.bind(&bob).await;
+    let mut a = relay.bind(&alice).await;
+    let said = &a.conn.relay.capabilities;
+    assert_eq!((said["offline_retention_s"].as_i64(), said["store_and_forward"].as_bool()), (Some(0), Some(false)), "{said}");
+
+    // §12.9: it kept no replay ids, so for a while it takes nothing issued before it started
+    a.send(&early).await;
+    let refused = a.next("refusal", |p| p["type"] == "error").await;
+    assert_eq!(refused["detail"], "replay-window", "{refused}");
+
+    drop(b);
+    // §13.3: Bob is known and away; refused at once. An introduction is dropped, and its sender is told nothing
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let f = a.introduction(&bob.identity);
+    a.send(&f).await;
+    let f = a.note(&bob.identity);
+    a.send(&f).await;
+    let refused = a.next("answer", |_| true).await;
+    assert_eq!(refused["in_reply_to"], payload(&f)["id"], "the introduction is not answered: {refused}");
+    // within the second his binding ended he is known, and unknown after it (a retention window of 0)
+    assert!(matches!(refused["reason"].as_str(), Some("transport.routing-refused" | "transport.unknown-recipient")), "{refused}");
+    let mut b = relay.bind(&bob).await;
+    assert!(b.settled().await.is_empty(), "nothing was held");
+    // and what it routes it routes
+    let f = a.note(&bob.identity);
+    a.send(&f).await;
+    b.next("routed envelope", |p| p["id"] == payload(&f)["id"]).await;
+    relay.kill().await;
+}

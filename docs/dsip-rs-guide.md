@@ -237,6 +237,9 @@ relay.serve_tls(listener, dsip_transport::tls::acceptor(&cert, &key)?, Arc::new(
 ```
 
 - `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits, presence, queue budgets, which identities it serves and offline retention.
+- `RelayConfig::queue_store` (`QueueStore::open(path)`) is what outlasts a restart (§13.3, §12.9): the envelopes held,
+  the recipients known and what the relay refuses by. Without it, as in the lines above, the relay holds nothing for an
+  offline device: it advertises `offline_retention_s: 0` and refuses such an envelope at once.
 - `relay.accept(stream, peer)` serves one connection over any byte stream, so a relay and its devices can share a
   process.
 - `spawn_status(addr)` adds the status port that `dsipctl relay-status` reads.

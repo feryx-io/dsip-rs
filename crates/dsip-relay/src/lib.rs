@@ -13,7 +13,9 @@
 //! added mid-attempt — all via `dsip_session::Relay`), §13.3 (store-and-forward:
 //! envelopes for known-but-offline recipients are held until
 //! `min(expires_at, offline_retention_s)` and flushed on the next `hello`;
-//! never-seen recipients get `transport.unknown-recipient` — spec-gap 17),
+//! never-seen recipients get `transport.unknown-recipient` — spec-gap 17; what it holds outlasts a restart, and
+//! without a [`RelayConfig::queue_store`] it holds nothing and says so — 2.0, spec-gap 235), §12.9 ("What survives a
+//! restart": with that store the replay ids, the introduction rate window and what the authority refuses by),
 //! §19.4 (introductions: mandatory per-sender and per-inbox rate limits; unknown
 //! and offline recipients treated identically — Impl, spec-gap 14), §13.6
 //! (service scope: open by default, private with [`RelayConfig::served`] — spec-gap 100), Presence Profile P§3 (a served
@@ -27,7 +29,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,8 +48,9 @@ use dsip_core::hello_uri::{HelloUriMode, Served};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
+use dsip_broadcast::authority::{Kept, KeptKey};
 use dsip_broadcast::Authority;
-use dsip_session::fork::{RelayAction, RelayEvent};
+use dsip_session::fork::{Known, RelayAction, RelayEvent};
 use dsip_session::{Emission, Message, Relay};
 use dsip_transport::conn::ws_config;
 use dsip_transport::resolver::{Over, WebDocuments};
@@ -87,13 +90,20 @@ pub struct RelayConfig {
     /// The identities a *private* relay serves (§13.6): only traffic to or from them is routed, held or published.
     /// `None`: an *open* relay that serves every identity that binds.
     pub served: Option<HashSet<String>>,
-    /// Maximum seconds an envelope is held for an offline recipient (advertised as `offline_retention_s`).
+    /// Maximum seconds an envelope is held for an offline recipient (advertised as `offline_retention_s`). Without a
+    /// [`RelayConfig::queue_store`] it is 0, whatever this says.
     pub offline_retention: i64,
     /// Fetch the `did:web` documents of identities binding here over HTTPS (§7.2, §8.1), after the documents given to
     /// [`RelayServer::new`]. `None`: only those documents (and `did:dsip`) verify.
     pub did_web: Option<Arc<WebDocuments>>,
-    /// Keep the store-and-forward queue, and the recipients the relay knows, on disk, so a restarted relay delivers
-    /// what it held (§13.3). `None`: in memory only, lost on a restart.
+    /// Where the relay keeps what outlasts a restart: the store-and-forward queue and the recipients it knows, so a
+    /// restarted relay delivers what it held (§13.3), and what it holds in order to refuse something later (§12.9: the
+    /// replay ids, the introduction rate window, grant revocations and the last accepted presence records).
+    ///
+    /// Spec: §13.3 "What a relay holds outlasts a restart", §12.9 (2.0, spec-gap 235). `None`: the relay has nowhere
+    /// durable, so it holds nothing for an offline recipient: it advertises `offline_retention_s: 0` and refuses such
+    /// an envelope `transport.routing-refused` at once; and for 300 s after it starts it refuses every envelope issued
+    /// before (`replay-window`). Routing between bound devices, forking and presence are as with a store.
     pub queue_store: Option<Arc<store::QueueStore>>,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): `wake-register` is answered and the
     /// relay advertises `wake` in its `hello`. `None`: neither.
@@ -196,25 +206,65 @@ impl RelayServer {
         for d in &cfg.presence_public {
             authority.set_policy(d, "public", vec![]);
         }
-        let mut tracker = Relay::with_retention(now_s(), cfg.offline_retention);
+        let now = now_s();
+        // Impl (DSIP spec-gap 235): a store that cannot be read is no store. The relay runs as one with nowhere durable,
+        // and says so to its clients, rather than hold envelopes on top of a file it could not read. The binary checks
+        // the file first and does not start.
+        let kept = cfg.queue_store.and_then(|store| match store.load() {
+            Ok(held) => Some((store, held)),
+            Err(e) => {
+                tracing::error!("{e}: the store is not used, and this relay holds nothing for offline recipients (§13.3)");
+                None
+            }
+        });
+        let offline_retention = if kept.is_some() { cfg.offline_retention } else { 0 };
+        let mut tracker = Relay::with_retention(now, offline_retention);
         let mut frames = HashMap::new();
-        if let Some(store) = &cfg.queue_store {
-            match store.load() {
-                Ok(held) => {
-                    let n: usize = held.inbox.values().map(Vec::len).sum();
-                    tracing::info!("queue store: {n} envelopes held for {} recipients, {} recipients known", held.inbox.len(), held.known.len());
-                    // §9.3 (spec-gap 149 (a)): a target the authority has seen stays one across a restart, as the
-                    // recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
-                    // `policy.blocked`, as for a target that does not exist, until a device of the target binds again.
-                    for k in &held.known {
-                        if let Some(identity) = &k.identity {
-                            authority.learn_identity(&k.who, identity);
-                        }
+        let (mut seen, mut intro_log) = (SeenIds::starting_at(now), HashMap::new());
+        let (mut records, mut statements, mut presence_frames) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut queue_store, mut unsaved) = (None, Unsaved::default());
+        match kept {
+            None => tracing::warn!("no store: nothing is held for offline recipients, and offline_retention_s is 0 (§13.3)"),
+            Some((store, held)) => {
+                let n: usize = held.inbox.values().map(Vec::len).sum();
+                tracing::info!("queue store: {n} envelopes held for {} recipients, {} recipients known", held.inbox.len(), held.known.len());
+                // §9.3 (spec-gap 149 (a)): a target the authority has seen stays one across a restart, as the
+                // recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
+                // `policy.blocked`, as for a target that does not exist, until a device of the target binds again.
+                for k in &held.known {
+                    if let Some(identity) = &k.identity {
+                        authority.learn_identity(&k.who, identity);
                     }
-                    tracker.restore(held.inbox, held.known);
-                    frames = held.frames;
                 }
-                Err(e) => tracing::warn!("{e}: starting with an empty queue"),
+                tracker.restore(held.inbox, ended_at_the_stop(held.known, held.running, now));
+                frames = held.frames;
+                // §12.9 (2.0, spec-gap 235): what this relay refuses by, for as long as it would have held it
+                seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
+                seen.follow_new();
+                intro_log = held.intro_rate;
+                authority.follow_changes();
+                let (live, ended): (Vec<store::AuthorityRow>, Vec<_>) = held.authority.into_iter().partition(|r| r.kept.until() > now);
+                unsaved.authority = ended.iter().map(|r| (r.kept.key(), None)).collect(); // their rows go with the next write
+                for r in &live {
+                    match &r.kept {
+                        Kept::Record { record, .. } => {
+                            if let Some(f) = &r.frame {
+                                presence_frames.insert(record.id.clone(), (f.clone(), record.expires_at));
+                            }
+                        }
+                        Kept::Publication { publication, .. } => {
+                            if let Some(f) = &r.frame {
+                                records.insert(publication.publication.clone(), f.clone());
+                            }
+                            if !r.statements.is_empty() {
+                                statements.insert(publication.publication.clone(), r.statements.clone());
+                            }
+                        }
+                        Kept::Revocation { .. } | Kept::Accepted { .. } => {}
+                    }
+                }
+                authority.restore(live.into_iter().map(|r| r.kept));
+                queue_store = Some(store);
             }
         }
         let (wakes, wake_rx) = match cfg.wake {
@@ -233,27 +283,31 @@ impl RelayServer {
             supported: Supported::all_known(),
             resolver,
             web: cfg.did_web.clone(),
-            seen: SeenIds::default(),
+            seen,
             devices: HashMap::new(),
             identities: HashMap::new(),
             bound_at: HashMap::new(),
             tracker,
-            queue_store: cfg.queue_store,
+            queue_store,
             touched: BTreeSet::new(),
             known_touched: false,
+            unsaved,
+            just_queued: vec![],
+            said_running: 0,
+            store_failing: false,
             reject_frames: HashMap::new(),
             frames,
-            intro_log: HashMap::new(),
+            intro_log,
             intro_limit: cfg.intro_limit,
             intro_window: cfg.intro_window,
             inbox_cap: cfg.inbox_cap,
             queue_budget_bytes: cfg.queue_budget_bytes,
             served: cfg.served,
-            offline_retention: cfg.offline_retention,
+            offline_retention,
             authority,
-            records: HashMap::new(),
-            statements: HashMap::new(),
-            presence_frames: HashMap::new(),
+            records,
+            statements,
+            presence_frames,
             revocations: vec![],
             stats: status::Stats::new(now_s()),
         };
@@ -368,6 +422,37 @@ impl RelayServer {
 
 type Tx = mpsc::UnboundedSender<String>;
 
+/// How often the store is told that the relay runs, seconds.
+const RUNNING_EVERY_S: i64 = 60;
+
+/// How many senders and recipients the introduction rate window follows at once; past it an introduction from or to
+/// another is over the limit.
+const INTRO_KEYS: usize = 200_000;
+
+/// How long an invite's frame is kept for the devices that bind while its attempt is live (§12.7 rule 3), at most.
+const ATTEMPT_FRAME_S: i64 = 86_400;
+
+/// What changed and is not in the store yet, besides the queues and the known recipients. It is kept when a write
+/// fails, and written with the next one.
+#[derive(Default)]
+struct Unsaved {
+    seen: Vec<(String, i64)>,
+    intro: BTreeSet<String>,
+    authority: BTreeMap<KeptKey, Option<Kept>>,
+}
+
+/// The recipients as the store had them, with an end for each binding that was live when the relay stopped.
+///
+/// Spec: §13.3 (2.0, spec-gap 235): such a binding ended at the stop, and its retention window runs from there.
+/// Impl (DSIP spec-gap 235): a process that was killed did not record its stop. The relay says it is running once a
+/// minute, so the stop was within a minute after the last time it did: that end is taken, or the start if it is
+/// earlier. It is never before the stop, so no recipient is forgotten before its window has run. A store that never
+/// said so (an older release's) gives the start.
+fn ended_at_the_stop(known: Vec<Known>, running: Option<i64>, now: i64) -> Vec<Known> {
+    let end = running.map_or(now, |t| (t + RUNNING_EVERY_S).min(now));
+    known.into_iter().map(|k| Known { last_bound: k.last_bound.or(Some(end)), ..k }).collect()
+}
+
 struct State {
     /// Wake Profile (draft): registrations and the wakes for held invites; `None` without [`RelayConfig::wake`].
     wakes: Option<wake::Wakes>,
@@ -392,6 +477,14 @@ struct State {
     touched: BTreeSet<String>,
     /// Whether a binding began or ended, or the clock advanced, since then (the known recipients may have changed).
     known_touched: bool,
+    /// What else changed since then (§12.9).
+    unsaved: Unsaved,
+    /// The envelopes this step put in a queue, as (recipient, id, type, sender): refused if they cannot be written.
+    just_queued: Vec<(String, String, String, String)>,
+    /// When the store was last told that the relay runs ([`store::Batch::running`]).
+    said_running: i64,
+    /// Whether the last write to the store failed: said once when it starts and once when it ends.
+    store_failing: bool,
     /// Per (session, leg): the leg's reject frame, forwarded if chosen as the attempt outcome.
     reject_frames: HashMap<(String, String), String>,
     /// Every verified frame within the retention window, by envelope id (served for queued deliveries).
@@ -588,7 +681,9 @@ impl State {
         let mut hello = json!({
             "dsip": version_block(&self.supported, &[]), "type": "hello", "id": Ulid::generate().as_str(),
             "in_reply_to": in_reply_to, "from": self.key.did(),
-            "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES, "store_and_forward": true,
+            "capabilities": {"max_envelope_bytes": dsip_core::WS_MAX_ENVELOPE_BYTES,
+                             // §13.3 (2.0, spec-gap 235): 0 without a store, and then nothing is stored
+                             "store_and_forward": self.offline_retention > 0,
                              "offline_retention_s": self.offline_retention,
                              // §19.4 (profile-card/1.0): this relay holds the larger introductions
                              "introduction_max_bytes": dsip_core::profile_card::INTRODUCTION_CARD_MAX_BYTES,
@@ -641,7 +736,6 @@ impl State {
         if let Some(w) = self.wakes.as_mut() {
             w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
         }
-        self.persist();
     }
 
     /// A `delegation-revocation` handed to this relay (§7.4, v0.8; spec-gap 57). The frame passed verification like
@@ -738,12 +832,16 @@ impl State {
     /// §19.4: sliding-window rate limit; returns seconds until a slot frees, or 0 if allowed (and records it).
     fn intro_rate(&mut self, key: &str) -> i64 {
         let now = now_s();
+        if self.intro_log.len() >= INTRO_KEYS && !self.intro_log.contains_key(key) {
+            return self.intro_window;
+        }
         let log = self.intro_log.entry(key.to_string()).or_default();
         log.retain(|t| *t + self.intro_window > now);
         if log.len() >= self.intro_limit {
             return log[0] + self.intro_window - now;
         }
         log.push(now);
+        self.unsaved.intro.insert(key.to_string());
         0
     }
 
@@ -780,6 +878,7 @@ impl State {
                 tokio::spawn(dsip_transport::waker::publish_scheduled(client.clone(), due));
             }
         }
+        self.persist();
     }
 
     /// This binary's own tables follow what the tracker and the authority still hold, at most once a second (spec-gap
@@ -792,33 +891,82 @@ impl State {
         let tracker = &self.tracker;
         self.reject_frames.retain(|(sid, _), _| tracker.attempt_initiator(sid).is_some());
         let window = self.intro_window;
-        self.intro_log.retain(|_, log| {
+        let unsaved = &mut self.unsaved;
+        self.intro_log.retain(|key, log| {
             log.retain(|t| *t + window > now);
+            if log.is_empty() {
+                unsaved.intro.insert(key.clone());
+            }
             !log.is_empty()
         });
+        unsaved.seen.retain(|(_, forget_at)| *forget_at > now);
         let current: HashSet<&str> = self.authority.publications.values().map(|p| p.publication.as_str()).collect();
         self.records.retain(|id, _| current.contains(id.as_str()));
         self.statements.retain(|id, _| current.contains(id.as_str()));
     }
 
-    /// Write what changed to the queue store: the queues touched and, after a binding change or a clock advance, the
-    /// known recipients. A failure is logged; the relay goes on from memory.
+    /// Write what changed to the store, in one commit: the queues touched, after a binding change or a clock advance the
+    /// known recipients, and what §12.9 keeps (the replay ids, the introduction times, what the authority holds).
+    ///
+    /// Spec: §13.3 "What a relay holds outlasts a restart" (2.0, spec-gap 235). A write that fails is not silent: what
+    /// this step put in a queue is taken back and refused to its sender `transport.routing-refused`, as at any bound (an
+    /// `introduction` is dropped silently, §19.4). Everything else that changed stays to be written with the next step,
+    /// at the latest a second later.
     fn persist(&mut self) {
-        let Some(store) = &self.queue_store else { return };
-        let known = if std::mem::take(&mut self.known_touched) {
-            Some(self.tracker.known_recipients()).filter(|k| store.known_changed(k))
-        } else {
-            None
-        };
-        if self.touched.is_empty() && known.is_none() {
+        let just_queued = std::mem::take(&mut self.just_queued);
+        let Some(store) = self.queue_store.clone() else { return };
+        self.unsaved.seen.extend(self.seen.take_new());
+        self.unsaved.authority.extend(self.authority.take_changes());
+        let known = Some(()).filter(|()| self.known_touched).map(|()| self.tracker.known_recipients()).filter(|k| store.known_changed(k));
+        let now = now_s();
+        let running = Some(now).filter(|t| t - self.said_running >= RUNNING_EVERY_S);
+        let u = &self.unsaved;
+        if self.touched.is_empty() && known.is_none() && running.is_none() && u.seen.is_empty() && u.intro.is_empty() && u.authority.is_empty() {
+            self.known_touched = false;
             return;
         }
-        let touched = std::mem::take(&mut self.touched);
-        let (inbox, frames) = (&self.tracker.inbox, &self.frames);
-        let queues = touched.iter().map(|to| (to.as_str(), inbox.get(to)));
-        if let Err(e) = store.write(queues, known.as_ref(), |id| frames.get(id).map(|(f, _)| f.as_str())) {
-            tracing::warn!("{e}");
+        let batch = store::Batch {
+            queues: self.touched.iter().map(|to| (to.as_str(), self.tracker.inbox.get(to))).collect(),
+            known: known.as_ref(),
+            seen: &u.seen,
+            intro_rate: u.intro.iter().map(|k| (k.as_str(), self.intro_log.get(k))).collect(),
+            authority: u.authority.iter().map(|(k, held)| (k, held.clone().map(|h| self.authority_row(h)))).collect(),
+            running,
+        };
+        match store.write(batch, |id| self.frames.get(id).map(|(f, _)| f.as_str())) {
+            Ok(()) => {
+                self.touched.clear();
+                self.known_touched = false;
+                self.unsaved = Unsaved::default();
+                self.said_running = running.unwrap_or(self.said_running);
+                if std::mem::take(&mut self.store_failing) {
+                    tracing::info!("queue store: writing again");
+                }
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.store_failing, true) {
+                    tracing::error!("{e}: envelopes for offline recipients are refused until it can be written");
+                }
+                for (to, id, t, sender) in just_queued {
+                    if self.tracker.give_up(&to, &id) && t != "introduction" {
+                        let f = self.error_frame(&sender, "transport.routing-refused", Some(&id), None, Some("relay cannot store"));
+                        self.deliver(&sender, &f);
+                    }
+                }
+            }
         }
+    }
+
+    /// What the store keeps for `kept`: with it, the signed frames this relay's notifies carry (P§3, §22.3).
+    fn authority_row(&self, kept: Kept) -> store::AuthorityRow {
+        let (frame, statements) = match &kept {
+            Kept::Record { record, .. } => (self.presence_frames.get(&record.id).map(|(f, _)| f.clone()), vec![]),
+            Kept::Publication { publication: p, .. } => {
+                (self.records.get(&p.publication).cloned(), self.statements.get(&p.publication).cloned().unwrap_or_default())
+            }
+            Kept::Revocation { .. } | Kept::Accepted { .. } => (None, vec![]),
+        };
+        store::AuthorityRow { kept, frame, statements }
     }
 
     /// Act on tracker emissions for a frame that just arrived (or `None` on bind/advance).
@@ -855,6 +1003,10 @@ impl State {
                 }
                 Emission::Queue { to, msg_type } => {
                     tracing::info!("queued {msg_type} for {to} (§13.3)");
+                    if let (Some(sender), Some(inb)) = (sender, inbound) {
+                        let id = inb.verified.payload["id"].as_str().unwrap_or("").to_string();
+                        self.just_queued.push((to.clone(), id, msg_type, sender.to_string()));
+                    }
                     self.touched.insert(to);
                 }
                 Emission::Dequeue { to, msg_type, why } => {
@@ -891,7 +1043,6 @@ impl State {
                 _ => {}
             }
         }
-        self.persist();
     }
 
     /// Route one verified frame from `sender` (a bound device) acting for `sender_identity`.
@@ -954,7 +1105,9 @@ impl State {
             return;
         }
         // Keep the frame within retention so queued deliveries and mid-attempt legs can be served.
-        let deadline = p["expires_at"].as_i64().unwrap_or(now_s()).min(now_s() + self.offline_retention);
+        // An invite's is kept for its attempt too, whether or not this relay holds anything for offline recipients.
+        let longest = if t == "invite" { self.offline_retention.max(ATTEMPT_FRAME_S) } else { self.offline_retention };
+        let deadline = p["expires_at"].as_i64().unwrap_or(now_s()).min(now_s() + longest);
         self.frames.insert(id.clone(), (inbound.frame.clone(), deadline));
         if t == "reject" && self.tracker.attempt_initiator(&sid).is_some_and(|i| i != sender) {
             self.reject_frames.insert((sid.clone(), sender.to_string()), inbound.frame.clone());
@@ -999,6 +1152,7 @@ impl State {
         self.stats.observe(&t, &sid, sender_identity, &to_identity, now_s());
         let em = self.tracker.step(&RelayEvent::Recv { recv: msg });
         self.apply(em, Some(sender), Some(inbound), &sid);
+        self.persist(); // before a wake: an envelope that could not be written is not held
         self.wake_on(&t, &sid, &to, sender, sender_identity, p);
     }
 
@@ -1254,6 +1408,7 @@ impl RelayServer {
             st.apply_authority(em);
             let em = st.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.clone(), identity: identity.clone() }));
             st.apply_authority(em);
+            st.persist();
         }
 
         // --- steady state
@@ -1280,10 +1435,12 @@ impl RelayServer {
                             let mut st = state.lock().await;
                             if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("wake-register") {
                                 st.wake_register(&device, &identity, &t);
+                                st.persist();
                                 continue;
                             }
                             if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("hint-schedule") {
                                 st.hint_schedule(&device, &identity, &t);
+                                st.persist();
                                 continue;
                             }
                             // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The
@@ -1341,6 +1498,7 @@ impl RelayServer {
                                     st.deliver(&device, &f);
                                 }
                             }
+                            st.persist();
                         }
                         Some(Ok(WsMessage::Ping(p))) => ws.send(WsMessage::Pong(p)).await?,
                         Some(Ok(WsMessage::Pong(_))) => {}
@@ -1396,11 +1554,116 @@ impl RelayServer {
             w.bound(&device, false);
         }
         st.known_touched = true;
-        st.persist();
         // P§3: every device's unbind, not only the identity's last: its own record's grace starts from it
         let em = st.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Unbind { device: device.clone(), identity: identity.clone() }));
         st.apply_authority(em);
+        st.persist();
         tracing::info!("{peer}: unbound {device}");
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsip_endpoint::{Core, CoreConfig, IdentityKeys};
+    use dsip_transport::conn::{ConnectParams, Connection};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A store in memory whose writes fail while it is told so, as on a full disk.
+    #[derive(Debug, Default)]
+    struct Disk {
+        mem: redb::backends::InMemoryBackend,
+        full: Arc<AtomicBool>,
+    }
+
+    impl redb::StorageBackend for Disk {
+        fn len(&self) -> std::io::Result<u64> {
+            self.mem.len()
+        }
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            self.mem.read(offset, len)
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.mem.set_len(len)
+        }
+        fn sync_data(&self, eventual: bool) -> std::io::Result<()> {
+            if self.full.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("no space left on device"));
+            }
+            self.mem.sync_data(eventual)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.mem.write(offset, data)
+        }
+    }
+
+    fn keys(seed: u8) -> IdentityKeys {
+        let (controller, device) = (KeyPair::from_seed([seed; 32]), KeyPair::from_seed([seed + 100; 32]));
+        let now = now_s();
+        let p = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
+        IdentityKeys { identity: controller.did(), delegation: sign(&p, &controller, &controller.kid()), device, display_name: String::new() }
+    }
+
+    async fn bind(relay: &RelayServer, k: &IdentityKeys) -> Connection {
+        let (ours, theirs) = tokio::io::duplex(1 << 17);
+        let r = relay.clone();
+        tokio::spawn(async move {
+            let _ = r.accept(theirs, "test").await;
+        });
+        let params = ConnectParams {
+            url: "wss://relay.test/dsip".into(),
+            tls: None,
+            device: &k.device,
+            on_behalf_of: Some(k.identity.clone()),
+            delegations: vec![k.delegation.clone()],
+            supported: Supported::all_known(),
+        };
+        Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound")
+    }
+
+    #[test]
+    fn a_binding_live_at_the_stop_ended_within_a_minute_of_the_last_sign_of_life() {
+        let known = |last_bound| vec![Known { who: "did:key:bob".into(), identity: None, last_bound }];
+        let end = |last_bound, running, now| ended_at_the_stop(known(last_bound), running, now)[0].last_bound;
+        assert_eq!(end(Some(100), Some(5_000), 9_000), Some(100), "one that had ended keeps its time");
+        assert_eq!(end(None, Some(5_000), 9_000), Some(5_060), "never before the stop, and not the start hours later");
+        assert_eq!(end(None, Some(5_000), 5_010), Some(5_010));
+        assert_eq!(end(None, None, 9_000), Some(9_000), "a store of an older release");
+    }
+
+    #[tokio::test]
+    async fn an_envelope_that_cannot_be_written_is_refused_to_its_sender() {
+        // §13.3 (2.0, spec-gap 235): a sender is told nothing when an envelope is held, so one that is not kept is refused
+        let disk = Disk::default();
+        let full = disk.full.clone();
+        let store = Arc::new(store::QueueStore::over(redb::Database::builder().create_with_backend(disk).unwrap()).unwrap());
+        let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig { queue_store: Some(store), ..RelayConfig::default() });
+        let (alice, bob) = (keys(1), keys(2));
+        drop(bind(&relay, &bob).await);
+        let mut a = bind(&relay, &alice).await;
+        while !relay.state.lock().await.tracker.legs_for(&bob.identity).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut core = Core::new(alice, CoreConfig::default(), StaticResolver::default(), now_s());
+        let mut note = || {
+            let body = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "error", "to": bob.identity,
+                              "session": Ulid::generate().as_str(), "reason": "session.unknown"});
+            Envelope::from_frame(&core.sign_payload(body, now_s(), 300).unwrap()).unwrap()
+        };
+        let (held, lost) = (note(), note());
+        a.send(&held).await.unwrap();
+        while relay.state.lock().await.tracker.inbox.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        full.store(true, Ordering::Relaxed);
+        a.send(&lost).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), a.recv()).await.expect("answered").unwrap().unwrap();
+        let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&Envelope::from_frame(&answer).unwrap().payload).unwrap()).unwrap();
+        assert_eq!((p["type"].as_str(), p["reason"].as_str(), p["detail"].as_str()), (Some("error"), Some("transport.routing-refused"), Some("relay cannot store")));
+        assert_eq!(p["in_reply_to"].as_str(), claimed_id(&lost.frame()).as_deref());
+        let st = relay.state.lock().await;
+        assert_eq!(st.tracker.inbox[&bob.identity].len(), 1, "what was written before is still held, and only that");
+        assert!(!st.touched.is_empty() && !st.unsaved.seen.is_empty(), "what was not written waits for the next write");
     }
 }
