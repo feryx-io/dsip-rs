@@ -791,9 +791,9 @@ impl Service {
     /// Whose inbox first contact for `to` goes to: the served identity `to` is, or the one it is a registered device of
     /// (M§4.4), so that both spellings are counted and held together. Anyone else is `to` itself.
     ///
-    /// Spec: §19.4 "Rate limits" (2.0, spec-gap 240) — the inbox is the recipient identity's.
-    /// Impl (DSIP spec-gap 240): M§14.1 names identities only. A device this mailbox has not registered is nobody it
-    /// serves: such a deposit is accepted and not held.
+    /// Spec: §19.4 "Rate limits", M§14.1 (2.0, spec-gap 240) — "first contact `to` a device registered here for a served
+    /// identity is held in that identity's inbox". A device this mailbox has not registered is nobody it serves: such a
+    /// deposit is accepted and not held.
     fn inbox_of(&self, to: &str) -> String {
         if self.serves(to) {
             return to.to_string();
@@ -1098,8 +1098,8 @@ impl Service {
                         // W§5.1: `message`, coalesced, never for `ephemeral`; "Whose call" (2.0, spec-gap 242): a
                         // device that asks so sleeps through an introduction, and a grant "that answers no
                         // introduction its owner sent".
-                        // Impl: a grant that follows a held grant (M§5.7, spec-gap 241) answers no introduction, so it
-                        // wakes no such device either, though it is solicited at the mailbox (M§14.1)
+                        // Impl: a grant that follows a held grant, or is deposited again (M§5.7, spec-gap 241), answers
+                        // no introduction, so it wakes no such device either, though it is solicited (M§14.1)
                         w.store(now_s(), owner, &class, answers, key);
                     }
                 }
@@ -2309,7 +2309,7 @@ fn dispatch(
                 // nothing tells this service: tokens are kept by the endpoint that issues them, and no `mailbox-config`
                 // member lists them. One that bears a token is counted like any other.
                 let mut event = json!({"first_contact": {"id": id, "from": device, "sender_identity": sender, "recipient": to,
-                    "kind": class, "expires_at": expires_at}});
+                    "kind": class, "expires_at": expires_at, "size": item.stored_bytes()}});
                 if let Some((grant, session)) = grant {
                     // M§5.7 (2.0, spec-gap 241): the grant's own id, not the deposit's, is what the next grant names
                     event["first_contact"]["grant"] = json!(grant);
@@ -2345,10 +2345,9 @@ fn dispatch(
                     }
                 }
                 st.absorb(&to, &emissions, item, answers);
-                // M§14.1: first contact for someone not served is accepted "exactly as" what is held, and §19.4 (2.0,
-                // spec-gap 240) tells no sender how much a recipient is being sent. A cursor would tell both: it is
-                // there only for what is held, and counts the owner's items.
-                // Impl (DSIP spec-gap 240): the answer has none; M§5.3 asks for none and the schema leaves it optional.
+                // Spec: M§14.1 (2.0, spec-gap 240) — "the `accepted` that answers a first-contact deposit carries no
+                // `cursor`, whether or not the deposit is held: a cursor would tell the two apart, and counts what the
+                // owner receives". The machine's emission has one, for what is held.
                 for a in emissions.iter_mut().filter_map(|e| e.get_mut("accepted")).filter_map(Value::as_object_mut) {
                     a.remove("cursor");
                 }
@@ -2499,7 +2498,7 @@ fn dispatch(
                 return refused;
             }
             let mut e = json!({"id": id, "device": device});
-            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held"] {
+            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held", "dropped_contacts"] {
                 if let Some(v) = p.get(k) {
                     e[k] = v.clone();
                 }

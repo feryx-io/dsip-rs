@@ -363,7 +363,8 @@ impl Relay {
     }
 
     /// The introduction held longest for `identity`, with the recipient whose queue it is in: the one that gives way to
-    /// a new one at the inbox's limit or the hold bound, by [`Relay::give_up`]. Nothing else ever does.
+    /// a new introduction at the inbox's limit or the hold bound, by [`Relay::give_up`]. Only an introduction ever gives
+    /// way, there and when another envelope finds its queue full.
     ///
     /// Spec: §19.4, §13.3 "Bounded store" (2.0, spec-gap 240). A host applies the limits: they are its own choice, and
     /// it emits nothing about them.

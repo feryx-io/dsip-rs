@@ -46,6 +46,11 @@ pub struct LimitsSection {
     pub ban_secs: Option<u64>,
     /// Also refuse a banned peer's IP (default false: honest peers behind the same NAT would be refused too).
     pub ban_ip: Option<bool>,
+    /// The most one overlay peer may make this node store in 1200 s, MB (default: four times `max_store_mb`, at least
+    /// 16384; 0: no limit). What is put again unchanged does not count.
+    pub accept_per_peer_mb: Option<u64>,
+    /// Hints and bundles accepted over HTTP from one client IP in 1200 s (default 20000; 0: no limit).
+    pub http_accepted_per_ip: Option<u32>,
     /// HTTP requests per client IP per minute (default 120; 0: no limit).
     pub http_requests_per_ip_per_min: Option<u32>,
     /// Take the client IP from `X-Forwarded-For` on loopback connections (default false; for a node behind its
@@ -77,8 +82,14 @@ pub struct OverlaySection {
     pub listen: Option<Vec<String>>,
     /// Bootstrap multiaddrs with `/p2p/<PeerId>` (`/dns4/…` names let an operator rotate nodes).
     pub bootstrap: Option<Vec<String>>,
-    /// The most records the store holds (default 1,000,000): past it the node refuses new keys, and the operator sees
-    /// it in `stored` against `max_records` at `/dsip/v1/node`. Each hint takes about 2.3 KB on disk.
+    /// The most disk the records held take, MB (default 4096, at least 4): about 100,000 hints with their bundles, at
+    /// 41 KB each. At the bound the node sheds the hints farthest from its own id, each with its bundle. `bytes` against
+    /// `max_bytes` at `/dsip/v1/node`.
+    ///
+    /// Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245).
+    pub max_store_mb: Option<u64>,
+    /// The most records held too, hints and bundles alike (default: no such bound). Until `v2026.12.20` this was the
+    /// only bound, and the node refused new keys at it; now the node sheds at whichever bound it comes to first.
     pub max_records: Option<usize>,
     /// Memory for the record store's page cache, MB (default 256): what bounds the node's memory for records.
     pub store_cache_mb: Option<usize>,

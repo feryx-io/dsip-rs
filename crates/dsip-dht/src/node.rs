@@ -23,6 +23,13 @@
 //! publisher's job (it holds the key), see the agent.
 //! Impl: at most [`MAX_PUTTING_AGAIN`] hints are put again at a time; the others wait for their turn.
 //!
+//! Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245) — the store sheds what the node is least responsible
+//! for ([`crate::room`]), and a node limits what it accepts from one peer in a period
+//! ([`NodeConfig::accept_per_peer_bytes`]).
+//! Impl: a record a peer PUTs that would be the first to go is dropped before it is verified, counted
+//! ([`Stats::no_room`]) and not charged to the peer. A hint published here that finds no place is put on the overlay all
+//! the same, and is refused ([`Error::NoRoom`]) only when no peer took it; a bundle published here is refused at once,
+//! since no hint could be verified with it.
 //! Housekeeping — redialing known peers when the routing table is empty,
 //! ending bans, dropping expired records, saving peers and records — runs on
 //! its own, shorter [`NodeConfig::maintain_interval`], so a long republish
@@ -43,9 +50,10 @@ use dsip_core::did::StaticResolver;
 use dsip_core::delegation::LifetimePolicy;
 use dsip_core::envelope::{Context, Envelope};
 
-use crate::puts::HintPuts;
+use crate::puts::{HintPuts, Publisher};
 use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, key_for, select_held, Hint};
-use crate::store::DiskStore;
+use crate::room::Bounds;
+use crate::store::{DiskStore, Placed};
 use crate::PROTOCOL;
 
 /// The most hints set aside at once while their credential bundles are fetched from the overlay.
@@ -74,6 +82,20 @@ pub const MAX_REPUBLISH_S: u64 = 1200;
 pub const REJECTION_BUDGET: u32 = 20;
 /// The window [`REJECTION_BUDGET`] applies to.
 pub const REJECTION_WINDOW: Duration = Duration::from_secs(60);
+
+/// The period [`NodeConfig::accept_per_peer_bytes`] is over: that in which a node puts again all it holds (its default
+/// [`NodeConfig::republish_interval`] in `dsip-node`).
+pub const ACCEPT_WINDOW: Duration = Duration::from_secs(1200);
+
+/// The default of [`NodeConfig::accept_per_peer_bytes`], in stores: this many times what the store may hold, and for a
+/// store smaller than the default one as for that ([`crate::store::DEFAULT_MAX_BYTES`]).
+///
+/// Impl: what counts is what the peer's PUTs made the node store. Putting again what is held counts nothing, nor does
+/// what finds no place. So the most an honest peer needs is to fill an empty store in one period; where it holds far
+/// more than fits, what comes in is replaced by what is nearer, 1 + ln(M) stores in all for M times as much: four are
+/// enough for a peer that holds twenty times what this node may, and for a small store the 16 GiB are enough whatever
+/// the peer holds.
+pub const ACCEPT_STORES: u64 = 4;
 
 /// Whether a rejection code counts against the sending peer (see [`REJECTION_BUDGET`]).
 fn counts_against_peer(code: &str) -> bool {
@@ -127,8 +149,18 @@ pub struct NodeConfig {
     pub records_file: Option<std::path::PathBuf>,
     /// The record store's file ([`crate::store::DiskStore`]); without one the store lives in memory.
     pub records_db: Option<std::path::PathBuf>,
-    /// The most records the store holds; past it new keys are refused (replacing a held key is always allowed).
-    pub max_records: usize,
+    /// The most bytes of disk the store's records take ([`crate::room::Bounds::bytes`]). At the bound the store sheds.
+    ///
+    /// Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245).
+    pub max_store_bytes: u64,
+    /// The most records the store holds too, if they are bounded: it sheds at this bound as at the one in bytes.
+    pub max_records: Option<usize>,
+    /// The most bytes the PUTs of one peer may make this node store in [`ACCEPT_WINDOW`]; past it they are dropped
+    /// unverified until the window ends. `None`: [`ACCEPT_STORES`] times the store's bound, at least 16 GiB; `Some(0)`:
+    /// no limit.
+    ///
+    /// Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245).
+    pub accept_per_peer_bytes: Option<u64>,
     /// The store's page cache in bytes: what bounds the node's memory for records, however many it holds.
     pub store_cache_bytes: usize,
     /// Ban a peer for this long once it spends its [`REJECTION_BUDGET`] (0: only the budget's own window): its PUTs
@@ -160,7 +192,9 @@ impl Default for NodeConfig {
             peers_file: None,
             records_file: None,
             records_db: None,
-            max_records: crate::store::DEFAULT_MAX_RECORDS,
+            max_store_bytes: crate::store::DEFAULT_MAX_BYTES,
+            max_records: None,
+            accept_per_peer_bytes: None,
             store_cache_bytes: crate::store::DEFAULT_CACHE_BYTES,
             ban_secs: 0,
             ban_ip: false,
@@ -197,9 +231,21 @@ pub struct Stats {
     /// Records the paced pass deleted because they no longer verify (expired, or changed on disk).
     #[serde(default)]
     pub pruned: u64,
-    /// The bound on records held.
+    /// The bound on records held (0: none).
     #[serde(default)]
     pub max_records: usize,
+    /// The bytes of disk the records held take.
+    #[serde(default)]
+    pub bytes: u64,
+    /// The bound on them.
+    #[serde(default)]
+    pub max_bytes: u64,
+    /// Hints, each with its bundle, and unnamed bundles shed because the store was full.
+    #[serde(default)]
+    pub shed: u64,
+    /// Records dropped on arrival because they come first in what a full store sheds.
+    #[serde(default)]
+    pub no_room: u64,
 }
 
 /// Result of a GET.
@@ -228,6 +274,9 @@ pub struct PublishOutcome {
     pub acknowledged: usize,
     /// Verdict of our own evaluation of the record before publishing.
     pub verdict: serde_json::Value,
+    /// Whether this node holds it: a node whose store is full may have no place for it.
+    #[serde(default)]
+    pub held: bool,
 }
 
 enum Command {
@@ -356,8 +405,14 @@ fn put_again(hints: &mut HintPuts, kad: &mut kad::Behaviour<DiskStore>, frame: &
     }
 }
 
+/// The outcome of a publish that ended: refused when the record is held nowhere.
+pub(crate) fn published(p: PublishOutcome) -> Result<PublishOutcome> {
+    if p.held || p.acknowledged > 0 { Ok(p) } else { Err(Error::NoRoom) }
+}
+
 struct PendingPut {
     key: String,
+    held: bool,
     verdict: serde_json::Value,
     reply: oneshot::Sender<Result<PublishOutcome>>,
 }
@@ -397,7 +452,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
     let resolver = cfg.resolver.clone();
     let lifetime = cfg.delegation_lifetime.clone();
     let mut store = Some(
-        DiskStore::open(cfg.records_db.as_deref(), peer_id, cfg.resolver.clone(), cfg.max_records, cfg.store_cache_bytes)
+        DiskStore::open(cfg.records_db.as_deref(), Some(peer_id), cfg.resolver.clone(), Bounds { bytes: cfg.max_store_bytes, records: cfg.max_records }, cfg.store_cache_bytes)
             ?
             .with_delegation_lifetime(lifetime.clone())
             .with_clock(clock.clone()),
@@ -485,7 +540,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
             }
         }
         if !st.is_empty() {
-            tracing::info!("record store: {} record(s) held, {} published by this node (bound {})", st.len(), restored_held.len(), st.max_records());
+            tracing::info!("record store: {} record(s) held, {} published by this node; {} MB of {}", st.len(), restored_held.len(), st.bytes() >> 20, st.bounds().bytes >> 20);
         }
     }
 
@@ -499,6 +554,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
     // interval and a node holding a million records goes over about 830 a second, not all of them in a burst
     const PASS_TICK: Duration = Duration::from_secs(1);
     let (ban_secs, ban_ip) = (cfg.ban_secs, cfg.ban_ip);
+    let accept_per_peer = cfg.accept_per_peer_bytes.unwrap_or(cfg.max_store_bytes.max(crate::store::DEFAULT_MAX_BYTES).saturating_mul(ACCEPT_STORES));
     tokio::spawn(async move {
         let mut listen_addrs: Vec<Multiaddr> = vec![];
         let mut gets: HashMap<QueryId, PendingGet> = HashMap::new();
@@ -512,6 +568,10 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
         let mut stats = Stats::default();
         // peer → (window start, verification failures in it)
         let mut rejections: HashMap<PeerId, (std::time::Instant, u32)> = HashMap::new();
+        // peer → (window start, bytes its PUTs made this node store in it)
+        let mut accepted: HashMap<PeerId, (std::time::Instant, u64)> = HashMap::new();
+        // when the log last said that the store is full, and what had been shed and turned away by then
+        let mut full_said: Option<(std::time::Instant, u64)> = None;
         // bans: peer → until; banned IPs (with `ban_ip`) → until; each connected peer's remote IP
         let mut bans: HashMap<PeerId, std::time::Instant> = HashMap::new();
         let mut peer_ips: HashMap<PeerId, std::net::IpAddr> = HashMap::new();
@@ -586,13 +646,26 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                                 continue;
                             }
                         }
+                        if accept_per_peer > 0
+                            && accepted.get(&source).is_some_and(|(start, n)| now.duration_since(*start) < ACCEPT_WINDOW && *n >= accept_per_peer)
+                        {
+                            *stats.puts_rejected.entry("accept-limit".into()).or_default() += 1;
+                            continue;
+                        }
+                        // §4 "A full store": one that would be the first to go is not worth verifying
+                        if let Some((subject, bundle)) = keys_of(&record) {
+                            if !swarm.behaviour_mut().kad.store_mut().has_place(record.key.as_ref(), &subject, bundle.as_deref(), clock.now()) {
+                                stats.no_room += 1;
+                                continue;
+                            }
+                        }
                         let ctx = context(clock.now(), &resolver, &lifetime);
                         // DHT Hints Profile §3: a bundle is the value that hashes to its key, checked as §2.1 requires
                         if bundle_key(&record.value) == record.key.as_ref() {
                             match check_bundle_alone(&record.value, &ctx) {
                                 Ok(_) => {
-                                    let _ = swarm.behaviour_mut().kad.store_mut().put(record);
-                                    stats.puts_accepted += 1;
+                                    let placed = swarm.behaviour_mut().kad.store_mut().place(record, clock.now());
+                                    count_put(placed, source, &mut stats, &mut accepted);
                                 }
                                 Err(v) => {
                                     let code = v.code.map(|c| serde_json::to_value(c).unwrap().as_str().unwrap_or("?").to_string()).unwrap_or_default();
@@ -625,8 +698,8 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                                     tracing::warn!("rejected PUT from {source}: key does not match subject");
                                     charge(&mut rejections, source, now);
                                 } else {
-                                    let _ = swarm.behaviour_mut().kad.store_mut().put(record);
-                                    stats.puts_accepted += 1;
+                                    let placed = swarm.behaviour_mut().kad.store_mut().place(record, clock.now());
+                                    count_put(placed, source, &mut stats, &mut accepted);
                                 }
                             }
                             (true, _, _) => { stats.puts_superseded += 1; }
@@ -666,7 +739,9 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                                             }
                                         }
                                         Some(BundleQuery::Put(hint, source)) => {
-                                            let _ = swarm.behaviour_mut().kad.store_mut().put(pr.record.clone());
+                                            if let Ok(Placed::Stored(bytes)) = swarm.behaviour_mut().kad.store_mut().place(pr.record.clone(), clock.now()) {
+                                                count_accepted(&mut accepted, source, bytes);
+                                            }
                                             // the hint that waited for it: §8.3 at the storage boundary, as any PUT
                                             let frame = String::from_utf8_lossy(&hint.value).into_owned();
                                             let existing = swarm.behaviour_mut().kad.store_mut().get(&hint.key)
@@ -674,8 +749,8 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                                             let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
                                             match (ev.verdict.ok(), ev.winner, &ev.hint) {
                                                 (true, "input", Some(h)) if hint.key.as_ref() == key_for(&h.subject).as_slice() => {
-                                                    let _ = swarm.behaviour_mut().kad.store_mut().put(*hint);
-                                                    stats.puts_accepted += 1;
+                                                    let placed = swarm.behaviour_mut().kad.store_mut().place(*hint, clock.now());
+                                                    count_put(placed, source, &mut stats, &mut accepted);
                                                 }
                                                 (true, "input", _) => {
                                                     *stats.puts_rejected.entry("key-mismatch".into()).or_default() += 1;
@@ -769,7 +844,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                                     // ends in QuorumFailed carrying exactly the peers that stored it.
                                     let acknowledged = acknowledged.unwrap_or(kad::K_VALUE.get());
                                     stats.publishes += 1;
-                                    let _ = p.reply.send(Ok(PublishOutcome { key: p.key, acknowledged, verdict: p.verdict }));
+                                    let _ = p.reply.send(published(PublishOutcome { key: p.key, acknowledged, verdict: p.verdict, held: p.held }));
                                 }
                             }
                             _ => {}
@@ -801,7 +876,9 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         }
                         let key = key_for(&h.subject);
                         let record = Record { key: RecordKey::new(&key), value: frame.clone().into_bytes(), publisher: None, expires: None };
-                        let stored = swarm.behaviour_mut().kad.store_mut().put(record);
+                        let stored = swarm.behaviour_mut().kad.store_mut().place(record, clock.now());
+                        let is_held = matches!(stored, Ok(Placed::Stored(_) | Placed::Unchanged));
+                        stats.no_room += u64::from(matches!(stored, Ok(Placed::NoRoom)));
                         // the bundle is put with every hint that names it, before it (DHT Hints Profile §3)
                         let bundle = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, clock.now()));
                         if stored.is_err() && h.credentials.is_some() && bundle.is_none() {
@@ -809,9 +886,12 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                             let _ = reply.send(Err(Error::CredentialsMissing));
                             continue;
                         }
-                        swarm.behaviour_mut().kad.store_mut().set_held(&key, true);
-                        held.insert(key, (frame.clone(), h.expires_at));
-                        hints.start(&mut swarm.behaviour_mut().kad, &h.subject, h.credentials.as_deref(), &frame, bundle, Some((ev.to_expect(), reply)));
+                        if is_held {
+                            swarm.behaviour_mut().kad.store_mut().set_held(&key, true);
+                            held.insert(key, (frame.clone(), h.expires_at));
+                        }
+                        let publisher = Publisher { verdict: ev.to_expect(), held: is_held, reply };
+                        hints.start(&mut swarm.behaviour_mut().kad, &h.subject, h.credentials.as_deref(), &frame, bundle, Some(publisher));
                     }
                     Some(Command::PublishBundle(bundle, reply)) => {
                         let ctx = context(clock.now(), &resolver, &lifetime);
@@ -821,13 +901,17 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         }
                         let key = bundle_key(&bundle);
                         let record = Record { key: RecordKey::new(&key), value: bundle, publisher: None, expires: None };
-                        let _ = swarm.behaviour_mut().kad.store_mut().put(record.clone());
+                        if !matches!(swarm.behaviour_mut().kad.store_mut().place(record.clone(), clock.now()), Ok(Placed::Stored(_) | Placed::Unchanged)) {
+                            stats.no_room += 1;
+                            let _ = reply.send(Err(Error::NoRoom));
+                            continue;
+                        }
                         // Impl: Quorum::All, not One. libp2p-kad ends a put as soon as its quorum is met,
                         // so with One the record reached only the first wave of closest peers (on the WAN
                         // testbed: 2 of 4 nodes, never the farthest). All waits for every closest peer.
                         match swarm.behaviour_mut().kad.put_record(record, Quorum::All) {
-                            Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), verdict: serde_json::json!({"verdict": "accept"}), reply }); }
-                            Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, verdict: serde_json::json!({"stored_locally_only": e.to_string()}) })); }
+                            Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), held: true, verdict: serde_json::json!({"verdict": "accept"}), reply }); }
+                            Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, held: true, verdict: serde_json::json!({"stored_locally_only": e.to_string()}) })); }
                         }
                     }
                     Some(Command::PutRaw(did, frame, reply)) => {
@@ -837,8 +921,8 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         let put = swarm.behaviour_mut().kad.put_record(record, Quorum::All); // which stores it here first
                         swarm.behaviour_mut().kad.store_mut().set_unchecked(false);
                         match put {
-                            Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), verdict: serde_json::json!({"raw": true}), reply }); }
-                            Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, verdict: serde_json::json!({"raw": true, "stored_locally_only": e.to_string()}) })); }
+                            Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), held: true, verdict: serde_json::json!({"raw": true}), reply }); }
+                            Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, held: true, verdict: serde_json::json!({"raw": true, "stored_locally_only": e.to_string()}) })); }
                         }
                     }
                     Some(Command::Get(did, reply)) => {
@@ -851,7 +935,9 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         let mut s = stats.clone();
                         s.publishes += hints.published;
                         s.stored = swarm.behaviour_mut().kad.store_mut().len();
-                        s.max_records = swarm.behaviour_mut().kad.store_mut().max_records();
+                        let store = swarm.behaviour_mut().kad.store_mut();
+                        s.max_records = store.bounds().records.unwrap_or(0);
+                        (s.bytes, s.max_bytes, s.shed) = (store.bytes(), store.bounds().bytes, store.shed());
                         s.routing_peers = swarm.behaviour_mut().kad.kbuckets().map(|b| b.num_entries()).sum();
                         s.banned = bans.len();
                         s.refused_connections = swarm.behaviour().gate.refused;
@@ -883,6 +969,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                     // is verified, and re-announced to the peers now closest to it, or deleted if it no longer verifies.
                     // A full pass takes one republish interval, one second's share in memory at a time; the
                     // maintenance tick makes what it wrote durable.
+                    swarm.behaviour_mut().kad.store_mut().trim(clock.now());
                     // a fraction of a record carries over, so a small store keeps the same pace as a large one
                     let total = swarm.behaviour_mut().kad.store_mut().len();
                     let passed = last_pass.elapsed().as_secs_f64();
@@ -908,6 +995,7 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         }
                         cursor = Some(key.clone());
                         credit -= 1.0;
+                        swarm.behaviour_mut().kad.store_mut().keep_books(&key, &value);
                         if held.contains_key(&key) {
                             continue; // put again on the republish tick
                         }
@@ -941,6 +1029,13 @@ pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, P
                         swarm.behaviour_mut().kad.store_mut().set_held(&k, false);
                     }
                     rejections.retain(|_, (start, _)| start.elapsed() < REJECTION_WINDOW);
+                    accepted.retain(|_, (start, _)| start.elapsed() < ACCEPT_WINDOW);
+                    // one line an hour while the store sheds, never one a record
+                    let gone = swarm.behaviour_mut().kad.store_mut().shed() + stats.no_room;
+                    if gone > full_said.map_or(0, |(_, n)| n) && full_said.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(3600)) {
+                        tracing::info!("the record store is full: {gone} hint(s) or bundle(s) shed or turned away so far, those farthest from this node (DHT Hints Profile §4)");
+                        full_said = Some((std::time::Instant::now(), gone));
+                    }
                     let t = std::time::Instant::now();
                     let expired: Vec<PeerId> = bans.iter().filter(|(_, until)| **until <= t).map(|(p, _)| *p).collect();
                     for p in expired {
@@ -1115,6 +1210,39 @@ fn charge(rejections: &mut HashMap<PeerId, (std::time::Instant, u32)>, peer: Pee
     }
 }
 
+/// Count what `bytes` more its PUTs made this node store against what `peer` may.
+fn count_accepted(accepted: &mut HashMap<PeerId, (std::time::Instant, u64)>, peer: PeerId, bytes: u64) {
+    let now = std::time::Instant::now();
+    let e = accepted.entry(peer).or_insert((now, 0));
+    if now.duration_since(e.0) >= ACCEPT_WINDOW {
+        *e = (now, 0);
+    }
+    e.1 = e.1.saturating_add(bytes);
+}
+
+/// Count what became of a record that `source` PUT and that verified.
+fn count_put(placed: libp2p::kad::store::Result<Placed>, source: PeerId, stats: &mut Stats, accepted: &mut HashMap<PeerId, (std::time::Instant, u64)>) {
+    match placed {
+        Ok(Placed::NoRoom) => stats.no_room += 1,
+        Ok(Placed::Stored(bytes)) => {
+            stats.puts_accepted += 1;
+            count_accepted(accepted, source, bytes);
+        }
+        _ => stats.puts_accepted += 1,
+    }
+}
+
+/// The key of the subject of a hint or a bundle a peer PUT, and that of the bundle: the one it is, or the one it names.
+/// Unverified.
+fn keys_of(record: &Record) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if bundle_key(&record.value) != record.key.as_ref() {
+        let bundle = std::str::from_utf8(&record.value).ok().and_then(names_bundle).and_then(|name| bundle_key_of_name(&name));
+        return Some((record.key.to_vec(), bundle));
+    }
+    let subject = serde_json::from_slice::<serde_json::Value>(&record.value).ok()?["subject"].as_str().map(key_for)?;
+    Some((subject, Some(record.key.to_vec())))
+}
+
 /// A verification context at `now` under the node's lifetime policy (§7.4 "Lifetime", 2.0, spec-gap 231).
 fn context<'r>(now: i64, resolver: &'r StaticResolver, lifetime: &LifetimePolicy) -> Context<'r> {
     let mut ctx = Context::new(now, resolver);
@@ -1178,7 +1306,7 @@ mod tests {
     }
 
     fn open(path: &std::path::Path) -> DiskStore {
-        DiskStore::open(Some(path), PeerId::random(), StaticResolver::default(), 1000, 4 << 20).unwrap()
+        DiskStore::open(Some(path), Some(PeerId::random()), StaticResolver::default(), Bounds::default(), 4 << 20).unwrap()
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -1204,7 +1332,7 @@ mod tests {
     async fn stopped(h: Handle, db: &std::path::Path) -> DiskStore {
         h.shutdown().await;
         for _ in 0..100 {
-            if let Ok(s) = DiskStore::open(Some(db), PeerId::random(), StaticResolver::default(), 1000, 4 << 20) {
+            if let Ok(s) = DiskStore::open(Some(db), Some(PeerId::random()), StaticResolver::default(), Bounds::default(), 4 << 20) {
                 return s;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1370,5 +1498,104 @@ mod tests {
             h.shutdown().await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `n` identities' devices with their bundles, nearest `id` first.
+    fn by_distance(id: PeerId, n: usize) -> Vec<(KeyPair, (KeyPair, Vec<u8>))> {
+        use libp2p::kad::KBucketKey;
+        let mut all: Vec<_> = (0..n).map(|_| KeyPair::generate()).map(|k| { let d = device(&k); (k, d) }).collect();
+        let far = |key: Vec<u8>| KBucketKey::from(id).distance(&KBucketKey::new(key));
+        all.sort_by_key(|(k, d)| far(key_for(&k.did())).min(far(bundle_key(&d.1))));
+        all
+    }
+
+    async fn joined(a: &Handle, b: &Handle) {
+        for _ in 0..50 {
+            if a.stats().await.unwrap().routing_peers > 0 && b.stats().await.unwrap().routing_peers > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the two nodes did not meet");
+    }
+
+    #[tokio::test]
+    async fn a_full_node_sheds_and_what_finds_no_place_is_refused_only_when_nobody_took_it() {
+        // DHT Hints Profile §4 "A full store" (2.0, spec-gap 245): room for two hints with their bundles
+        let cfg = || NodeConfig { max_records: Some(5), republish_interval: Duration::from_secs(3600), ..Default::default() };
+        let (full, id) = start(cfg()).await.unwrap();
+        let (all, now) = (by_distance(id, 4), now_s());
+        for i in [3, 1] {
+            full.publish_bundle(all[i].1.1.clone()).await.unwrap();
+            assert!(full.publish(hint(&all[i].0, &all[i].1, now, 1800)).await.unwrap().held);
+        }
+        // alone: the farthest gives way to a nearer one, and a farther one has no place anywhere
+        full.publish_bundle(all[0].1.1.clone()).await.unwrap();
+        assert!(full.publish(hint(&all[0].0, &all[0].1, now, 1800)).await.unwrap().held);
+        full.publish_bundle(all[2].1.1.clone()).await.expect("there is room for a bundle whose hint is to come");
+        let third = hint(&all[2].0, &all[2].1, now, 1800);
+        assert!(matches!(full.publish(third.clone()).await, Err(Error::NoRoom)));
+        let got = |i: usize| full.get(all[i].0.did());
+        assert!(got(0).await.unwrap().winner.is_some() && got(1).await.unwrap().winner.is_some());
+        assert!(got(2).await.unwrap().winner.is_none() && got(3).await.unwrap().winner.is_none());
+        let stats = full.stats().await.unwrap();
+        assert_eq!((stats.shed, stats.no_room), (1, 1), "{stats:?}");
+        // with a peer: it goes to the peer
+        let (other, _) = start(NodeConfig { bootstrap: full.addrs().await.unwrap(), ..Default::default() }).await.unwrap();
+        joined(&full, &other).await;
+        let out = full.publish(third).await.unwrap();
+        assert_eq!((out.held, out.acknowledged), (false, 1));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(got(2).await.unwrap().winner.is_some(), "found through the peer");
+        // what the peer puts that has no place is dropped before it is verified, and is nothing against the peer
+        let far = &all[3];
+        other.publish_bundle(far.1.1.clone()).await.unwrap();
+        other.publish(hint(&far.0, &far.1, now + 1, 1800)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stats = full.stats().await.unwrap();
+        assert!(stats.no_room >= 3 && stats.puts_rejected.is_empty(), "{stats:?}");
+        full.shutdown().await;
+        other.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn one_peer_makes_a_node_store_only_so_much_in_a_period_and_putting_again_counts_nothing() {
+        // DHT Hints Profile §4 "A full store" (2.0, spec-gap 245)
+        let cfg = NodeConfig { accept_per_peer_bytes: Some(100_000), republish_interval: Duration::from_secs(3600), ..Default::default() };
+        let (limited, _) = start(cfg).await.unwrap();
+        let peer = |republish_s: u64| NodeConfig { republish_interval: Duration::from_secs(republish_s), ..Default::default() };
+        let mut one = peer(1);
+        one.bootstrap = limited.addrs().await.unwrap();
+        let (one, _) = start(one).await.unwrap();
+        joined(&limited, &one).await;
+        let now = now_s();
+        let give = |h: Handle| async move {
+            let k = KeyPair::generate();
+            let d = device(&k);
+            h.publish_bundle(d.1.clone()).await.unwrap();
+            h.publish(hint(&k, &d, now, 1800)).await.unwrap();
+        };
+        give(one.clone()).await;
+        // put again every second, and none of it counts
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = limited.stats().await.unwrap();
+        assert!(before.puts_rejected.is_empty(), "{before:?}");
+        for _ in 0..4 {
+            give(one.clone()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = limited.stats().await.unwrap();
+        assert!(after.stored >= 5 && after.stored < 10 && after.puts_rejected["accept-limit"] > 0, "{after:?}");
+        // another peer has its own
+        let mut two = peer(3600);
+        two.bootstrap = limited.addrs().await.unwrap();
+        let (two, _) = start(two).await.unwrap();
+        joined(&limited, &two).await;
+        give(two.clone()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(limited.stats().await.unwrap().stored >= after.stored + 2);
+        for h in [limited, one, two] {
+            h.shutdown().await;
+        }
     }
 }

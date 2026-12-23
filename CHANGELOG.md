@@ -31,6 +31,30 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     to 40 nodes hold it with its bundle and put it again, 20 before. A reader asks for nothing more.
   - Configuration: no new keys; keep `[overlay] republish_secs` at 1200 or less. Order of deployment: none is needed.
     A node on `v2026.12.20` drops some of the hints put beside a bundle, so the gain is whole once the nodes are upgraded.
+- **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
+  245). The store is bounded in bytes. At the bound the hint farthest from the node's own id goes, with the bundle it
+  names; it is as far as the nearer of its own key and its bundle's (spec-gap 252). A new hint is dropped only when it is
+  the farthest itself. Before, a store at its bound refused every
+  new key, so that whoever came first kept everyone else out.
+  - `dsip-node`: new `[overlay] max_store_mb` / `--max-store-mb`, default 4096: about 100,000 hints with their bundles.
+    `max_records` has no default any more. A config that sets it still starts, and is bounded by it too: the store sheds
+    at whichever bound it comes to first. A store written by an earlier release is measured once when it is opened (30 s
+    for 100,000 records, before the node serves); one that is over the bound comes down by about 250 hints a second.
+  - Hints and the bundles they name have fifteen sixteenths of the store, bundles that no held hint names the last one,
+    so that these never take a hint's place (Impl). What is past its time goes first.
+  - `POST /dsip/v1/hints` at a node that has no place for the hint: `202` with the new field `held: false` when a peer
+    took it, `503` with `Retry-After` when none did. `POST /dsip/v1/credentials`: `503` when there is no place. `held` is
+    `true` otherwise.
+  - A node limits what it accepts in 1200 s (Impl): from one overlay peer four times `max_store_mb` and at least 16 GiB
+    (`[limits] accept_per_peer_mb`; what is put again unchanged does not count), and from one HTTP client 20,000 records
+    (`[limits] http_accepted_per_ip`, `429` beyond). `0` turns either off.
+  - `/dsip/v1/node` and `/metrics`: `bytes`, `max_bytes`, `shed`, `no_room`. The store is flushed after every 64 MB
+    written besides once a minute, so that the file does not grow far past what it holds.
+  - `dsip-dht`: new module `room` (`Bounds`); `DiskStore::open` takes the node's id as an `Option` and `Bounds`; new
+    `DiskStore::place`, `Placed`, `bytes`, `bounds`, `shed`, `has_place`, `keep_books`, `trim`; `max_records` and
+    `DEFAULT_MAX_RECORDS` are gone, for `DEFAULT_MAX_BYTES`. `NodeConfig`: new `max_store_bytes`,
+    `accept_per_peer_bytes`; `max_records` is an `Option`. New `Error::NoRoom`, `PublishOutcome::held`. `dsip-node`: new
+    `Limits::accepted_per_ip`.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other
@@ -42,9 +66,22 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Mailbox: a grant nobody asked for is held in the same bound and gives way like an introduction. An answer the owner
     asked for, and what follows a grant it holds, are in no count and do not give way. The item that goes and the one
     that comes are one transaction. A sender's budget is still counted over the whole service, and answered.
-  - Mailbox: `accepted` for first contact carries no `cursor`. There was one only when the item was held, and it counted
-    the owner's items. Senders on `v2026.12.20` do not read it.
-  - Relay: only an introduction gives way, and only to an introduction. `inbox_cap` is, for an introduction, over the
+  - Mailbox: `accepted` for first contact carries no `cursor` (M§14.1). There was one only when the item was held, and it
+    counted the owner's items. Senders on `v2026.12.20` do not read it.
+  - Mailbox: what the owner's quota counts of first contact (spec-gap 241, below) is in no count of the inbox's, so what
+    gives way never changes the bytes used.
+  - `dsip-messaging-device`: a device takes a delivered introduction or grant that is `to` its identity, `to` itself, or
+    `to` another device of its identity, which it tells by a leaf of it in a group they share (its personal group) whose
+    delegation verifies. Before, only what was `to` the identity; anything else is dropped as before. New:
+    `first_contact::received_by`, and `Grant::to`; `received` and `received_with` are as they were. A grant `to` a device
+    does not take the place of one held `to` the identity, which is the one a mailbox admits (Impl). `introduce` with a
+    device this device shares a group with lists, and seals to, the identity it acts for (§19.4).
+  - Relay: at `inbox_cap` an envelope of any other type takes the place of the oldest introduction in its recipient's
+    queue, for good, and nobody is told; it is refused `transport.routing-refused` only when that queue holds none. Before,
+    introductions could fill the queue and have a contact's `invite` refused. The queue is the one that is full: an
+    identity's and each device's are bounded each by itself (Impl). An envelope that is refused for another reason (it
+    does not fit in `queue_budget_bytes`, or the recipient is not known) takes nobody's place.
+  - Relay: nothing but an introduction gives way. `inbox_cap` is, for an introduction, over the
     queues of the identity and its devices together. Where nothing held can give way, or the new one does not fit in
     `queue_budget_bytes`, it is dropped silently. Introductions delivered to a bound device count toward the limit too
     (Impl). The relay follows 200,000 senders and as many recipients at once, each by itself; past that a new sender is
@@ -53,37 +90,59 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `dsip-messaging` takes `token: true` in a `first_contact` event from a host that can.
   - `dsip-messaging` (`Mailbox`): a state of an earlier release loads. The introductions in it count and can give way;
     grants in it do not, since it does not say which were asked for (Impl). A limit of 0 is answered with the whole
-    window; it ended the connection before.
+    window; it ended the connection before. The senders with nothing left in the window are looked for once in an eighth
+    of it, not at every deposit.
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
-  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,174).
+  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
   whatever the first-contact limits have taken, the service-wide budget among them, and its own id takes the entry's
   place, so the one after it is too. From another identity it is counted and limited as before, and the entry stays.
+  The mailbox enters one itself: the grant that answers an introduction listed with the identity it was sent to
+  (`introductions`). The answer to an entry of `introductions_sent` alone it does not.
+  A grant deposited again after a lost `accepted` passes too, while its own id is entered from its identity; it is stored
+  as a further item. When the user blocks an identity its entries go (`mailbox-config` `dropped_contacts`), and what it
+  sends next is first contact again.
   - `dsip-messaging` (`Mailbox`): `mailbox-config` `grants_held: [{id, from}]`, durable and added to. At most
     `GRANTS_HELD_KEPT` (512; the spec asks for no fewer than 256) an owner, the one listed longest ago making room, and
     an id has one entry however often it is listed (Impl). `solicited` is true of such a grant too;
     `answers_introduction` is what it was before. A `first_contact` event may carry `grant`, the grant's own id beside
     the deposit's.
+  - `dsip-messaging` (`Mailbox`): `dropped_contacts: [identity]` removes the `grants_held` entries from, and the
+    `introductions` entries to, each identity, with an `introductions_sent` entry of the same id, before the lists
+    of the same message are added. No record is kept.
+  - `dsip-messaging-device`: `Messenger::set_blocked` (the block list it had) now also has the mailbox told to drop the
+    identities newly blocked, until it accepted; no grant of a blocked identity is listed, and those still held when it
+    is unblocked are listed again. A second copy of a grant held is ignored: no second `Granted`.
   - `dsip-mailbox`: the entry's replacement is saved in one transaction with the item. A state of an earlier release
     loads. A device registered `callers: granted` is not woken for such a grant: it answers no introduction (W§5.1;
     Impl).
   - `dsip-mailbox`: the sender of a `grant` deposit is the identity its signer acts for, also when the grant names the
     device in `from`, as every grant a calling engine issues does. Before, the device was compared with `introductions`,
     so such an answer was not the one asked for (since spec-gap 239), and the limits counted it by device.
-  - `dsip-messaging-device`: the messenger lists the grants that did not come through its mailbox, once it has caught up
-    and on its ticks: at most 256 a message, each once, and all of them again at another mailbox, or at one that answers
-    `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
+  - `dsip-messaging-device`: the messenger lists every grant it holds, whichever way it came, once it has caught up and
+    on its ticks: at most 256 a message, each once, also one the mailbox has entered (Impl), and
+    all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
     `Messenger::note_grants`, every grant the calling engine holds; `set_grants` notes those it is given.
     `Messenger::release` takes `&mut self`.
-  - The list goes in a `mailbox-config` of its own. A mailbox from before this refuses it (`schema-invalid`) and nothing
-    else: the messenger says so as a `drop`, and sends the next list a day later (Impl).
+  - What an existing contact sends counts toward the owner's quota (M§4.4): a grant that follows a held one, or is
+    deposited again, is refused `mailbox.quota-exceeded` past it, with nothing changed, so its retry passes once there is
+    room. The answer to an introduction and unsolicited deposits are not counted, as before. Grants stored by an
+    earlier release count as 0 bytes (Impl); they are held no longer than their `expires_at`.
+  - `dsip-messenger`: `Messenger::deposit_grant` deposits a grant this identity issued and keeps one the mailbox could not
+    store, or that had no answer, with the device's state: deposited again on `tick` until its `expires_at` (Impl: a
+    mailbox takes the same envelope no longer), then `Output::GrantUndelivered`. Before, a host had to do this itself
+    with `first_contact_frame`, which stays. `dsip-messaging-device`: `grant_outbox`, `Messenger::queue_grant`,
+    `grants_due`, `grant_answered`, `grants_undelivered`.
+  - The list goes in a `mailbox-config` of its own. So does `dropped_contacts`. A mailbox from before
+    this refuses either (`schema-invalid`) and nothing else: the messenger says so as a `drop`, and sends the next a day
+    later, or when another identity is blocked (Impl).
   - `dsip-endpoint`: `Core::held_grants`. `dsip-transport`: `Agent::held_grants`. `dsip-phone`: `Phone::held_grants`, the
     signed grants held, now and as they change. `dsip-wasm`: `Messenger.note_grants`; the browser client calls it.
   - **Order of deployment: mailboxes before clients.** A client that is first loses nothing but the lists.
-  - `spec/` moves to the DSIP commit with the spec-gap 241 vectors (3,168).
+  - `spec/` moves to the DSIP commit with the spec-gap 241 vectors (3,181).
 - **Which credential bundles a hints node keeps** (DHT Hints Profile §4, DSIP spec-gap 244). The bundle that the held,
   unexpired hint of a subject names is kept, whatever else arrives. One that no held hint names is kept 300 s from when
   it was put or stopped being named; there are at most four of those a subject, and a fifth takes the place of the one

@@ -17,14 +17,21 @@ use libp2p::PeerId;
 use tokio::sync::oneshot;
 
 use crate::error::{Error, Result};
-use crate::node::{hex, PublishOutcome};
+use crate::node::{hex, published, PublishOutcome};
 use crate::record::{bundle_key, puts, PutKind};
 use crate::store::DiskStore;
 
 type Kad = kad::Behaviour<DiskStore>;
 
-/// The publisher that waits for a hint's puts: our verdict on the hint, and where the outcome goes.
-type Publisher = (serde_json::Value, oneshot::Sender<Result<PublishOutcome>>);
+/// The publisher that waits for a hint's puts.
+pub(crate) struct Publisher {
+    /// Our verdict on the hint.
+    pub(crate) verdict: serde_json::Value,
+    /// Whether this node holds the hint: its store may be full of nearer ones (§4 "A full store").
+    pub(crate) held: bool,
+    /// Where the outcome goes.
+    pub(crate) reply: oneshot::Sender<Result<PublishOutcome>>,
+}
 
 /// What a query is for.
 enum Step {
@@ -147,9 +154,9 @@ impl HintPuts {
     fn finish(&mut self, id: u64, acknowledged: Result<usize>) {
         let Some(put) = self.running.remove(&id) else { return };
         match put.publisher {
-            Some((verdict, reply)) => {
+            Some(Publisher { verdict, held, reply }) => {
                 self.published += 1;
-                let _ = reply.send(acknowledged.map(|acknowledged| PublishOutcome { key: hex(&put.key), acknowledged, verdict }));
+                let _ = reply.send(acknowledged.and_then(|acknowledged| published(PublishOutcome { key: hex(&put.key), acknowledged, verdict, held })));
             }
             None => self.unattended -= 1,
         }

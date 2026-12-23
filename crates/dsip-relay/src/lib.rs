@@ -87,8 +87,9 @@ pub struct RelayConfig {
     /// Identities whose presence anyone may watch: this relay's own policy for them (P§6 rule 4). Every other
     /// identity's presence is private (P§6, §9.2).
     pub presence_public: Vec<String>,
-    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new introduction takes the
-    /// place of the oldest one held for that identity; anything else is refused.
+    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new envelope takes the place of
+    /// the oldest introduction held for that recipient; with none held an introduction is dropped silently and anything
+    /// else is refused.
     pub inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients; beyond it new envelopes for offline recipients are
     /// refused `transport.routing-refused` (§13.3).
@@ -1091,13 +1092,32 @@ impl State {
             return false;
         }
         if let Some((queue, id)) = gives_way {
-            tracing::info!("introduction {id} held for {queue} gives way to a new one (§19.4)");
-            self.tracker.give_up(&queue, &id);
-            self.frames.remove(&id);
-            // the store loses it in the commit that writes the new one (or, if that fails, the next): it does not come back
-            self.unsaved.touched.insert(queue);
+            self.gives_way(queue, &id);
         }
         true
+    }
+
+    /// Introduction `id`, held in `queue`, gives way, and nobody is told (§19.4, §13.3).
+    fn gives_way(&mut self, queue: String, id: &str) {
+        tracing::info!("introduction {id} held for {queue} gives way (§19.4)");
+        self.tracker.give_up(&queue, id);
+        self.frames.remove(id);
+        // the store loses it in the commit that writes the new one (or, if that fails, the next): it does not come back
+        self.unsaved.touched.insert(queue);
+    }
+
+    /// The introduction held longest in the queue of `to`, when that queue is full: what makes room there for an envelope
+    /// of any other type.
+    ///
+    /// Spec: §13.3 "Bounded store" (2.0, spec-gap 240) — "at the per-recipient bound any other envelope takes the place
+    /// of the oldest introduction held for that recipient, silently, and is refused only when none is held".
+    /// Impl (DSIP spec-gap 240): the bound for other envelopes is per queue, an identity's and each device's its own, so
+    /// it is an introduction in the full queue that goes. One held for the same identity in another queue makes no room
+    /// in this one, and stays.
+    fn introduction_in_the_way(&self, to: &str) -> Option<String> {
+        let queue = self.tracker.inbox.get(to).filter(|q| q.len() >= self.inbox_cap)?;
+        let oldest = queue.iter().filter(|e| e.message.msg_type == "introduction").min_by_key(|e| e.arrival)?;
+        Some(oldest.message.id.clone())
     }
 
     /// Advance the tracker's clock to now (expires queues) and forget frames past retention.
@@ -1373,10 +1393,11 @@ impl State {
         // below refuses it.
         let shrinks_queue = t == "cancel"
             && self.tracker.inbox.get(&to).is_some_and(|q| q.iter().any(|m| m.message.msg_type == "invite" && m.message.id == sid));
-        // Inbox cap (§13.3 boundary): refuse when the recipient's queue is full. An introduction has made room above, and
-        // is not refused.
-        let bounded = !shrinks_queue && t != "introduction";
-        if bounded && self.tracker.legs_for(&to).is_empty() && self.tracker.inbox.get(&to).map(|q| q.len()).unwrap_or(0) >= self.inbox_cap {
+        // Inbox cap (§13.3 boundary): refuse when the recipient's queue is full and holds no introduction, which gives way
+        // once this envelope is in the queue, below. An introduction has made room above, and is not refused.
+        let bounded = !shrinks_queue && t != "introduction" && self.tracker.legs_for(&to).is_empty();
+        let in_the_way = self.introduction_in_the_way(&to).filter(|_| bounded);
+        if bounded && in_the_way.is_none() && self.tracker.inbox.get(&to).map(|q| q.len()).unwrap_or(0) >= self.inbox_cap {
             let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("recipient inbox full"));
             self.deliver(sender, &f);
             return;
@@ -1384,7 +1405,8 @@ impl State {
         // Memory budget across all recipients (§13.3: refuse, never drop silently). Impl (spec-gap 99): a relay holds
         // queued envelopes in memory, so the per-recipient cap alone lets traffic to many recipients grow it without
         // bound. An introduction was dropped silently above, so a full relay reveals nothing (§19.4).
-        if bounded && self.tracker.legs_for(&to).is_empty() && self.queued_bytes() + inbound.frame.len() > self.queue_budget_bytes {
+        let freed = in_the_way.as_ref().and_then(|id| self.frames.get(id)).map_or(0, |(frame, _)| frame.len());
+        if bounded && self.queued_bytes() + inbound.frame.len() > self.queue_budget_bytes + freed {
             tracing::warn!("queue budget of {} bytes reached: refusing {t} for {to}", self.queue_budget_bytes);
             let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("relay queue full"));
             self.deliver(sender, &f);
@@ -1437,6 +1459,11 @@ impl State {
         let to_identity = self.identity_of(&to);
         self.stats.observe(&t, &sid, sender_identity, &to_identity, now_s());
         let em = self.tracker.step(&RelayEvent::Recv { recv: msg });
+        // §13.3: only an envelope that was put in the queue takes a place there (one for a recipient this relay does not
+        // know is refused, whatever strangers sent that recipient)
+        if let Some(introduction) = in_the_way.filter(|_| em.iter().any(|e| matches!(e, Emission::Queue { to: queue, .. } if *queue == to))) {
+            self.gives_way(to.clone(), &introduction);
+        }
         self.apply(em, Some(sender), Some(inbound), &sid);
         // an invite put in a queue wakes nobody until it is written ([`State::wrote`])
         if t != "invite" || self.unsaved.queued.last().is_none_or(|q| q.id != id) {

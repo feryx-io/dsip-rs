@@ -42,6 +42,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
+use dsip_messaging_device::grant_outbox::Delivery;
 use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
@@ -209,6 +210,16 @@ pub enum Output {
         of: String,
         /// The members added.
         members: Vec<String>,
+    },
+    /// A grant given to [`Messenger::deposit_grant`] and kept is not going to be delivered: the grantee's mailbox refused
+    /// it for good, or could not take it before its `expires_at`. The host issues another (M§9.3, spec-gap 241).
+    GrantUndelivered {
+        /// The grantee.
+        to: String,
+        /// The signed grant.
+        grant: String,
+        /// Why.
+        error: String,
     },
     /// Creating the successor failed; it is retried with backoff and the items stay pending (M§9.4, spec-gap 72).
     SuccessorRetry {
@@ -1022,6 +1033,7 @@ impl<S: Store> Messenger<S> {
     /// The engine's clock (M§9.4 retries and outages, M§10.3, M§11.2, M§6.5 gaps), and blob fetches that are due again
     /// (spec-gap 106); the engine's clock waits while there is no connection. Call once a second.
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
+        self.retry_grants(host).await;
         if self.hello_due {
             self.hello_again().await;
         }
@@ -1248,16 +1260,69 @@ impl<S: Store> Messenger<S> {
         self.save(host)
     }
 
+    /// Deposit `grant`, a signed grant this identity issued to `to` (a renewal, a changed share or card), at `to`'s
+    /// mailbox. `true` once accepted. `false` when the mailbox could not be reached or could not store it
+    /// (`mailbox.quota-exceeded`): it is kept with the device's state and deposited again on [`Messenger::tick`], with the
+    /// §13.2 backoff, until its `expires_at`; [`Output::GrantUndelivered`] says when that did not succeed. An error is
+    /// final: a grant that ended, or another refusal.
+    ///
+    /// Spec: M§14.1, M§9.3, M§4.4 (2.0, spec-gap 241).
+    pub async fn deposit_grant(&mut self, host: &impl Host<S>, to: &str, grant: &str) -> Result<bool> {
+        if !self.m.queue_grant(to, grant, Self::now()) {
+            return Err(Error::Refused("not a grant that can still be deposited".into()));
+        }
+        self.save(host)?; // before the deposit: a device that stops here deposits it again
+        let delivery = self.try_grant(to, grant).await;
+        self.save(host)?;
+        match delivery {
+            Delivery::Accepted => Ok(true),
+            Delivery::Kept => Ok(false),
+            Delivery::Refused(reason) => Err(Error::Refused(format!("grant refused: {reason}"))),
+        }
+    }
+
+    /// One deposit of a queued grant, and what its answer made of it.
+    async fn try_grant(&mut self, to: &str, grant: &str) -> Delivery {
+        let answer = self.first_contact_answer(to, "grant", grant).await; // no mailbox found, or no answer: kept
+        self.m.grant_answered(grant, answer.ok().as_ref(), Self::now())
+    }
+
+    /// Deposit the queued grants that are due again, and say which will not be delivered.
+    async fn retry_grants(&mut self, host: &mut impl Host<S>) {
+        let mut over: Vec<(String, String, String)> = self.m.grants_undelivered(Self::now()).into_iter()
+            .map(|g| (g.to, g.grant, "its mailbox did not take it before it expired".to_string())).collect();
+        let due = self.m.grants_due(Self::now());
+        if over.is_empty() && due.is_empty() {
+            return;
+        }
+        for g in due {
+            if let Delivery::Refused(reason) = self.try_grant(&g.to, &g.grant).await {
+                over.push((g.to, g.grant, reason));
+            }
+        }
+        if let Err(e) = self.save(host) {
+            host.output(&self.m, Output::Error(e.to_string())).await;
+        }
+        for (to, grant, error) in over {
+            host.output(&self.m, Output::GrantUndelivered { to, grant, error }).await;
+        }
+    }
+
     /// Deposit an introduction or a grant (`class`) for `recipient` at its mailbox (M§14.1, spec-gap 54).
     async fn deposit_first_contact(&mut self, recipient: &str, class: &str, envelope: &str) -> Result<()> {
-        let mut conn = self.peer_connect(recipient).await?;
-        let did = conn.relay.did.clone();
-        let frame = self.m.first_contact_frame(&did, class, recipient, envelope, Self::now());
-        let answer = peer_exchange(&mut conn, &frame).await?;
+        let answer = self.first_contact_answer(recipient, class, envelope).await?;
         if answer["type"] != "accepted" {
             return Err(Error::Refused(format!("{class} refused: {}", answer["reason"])));
         }
         Ok(())
+    }
+
+    /// The payload `recipient`'s mailbox answers a first-contact deposit with.
+    async fn first_contact_answer(&mut self, recipient: &str, class: &str, envelope: &str) -> Result<Value> {
+        let mut conn = self.peer_connect(recipient).await?;
+        let did = conn.relay.did.clone();
+        let frame = self.m.first_contact_frame(&did, class, recipient, envelope, Self::now());
+        peer_exchange(&mut conn, &frame).await
     }
 
     /// A short-lived connection to another identity's mailbox (M§5.5 fetch, M§14.1 first contact).

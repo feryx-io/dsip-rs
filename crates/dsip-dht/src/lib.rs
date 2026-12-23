@@ -33,6 +33,8 @@ mod overlay_tests;
 mod puts;
 #[cfg(feature = "node")]
 pub mod store;
+#[cfg(feature = "node")]
+pub mod room;
 pub mod record;
 
 /// Kademlia protocol name for the DSIP hints overlay.
