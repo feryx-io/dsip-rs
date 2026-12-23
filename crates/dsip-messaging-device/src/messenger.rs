@@ -640,7 +640,7 @@ impl<S: Store> Messenger<S> {
         // knows none of them
         match serde_json::from_value(st["held_grants"].clone()) {
             Ok(held) => m.held = held,
-            Err(_) => m.grants_held.iter().for_each(|(from, grant)| m.held.hold(from, grant, false)),
+            Err(_) => m.grants_held.iter().for_each(|(from, grant)| m.held.hold(from, grant)),
         }
         if m.moved_from.is_some() {
             m.held.forgotten();
@@ -736,23 +736,23 @@ impl<S: Store> Messenger<S> {
     /// hold is listed at its mailbox, as [`Messenger::note_grants`] says.
     pub fn set_grants(&mut self, grants: &BTreeMap<String, String>) {
         for (k, v) in grants {
-            self.held.hold(k, v, false);
+            self.held.hold(k, v);
             self.grants_held.insert(k.clone(), v.clone());
         }
     }
 
     /// Every grant the calling engine holds, `(identity, compact)` each, the oldest first: `Core::held_grants`, or the
     /// `grant_frames` of its contact file. [`Messenger::set_grants`] takes one from each identity; an identity may have
-    /// given several, each followed by its own renewals and changes. This device lists at its mailbox those that did not
-    /// come through it, so that the grants that follow them are not counted there as first contact: once the device has
-    /// caught up, on the next [`Messenger::tick`], at most 256 in a `mailbox-config` of their own, and again after the
+    /// given several, each followed by its own renewals and changes. This device lists them at its mailbox, beside those
+    /// that arrive through it, so that the grants that follow them are not counted there as first contact: once the device
+    /// has caught up, on the next [`Messenger::tick`], at most 256 in a `mailbox-config` of their own, and again after the
     /// mailbox lost them or is another one. The host calls this at start and whenever the calling engine's grants
     /// change; one said before costs nothing.
     ///
     /// Spec: M§5.7 (2.0, spec-gap 241), M§14.1.
     pub fn note_grants(&mut self, grants: &[(String, String)]) {
         for (from, grant) in grants {
-            self.held.hold(from, grant, false);
+            self.held.hold(from, grant);
         }
     }
 
@@ -4429,18 +4429,14 @@ impl<S: Store> Messenger<S> {
                                           profile: req.profile, profile_cards: req.profile_cards }.into()];
             }
             first_contact::Received::Grant(g) => {
-                self.held.hold(&g.from, &g.envelope, true); // M§5.7: through this mailbox, so not listed at it
+                self.held.hold(&g.from, &g.envelope); // M§5.7: listed at the mailbox, however it came
                 self.grants_held.insert(g.from.clone(), g.envelope);
                 return vec![Ui::Granted { by: g.from, scope: g.scope, request: g.request, profile: g.profile,
                                           profile_sent: g.profile_sent, profile_cards: g.profile_cards }.into()];
             }
             first_contact::Received::DoesNotVerify => format!("{} {}: does not verify", s_of(&item["class"]), item["cursor"]),
             first_contact::Received::BadIntroduction { id, code, .. } => format!("introduction {id}: {code}"),
-            first_contact::Received::NoMessageScope { id, from } => {
-                // a calling engine may hold it (`dsip.invite`, `dsip.subscribe`): through this mailbox all the same (M§5.7)
-                self.held.hold(&from, item["envelope"].as_str().unwrap_or(""), true);
-                format!("grant {id} from {from}: no dsip.message scope")
-            }
+            first_contact::Received::NoMessageScope { id, from } => format!("grant {id} from {from}: no dsip.message scope"),
         };
         vec![Ui::Dropped { why }.into()]
     }

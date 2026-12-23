@@ -407,9 +407,9 @@ impl Phone {
 
     /// The live grants this device holds, `(the identity that issued it, the signed grant)` each, the oldest first,
     /// whichever way they came, as they are now and as they change. An app that also runs a messenger hands them to it
-    /// (its engine's `Messenger::note_grants`) at start and at every change: the messenger lists at the mailbox those
-    /// that did not come through it, so that what those contacts send next (a renewal, a changed share or card) is not
-    /// counted there as first contact. Spec: §19.4, M§5.7 (2.0, spec-gap 241), M§14.1.
+    /// (its engine's `Messenger::note_grants`) at start and at every change: the messenger lists them at the
+    /// mailbox, beside those it received there, so that what those contacts send next (a renewal, a changed share or
+    /// card) is not counted there as first contact. Spec: §19.4, M§5.7 (2.0, spec-gap 241), M§14.1.
     pub fn held_grants(&self) -> watch::Receiver<Vec<(String, String)>> {
         self.held.clone()
     }

@@ -527,6 +527,12 @@ impl Mailbox {
         self.grants_held.drain(..over);
     }
 
+    /// Enter the grant a `first_contact` event carries, by its own id, with the identity its signer acts for.
+    fn enter(&mut self, e: &Value) {
+        let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("").to_string();
+        self.hold_grant(id, e["sender_identity"].as_str().unwrap_or(""));
+    }
+
     /// Whether a first-contact deposit (the `first_contact` event's object) is the answer to an introduction the owner
     /// listed: a `grant` whose `session` names one. For an introduction listed with the identity it was sent to
     /// (`introductions`), only a grant of that identity is; from another identity it is unsolicited and the entry
@@ -550,8 +556,8 @@ impl Mailbox {
     /// inbox; an unknown recipient or a full inbox is accepted without holding (indistinguishable from delivery); held
     /// until the envelope expires.
     ///
-    /// `grant` is the carried grant's own id, which takes the place of the held grant it follows (M§5.7). Impl: a trace
-    /// gives one id, the event's, for the deposit and for the grant in it; a host gives both.
+    /// `grant` is the carried grant's own id, the one entered in `grants_held` (M§5.7): a trace gives one id, the
+    /// event's, for the deposit and for the grant in it; a host gives both.
     fn first_contact(&mut self, e: &Value) -> Vec<Value> {
         let mut keys = vec![format!("sender:{}", s(&e["sender_identity"])), format!("inbox:{}", s(&e["recipient"]))];
         // M§14.1 (spec-gap 81): a grant answering an introduction the owner sent is the reply it asked for — not
@@ -562,14 +568,19 @@ impl Mailbox {
             // not the deposit is then held, so the grant that follows it is solicited in turn
             let session = e["session"].as_str().unwrap_or("");
             self.grants_held.retain(|(id, _)| id != session);
-            let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("").to_string();
-            self.hold_grant(id, e["sender_identity"].as_str().unwrap_or(""));
+            self.enter(e);
             keys.clear();
         } else if self.answers_introduction(e) {
             // M§5.7 (spec-gap 239): an id listed both ways is one introduction, and its answer consumes both entries
             let session = e["session"].as_str().unwrap_or("");
-            self.introductions.remove(session);
+            let named = self.introductions.remove(session).is_some();
             self.introductions_sent.retain(|x| x != session);
+            // M§5.7 (2.0, spec-gap 241): the answer of the identity the introduction was sent to is a grant held from
+            // here on, whether or not the deposit is then held. An entry of `introductions_sent` alone "does not say
+            // whose answer was expected": the device lists that one
+            if named {
+                self.enter(e);
+            }
             keys.clear();
         }
         let (now, window) = (self.now, self.intro_window);
@@ -1184,6 +1195,18 @@ mod tests {
         let out = m.step(&json!({"first_contact": follow("g0", A)}));
         assert!(out[0]["accepted"]["cursor"].is_string(), "{out:?}");
         assert!(m.solicited(&follow("next", A)) && !m.solicited(&follow("deposit", A)) && !m.solicited(&follow("g0", A)));
+    }
+
+    #[test]
+    fn the_answer_to_an_introduction_is_held_when_the_entry_says_whose_it_is() {
+        let mut m = mailbox();
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": A}], "introductions_sent": ["i", "j"]}}));
+        m.step(&json!({"first_contact": follow("i", A)}));
+        assert!(m.solicited(&follow("next", A)) && !m.solicited(&follow("next", B)) && !m.solicited(&follow("deposit", A)));
+        let mut answer = follow("j", A);
+        answer["grant"] = json!("other");
+        m.step(&json!({"first_contact": answer}));
+        assert!(!m.solicited(&follow("other", A)), "nobody was named");
     }
 
     #[test]

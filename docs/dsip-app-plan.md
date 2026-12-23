@@ -85,8 +85,9 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   time. The setting is removed (`Presented`, the default) once those releases are out of use, and `granted` is offered
   from then on.
   What a contact sends after its first grant (a renewal, a changed share or card) is not counted as first contact at the
-  mailbox once the app's messenger has listed the grant it follows (M§5.7 `grants_held`, spec-gap 241). The messenger
-  knows the grants that came through the mailbox; the phone holds the ones that came over the relay. The app wires:
+  mailbox once the app's messenger has listed the grant it follows (M§5.7 `grants_held`, spec-gap 241); the answer to an
+  introduction the mailbox enters itself. The messenger knows the grants that came through the mailbox and lists them;
+  the phone holds the ones that came over the relay. The app wires:
   - `Phone::held_grants` to the messenger's engine: `mx.engine_mut().note_grants(&held)` when both have started, and at
     every `changed()` of it. The whole list each time: what was said before costs nothing. This is also what lists the
     grants an updated app already holds;

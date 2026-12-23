@@ -1,6 +1,6 @@
-//! A grant that follows a grant, at a mailbox service: the owner's device lists the grants it holds that did not come
-//! through this mailbox, and what their issuers send next (a renewal, a changed share) is stored whatever the
-//! first-contact budgets have taken. A mailbox from before `grants_held` refuses the list and nothing else.
+//! A grant that follows a grant, at a mailbox service: the owner's device lists the grants it holds, the mailbox enters
+//! the answer to an introduction itself, and what their issuers send next (a renewal, a changed share) is stored whatever
+//! the first-contact budgets have taken. A mailbox from before `grants_held` refuses the list and nothing else.
 //!
 //! Spec: M§5.7 (`mailbox-config` `grants_held`), M§14.1 (a grant that follows a held grant is solicited and takes its
 //! place), core §19.4 (renewing a grant, a changed share: each names the grant it follows in `session`); DSIP
@@ -153,6 +153,43 @@ async fn what_a_contact_sends_next_passes_whatever_first_contact_has_taken() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn what_follows_the_answer_to_an_introduction_passes_with_nothing_listed() {
+    let dir = temp("answer");
+    let server = open(&dir.join("one"), 1);
+    let hub = server.did().to_string();
+    let (alice, bob, carol, mallory) = (keys(), keys(), keys(), keys());
+    let me = alice.identity.did();
+    let (to_bob, to_carol) = (wire::new_id(now_s()), wire::new_id(now_s()));
+    {
+        // the introduction to Bob is listed with him, the one to Carol by its id alone
+        let mut a = bind(&server, &alice).await;
+        let listed = wire::message(&alice.device, "mailbox-config", &hub, now_s(), wire::TTL_S,
+            json!({"subject": me, "introductions": [{"id": to_bob, "to": bob.identity.did()}], "introductions_sent": [to_carol]}));
+        assert_eq!(answer(&mut a, &listed).await["type"], "accepted");
+    }
+    let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &to_bob).1).await, Ok(true));
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &to_bob).1).await, limited());
+    let (first, envelope) = grant(&bob, &me, &to_bob);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    let (hers, envelope) = grant(&carol, &me, &to_carol);
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+
+    // the mailbox starts again; Bob's first renewal passes, and the next in turn; nobody else's
+    drop((b, c, m));
+    copy_dir(&dir.join("one"), &dir.join("two"));
+    let server = open(&dir.join("two"), 1);
+    let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &first).1).await, limited());
+    let (renewal, envelope) = grant(&bob, &me, &first);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &renewal).1).await, Ok(true));
+    // Carol's answer was entered by nobody: her device has to list it
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, limited());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the messenger said.
 #[derive(Default)]
 struct Said {
@@ -223,7 +260,7 @@ async fn run(mx: &mut Messenger<MemoryStore>, host: &mut Said, ms: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_lists_what_did_not_come_through_its_mailbox() {
+async fn a_device_lists_the_grants_it_holds_however_they_came() {
     let w = world("device");
     let (server, uri) = served(&w, "one", 1).await;
     let hub = server.did().to_string();
@@ -235,7 +272,7 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 500).await;
 
-    // Carol's grant comes through the mailbox; it takes the inbox's budget
+    // Carol's grant comes through the mailbox, unsolicited; it takes the inbox's budget
     let (hers, envelope) = grant(&carol, &me, &wire::new_id(now_s()));
     let mut c = bind(&server, &carol).await;
     assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
@@ -246,15 +283,17 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
     mx.engine_mut().note_grants(&[(carol.identity.did(), envelope), (bob.identity.did(), relayed)]);
     run(&mut mx, &mut host, 500).await;
 
-    // Bob's next grant passes; Carol's is not listed, so hers is counted as before
-    let mut b = bind(&server, &bob).await;
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, limited());
+    // both are listed: what each sends next passes, and nobody else's
+    let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, limited());
+    let (hers, envelope) = grant(&carol, &me, &hers);
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
     let (second, envelope) = grant(&bob, &me, &his);
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
     run(&mut mx, &mut host, 500).await;
-    assert_eq!(host.granted, 2);
+    assert_eq!(host.granted, 3);
 
-    // at a new mailbox she lists what she holds, both now: neither came through that one
+    // at a new mailbox she lists what she holds, both again
     let state = mx.engine().state();
     drop(mx);
     let (server, uri) = served(&w, "two", 1).await;
