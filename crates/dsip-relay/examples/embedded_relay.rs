@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use dsip_core::did::StaticResolver;
 use dsip_core::keys::KeyPair;
-use dsip_relay::{www, RelayConfig, RelayServer};
+use dsip_relay::{store, www, RelayConfig, RelayServer};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,7 +17,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let (cert, key) = dsip_transport::tls::ensure_self_signed(dir, &["localhost".into(), "127.0.0.1".into()])?;
 
-    let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), RelayConfig::default());
+    // what it holds for offline devices outlasts a restart (§13.3); without a store it would hold nothing
+    let cfg = RelayConfig { queue_store: Some(Arc::new(store::QueueStore::open(&dir.join("queue.redb"))?)), ..RelayConfig::default() };
+    let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
     relay.spawn_clock();
     println!("relay {} on wss://127.0.0.1:8443/dsip (clients: --ca {})", relay.did(), cert.display());
 

@@ -178,6 +178,8 @@ async fn main() -> Result<ExitCode> {
     // certificate is written: scripts that wait for the certificate dial soon after.
     let queue_path = args.state.join("queue.redb");
     let queue_store = Arc::new(QueueStore::open(&queue_path).with_context(|| format!("opening {}", queue_path.display()))?);
+    // §13.3 (2.0, spec-gap 235): what it holds was promised to its senders; a file that cannot be read stops the start
+    queue_store.load().with_context(|| format!("reading {}", queue_path.display()))?;
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     hosts.extend(args.host.iter().cloned());
     let (cert, keyfile) = match (&args.cert, &args.key) {
@@ -187,7 +189,6 @@ async fn main() -> Result<ExitCode> {
     // SIGHUP reads the certificate again (a renewal): new connections get it, bound devices stay bound
     let certs = tls::Certificates::load(&cert, &keyfile)?;
     certs.reload_on_sighup()?;
-    dsip_transport::shutdown::exit_on_terminate()?;
 
     tracing::info!("relay did: {}", key.did());
 
@@ -253,6 +254,13 @@ async fn main() -> Result<ExitCode> {
         delegation_lifetime: args.delegation_lifetime,
     };
     let relay = RelayServer::new(key, resolver, cfg);
+    // §13.3 (2.0, spec-gap 235): a relay stopped on purpose first writes what it has not written yet
+    let stopping = relay.clone();
+    dsip_transport::shutdown::exit_on_terminate_after(async move {
+        if !stopping.written().await {
+            tracing::error!("what this relay holds could not all be written");
+        }
+    })?;
     relay.spawn_clock();
     if let Some(addr) = args.status_listen {
         relay.spawn_status(addr);

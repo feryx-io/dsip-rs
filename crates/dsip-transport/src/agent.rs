@@ -195,6 +195,28 @@ impl MediaKeys {
     }
 }
 
+/// A file is there and cannot be read.
+struct Unreadable;
+
+/// What `path` holds; the default when there is no such file. One that cannot be read is set aside, as
+/// `<name>.unreadable`, so that it is neither taken for an empty one without a word nor written over.
+fn kept<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path) -> std::result::Result<T, Unreadable> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => {
+            tracing::error!("reading {}: {e}", path.display());
+            return Err(Unreadable);
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        let aside = path.with_extension("json.unreadable");
+        tracing::error!("{} cannot be read ({e}): set aside as {}", path.display(), aside.display());
+        let _ = std::fs::rename(path, aside);
+        Unreadable
+    })
+}
+
 type Resolution = (String, std::result::Result<dsip_core::did::DidDocument, dsip_core::did::ResolveError>);
 
 /// The agent.
@@ -242,6 +264,12 @@ pub struct Agent {
     delegation_check_at: i64,
     /// When [`AgentEvent::DelegationExpiring`] was last said.
     delegation_warned_at: Option<i64>,
+    /// The first-contact state as `contacts.json` has it: it is written again when it changes ([`Agent::keep`]).
+    saved: dsip_session::endpoint::Contacts,
+    /// And the `delegation-revocation` records in it (§7.4).
+    saved_revocations: Vec<dsip_core::envelope::Envelope>,
+    /// `seen.json`: the replay ids (§12.9).
+    seen_file: crate::files::Kept,
 }
 
 impl Agent {
@@ -266,8 +294,7 @@ impl Agent {
         }
         // §7.4 "Presented alongside" (2.0, spec-gap 232): the first `hello` presents the identity's revocations this
         // device holds, read from the contacts file the core loads below
-        let file: ContactFile =
-            std::fs::read(id.dir.join("contacts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let file: ContactFile = kept(&id.dir.join("contacts.json")).unwrap_or_default();
         let revocations = file.presented_revocations(&id.meta.identity, now_s());
         let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported, revocations), &resolver, &mut seen).await?;
         let keys = IdentityKeys {
@@ -295,15 +322,40 @@ impl Agent {
         };
         let mut core = Core::new(keys, core_cfg, resolver.clone(), now_s());
         // Seed persisted contacts (§19.4) so grants survive restarts.
+        // §12.9 (2.0, spec-gap 235): and the ids it refuses a second time, the replay ids in a file of their own, since
+        // they change with every frame.
         core.load_contacts(&file);
+        match kept(&id.dir.join("seen.json")) {
+            Ok(ids) => core.restore_replay_ids(ids),
+            Err(Unreadable) => core.replay_ids_lost(),
+        }
+        core.follow_replay_ids();
+        let (saved, seen_file) = (core.endpoint().contacts.clone(), crate::files::Kept::at(id.dir.join("seen.json")));
         // P§7, P§12.5: our relay is the presence authority; the core sends it the revocations a share's end needs
         core.set_authority(Some(conn.relay.did.clone()));
         let did_resolver = cfg.did_resolver.clone().unwrap_or_else(|| Arc::new(DidWebResolver::new()));
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
-        Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
+        let saved_revocations = core.revocations().to_vec();
+        let mut agent = Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
                    wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), hello_due: false, hello_sent: Default::default(), routes: Default::default(),
-                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None })
+                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None, saved, saved_revocations, seen_file };
+        agent.revocations_again().await;
+        Ok(agent)
+    }
+
+    /// Bound to our relay, the authority: the `grant-revocation`s of the grants we withdrew go to it again. A relay
+    /// that has gone meanwhile gets them at the next bind.
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235), §19.4.
+    async fn revocations_again(&mut self) {
+        let frames = self.core.grant_revocations_again(now_s()).unwrap_or_default();
+        for f in frames.iter().filter_map(|f| dsip_core::envelope::Envelope::from_frame(f).ok()) {
+            if let Err(e) = self.conn.send(&f).await {
+                tracing::debug!("grant revocations not sent again: {e}");
+                return;
+            }
+        }
     }
 
     /// What a `hello` from this device is made with; `revocations` are the identity's that it presents (§7.4
@@ -465,7 +517,27 @@ impl Agent {
     /// Persist first-contact state to the identity directory.
     pub fn save_contacts(&self) -> Result<()> {
         let path = self.id.dir.join("contacts.json");
-        crate::error::file(&path, std::fs::write(&path, serde_json::to_string_pretty(&self.core.contacts())?))
+        crate::error::file(&path, crate::files::write_atomically(&path, serde_json::to_string_pretty(&self.core.contacts())?.as_bytes()))
+    }
+
+    /// Keep what must outlast a restart, when it changed: the first-contact state (grants, revocations of grants,
+    /// introductions received), the revocations of delegations and the replay ids. It is done with every step, before what the step sends goes out, so
+    /// it does not depend on when the host calls [`Agent::save_contacts`].
+    ///
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
+    fn keep(&mut self) {
+        if self.core.replay_ids_changed() {
+            self.seen_file.put(serde_json::to_vec(&self.core.replay_ids()).unwrap_or_default());
+        }
+        if self.core.endpoint().contacts != self.saved || self.core.revocations() != self.saved_revocations {
+            match self.save_contacts() {
+                Ok(()) => {
+                    self.saved = self.core.endpoint().contacts.clone();
+                    self.saved_revocations = self.core.revocations().to_vec();
+                }
+                Err(e) => tracing::warn!("the first-contact state could not be written, and is written with the next step: {e}"),
+            }
+        }
     }
 
     /// Pending introductions (id → identity).
@@ -899,6 +971,7 @@ impl Agent {
 
     /// Act on the core's output, through the call glue when it runs.
     async fn dispatch(&mut self, out: Vec<CoreEvent>) -> Result<()> {
+        self.keep();
         let out = match self.calls.as_mut() {
             Some(calls) => calls.observe(&mut self.core, out, now_s())?,
             None => out.into_iter().map(CallOut::Core).collect(),
@@ -1024,6 +1097,7 @@ impl Agent {
                         Some((conn, attempts)) => {
                             self.conn = conn;
                             self.core.set_authority(Some(self.conn.relay.did.clone()));
+                            self.revocations_again().await;
                             self.events.push(AgentEvent::Reconnected { attempts });
                             self.send_held().await;
                         }

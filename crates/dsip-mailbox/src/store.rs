@@ -5,31 +5,11 @@
 //! item written to the service's database when it is stored or dropped (`crate::db`), never the whole set again.
 
 use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Replace `path` with `bytes` so that a crash leaves either the old file or the new one: write a sibling
-/// temporary file, sync it, rename it over the target, and sync the directory.
-///
-/// Spec: none (infrastructure).
-pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
-}
+pub use dsip_transport::files::write_atomically;
 
 /// One stored item, as `items` will carry it (M§5.4).
 #[derive(Debug, Clone, Serialize, Deserialize)]

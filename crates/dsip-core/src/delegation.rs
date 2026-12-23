@@ -407,7 +407,9 @@ pub fn revocations_for(subject: &str, ctx: &Context) -> Vec<Envelope> {
 /// Spec: v0.8 draft (spec-gap 57) — signed directly by a key of the subject, `from` = `subject`, covering delegations
 /// issued at or before `revoked_at`. The record is a credential: no delivery window applies.
 pub fn revokes(rev: &Envelope, subject: &str, device: &str, delegation_issued_at: i64, ctx: &Context, carried: &KeyRecords) -> bool {
-    revocation_of(rev, ctx, carried).is_some_and(|r| r.subject == subject && r.device == device && delegation_issued_at <= r.revoked_at)
+    let covers = |r: Revocation| r.subject == subject && r.device == device && delegation_issued_at <= r.revoked_at;
+    // what it says first: only one that would cover the delegation is worth its signature's verification
+    revocation_unchecked(rev).is_some_and(covers) && revocation_of(rev, ctx, carried).is_some_and(covers)
 }
 
 /// What a verified `delegation-revocation` says.
@@ -452,6 +454,63 @@ pub fn revocation_unchecked(rev: &Envelope) -> Option<Revocation> {
     Some(Revocation { subject: p["subject"].as_str()?.to_string(), device: p["device"].as_str()?.to_string(), revoked_at: p["revoked_at"].as_i64()? })
 }
 
+/// Until when a component holds a revocation: its `revoked_at` and D-Delegation, when nothing it covers can be live.
+///
+/// Spec: §7.4, §12.9 "What survives a restart" (2.0, spec-gap 235).
+/// Impl (DSIP spec-gap 235): a service that lets longer delegations through ([`DelegationLifetime::Optional`]) holds it
+/// as long as the ones issued before the bound could last, 366 days.
+pub fn held_until(revoked_at: i64, mode: DelegationLifetime) -> i64 {
+    revoked_at.saturating_add(match mode {
+        DelegationLifetime::Required => DELEGATION_MAX_LIFETIME_S,
+        DelegationLifetime::Optional => 366 * 86_400,
+    })
+}
+
+/// Drop from `held` the revocations no longer held at `now` ([`held_until`]), and anything that is no revocation.
+/// Whether one went.
+///
+/// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
+pub fn forget_ended(held: &mut Vec<Envelope>, now: i64, mode: DelegationLifetime) -> bool {
+    let before = held.len();
+    held.retain(|r| revocation_unchecked(r).is_some_and(|r| held_until(r.revoked_at, mode) > now));
+    held.len() != before
+}
+
+/// The most revocations of one subject a component holds of those handed to it (a frame at a relay, `mailbox-config`
+/// at a mailbox, the host at an endpoint). Impl (DSIP spec-gap 235): past it the one with the earliest `revoked_at`
+/// gives way.
+pub const HANDED_REVOCATIONS_PER_SUBJECT: usize = 64;
+
+/// Hold `rev`, a verified revocation handed to this component, in `held`, at most [`HANDED_REVOCATIONS_PER_SUBJECT`] of
+/// its subject and until [`held_until`]. Whether it is newly held.
+///
+/// Spec: §7.4 (the receiver "holds it for every later verification"), §12.9 (2.0, spec-gap 235).
+pub fn keep_handed(held: &mut Vec<Envelope>, rev: &Envelope, now: i64, mode: DelegationLifetime) -> bool {
+    keep(held, rev, HANDED_REVOCATIONS_PER_SUBJECT, now, mode).is_some()
+}
+
+/// Hold `r` in `held`, at most `most` of its subject: what it says, when it is newly held.
+fn keep(held: &mut Vec<Envelope>, r: &Envelope, most: usize, now: i64, mode: DelegationLifetime) -> Option<Revocation> {
+    let rev = revocation_unchecked(r).filter(|rev| held_until(rev.revoked_at, mode) > now)?;
+    if held.contains(r) {
+        return None;
+    }
+    let of: Vec<(i64, usize)> = held
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| revocation_unchecked(h).filter(|h| h.subject == rev.subject).map(|h| (h.revoked_at, i)))
+        .collect();
+    if of.len() >= most {
+        let &(oldest, at) = of.iter().min()?;
+        if oldest >= rev.revoked_at {
+            return None;
+        }
+        held.remove(at);
+    }
+    held.push(r.clone());
+    Some(rev)
+}
+
 /// The most revocations of one subject a receiver keeps from what envelopes presented ([`keep_presented`]).
 ///
 /// Impl (DSIP spec-gap 232): §7.4 "Presented alongside" sets no number. Eight is twice what one header carries; past
@@ -467,29 +526,12 @@ pub const KEPT_REVOCATIONS_PER_SUBJECT: usize = 8;
 /// made from a delegation they cover ends).
 /// Impl (DSIP spec-gap 232): which subjects a receiver has dealings with is the receiver's to say (`dealt_with`); the
 /// section names none.
-pub fn keep_presented(held: &mut Vec<Envelope>, presented: &[Envelope], dealt_with: &dyn Fn(&str) -> bool) -> Vec<Revocation> {
-    let mut kept = vec![];
-    for r in presented {
-        let Some(rev) = revocation_unchecked(r) else { continue };
-        if held.contains(r) || !dealt_with(&rev.subject) {
-            continue;
-        }
-        let of: Vec<(i64, usize)> = held
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| revocation_unchecked(h).filter(|h| h.subject == rev.subject).map(|h| (h.revoked_at, i)))
-            .collect();
-        if of.len() >= KEPT_REVOCATIONS_PER_SUBJECT {
-            let Some(&(oldest, at)) = of.iter().min() else { continue };
-            if oldest >= rev.revoked_at {
-                continue;
-            }
-            held.remove(at);
-        }
-        held.push(r.clone());
-        kept.push(rev);
-    }
-    kept
+pub fn keep_presented(held: &mut Vec<Envelope>, presented: &[Envelope], dealt_with: &dyn Fn(&str) -> bool, now: i64, mode: DelegationLifetime) -> Vec<Revocation> {
+    presented
+        .iter()
+        .filter(|r| revocation_unchecked(r).is_some_and(|rev| dealt_with(&rev.subject)))
+        .filter_map(|r| keep(held, r, KEPT_REVOCATIONS_PER_SUBJECT, now, mode))
+        .collect()
 }
 
 /// The delegations a binding may use, and what they are verified with.
@@ -714,16 +756,35 @@ mod presented_tests {
         let (alice, mallory) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([3; 32]));
         let mut held = vec![];
         let ours: Vec<Envelope> = (0..KEPT_REVOCATIONS_PER_SUBJECT as i64).map(|n| revocation(&alice, &format!("did:dsip:d{n}"), NOW + n)).collect();
-        let kept = keep_presented(&mut held, &ours, &|s| s == alice.did());
+        let kept = keep_presented(&mut held, &ours, &|s| s == alice.did(), NOW, DelegationLifetime::Required);
         assert_eq!(kept.len(), KEPT_REVOCATIONS_PER_SUBJECT);
-        assert!(keep_presented(&mut held, &ours, &|_| true).is_empty(), "each is kept once");
+        assert!(keep_presented(&mut held, &ours, &|_| true, NOW, DelegationLifetime::Required).is_empty(), "each is kept once");
         // another subject, not dealt with: not kept
-        assert!(keep_presented(&mut held, &[revocation(&mallory, "did:dsip:m", NOW)], &|s| s == alice.did()).is_empty());
+        assert!(keep_presented(&mut held, &[revocation(&mallory, "did:dsip:m", NOW)], &|s| s == alice.did(), NOW, DelegationLifetime::Required).is_empty());
         // a ninth of Alice's: kept only when it is newer than the oldest, which goes
-        assert!(keep_presented(&mut held, &[revocation(&alice, "did:dsip:old", NOW - 1)], &|_| true).is_empty());
+        assert!(keep_presented(&mut held, &[revocation(&alice, "did:dsip:old", NOW - 1)], &|_| true, NOW, DelegationLifetime::Required).is_empty());
         let newest = revocation(&alice, "did:dsip:new", NOW + 100);
-        assert_eq!(keep_presented(&mut held, std::slice::from_ref(&newest), &|_| true)[0].device, "did:dsip:new");
+        assert_eq!(keep_presented(&mut held, std::slice::from_ref(&newest), &|_| true, NOW, DelegationLifetime::Required)[0].device, "did:dsip:new");
         assert_eq!(held.len(), KEPT_REVOCATIONS_PER_SUBJECT);
         assert!(!held.contains(&ours[0]) && held.contains(&newest));
+    }
+
+    #[test]
+    fn a_revocation_is_held_until_nothing_it_covers_can_be_live() {
+        let alice = KeyPair::generate();
+        let (day, end) = (86_400, NOW + DELEGATION_MAX_LIFETIME_S);
+        let r = revocation(&alice, "did:dsip:d", NOW);
+        let mut held = vec![];
+        assert!(keep_handed(&mut held, &r, NOW, DelegationLifetime::Required));
+        assert!(!keep_handed(&mut held, &r, NOW, DelegationLifetime::Required), "held once");
+        assert!(!forget_ended(&mut held, end - 1, DelegationLifetime::Required));
+        assert!(!forget_ended(&mut held, end + 300 * day, DelegationLifetime::Optional), "a longer delegation may be live");
+        assert!(forget_ended(&mut held, end, DelegationLifetime::Required) && held.is_empty());
+        assert!(!keep_handed(&mut held, &r, end, DelegationLifetime::Required), "and it is not taken again");
+        for n in 0..70 {
+            keep_handed(&mut held, &revocation(&alice, &format!("did:dsip:d{n}"), NOW + n), NOW, DelegationLifetime::Required);
+        }
+        assert_eq!(held.len(), HANDED_REVOCATIONS_PER_SUBJECT);
+        assert_eq!(revocation_unchecked(&held[0]).unwrap().revoked_at, NOW + 6, "the earliest gave way");
     }
 }

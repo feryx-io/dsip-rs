@@ -270,3 +270,28 @@ fn keys_sealed_to_the_key_record_s_own_key_open_for_an_identity_with_a_delegated
     let again: ContactFile = serde_json::from_str(&serde_json::to_string(&bob.contacts()).unwrap()).unwrap();
     assert!(!again.presence_held.is_empty(), "and kept");
 }
+
+#[test]
+fn a_device_sends_its_grant_revocations_again_when_it_binds() {
+    // §12.9 "What survives a restart" (2.0, spec-gap 235): each grant of a chain by itself, until its valid_until,
+    // also when there was no authority to send it to
+    let mut alice = core(1, 101, "Alice", true);
+    let (mut bob, mut carol) = (core(2, 102, "Bob", false), core(3, 103, "Carol", false));
+    grant(&mut alice, &mut bob, &ulid("NTR01"), &ulid("GRNT01"), NOW);
+    grant(&mut alice, &mut carol, &ulid("NTR02"), &ulid("GRNT02"), NOW);
+    let ev = alice.local(LocalEvent::Revoke { grant: ulid("GRNT01") }, NOW + 10).unwrap();
+    let g3 = payload(&frames(&ev, "grant").pop().unwrap())["id"].as_str().unwrap().to_string();
+    alice.local(LocalEvent::Revoke { grant: g3.clone() }, NOW + 20).unwrap();
+    assert!(alice.grant_revocations_again(NOW + 20).unwrap().is_empty(), "bound to no authority");
+
+    let mut again = core(1, 101, "Alice", true);
+    again.load_contacts(&serde_json::from_str(&serde_json::to_string(&alice.contacts()).unwrap()).unwrap());
+    again.set_authority(Some(RELAY.into()));
+    let sent: Vec<Value> = again.grant_revocations_again(NOW + 30).unwrap().iter().map(|f| payload(f)).collect();
+    let ids: std::collections::BTreeSet<&str> = sent.iter().map(|p| p["grant"].as_str().unwrap()).collect();
+    assert_eq!(ids, [ulid("GRNT01").as_str(), ulid("GRNT02").as_str(), g3.as_str()].into(), "{sent:?}");
+    assert!(sent.iter().all(|p| p["type"] == "grant-revocation" && p["to"] == RELAY));
+    assert_eq!(sent.last().unwrap()["grantee"], id(&bob).as_str(), "the latest first");
+    let end = sent.iter().map(|p| p["valid_until"].as_i64().unwrap()).max().unwrap();
+    assert!(again.grant_revocations_again(end).unwrap().is_empty(), "nothing is left to withdraw");
+}

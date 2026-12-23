@@ -496,6 +496,13 @@ impl Endpoint {
         self.sign_presence(out, now)
     }
 
+    /// The signed `grant-revocation`s to send again, right after [`Endpoint::presence_bound`]: of the grants this
+    /// device withdrew whose `valid_until` has not come. Sending one again changes nothing at a relay that holds it.
+    /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235), §19.4.
+    pub fn grant_revocations_again(&mut self, now: f64) -> Result<Vec<String>, JsValue> {
+        self.core.grant_revocations_again(now as i64).map_err(js)
+    }
+
     /// The connection to our relay closed: a share ended now is ended here only (§19.4), as nothing reaches the
     /// authority. Spec: P§7.
     pub fn presence_unbound(&mut self) {

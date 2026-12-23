@@ -30,6 +30,7 @@ aes-gcm.workspace = true
 base64.workspace = true
 rand.workspace = true
 ring.workspace = true
+sha2.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 
 # The .deb (packaging/build.sh): the static binary, the hardened DynamicUser unit, the config as a conffile. The unit is

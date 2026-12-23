@@ -73,13 +73,20 @@ impl Network {
     ///
     /// The relay serves [`Network::url`] and requires every `hello` to name it (§13.2), as a deployed relay does;
     /// `cfg.serve_uris`, when given, are served beside it.
+    ///
+    /// It holds envelopes for offline devices, as a deployed relay does: without a `cfg.queue_store` it is given one in
+    /// the network's directory (§13.3: a relay with no store holds nothing).
     pub fn with(mut cfg: RelayConfig) -> Network {
         let n = NETWORKS.fetch_add(1, Ordering::Relaxed);
         let url = if n == 0 { RELAY_URL.to_string() } else { format!("wss://relay-{n}.testkit.invalid/dsip") };
         cfg.serve_uris.push(url.clone());
+        let dir = std::env::temp_dir().join(format!("dsip-testkit-{}-{n}", std::process::id()));
+        cfg.queue_store.get_or_insert_with(|| {
+            std::fs::create_dir_all(&dir).expect("the network's directory");
+            Arc::new(dsip_relay::store::QueueStore::open(&dir.join("queue.redb")).expect("a store"))
+        });
         let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
         let clock = relay.spawn_clock();
-        let dir = std::env::temp_dir().join(format!("dsip-testkit-{}-{n}", std::process::id()));
         Network { relay, clock, dir, names: AtomicU64::new(0), url }
     }
 

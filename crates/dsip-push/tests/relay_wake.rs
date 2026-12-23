@@ -112,6 +112,7 @@ async fn world(tag: &str) -> World {
         web: None,
         limits: Limits::default(),
         delegation_lifetime: Default::default(),
+        ended: Some(dir.join("ended.json")),
     }));
     let mut docs = StaticResolver::default();
     docs.insert(gateway.document(&endpoint));
@@ -119,7 +120,9 @@ async fn world(tag: &str) -> World {
     let ep = endpoint.clone();
     tokio::spawn(async move { dsip_push::server::serve(gateway, &ep, tcp, acceptor).await });
     let client = WakeClient::new(Arc::new(docs)).with_ca(&std::fs::read(&cert).unwrap()).unwrap();
-    let cfg = RelayConfig { wake: Some(WakeConfig { client: client.clone(), gateways: Some(vec![did.clone()]), store: None }), ..RelayConfig::default() };
+    // a woken phone takes what was held for it, so this relay holds envelopes (§13.3)
+    let queue_store = Arc::new(dsip_relay::store::QueueStore::open(&dir.join("queue.redb")).unwrap());
+    let cfg = RelayConfig { wake: Some(WakeConfig { client: client.clone(), gateways: Some(vec![did.clone()]), store: None }), queue_store: Some(queue_store), ..RelayConfig::default() };
     let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
     relay.spawn_clock();
     World { relay, recorder, client, gateway: did, _dir: dir }

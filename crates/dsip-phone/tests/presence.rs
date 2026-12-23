@@ -149,6 +149,7 @@ async fn a_granted_watcher_is_admitted_after_the_relay_restarts_before_the_watch
     let with_store = || dsip_relay::RelayConfig { queue_store: Some(store.clone()), ..Default::default() };
     let before = Network::with(with_store());
     let bob = phone(&before, "Bob").await;
+    assert!(before.relay().written().await, "what the first relay knows is in the store");
     let after = Network::with(with_store());
     let alice = phone(&after, "Alice").await;
     grant(&bob, &alice).await;

@@ -448,6 +448,9 @@ fn an_accepted_from_elsewhere_does_not_complete_a_new_devices_join() {
         "controller_seed_hex": key("alice").secret_hex(),
         "delegation": delegation(&key("alice"), &key("alice-laptop"), &key("alice"), 7 * 86400).frame()}).to_string();
     w.laptop.m = Messenger::new(&id, &w.net.did(), "wss://mbx.example/dsip", Some(saved), NOW as f64).unwrap();
+    // §12.9 (2.0, spec-gap 235): what it had before the restart it does not take again after it
+    let again = events(w.laptop.m.inbound(&elsewhere.frame(), NOW as f64));
+    assert_eq!(again[0]["rejected"]["code"], "duplicate-id", "{again:?}");
     let seq = w.net.next(&w.direct);
     let hub = wire::accepted(&w.net.key, &w.laptop.did, NOW, deposit["id"].as_str().unwrap(), json!({"seq": seq}));
     let out = events(w.laptop.m.inbound(&hub.frame(), NOW as f64));

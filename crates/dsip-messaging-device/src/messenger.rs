@@ -534,7 +534,8 @@ impl<S: Store> Messenger<S> {
             mailbox: (mailbox_did.to_string(), mailbox_uri.to_string()),
             resolver: StaticResolver::default(),
             verified: crate::verified_keys::VerifiedKeys::restore(&st["verified_keys"]),
-            seen: SeenIds::default(),
+            // §12.9 "What survives a restart" (2.0, spec-gap 235); a state saved before they were kept has none
+            seen: SeenIds::from_entries(serde_json::from_value(st["seen"].clone()).unwrap_or_default()),
             supported: Supported::all_known(),
             hello_ids: BTreeSet::new(),
             counter: 0,
@@ -690,6 +691,8 @@ impl<S: Store> Messenger<S> {
         st["successor_left_out"] = json!(self.successor_left_out);
         // M§6.2 (2.0, spec-gap 228): the keys verified for the identities of this device's groups
         st["verified_keys"] = self.verified.snapshot(&self.group_identities());
+        // §12.9 (2.0, spec-gap 235): the ids tracked for the replay window
+        st["seen"] = json!(self.seen.entries());
         st
     }
 
