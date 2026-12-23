@@ -71,10 +71,14 @@ async fn answer(conn: &mut Connection, env: &Envelope) -> Value {
 /// A signed grant of `by`'s to `to` naming `session`: `(its id, the compact envelope)`. Its device signs it, as a
 /// calling engine does.
 fn grant(by: &Keys, to: &str, session: &str) -> (String, String) {
-    let now = now_s();
+    grant_issued(by, to, session, now_s(), 30)
+}
+
+/// [`grant`], issued at `now` to be delivered within `delivery_s`.
+fn grant_issued(by: &Keys, to: &str, session: &str, now: i64, delivery_s: i64) -> (String, String) {
     let id = wire::new_id(now);
     let p = json!({"dsip": wire::version_block(), "type": "grant", "id": id, "from": by.device.did(), "to": to, "session": session,
-        "scope": ["dsip.message", "dsip.invite"], "valid_until": now + 86_400, "issued_at": now, "expires_at": now + 30});
+        "scope": ["dsip.message", "dsip.invite"], "valid_until": now + 30 * 86_400, "issued_at": now, "expires_at": now + delivery_s});
     let g = sign_bytes(&encode_payload(&p), &by.device, &by.device.kid(), vec![by.delegation.clone()]);
     (id, format!("{}.{}.{}", g.protected, g.payload, g.signature))
 }
@@ -491,15 +495,7 @@ async fn a_contacts_grant_refused_at_the_quota_is_delivered_when_there_is_room()
     drop(mx);
 
     // Bob's messenger finds her mailbox in her document
-    let mut doc = dsip_messenger::did_document(&me, w.id.identity_key().unwrap(), &hub, &uri);
-    doc["id"] = json!(me);
-    let file = w.dir.join("alice.json");
-    std::fs::write(&file, doc.to_string()).unwrap();
-    let engine_identity = dsip_messenger::engine_identity(&bob.meta.identity, &bob.device, bob.identity_key().unwrap(), &bob.delegation, "Bob");
-    let engine = Engine::open(&engine_identity, &hub, &uri, MemoryStore::default(), &Value::Null, now_s() as f64).unwrap();
-    let cfg = Config { identity: bob.meta.identity.clone(), device: bob.device.clone(), delegation: bob.delegation.clone(), mailbox: (hub.clone(), uri.clone()),
-                       resolver_files: vec![file], ca: Some(w.cert.clone()), media_dir: w.dir.join("bobs"), host_key: "test".into() };
-    let mut bobs = Messenger::new(engine, cfg, vec![]).unwrap();
+    let mut bobs = bobs_messenger(&w, &bob, &(hub.clone(), uri.clone()), &Value::Null);
     let mut said = Said::default();
     let (second, envelope) = grant(&his, &me, &held);
     assert!(bobs.deposit_grant(&said, &me, &envelope).await.unwrap(), "stored");
@@ -522,6 +518,132 @@ async fn a_contacts_grant_refused_at_the_quota_is_delivered_when_there_is_room()
     assert_eq!(host.granted, 2);
     assert!(bobs.engine().grants_due(now_s() as f64 + 20.0).is_empty(), "accepted once, not deposited again");
     assert!(host.refused.is_empty() && said.refused.is_empty(), "{:?} {:?}", host.refused, said.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// Bob's messenger, which finds Alice's mailbox `hers` in her document; it is never connected to his own.
+fn bobs_messenger(w: &World, bob: &Identity, hers: &(String, String), state: &Value) -> Messenger<MemoryStore> {
+    let me = &w.id.meta.identity;
+    let mut doc = dsip_messenger::did_document(me, w.id.identity_key().unwrap(), &hers.0, &hers.1);
+    doc["id"] = json!(me);
+    let file = w.dir.join("alice.json");
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let engine_identity = dsip_messenger::engine_identity(&bob.meta.identity, &bob.device, bob.identity_key().unwrap(), &bob.delegation, "Bob");
+    let engine = Engine::open(&engine_identity, &hers.0, &hers.1, MemoryStore::default(), state, now_s() as f64).unwrap();
+    let cfg = Config { identity: bob.meta.identity.clone(), device: bob.device.clone(), delegation: bob.delegation.clone(), mailbox: hers.clone(),
+                       resolver_files: vec![file], ca: Some(w.cert.clone()), media_dir: w.dir.join("bobs"), host_key: "test".into() };
+    Messenger::new(engine, cfg, vec![]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requester_away_for_days_gets_the_grant() {
+    // core §19.4 "Validity of a grant's delivery" (2.0, spec-gap 254). The clock is the real one, so what waited two days
+    // here was issued two days ago
+    const DAY: i64 = 86_400;
+    let w = world("days");
+    let bob = Identity::init(&w.dir.join("bob"), "Bob", None, None).unwrap();
+    let his = Keys { identity: bob.identity_key().unwrap().clone(), device: bob.device.clone(), delegation: bob.delegation.clone() };
+    let me = w.id.meta.identity.clone();
+    let ago = now_s() - 2 * DAY;
+
+    // Alice's mailbox is away when Bob answers her, and when he changes the answer; his messenger stops and starts
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let uri = format!("wss://127.0.0.1:{port}/dsip");
+    let open = |name: &str| {
+        let mut cfg = MailboxConfig::new(w.dir.join(name), format!("https://127.0.0.1:{port}/blobs"));
+        cfg.serve_any = Some(8);
+        cfg.intro_limit = 3;
+        MailboxServer::open(cfg).unwrap()
+    };
+    let server = open("one");
+    let hers = (server.did().to_string(), uri.clone());
+    let asked = wire::new_id(ago);
+    {
+        // she told it of the introduction Bob answers, which enrols her, and went away
+        let hers = Keys { identity: w.id.identity_key().unwrap().clone(), device: w.id.device.clone(), delegation: w.id.delegation.clone() };
+        let mut a = bind(&server, &hers).await;
+        let listed = wire::message(&hers.device, "mailbox-config", server.did(), now_s(), wire::TTL_S,
+            json!({"subject": me, "introductions": [{"id": asked, "to": bob.meta.identity}]}));
+        assert_eq!(answer(&mut a, &listed).await["type"], "accepted");
+    }
+    let mut said = Said::default();
+    let mut bobs = bobs_messenger(&w, &bob, &hers, &Value::Null);
+    let (first, envelope) = grant_issued(&his, &me, &asked, ago, 7 * DAY);
+    assert!(!bobs.deposit_grant(&said, &me, &envelope).await.unwrap(), "kept");
+    let (changed, envelope) = grant_issued(&his, &me, &first, ago, 7 * DAY);
+    assert!(!bobs.deposit_grant(&said, &me, &envelope).await.unwrap(), "kept, in place of the first");
+    let state = bobs.engine().state();
+    drop(bobs);
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (s, tls) = (server.clone(), w.tls.clone());
+    let serving = tokio::spawn(async move { s.serve_tls(tcp, tls).await });
+    let mut bobs = bobs_messenger(&w, &bob, &hers, &state);
+    run(&mut bobs, &mut said, 4000).await;
+    let queued = |m: &Messenger<MemoryStore>| m.engine().state()["grant_outbox"]["grants"].as_object().map_or(0, |g| g.len());
+    assert_eq!(queued(&bobs), 0, "accepted: {:?}", said.refused);
+
+    // that mailbox stops and another starts from what it kept; then she comes back
+    serving.abort();
+    let _ = serving.await;
+    copy_dir(&w.dir.join("one"), &w.dir.join("two"));
+    let server = open("two");
+    assert_eq!(server.did(), hers.0);
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let uri = format!("wss://127.0.0.1:{}/dsip", tcp.local_addr().unwrap().port());
+    let (s, tls) = (server.clone(), w.tls.clone());
+    tokio::spawn(async move { s.serve_tls(tcp, tls).await });
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hers.0.clone(), uri), &Value::Null);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    assert_eq!(host.granted, 1, "the changed one alone: {:?}", host.refused);
+    let held = mx.engine().grant_held(&bob.meta.identity).unwrap();
+    assert_eq!(held, envelope);
+    assert!(dsip_core::b64::decode(held.split('.').nth(1).unwrap()).is_some_and(|p| String::from_utf8_lossy(&p).contains(&changed)));
+
+    // deposited again it is accepted, and her device, started again, ignores it (M§14.1); one that asks for more than
+    // seven days, or is past its end, is refused
+    let mut b = bind(&server, &his).await;
+    assert_eq!(deposit(&mut b, &his, &hers.0, &me, &envelope).await, Ok(()));
+    let state = mx.engine().state();
+    let mailbox = (hers.0.clone(), mx.engine().mailbox().uri);
+    drop(mx);
+    let mut mx = messenger(&w, mailbox, &state);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    assert_eq!(host.granted, 1);
+    for (at, for_s) in [(now_s(), 7 * DAY + 1), (ago, DAY)] {
+        let (_, no) = grant_issued(&his, &me, &changed, at, for_s);
+        assert_eq!(deposit(&mut b, &his, &hers.0, &me, &no).await, Err("policy.blocked".into()));
+    }
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_kept_is_not_sent_once_it_is_withdrawn_or_its_grantee_blocked() {
+    let w = world("withdrawn");
+    let bob = Identity::init(&w.dir.join("bob"), "Bob", None, None).unwrap();
+    let his = Keys { identity: bob.identity_key().unwrap().clone(), device: bob.device.clone(), delegation: bob.delegation.clone() };
+    let me = w.id.meta.identity.clone();
+    let hers = (KeyPair::generate().did(), "wss://127.0.0.1:9/dsip".to_string());
+    let said = Said::default();
+    let mut bobs = bobs_messenger(&w, &bob, &hers, &Value::Null);
+    let week = |session: &str| grant_issued(&his, &me, session, now_s(), 7 * 86_400);
+    let due = |m: &Messenger<MemoryStore>| m.engine().grants_due(now_s() as f64 + 60.0).len();
+    let ((one, first), (_, second)) = (week(&wire::new_id(now_s())), week(&wire::new_id(now_s())));
+    for g in [&first, &second] {
+        assert!(!bobs.deposit_grant(&said, &me, g).await.unwrap());
+    }
+    assert_eq!(due(&bobs), 2);
+    assert!(bobs.withdraw_grant(&said, &one).unwrap());
+    assert_eq!((due(&bobs), bobs.withdraw_grants_to(&said, &me).unwrap(), due(&bobs)), (1, 1, 0));
+    assert!(!bobs.deposit_grant(&said, &me, &second).await.unwrap());
+    bobs.engine_mut().set_blocked(std::slice::from_ref(&me));
+    assert_eq!(due(&bobs), 0);
+    assert!(bobs.deposit_grant(&said, &me, &second).await.is_err(), "nothing is queued for a blocked identity");
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 

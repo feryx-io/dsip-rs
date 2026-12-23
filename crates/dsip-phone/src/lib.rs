@@ -416,7 +416,8 @@ impl Phone {
 
     /// Withdraw every live grant issued to `identity`: each, with its rotation chain, is revoked at our relay, which
     /// ends what they admitted (P§7), and the presence keys they carried rotate (P§12.5). Returns how many were
-    /// withdrawn.
+    /// withdrawn. A host that gave them to a messenger's `deposit_grant` calls its `withdraw_grants_to` too: one the
+    /// grantee's mailbox has not taken yet would be deposited for up to 7 days (§19.4, spec-gap 254).
     pub async fn revoke_grants_to(&self, identity: &str) -> Result<usize> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::Revoke { identity: identity.into(), reply }) {

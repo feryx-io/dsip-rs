@@ -40,6 +40,8 @@ pub enum RejectCode {
     ExpiryOrder,
     ReplayWindow,
     IntroductionValidity,
+    /// A `grant` whose `expires_at − issued_at` exceeds 604,800 s (§12.9, §19.4; 2.0, spec-gap 254).
+    GrantValidity,
     /// A `reachability-hint` whose `expires_at − issued_at` exceeds 3,600 s (§12.9, v0.8; spec-gap 96).
     HintValidity,
     /// A `reachability-hint` whose `seq` is an integer other than its `issued_at` (DHT Hints Profile §2; 2.0,

@@ -1277,11 +1277,16 @@ impl<S: Store> Messenger<S> {
     /// there. Grants of a blocked identity are not listed; those still held when it is unblocked are, again. The host says
     /// the list on each of the identity's devices: one that was not told goes on listing.
     ///
+    /// A grant queued for a blocked identity ([`Messenger::queue_grant`]) is not sent any more (Impl).
+    ///
     /// Spec: M§5.7 (2.0, spec-gap 241).
     pub fn set_blocked(&mut self, identities: &[String]) {
         let now = identities.iter().cloned().collect();
         self.held.blocked(&self.blocked, &now);
         self.blocked = now;
+        for identity in &self.blocked {
+            self.grant_outbox.withdraw_to(identity);
+        }
     }
 
     /// Whether a grant from `from` is held whose `valid_until` is after `at` (§19.4).
@@ -4136,7 +4141,9 @@ impl<S: Store> Messenger<S> {
     fn grant_valid(&self, peer: &str, session: Option<String>, valid_s: i64, now: i64) -> String {
         let p = json!({"dsip": wire::version_block(), "type": "grant", "id": wire::new_id(now), "from": self.keys.identity,
             "to": peer, "session": session.unwrap_or_else(|| wire::new_id(now)), "scope": ["dsip.message"],
-            "valid_until": now + valid_s, "issued_at": now, "expires_at": now + 30});
+            "valid_until": now + valid_s, "issued_at": now,
+            // §19.4 (2.0, spec-gap 254): the grantee may be offline for days; not past `valid_until`
+            "expires_at": now + valid_s.clamp(1, dsip_core::GRANT_MAX_VALIDITY_S)});
         compact(&self.sign_delegated(&p))
     }
 
@@ -4245,11 +4252,27 @@ impl<S: Store> Messenger<S> {
 
     /// Keep `grant`, a signed grant this identity issued to `to`, until `to`'s mailbox accepted it: a renewal, a changed
     /// share or card. The host deposits what [`Messenger::grants_due`] gives ([`Messenger::first_contact_frame`]) and says
-    /// how it was answered ([`Messenger::grant_answered`]). `false` for what is no grant, or one past its `expires_at`.
+    /// how it was answered ([`Messenger::grant_answered`]). It takes the place of the grant it follows, when that one is
+    /// still queued. `false` for what is no grant, one past its `expires_at`, and one to a blocked identity.
     ///
-    /// Spec: M§9.3, M§4.4 (2.0, spec-gap 241).
+    /// Spec: M§9.3, M§4.4 (2.0, spec-gap 241), core §19.4 (spec-gap 254: that may be 7 days).
     pub fn queue_grant(&mut self, to: &str, grant: &str, now: f64) -> bool {
-        self.grant_outbox.queue(to, grant, now as i64)
+        !self.blocked.contains(to) && self.grant_outbox.queue(to, grant, now as i64)
+    }
+
+    /// The owner withdrew grant `id` (core §19.4): it is not sent any more, if it was still queued. Whether it was.
+    pub fn withdraw_grant(&mut self, id: &str) -> bool {
+        self.grant_outbox.withdraw(id)
+    }
+
+    /// The owner withdrew every grant to `identity`: none still queued is sent. How many there were.
+    pub fn withdraw_grants_to(&mut self, identity: &str) -> usize {
+        self.grant_outbox.withdraw_to(identity)
+    }
+
+    /// This device has a connection again: the queued grants whose last deposit had no answer are due at once.
+    pub fn grants_reconnected(&mut self, now: f64) {
+        self.grant_outbox.connected(now as i64)
     }
 
     /// The queued grants to deposit now.
@@ -4258,13 +4281,13 @@ impl<S: Store> Messenger<S> {
     }
 
     /// The payload that answered a queued grant's deposit, or `None` when there was no answer or no connection. One a
-    /// mailbox could not store (`mailbox.quota-exceeded`) stays queued.
+    /// mailbox could not store (`mailbox.quota-exceeded`), or that says when a limit ends, stays queued.
     pub fn grant_answered(&mut self, grant: &str, answer: Option<&Value>, now: f64) -> Delivery {
         self.grant_outbox.answered(grant, answer, now as i64)
     }
 
-    /// The queued grants whose `expires_at` came first, taken out: no mailbox takes them any more, and the host issues
-    /// another.
+    /// The queued grants whose `expires_at` came first, or that gave way to newer ones at the bound
+    /// ([`crate::grant_outbox::GRANTS_KEPT`]), taken out: the host issues another.
     pub fn grants_undelivered(&mut self, now: f64) -> Vec<Outgoing> {
         self.grant_outbox.undelivered(now as i64)
     }

@@ -9,6 +9,34 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
+  A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
+  30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
+  the delivery: a grant received in time is held until its `valid_until`, as before.
+  - `dsip-core`: envelope stage 9 takes a `grant` of any age until its `expires_at`, and no more than 300 s in the future;
+    `expires_at - issued_at` over `GRANT_MAX_VALIDITY_S` (new, 604,800) is `RejectCode::GrantValidity`
+    (`grant-validity`).
+  - `dsip-endpoint` (`verify_frame`), and with it every endpoint and the relay: a grant's id is tracked until its
+    `expires_at`, across a restart where ids are kept. A relay with no store keeps none: it may pass a grant on a second
+    time, and the endpoint refuses it (§12.9). A mailbox tracks the ids of deposits, not of what they carry: a grant
+    deposited again is accepted (M§14.1), and the device ignores the copy.
+  - `dsip-endpoint` (`Core`) and `dsip-messaging-device` (`Messenger::grant`, and the grant a device gives a successor's
+    creator) sign the longer `expires_at`: answers, renewals, changed shares and cards, re-grants for a rotated key.
+  - `dsip-messenger`: `Messenger::deposit_grant` keeps trying for as long. The wait between two deposits doubles to an
+    hour, past the 60 s it stopped at; after the messenger has connected again, what had no answer is tried at once. A
+    refusal `policy.rate-limited` with `retry_after` is waited out, no longer final. At most 256 grants are kept, the one
+    that expires first giving way (`Output::GrantUndelivered`), and 8 are deposited a tick (all Impl).
+  - A grant kept is not deposited any more once a grant that follows it is given to `deposit_grant`, once its grantee is
+    blocked (`set_blocked`; `deposit_grant` to a blocked identity is an error), or once the host says it was withdrawn.
+    **A host that revokes a grant says so**: new `dsip_messenger::Messenger::withdraw_grant` and `withdraw_grants_to`
+    (`dsip-messaging-device`: the same, and `grants_reconnected`).
+  - A relay holds a queued grant for `offline_retention_s` (a day by default) or until its `expires_at`, whichever comes
+    first. It counts in the queue's bounds as an envelope of any other type, and does not give way.
+  - Configuration: no new keys. Order of deployment: none is needed. An endpoint on `v2026.12.20` refuses a grant older
+    than 300 s that a relay delivers (`replay-window`), and takes one of any age from its mailbox. A mailbox on it holds
+    a grant until its `expires_at` once it has it, but refuses the deposit of one older than 300 s: the messenger then
+    says `Output::GrantUndelivered`. A grant signed for 30 s by such an endpoint is taken as before.
+  - `spec/` moves to the DSIP commit with the spec-gap 254 vectors (3,197).
 - **A hint is also put beside the credential bundle it names** (DHT Hints Profile §3, §4, DSIP spec-gap 252). In an
   overlay of more than 20 nodes the nodes closest to a hint's key and those closest to its bundle's differ. The
   bundle's nodes held no hint that names it and dropped it after 300 s, and a reader then found the hint and nothing to
