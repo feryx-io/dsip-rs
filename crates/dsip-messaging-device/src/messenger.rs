@@ -2493,6 +2493,15 @@ impl<S: Store> Messenger<S> {
         Context::new(now, &self.resolver)
     }
 
+    /// The identity `device` is a device of, when a group this device is in has a leaf of it whose delegation verifies at
+    /// `now` (M§6.2): an identity's own devices are together in its personal group (M§7.1).
+    fn identity_of_leaf(&self, device: &str, now: i64) -> Option<String> {
+        let ctx = self.ctx(now);
+        self.convs.values().find_map(|c| {
+            commits::device_leaves(&c.group, device).into_iter().find_map(|l| member_identity(&c.group, l, &ctx).ok()).map(|leaf| leaf.identity)
+        })
+    }
+
     fn new_receipts(&self, now: i64) -> Receipts {
         Receipts::new(&self.keys.identity, &self.policy, now)
     }
@@ -4188,14 +4197,17 @@ impl<S: Store> Messenger<S> {
         let mut p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": self.keys.identity,
             "to": target, "identity": {"display_name": self.keys.display_name}, "purpose": purpose, "issued_at": now,
             "expires_at": now + INTRODUCTION_TTL_S});
+        // §19.4: whom it goes to is its `to`, "or the identity the device in `to` acts for", where a group shows that
+        let asked = self.identity_of_leaf(target, now).unwrap_or_else(|| target.to_string());
+        let asked = asked.as_str();
         if !plain {
             // core §7.3, §10.4 rule 3: the document's key agreement key, else the current held delegation's, else for a
             // did:dsip the `#ka` key of its key record, when this device holds it
-            let document = dsip_core::did::Resolver::resolve(&self.resolver, target)
+            let document = dsip_core::did::Resolver::resolve(&self.resolver, asked)
                 .and_then(|d| d.xwing_key_agreement())
                 .map(|k| dsip_core::did::jwk_ka(&k));
             let ctx = Context::new(now, &self.resolver);
-            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
+            let pk = dsip_schema::key_agreement::recipient_key(asked, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
             let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
             let eseed = dsip_core::hpke::fresh_eseed();
             let sealed = match (card, successor_of) {
@@ -4220,7 +4232,7 @@ impl<S: Store> Messenger<S> {
             return Err(Error::from(format!("the introduction is {} bytes, over its cap (§19.4)", envelope.len())));
         }
         // M§5.7 (spec-gap 239): listed with the identity it goes to, whose grant alone is the answer (§19.4)
-        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions": [{"id": id, "to": target}]}), now);
+        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions": [{"id": id, "to": asked}]}), now);
         Ok(Introduction { id, envelope, send: notice.frame() })
     }
 
@@ -4445,7 +4457,9 @@ impl<S: Store> Messenger<S> {
     fn first_contact_in(&mut self, item: &Value, now: i64) -> Vec<Event> {
         let ctx = self.ctx(now);
         // sealed purposes (M§6.9) open with the identity's key agreement key, derived from the identity key (spec-gap 55)
-        let why = match first_contact::received_with(item, &self.keys.identity, &ctx, now, &self.key_agreement_secrets) {
+        // M§14.1 (2.0, spec-gap 240): to the identity, this device, or another it can verify as the identity's
+        let own = |to: &str| to == self.keys.identity || to == self.keys.device.did() || self.identity_of_leaf(to, now).as_deref() == Some(self.keys.identity.as_str());
+        let why = match first_contact::received_by(item, own, &ctx, now, &self.key_agreement_secrets) {
             first_contact::Received::Request(req) => {
                 if let Some(dead) = req.successor_of.clone() {
                     // M§7.5 (2.0, spec-gap 226): the device, which knows the roster, grants a member of the dead group
@@ -4486,7 +4500,10 @@ impl<S: Store> Messenger<S> {
                     self.grants_held.entry(g.from).or_insert(g.envelope);
                     return vec![];
                 }
-                self.grants_held.insert(g.from.clone(), g.envelope);
+                // Impl: a grant is presented for this identity, so one addressed to a device takes no other's place
+                if g.to == self.keys.identity || !self.grants_held.contains_key(&g.from) {
+                    self.grants_held.insert(g.from.clone(), g.envelope);
+                }
                 return vec![Ui::Granted { by: g.from, scope: g.scope, request: g.request, profile: g.profile,
                                           profile_sent: g.profile_sent, profile_cards: g.profile_cards }.into()];
             }

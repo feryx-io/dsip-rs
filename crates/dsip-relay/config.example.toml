@@ -29,8 +29,8 @@
 # did_web_ca = "/etc/dsip-relay/did-web-ca.pem"    # PEM roots trusted for did:web hosts, besides the public web PKI
 
 # --- store-and-forward (§13.3)
-# inbox_cap = 100                                  # queued envelopes per recipient; at it a new introduction takes the
-#                                                  #   place of the oldest one held, anything else is refused
+# inbox_cap = 100                                  # queued envelopes per recipient; at it a new one takes the place of
+#                                                  #   the oldest introduction held, and is refused when none is
 # queue_budget_bytes = 67108864                    # across all recipients; beyond it, transport.routing-refused
 # offline_retention = 86400                        # seconds an envelope is held (advertised as offline_retention_s)
 

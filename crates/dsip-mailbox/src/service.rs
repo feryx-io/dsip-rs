@@ -791,9 +791,9 @@ impl Service {
     /// Whose inbox first contact for `to` goes to: the served identity `to` is, or the one it is a registered device of
     /// (M§4.4), so that both spellings are counted and held together. Anyone else is `to` itself.
     ///
-    /// Spec: §19.4 "Rate limits" (2.0, spec-gap 240) — the inbox is the recipient identity's.
-    /// Impl (DSIP spec-gap 240): M§14.1 names identities only. A device this mailbox has not registered is nobody it
-    /// serves: such a deposit is accepted and not held.
+    /// Spec: §19.4 "Rate limits", M§14.1 (2.0, spec-gap 240) — "first contact `to` a device registered here for a served
+    /// identity is held in that identity's inbox". A device this mailbox has not registered is nobody it serves: such a
+    /// deposit is accepted and not held.
     fn inbox_of(&self, to: &str) -> String {
         if self.serves(to) {
             return to.to_string();
@@ -2345,10 +2345,9 @@ fn dispatch(
                     }
                 }
                 st.absorb(&to, &emissions, item, answers);
-                // M§14.1: first contact for someone not served is accepted "exactly as" what is held, and §19.4 (2.0,
-                // spec-gap 240) tells no sender how much a recipient is being sent. A cursor would tell both: it is
-                // there only for what is held, and counts the owner's items.
-                // Impl (DSIP spec-gap 240): the answer has none; M§5.3 asks for none and the schema leaves it optional.
+                // Spec: M§14.1 (2.0, spec-gap 240) — "the `accepted` that answers a first-contact deposit carries no
+                // `cursor`, whether or not the deposit is held: a cursor would tell the two apart, and counts what the
+                // owner receives". The machine's emission has one, for what is held.
                 for a in emissions.iter_mut().filter_map(|e| e.get_mut("accepted")).filter_map(Value::as_object_mut) {
                     a.remove("cursor");
                 }

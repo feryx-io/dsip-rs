@@ -20,9 +20,22 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Mailbox: a grant nobody asked for is held in the same bound and gives way like an introduction. An answer the owner
     asked for, and what follows a grant it holds, are in no count and do not give way. The item that goes and the one
     that comes are one transaction. A sender's budget is still counted over the whole service, and answered.
-  - Mailbox: `accepted` for first contact carries no `cursor`. There was one only when the item was held, and it counted
-    the owner's items. Senders on `v2026.12.20` do not read it.
-  - Relay: only an introduction gives way, and only to an introduction. `inbox_cap` is, for an introduction, over the
+  - Mailbox: `accepted` for first contact carries no `cursor` (M§14.1). There was one only when the item was held, and it
+    counted the owner's items. Senders on `v2026.12.20` do not read it.
+  - Mailbox: what the owner's quota counts of first contact (spec-gap 241, below) is in no count of the inbox's, so what
+    gives way never changes the bytes used.
+  - `dsip-messaging-device`: a device takes a delivered introduction or grant that is `to` its identity, `to` itself, or
+    `to` another device of its identity, which it tells by a leaf of it in a group they share (its personal group) whose
+    delegation verifies. Before, only what was `to` the identity; anything else is dropped as before. New:
+    `first_contact::received_by`, and `Grant::to`; `received` and `received_with` are as they were. A grant `to` a device
+    does not take the place of one held `to` the identity, which is the one a mailbox admits (Impl). `introduce` with a
+    device this device shares a group with lists, and seals to, the identity it acts for (§19.4).
+  - Relay: at `inbox_cap` an envelope of any other type takes the place of the oldest introduction in its recipient's
+    queue, for good, and nobody is told; it is refused `transport.routing-refused` only when that queue holds none. Before,
+    introductions could fill the queue and have a contact's `invite` refused. The queue is the one that is full: an
+    identity's and each device's are bounded each by itself (Impl). An envelope that is refused for another reason (it
+    does not fit in `queue_budget_bytes`, or the recipient is not known) takes nobody's place.
+  - Relay: nothing but an introduction gives way. `inbox_cap` is, for an introduction, over the
     queues of the identity and its devices together. Where nothing held can give way, or the new one does not fit in
     `queue_budget_bytes`, it is dropped silently. Introductions delivered to a bound device count toward the limit too
     (Impl). The relay follows 200,000 senders and as many recipients at once, each by itself; past that a new sender is
@@ -31,10 +44,11 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `dsip-messaging` takes `token: true` in a `first_contact` event from a host that can.
   - `dsip-messaging` (`Mailbox`): a state of an earlier release loads. The introductions in it count and can give way;
     grants in it do not, since it does not say which were asked for (Impl). A limit of 0 is answered with the whole
-    window; it ended the connection before.
+    window; it ended the connection before. The senders with nothing left in the window are looked for once in an eighth
+    of it, not at every deposit.
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
-  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,174).
+  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored

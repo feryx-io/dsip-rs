@@ -65,8 +65,8 @@ struct Args {
     /// presenting a grant of its with `dsip.subscribe`.
     #[arg(long = "presence-public")]
     presence_public: Vec<String>,
-    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new introduction takes the
-    /// place of the oldest one held; anything else is refused.
+    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new envelope takes the place of
+    /// the oldest introduction held for that recipient, and is refused when none is held.
     #[arg(long, default_value_t = 100)]
     inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients — the relay's store-and-forward memory budget.

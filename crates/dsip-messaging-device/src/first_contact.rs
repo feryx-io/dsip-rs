@@ -3,7 +3,7 @@
 //!
 //! Spec: M§7.5 (the dead group a successor's creator names in its sealed plaintext, spec-gap 226), M§14.1 (an introduction under the profile, `sealed` or `purpose` and never both; the purpose sealed to the
 //! identity's key agreement key, M§6.9), core §19.4 (an introduction lives until its `expires_at`; a grant until its
-//! `valid_until`), §7.4 (the signer bound to `from`), spec-gap 54 (they travel as mailbox deposits, held since they
+//! `valid_until`; the inbox is the identity's, whichever of its devices `to` names — 2.0, spec-gap 240), §7.4 (the signer bound to `from`), spec-gap 54 (they travel as mailbox deposits, held since they
 //! were checked fresh), core §7.3 (the identity's X-Wing key agreement key: its key record's, its document's, or one
 //! it delegated).
 //!
@@ -42,6 +42,8 @@ pub struct Request {
 pub struct Grant {
     /// Who granted.
     pub from: String,
+    /// Whom it is addressed to: this identity, or one of its devices (M§14.1).
+    pub to: String,
     /// The grant envelope, compact, as delivered: what a KeyPackage fetch presents (M§14.2).
     pub envelope: String,
     /// The granted scope.
@@ -97,6 +99,15 @@ pub fn received(item: &Value, to: &str, ctx: &Context, now: i64, secret: Option<
 /// sealed introduction opens with the first that opens it, the delegated key before the key record's own (core
 /// §7.3, spec-gap 179).
 pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &[[u8; 32]]) -> Received {
+    received_by(item, |addressed| addressed == to, ctx, now, secrets)
+}
+
+/// As [`received_with`], for a device that is reached by more than one DID: `mine` says whether the `to` of an envelope
+/// is one of them. It is asked with what the envelope says before anything else about it is known.
+///
+/// Spec: M§14.1 (2.0, spec-gap 240) — "a device takes a delivered one that is `to` its identity, `to` itself, or `to`
+/// another device it can verify as its identity's"; §19.4 (they are one inbox).
+pub fn received_by(item: &Value, mine: impl Fn(&str) -> bool, ctx: &Context, now: i64, secrets: &[[u8; 32]]) -> Received {
     let class = item["class"].as_str().unwrap_or("");
     let compact = item["envelope"].as_str().unwrap_or("");
     let mut parts = compact.split('.');
@@ -105,7 +116,7 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
     let checked = verify_raw(&env, ctx, false).ok().filter(|ver| {
         let from = ver.payload["from"].as_str().unwrap_or("");
         ver.payload["type"] == class
-            && ver.payload["to"] == json!(to)
+            && ver.payload["to"].as_str().is_some_and(&mine)
             // an introduction lives until its expires_at; a grant's delivery expiry has passed, its valid_until has not (§19.4)
             && ver.payload[if class == "grant" { "valid_until" } else { "expires_at" }].as_i64().unwrap_or(0) > now
             && {
@@ -174,7 +185,7 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
         let signed: Value = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
         let profile = secrets.iter().find_map(|sk| dsip_core::profile_card::open_grant_profile(&signed, sk).ok().flatten());
         let profile_cards = dsip_core::profile_card::lists_profile_card(&signed);
-        Received::Grant(Grant { from, envelope, scope, request: s("session"), profile, profile_sent: signed.get("profile").is_some(), profile_cards })
+        Received::Grant(Grant { from, to: s("to"), envelope, scope, request: s("session"), profile, profile_sent: signed.get("profile").is_some(), profile_cards })
     }
 }
 

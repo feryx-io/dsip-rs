@@ -147,6 +147,9 @@ pub struct Mailbox {
     intro_window: i64,
     inbox_cap: usize,
     intro_log: HashMap<String, Vec<i64>>,
+    /// When the keys of `intro_log` with no time left in the window were last taken out ([`Mailbox::recent`]): not state.
+    #[serde(skip)]
+    intro_swept: Option<i64>,
     /// Introductions the owner sent and has no answer for yet (`mailbox-config` `introductions_sent`, spec-gap 81).
     #[serde(default)]
     introductions_sent: Vec<String>,
@@ -284,6 +287,7 @@ impl Mailbox {
             intro_window: ctx["intro_window"].as_i64().unwrap_or(3600),
             inbox_cap: ctx["inbox_cap"].as_u64().unwrap_or(16) as usize,
             intro_log: HashMap::new(),
+            intro_swept: None,
             introductions_sent: Vec::new(),
             introductions: BTreeMap::new(),
             grants_held: Vec::new(),
@@ -582,14 +586,18 @@ impl Mailbox {
     }
 
     /// The first-contact times under `key` that are still inside the window, at the mailbox's clock.
+    ///
+    /// Impl: a key with no time left in the window says nothing, and any number of senders passes through a mailbox. Such
+    /// keys are looked for once in an eighth of the window, not at every deposit, and are kept no longer than that.
     fn recent(&mut self, key: &str) -> &mut Vec<i64> {
         let (now, window) = (self.now, self.intro_window);
-        // a key with no time left in the window says nothing: any number of senders passes through a mailbox
-        self.intro_log.retain(|_, log| {
-            log.retain(|t| *t > now - window);
-            !log.is_empty()
-        });
-        self.intro_log.entry(key.to_string()).or_default()
+        if self.intro_swept.is_none_or(|at| now - at > window / 8) {
+            self.intro_swept = Some(now);
+            self.intro_log.retain(|_, log| log.last().is_some_and(|t| *t > now - window));
+        }
+        let log = self.intro_log.entry(key.to_string()).or_default();
+        log.retain(|t| *t > now - window);
+        log
     }
 
     /// Spec: core §19.4 carried to mailboxes, M§14.1 (2.0, spec-gap 240). Only the sender's own limit is answered. The
@@ -1376,6 +1384,23 @@ mod tests {
         m.step(&json!({"advance": 100}));
         introduce(&mut m, "later", "s0");
         assert_eq!(m.intro_log.len(), 2, "theirs went with the window");
+    }
+
+    #[test]
+    fn times_past_the_window_count_for_nothing_before_their_keys_go() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 1, "intro_window": 100, "inbox_cap": 4}));
+        let taken = |v: Value| v.get("accepted").is_some();
+        for n in 0..5 {
+            introduce(&mut m, &format!("i{n}"), &format!("s{n}"));
+        }
+        m.step(&json!({"advance": 95}));
+        assert!(!taken(introduce(&mut m, "again", "s0")) && taken(introduce(&mut m, "i5", "s5")));
+        m.step(&json!({"advance": 5}));
+        assert!(taken(introduce(&mut m, "after", "s0")));
+        assert_eq!(m.intro_log.len(), 7, "looked for a moment ago: s1 to s4 are still there");
+        m.step(&json!({"advance": 8}));
+        assert!(!taken(introduce(&mut m, "again", "s0")));
+        assert_eq!(m.intro_log.len(), 3, "the inbox, s0 and s5");
     }
 
     #[test]
