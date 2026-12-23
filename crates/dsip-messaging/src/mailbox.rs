@@ -221,14 +221,14 @@ pub fn cursor(n: i64) -> String {
     format!("c:{n:016x}")
 }
 
-/// Counter value of a cursor this mailbox format could have issued.
+/// Counter value of a cursor this mailbox format could have issued: exactly the text [`cursor`] gives an item, the first
+/// of which is 1. Another spelling of the number (upper case, a sign) was never issued, nor was 0.
+///
+/// Spec: M§5.4 (2.0, spec-gap 253) — "Cursors are compared as strings."
 pub fn cursor_num(c: &Value) -> Option<i64> {
     let c = c.as_str()?;
-    let hex = c.strip_prefix("c:")?;
-    if hex.len() != 16 {
-        return None;
-    }
-    i64::from_str_radix(hex, 16).ok()
+    let n = i64::from_str_radix(c.strip_prefix("c:")?, 16).ok()?;
+    (n > 0 && cursor(n) == c).then_some(n)
 }
 
 impl Mailbox {
@@ -879,6 +879,8 @@ impl Mailbox {
                 _ => return Self::error(&e["device"], &e["id"], "mailbox.cursor-invalid"),
             }
         }
+        // M§5.4 (2.0, spec-gap 253): one never issued is refused as `since` is, with nothing acknowledged, deleted or bound;
+        // one issued is taken whether or not its item is still held, and a lower one takes nothing back
         if let Some(ack) = e.get("ack_through") {
             let Some(n) = cursor_num(ack).filter(|n| *n <= self.counter) else {
                 return Self::error(&e["device"], &e["id"], "mailbox.cursor-invalid");
@@ -1401,6 +1403,36 @@ mod tests {
         m.step(&json!({"advance": 8}));
         assert!(!taken(introduce(&mut m, "again", "s0")));
         assert_eq!(m.intro_log.len(), 3, "the inbox, s0 and s5");
+    }
+
+    /// Spec: M§5.4 (2.0, spec-gap 253).
+    #[test]
+    fn a_cursor_is_the_string_that_was_issued() {
+        for n in [1, 10, 0xabcdef, i64::MAX] {
+            assert_eq!(cursor_num(&json!(cursor(n))), Some(n));
+        }
+        for c in ["c:000000000000000A", "c:+00000000000000a", "c:-00000000000000a", "c:0000000000000000", "c:a", "c:0000000000000000a", "c:",
+                  "c:ffffffffffffffff", "C:000000000000000a", " c:000000000000000a", "c:000000000000000g", "000000000000000a", "c:00000000000000é"] {
+            assert_eq!(cursor_num(&json!(c)), None, "{c}");
+        }
+        assert_eq!(cursor_num(&json!(10)), None);
+
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "devices": ["d"], "mode": "queue"}));
+        for n in 0..10 {
+            introduce(&mut m, &format!("i{n}"), &format!("s{n}"));
+        }
+        let before = m.full_state();
+        for (field, c) in [("since", "c:000000000000000A"), ("since", "c:0000000000000000"), ("ack_through", "c:000000000000000A"),
+                           ("ack_through", "c:0000000000000000"), ("ack_through", "c:000000000000000b")] {
+            let out = m.step(&json!({"sync": {"id": "x", "device": "d", field: c, "live": true}}));
+            assert_eq!(out[0]["error"]["reason"], "mailbox.cursor-invalid", "{field} {c}");
+            assert!(m.full_state() == before && m.bound.is_empty(), "{field} {c}");
+        }
+        // issued, then acknowledged and gone; a lower one after it
+        for c in ["c:000000000000000a", "c:000000000000000a", "c:0000000000000001"] {
+            assert!(m.step(&json!({"sync": {"id": "x", "device": "d", "since": c, "ack_through": c}}))[0].get("items").is_some());
+            assert_eq!((m.acks["d"], held(&m).len()), (10, 0));
+        }
     }
 
     #[test]
