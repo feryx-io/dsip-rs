@@ -11,7 +11,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 - **Ending a waker's permission at the gateway** (Wake Profile W§5.3, W§9, DSIP spec-gap 243). A device sends the push
   gateway `wake-revoke`, signed by the handle's wake key, for one waker of the handle or for every one. From then, and
-  for W-Registration (30 days) after it came, the gateway answers that waker's wakes for the handle
+  for W-Registration + 300 s (30 days and 5 minutes) after it came, the gateway answers that waker's wakes for the handle
   `wake.registration-ended`, also under a registration signed later; the relay or mailbox then ends the registration, as
   before. **A device that returns to a waker it revoked enrols again** and registers the new handle.
   - The gateway holds a registration to the times a waker asks for: at most 30 days, `issued_at` before `expires_at` and

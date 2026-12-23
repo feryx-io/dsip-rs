@@ -1,7 +1,7 @@
 //! The revocations a gateway holds: which waker may no longer wake which handle, and until when. They are on disk before
 //! the device is answered, so a gateway that restarts refuses what it refused before.
 //!
-//! Spec: W§5.3 `wake-revoke` (2.0, spec-gap 243: kept until W-Registration after it came, "across a restart"), §12.9.
+//! Spec: W§5.3 `wake-revoke` (2.0, spec-gap 243: kept until W-Registration + 300 s after it came, "across a restart"), §12.9.
 //! Impl: a redb file of two tables: `revoked`, by the SHA-256 of the wake key, of the handle and of the waker (zeros for
 //! every waker), with the `until` of each; and `ends`, the same names by when they end, from which those that are over
 //! are dropped. Every entry has the same size and names no handle and no waker.
@@ -211,13 +211,13 @@ mod tests {
     }
 
     fn of(handle: &str, waker: Option<&str>, now: i64) -> Revocation {
-        Revocation { handle: handle.into(), waker: waker.map(String::from), until: now + dsip_wake::W_REGISTRATION_S }
+        Revocation { handle: handle.into(), waker: waker.map(String::from), until: now + dsip_wake::REVOCATION_S }
     }
 
     #[test]
     fn a_revocation_outlasts_the_process_and_ends_at_its_time() {
         let dir = Dir::new("restart");
-        let life = dsip_wake::W_REGISTRATION_S;
+        let life = dsip_wake::REVOCATION_S;
         {
             let s = Revocations::open(&dir.file()).unwrap();
             assert_eq!(s.keep("k", &of("h", Some("relay"), 100), 100).unwrap(), Keeping::Kept);
@@ -241,17 +241,17 @@ mod tests {
         for now in 0..200 {
             assert_eq!(s.keep("k", &of("h", Some("relay"), now), now).unwrap(), Keeping::Kept);
         }
-        assert_eq!((s.held().unwrap(), s.until("k", "h", Some("relay")).unwrap()), (1, Some(199 + dsip_wake::W_REGISTRATION_S)));
+        assert_eq!((s.held().unwrap(), s.until("k", "h", Some("relay")).unwrap()), (1, Some(199 + dsip_wake::REVOCATION_S)));
         // a clock set back leaves the later end
         s.keep("k", &of("h", Some("relay"), 5), 5).unwrap();
-        assert_eq!(s.until("k", "h", Some("relay")).unwrap(), Some(199 + dsip_wake::W_REGISTRATION_S));
+        assert_eq!(s.until("k", "h", Some("relay")).unwrap(), Some(199 + dsip_wake::REVOCATION_S));
     }
 
     #[test]
     fn a_wake_key_has_so_many_places_and_loses_none_it_holds() {
         let dir = Dir::new("bound");
         let s = Revocations::open(&dir.file()).unwrap();
-        let life = dsip_wake::W_REGISTRATION_S;
+        let life = dsip_wake::REVOCATION_S;
         for i in 0..PER_KEY as i64 {
             assert_eq!(s.keep("k", &of("h", Some(&format!("w{i}")), i), i).unwrap(), Keeping::Kept);
         }
@@ -273,7 +273,7 @@ mod tests {
     fn a_full_store_refuses_and_keeps_what_it_has() {
         let dir = Dir::new("full");
         let s = Revocations { kept: 2, ..Revocations::open(&dir.file()).unwrap() };
-        let life = dsip_wake::W_REGISTRATION_S;
+        let life = dsip_wake::REVOCATION_S;
         s.keep("k1", &of("h", None, 10), 10).unwrap();
         s.keep("k2", &of("h", None, 20), 20).unwrap();
         assert_eq!(s.keep("k3", &of("h", None, 30), 30).unwrap(), Keeping::Full { retry_after: life - 20 });

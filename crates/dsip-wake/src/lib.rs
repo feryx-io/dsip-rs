@@ -34,6 +34,9 @@ pub const W_COALESCE_S: i64 = 60;
 pub const W_CALL_ENDED_S: i64 = 60;
 /// How far ahead a registration's `issued_at` may be: the replay window (§12.9). Spec: W§4.2 step 3
 pub const FUTURE_S: i64 = 300;
+/// How long a gateway keeps a `wake-revoke`: W-Registration, and the 300 s a registration may be issued ahead, so that none
+/// signed before the revocation outlives it. Spec: W§5.3 (2.0, spec-gap 243)
+pub const REVOCATION_S: i64 = W_REGISTRATION_S + FUTURE_S;
 /// `wake-register` `callers`: the device is woken for every held invite and stored item, as when it says nothing.
 /// Spec: W§4.2 (registry `dsip-wake-callers`; 2.0, spec-gap 242)
 pub const CALLERS_ANY: &str = "any";
@@ -589,7 +592,7 @@ pub struct Revocation {
     pub handle: String,
     /// The waker whose permission ended; `None`: every waker's.
     pub waker: Option<String>,
-    /// The first instant it no longer refuses: W-Registration after the gateway received it.
+    /// The first instant it no longer refuses: [`REVOCATION_S`] after the gateway received it.
     pub until: i64,
 }
 
@@ -612,7 +615,7 @@ pub fn check_revoke(revoke: &Value, now: i64, handles: impl Fn(&str) -> Option<H
     if handles(handle).is_none_or(|h| h.key != str_of(revoke, "from")) {
         return Err(NOT_AUTHORIZED);
     }
-    Ok(Revocation { handle: handle.to_string(), waker: revoke["waker"].as_str().map(String::from), until: now + W_REGISTRATION_S })
+    Ok(Revocation { handle: handle.to_string(), waker: revoke["waker"].as_str().map(String::from), until: now + REVOCATION_S })
 }
 
 /// Seal a `call` wake's hint to a registration's `seal_key` (an X-Wing key): `{alg, enc, ct}`, or `None` when the
