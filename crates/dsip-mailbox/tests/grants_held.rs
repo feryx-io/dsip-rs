@@ -79,11 +79,11 @@ fn grant(by: &Keys, to: &str, session: &str) -> (String, String) {
     (id, format!("{}.{}.{}", g.protected, g.payload, g.signature))
 }
 
-/// Deposit `envelope`, a grant for `to`: whether it was accepted, and stored; or the reason it was refused.
-async fn deposit(conn: &mut Connection, by: &Keys, hub: &str, to: &str, envelope: &str) -> Result<bool, String> {
+/// Deposit `envelope`, a grant for `to`: the reason it was refused, if it was.
+async fn deposit(conn: &mut Connection, by: &Keys, hub: &str, to: &str, envelope: &str) -> Result<(), String> {
     let env = wire::message(&by.device, "deposit", hub, now_s(), wire::TTL_S, json!({"class": "grant", "recipient": to, "envelope": envelope}));
     let a = answer(conn, &env).await;
-    if a["type"] == "accepted" { Ok(a["cursor"].is_string()) } else { Err(a["reason"].as_str().unwrap_or("").to_string()) }
+    if a["type"] == "accepted" { Ok(()) } else { Err(a["reason"].as_str().unwrap_or("").to_string()) }
 }
 
 fn temp(tag: &str) -> PathBuf {
@@ -91,6 +91,13 @@ fn temp(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Use up the budget `by` has at a mailbox that takes one first-contact deposit a sender: from here on only what is
+/// solicited is accepted from it.
+async fn spend(conn: &mut Connection, by: &Keys, hub: &str) {
+    let nobody = KeyPair::generate().did();
+    assert_eq!(deposit(conn, by, hub, &nobody, &grant(by, &nobody, &wire::new_id(now_s())).1).await, Ok(()));
 }
 
 /// Everything in a directory, copied: what a mailbox that stopped leaves for the one that starts.
@@ -102,7 +109,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A mailbox that takes `limit` first-contact deposits an hour, for one sender and for one inbox.
+/// A mailbox that takes `limit` first-contact deposits an hour from one sender.
 fn open(state: &Path, limit: usize) -> MailboxServer {
     let mut cfg = MailboxConfig::new(state.to_path_buf(), "https://mailbox.invalid/blobs".into());
     cfg.serve_any = Some(8);
@@ -110,7 +117,7 @@ fn open(state: &Path, limit: usize) -> MailboxServer {
     MailboxServer::open(cfg).unwrap()
 }
 
-fn limited() -> Result<bool, String> {
+fn limited() -> Result<(), String> {
     Err("policy.rate-limited".into())
 }
 
@@ -129,17 +136,18 @@ async fn what_a_contact_sends_next_passes_whatever_first_contact_has_taken() {
         assert_eq!(answer(&mut a, &listed).await["type"], "accepted");
     }
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
-    // a grant naming it from another identity is an unsolicited grant; it takes the inbox's budget, and the entry stays
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, Ok(true));
+    // a grant naming it from another identity is an unsolicited grant; it takes its sender's budget, and the entry stays
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, limited());
     // so does Bob's own when it follows nothing Alice holds
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &wire::new_id(now_s())).1).await, Ok(()));
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &wire::new_id(now_s())).1).await, limited());
 
     // his renewal passes, and the changed share that follows it, with nothing listed in between
     let (renewal, envelope) = grant(&bob, &me, &held);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     let (share, envelope) = grant(&bob, &me, &renewal);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     // one follows one: a second that names the renewal is unsolicited
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &renewal).1).await, limited());
 
@@ -149,7 +157,7 @@ async fn what_a_contact_sends_next_passes_whatever_first_contact_has_taken() {
     assert_eq!(server.did(), hub);
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &share).1).await, limited());
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &share).1).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &share).1).await, Ok(()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -235,10 +243,10 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 500).await;
 
-    // Carol's grant comes through the mailbox; it takes the inbox's budget
+    // Carol's grant comes through the mailbox; it takes her budget
     let (hers, envelope) = grant(&carol, &me, &wire::new_id(now_s()));
     let mut c = bind(&server, &carol).await;
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
     // Bob's came over the relay: the calling side holds both by now, and says so
     let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
     run(&mut mx, &mut host, 500).await;
@@ -248,9 +256,10 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
 
     // Bob's next grant passes; Carol's is not listed, so hers is counted as before
     let mut b = bind(&server, &bob).await;
+    spend(&mut b, &bob, &hub).await;
     assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, limited());
     let (second, envelope) = grant(&bob, &me, &his);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
     assert_eq!(host.granted, 2);
 
@@ -264,11 +273,13 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 800).await;
     let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, Ok(true));
+    spend(&mut b, &bob, &hub).await;
+    spend(&mut c, &carol, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, limited());
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(()));
     let (third, envelope) = grant(&bob, &me, &second);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
 
     // that mailbox loses its state and keeps its key: her cursor is not one of its own, and she lists them again
@@ -283,9 +294,10 @@ async fn a_device_lists_what_did_not_come_through_its_mailbox() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 800).await;
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, Ok(true));
+    spend(&mut b, &bob, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, limited());
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &third).1).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &third).1).await, Ok(()));
     assert!(host.refused.is_empty(), "{:?}", host.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
@@ -373,10 +385,11 @@ async fn a_mailbox_that_does_not_take_the_list_refuses_nothing_else() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 1000).await;
     assert_eq!(lists().len(), 1);
-    // the introduction is listed: Carol's answer passes when the inbox's budget is spent
+    // the introduction is listed: Carol's answer passes when her budget is spent
     let (mut c, mut m) = (bind(&server, &carol).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, Ok(true));
+    spend(&mut c, &carol, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, limited());
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &intro.id).1).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &intro.id).1).await, Ok(()));
     let _ = std::fs::remove_dir_all(&w.dir);
 }

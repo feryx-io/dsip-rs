@@ -3,7 +3,8 @@
 //! opens it.
 //!
 //! Spec: §13.3 "What a relay holds outlasts a restart", §12.9 "What survives a restart" (2.0, spec-gap 235); P§3, P§7,
-//! P§8 for the presence authority. A relay with no store: §13.3 (`offline_retention_s: 0`), §12.9 (the replay window
+//! P§8 for the presence authority; §19.4 and §13.3 "Bounded store" for the introductions held (2.0, spec-gap 240): what
+//! gave way stays away. A relay with no store: §13.3 (`offline_retention_s: 0`), §12.9 (the replay window
 //! floor).
 
 use std::path::{Path, PathBuf};
@@ -452,4 +453,133 @@ async fn a_revocation_goes_when_nothing_it_covers_can_be_live() {
     second.kill().await;
     // a row of a subject whose records all ended goes too
     assert!(open(&dir).load().unwrap().revocations.is_empty());
+}
+
+/// Introductions to each of `to` in turn, each from an identity of its own (`seeds`), none of which is told anything;
+/// their ids.
+async fn strangers(relay: &Process, seeds: std::ops::Range<u8>, to: &[&str]) -> Vec<Value> {
+    let mut ids = vec![];
+    for (seed, to) in seeds.zip(to.iter().cycle()) {
+        let mut d = relay.bind(&keys(seed, "a stranger")).await;
+        let f = d.introduction(to);
+        d.send(&f).await;
+        assert_eq!(d.settled().await, Vec::<Value>::new(), "a sender within its own limit is told nothing");
+        ids.push(payload(&f)["id"].clone());
+    }
+    ids
+}
+
+/// Bind `k` for the first time and leave: known from here on, and away.
+async fn known_and_away(relay: &Process, k: &IdentityKeys) {
+    drop(relay.bind(k).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+async fn delivered(relay: &Process, k: &IdentityKeys) -> Vec<Value> {
+    relay.bind(k).await.settled().await.into_iter().map(|p| p["id"].clone()).collect()
+}
+
+#[tokio::test]
+async fn at_the_bound_the_oldest_introduction_gives_way_and_does_not_come_back() {
+    let dir = Dir::new("intro-bound");
+    let cfg = || RelayConfig { inbox_cap: 4, intro_limit: 50, ..RelayConfig::default() };
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let phone = bob.device.did();
+    let first = Process::start(Some(&dir.store()), cfg());
+    known_and_away(&first, &bob).await;
+    let mut ids = strangers(&first, 10..11, &[&bob.identity]).await;
+    let mut a = first.bind(&alice).await;
+    let note = a.note(&bob.identity);
+    a.send(&note).await;
+    assert!(a.settled().await.is_empty());
+    // the inbox is the identity's: those to his device are counted and held with those to him
+    ids.extend(strangers(&first, 11..13, &[&phone, &bob.identity]).await);
+    ids.extend(strangers(&first, 13..14, &[&bob.identity]).await); // in the place of the first
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), cfg());
+    ids.extend(strangers(&second, 14..15, &[&bob.identity]).await); // in the place of the second, to his device
+    let expected = [vec![payload(&note)["id"].clone()], ids[2..].to_vec()].concat();
+    second.kill().await;
+    let third = Process::start(Some(&dir.store()), cfg());
+    assert_eq!(delivered(&third, &bob).await, expected, "the note stays, and what gave way is gone");
+    third.kill().await;
+}
+
+#[tokio::test]
+async fn at_the_inboxs_limit_the_oldest_gives_way_and_only_the_sender_over_its_own_is_told() {
+    let dir = Dir::new("intro-limit");
+    let cfg = || RelayConfig { intro_limit: 2, ..RelayConfig::default() };
+    let (alice, bob, carol) = (keys(1, "Alice"), keys(2, "Bob"), keys(3, "Carol"));
+    let phone = bob.device.did();
+    let first = Process::start(Some(&dir.store()), cfg());
+    known_and_away(&first, &bob).await;
+    let mut ids = strangers(&first, 10..13, &[&bob.identity, &phone]).await;
+    // Alice is over her own limit, spent on someone else; what is refused displaces nothing
+    let mut a = first.bind(&alice).await;
+    for _ in 0..2 {
+        let f = a.introduction(&carol.identity);
+        a.send(&f).await;
+    }
+    assert!(a.settled().await.is_empty());
+    let f = a.introduction(&bob.identity);
+    a.send(&f).await;
+    let refused = a.settled().await;
+    assert_eq!((refused.len(), &refused[0]["reason"]), (1, &json!("policy.rate-limited")), "{refused:?}");
+    first.kill().await;
+
+    // the inbox's window runs from before the restart
+    let second = Process::start(Some(&dir.store()), cfg());
+    ids.extend(strangers(&second, 13..14, &[&phone]).await);
+    assert_eq!(delivered(&second, &bob).await, ids[2..]);
+    // those delivered while he is bound displace nothing, and nobody is told that he has had more than two
+    let mut b = second.bind(&bob).await;
+    let live = strangers(&second, 14..17, &[&bob.identity]).await;
+    let got: Vec<Value> = b.settled().await.into_iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(got, live);
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn an_introduction_displaces_nothing_else_and_is_dropped_where_there_is_no_room() {
+    let dir = Dir::new("intro-room");
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let relay = Process::start(Some(&dir.store()), RelayConfig { inbox_cap: 2, ..RelayConfig::default() });
+    known_and_away(&relay, &bob).await;
+    let mut a = relay.bind(&alice).await;
+    let notes = [a.note(&bob.identity), a.note(&bob.identity)];
+    for f in &notes {
+        a.send(f).await;
+    }
+    assert!(a.settled().await.is_empty());
+    strangers(&relay, 10..11, &[&bob.identity]).await;
+    let f = a.note(&bob.identity);
+    a.send(&f).await;
+    assert_eq!(a.settled().await[0]["reason"], "transport.routing-refused");
+    assert_eq!(delivered(&relay, &bob).await, notes.iter().map(|f| payload(f)["id"].clone()).collect::<Vec<_>>());
+    relay.kill().await;
+
+    // across recipients: one that does not fit is dropped, and one that takes the place of another fits
+    let size = {
+        let relay = Process::start(None, RelayConfig::default());
+        let size = relay.bind(&alice).await.introduction(&bob.identity).len();
+        relay.kill().await;
+        size
+    };
+    for (cap, kept) in [(100, 0..2), (2, 1..3)] {
+        let dir = Dir::new(&format!("intro-budget-{cap}"));
+        let cfg = RelayConfig { inbox_cap: cap, queue_budget_bytes: size * 5 / 2, ..RelayConfig::default() };
+        let relay = Process::start(Some(&dir.store()), cfg);
+        let mut ids = vec![];
+        for seed in 10..13 {
+            let mut d = relay.bind(&keys(seed, "a stranger")).await;
+            let f = d.introduction(&bob.identity);
+            d.send(&f).await;
+            // a message sent to see that this one is done with would be refused at the bound itself
+            assert!(tokio::time::timeout(Duration::from_millis(300), d.conn.recv()).await.is_err(), "its sender is told nothing");
+            ids.push(payload(&f)["id"].clone());
+        }
+        assert_eq!(delivered(&relay, &bob).await, ids[kept], "inbox_cap {cap}");
+        relay.kill().await;
+    }
 }

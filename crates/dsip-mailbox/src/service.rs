@@ -140,7 +140,8 @@ struct Service {
     /// The served owners' state, by identity.
     owned: BTreeMap<String, Owned>,
     /// The mailbox machine that answers for recipients this service does not serve: first contact for them is
-    /// accepted and dropped exactly as a held one (§19.4 anti-enumeration), rate-limited the same way.
+    /// accepted and dropped exactly as a held one (§19.4 anti-enumeration), rate-limited the same way. It also counts
+    /// each sender's first contact over the whole service.
     drop_box: Mailbox,
     /// The `Mailbox::new` context every owner starts from (the operator's limits).
     mailbox_ctx: Value,
@@ -787,6 +788,19 @@ impl Service {
         }
     }
 
+    /// Whose inbox first contact for `to` goes to: the served identity `to` is, or the one it is a registered device of
+    /// (M§4.4), so that both spellings are counted and held together. Anyone else is `to` itself.
+    ///
+    /// Spec: §19.4 "Rate limits" (2.0, spec-gap 240) — the inbox is the recipient identity's.
+    /// Impl (DSIP spec-gap 240): M§14.1 names identities only. A device this mailbox has not registered is nobody it
+    /// serves: such a deposit is accepted and not held.
+    fn inbox_of(&self, to: &str) -> String {
+        if self.serves(to) {
+            return to.to_string();
+        }
+        self.owned.iter().find(|(_, o)| o.mailbox.devices().iter().any(|d| d == to)).map_or(to, |(identity, _)| identity).to_string()
+    }
+
     /// Send what is addressed to bound devices of our owner; nothing else arises outside a connection handler.
     fn send_local(&self, outs: Vec<Out>) {
         for out in outs {
@@ -1278,11 +1292,14 @@ pub struct MailboxConfig {
     pub ca: Option<PathBuf>,
     /// Admit policy (M§5.7): `grant` or `open`.
     pub admit: String,
-    /// Introductions (and grants) allowed per sender identity and per recipient inbox within `intro_window` (§19.4).
+    /// Introductions, and grants nobody asked for, within `intro_window` (§19.4). Per sender identity, over the whole
+    /// service: past it the sender is answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives
+    /// way to the new one, and nobody is told.
     pub intro_limit: usize,
     /// Rate-limit window for introductions, seconds (§19.4).
     pub intro_window: i64,
-    /// Introductions held per recipient inbox (§19.4).
+    /// Introductions, and grants nobody asked for, held per recipient inbox (§19.4): at it the oldest gives way to a new
+    /// one.
     pub inbox_cap: usize,
     /// Largest blob accepted, bytes (M§4.3 `max_blob_bytes`).
     pub max_blob_bytes: i64,
@@ -2285,7 +2302,12 @@ fn dispatch(
                 if to != p["recipient"].as_str().unwrap_or("") {
                     return vec![Out::Device(device.clone(), wire::error(&st.key, &device, now, Some(&id), "policy.blocked", Some("recipient is not the envelope's to")))];
                 }
+                let to = st.inbox_of(&to);
                 item.expires_at = Some(expires_at);
+                // Impl (DSIP spec-gap 240): `token` is never set. An introduction with a `contact_token` its recipient
+                // issued is outside the inbox's bounds where the holder can tell that the token is valid (§19.4), and
+                // nothing tells this service: tokens are kept by the endpoint that issues them, and no `mailbox-config`
+                // member lists them. One that bears a token is counted like any other.
                 let mut event = json!({"first_contact": {"id": id, "from": device, "sender_identity": sender, "recipient": to,
                     "kind": class, "expires_at": expires_at}});
                 if let Some((grant, session)) = grant {
@@ -2294,8 +2316,11 @@ fn dispatch(
                     event["first_contact"]["session"] = json!(session);
                 }
                 // §19.4: the sender's budget is the service's, whoever the recipient is (an introduction for an identity
-                // not served here costs the same as one held): the drop box counts every first-contact deposit and
-                // refuses `policy.rate-limited` first; the recipient's own machine then holds what it accepts.
+                // not served here costs the same as one held): the drop box counts every first-contact deposit by its
+                // sender and refuses `policy.rate-limited` first; the recipient's own machine then holds what it accepts.
+                // That budget is the sender's own limit, so it is answered, and says nothing of any recipient. Nothing
+                // is answered for the recipient's inbox, where the oldest held gives way (2.0, spec-gap 240): its row
+                // goes in the transaction that writes the new one's ([`Service::persist`]).
                 //
                 // M§14.1 (spec-gaps 81, 239): a grant that answers an introduction the recipient listed, from the
                 // identity it was sent to when the entry names one, is the reply the owner asked for: it is not
@@ -2306,7 +2331,7 @@ fn dispatch(
                     (o.mailbox.solicited(&event["first_contact"]), o.mailbox.answers_introduction(&event["first_contact"]))
                 });
                 let gate = if solicited { vec![] } else { st.drop_box.step(&event) };
-                let emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
+                let mut emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
                 } else {
                     st.mailbox_for(&to).step(&event)
@@ -2320,6 +2345,13 @@ fn dispatch(
                     }
                 }
                 st.absorb(&to, &emissions, item, answers);
+                // M§14.1: first contact for someone not served is accepted "exactly as" what is held, and §19.4 (2.0,
+                // spec-gap 240) tells no sender how much a recipient is being sent. A cursor would tell both: it is
+                // there only for what is held, and counts the owner's items.
+                // Impl (DSIP spec-gap 240): the answer has none; M§5.3 asks for none and the schema leaves it optional.
+                for a in emissions.iter_mut().filter_map(|e| e.get_mut("accepted")).filter_map(Value::as_object_mut) {
+                    a.remove("cursor");
+                }
                 return st.mailbox_out(&to, emissions, now);
             }
             let recipient = s_of(&p["recipient"]);

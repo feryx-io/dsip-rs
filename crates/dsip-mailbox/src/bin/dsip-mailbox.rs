@@ -65,13 +65,15 @@ struct Args {
     /// Admit policy (M§5.7): `grant` (default) or `open`.
     #[arg(long, default_value = "grant")]
     admit: String,
-    /// Introductions (and grants) allowed per sender identity and per recipient inbox within `--intro-window` (§19.4).
+    /// Introductions, and grants nobody asked for, within `--intro-window` (§19.4). Per sender identity: past it the
+    /// sender is answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives way to the new one.
     #[arg(long, default_value_t = 5)]
     intro_limit: usize,
     /// Rate-limit window for introductions, seconds (§19.4).
     #[arg(long, default_value_t = 3600)]
     intro_window: i64,
-    /// Introductions held per recipient inbox (§19.4, RECOMMENDED 16).
+    /// Introductions, and grants nobody asked for, held per recipient inbox (§19.4, RECOMMENDED 16): at it the oldest
+    /// gives way to a new one.
     #[arg(long, default_value_t = 16)]
     inbox_cap: usize,
     /// Largest blob accepted on the blob endpoint, bytes (M§4.3 `max_blob_bytes`).

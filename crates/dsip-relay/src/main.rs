@@ -50,7 +50,8 @@ struct Args {
     /// Extra hostnames for the self-signed certificate.
     #[arg(long)]
     host: Vec<String>,
-    /// Introductions allowed per sender identity and per recipient inbox within --intro-window (§19.4 mandatory rate limit).
+    /// Introductions within --intro-window (§19.4 mandatory rate limit). Per sender identity: past it the sender is
+    /// answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives way to the new one.
     #[arg(long, default_value_t = 5)]
     intro_limit: usize,
     /// Rate-limit window in seconds.
@@ -64,7 +65,8 @@ struct Args {
     /// presenting a grant of its with `dsip.subscribe`.
     #[arg(long = "presence-public")]
     presence_public: Vec<String>,
-    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary).
+    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new introduction takes the
+    /// place of the oldest one held; anything else is refused.
     #[arg(long, default_value_t = 100)]
     inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients — the relay's store-and-forward memory budget.

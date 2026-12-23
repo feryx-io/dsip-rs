@@ -9,6 +9,32 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
+  spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
+  (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other
+  and takes the place of the oldest one held for that recipient, for good: it does not come back after a restart.
+  Before, the first few in a window kept everyone else out: refused at the limit, not held at the bound.
+  - The inbox is the recipient identity's: what is sent `to` one of its devices is counted and held with what is sent
+    `to` the identity. A relay takes the devices it knows, a mailbox those registered with it; a mailbox did not hold
+    first contact `to` a device before.
+  - Mailbox: a grant nobody asked for is held in the same bound and gives way like an introduction. An answer the owner
+    asked for, and what follows a grant it holds, are in no count and do not give way. The item that goes and the one
+    that comes are one transaction. A sender's budget is still counted over the whole service, and answered.
+  - Mailbox: `accepted` for first contact carries no `cursor`. There was one only when the item was held, and it counted
+    the owner's items. Senders on `v2026.12.20` do not read it.
+  - Relay: only an introduction gives way, and only to an introduction. `inbox_cap` is, for an introduction, over the
+    queues of the identity and its devices together. Where nothing held can give way, or the new one does not fit in
+    `queue_budget_bytes`, it is dropped silently. Introductions delivered to a bound device count toward the limit too
+    (Impl). The relay follows 200,000 senders and as many recipients at once, each by itself; past that a new sender is
+    answered `policy.rate-limited`, as before, and a new recipient's inbox is at its limit (Impl).
+  - An introduction with a `contact_token` is counted like any other: neither service can tell a valid token (Impl).
+    `dsip-messaging` takes `token: true` in a `first_contact` event from a host that can.
+  - `dsip-messaging` (`Mailbox`): a state of an earlier release loads. The introductions in it count and can give way;
+    grants in it do not, since it does not say which were asked for (Impl). A limit of 0 is answered with the whole
+    window; it ended the connection before.
+  - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
+  - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,174).
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
