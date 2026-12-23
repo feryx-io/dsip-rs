@@ -66,6 +66,19 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   Both take `callers` (W§4.2, spec-gap 242): with `granted` the device is woken for the callers its identity granted
   and for messages, not for a stranger's call or introduction, which are there when it next binds. An app whose user
   admits callers without a grant registers `None`.
+  A device ends a waker's permission at the gateway too (`wake-revoke`, W§5.3, spec-gap 243), so that it does not
+  depend on the waker acting on `remove`. What the app does, since it alone keeps the wake keys and handles:
+  - when the user turns waking off, or the push token goes: `Phone::wake_stop` and `Messenger::wake_stop` where it called
+    `wake_remove`. They send `remove` and the revocation together; the part of `Stopped` that failed is sent again;
+  - when it changes relay or mailbox: `dsip_transport::wake::revoke` naming the old one, which it is no longer bound to;
+  - when a `remove` is refused or not answered: the same;
+  - when it gives a handle up (a new token or gateway): `revoke` naming no waker, once the new handle is registered. It
+    keeps the old wake key, handle and gateway until the gateway has answered;
+  - **when it returns to a waker it revoked, it enrols again** and registers the new handle. It keeps, with each
+    enrolment, the wakers it revoked for it: the old handle would be accepted by the waker and end at its first wake. FCM's one
+    token has one handle for the relay and the mailbox, so after changing one of them back, enrol again for that one;
+  - `transport.routing-refused` is a gateway from before `wake-revoke`: nothing more to send. `transport.rate-limited`:
+    revoke the handle for every waker and enrol again.
   The app's own invites present the grants it holds, which releases up to `v2026.12.20` refuse. Until the relays and the
   installed apps have moved past it, the app builds its phone with `PhoneBuilder::grant_claims(GrantClaims::Omitted)`:
   calls work as before, and a callee registered `granted` sleeps through them, so no app registers `granted` in that

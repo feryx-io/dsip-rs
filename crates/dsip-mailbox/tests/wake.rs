@@ -105,6 +105,7 @@ async fn world(tag: &str, cfg: impl FnOnce(&mut MailboxConfig)) -> World {
         limits: Limits::default(),
         delegation_lifetime: Default::default(),
         ended: None,
+        revocations: Some(Arc::new(dsip_push::Revocations::open(&dir.join("revoked.redb")).unwrap())),
     }));
     let mut docs = StaticResolver::default();
     docs.insert(gateway.document(&endpoint));
@@ -127,13 +128,24 @@ async fn register(w: &World, k: &Keys, conn: &mut Connection, token: &str) -> Va
 
 /// [`register`], to be woken for `callers` (W§4.2).
 async fn register_for(w: &World, k: &Keys, conn: &mut Connection, token: &str, callers: Option<&str>) -> Value {
-    let now = now_s();
+    let (wake_key, handle) = enrolled(w, token).await;
+    register_handle(w, k, conn, &wake_key, &handle, callers).await
+}
+
+/// A wake key and the handle the gateway gave it for `token` (W§3).
+async fn enrolled(w: &World, token: &str) -> (KeyPair, String) {
     let wake_key = KeyPair::generate();
-    let enrol = dsip_wake::enrol_message(&wake_key.did(), &w.gateway, "fcm", "dsip-test", token, None, now);
+    let enrol = dsip_wake::enrol_message(&wake_key.did(), &w.gateway, "fcm", "dsip-test", token, None, now_s());
     let answer_ = w.client.send(&w.gateway, &sign(&enrol, &wake_key, &wake_key.kid())).await.expect("the gateway answered");
     let Answer::Accepted { handle: Some(handle) } = answer_ else { panic!("enrolment refused: {answer_:?}") };
-    let reg = dsip_wake::registration_payload(&wake_key.did(), w.server.did(), &w.gateway, &handle, now - 1, now + 86_400);
-    let reg = serde_json::to_value(sign(&reg, &wake_key, &wake_key.kid())).unwrap();
+    (wake_key, handle)
+}
+
+/// `k`'s device sends `wake-register` for `handle`; the mailbox's answer.
+async fn register_handle(w: &World, k: &Keys, conn: &mut Connection, wake_key: &KeyPair, handle: &str, callers: Option<&str>) -> Value {
+    let now = now_s();
+    let reg = dsip_wake::registration_payload(&wake_key.did(), w.server.did(), &w.gateway, handle, now - 1, now + 86_400);
+    let reg = serde_json::to_value(sign(&reg, wake_key, &wake_key.kid())).unwrap();
     let msg = dsip_wake::register_message(&k.device.did(), w.server.did(), &reg, None, None, callers, now);
     let id = msg["id"].as_str().unwrap().to_string();
     conn.send(&sign(&msg, &k.device, &k.device.kid())).await.unwrap();
@@ -340,5 +352,42 @@ async fn a_device_registered_for_granted_callers_sleeps_through_first_contact_it
     let got = answer(&mut bob_conn, &id).await;
     let classes: Vec<&str> = got["items"].as_array().expect("items").iter().filter_map(|i| i["class"].as_str()).collect();
     assert_eq!(classes, vec!["introduction", "grant", "grant", "introduction", "grant"], "{got}");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// W§5.3 `wake-revoke` (2.0, spec-gap 243): a device that revoked its mailbox at the gateway is not woken by it, and the
+/// mailbox ends the registration at the gateway's answer (W§4.3). A new handle works, at once.
+#[tokio::test]
+async fn a_device_that_revoked_its_mailbox_at_the_gateway_is_not_woken_by_it() {
+    let w = world("revoked", |c| c.serve_any = Some(4)).await;
+    let (alice, bob) = (keys(), keys());
+    let store = w.dir.join("mailbox/wake-registrations.json");
+    let registered = || serde_json::from_slice::<Value>(&std::fs::read(&store).unwrap()).unwrap().as_object().unwrap().len();
+    let mut bob_conn = bind(&w.server, &bob).await;
+    let (wake_key, handle) = enrolled(&w, "fcm-token-bob").await;
+    let a = register_handle(&w, &bob, &mut bob_conn, &wake_key, &handle, None).await;
+    assert_eq!(a["type"], "wake-accepted", "{a}");
+    dsip_transport::wake::revoke(&w.client, &w.gateway, &wake_key, &handle, Some(w.server.did())).await.expect("revoked");
+    assert_eq!(registered(), 1, "the mailbox does not know yet");
+    bob_conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "asleep").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut conn = bind(&w.server, &alice).await;
+    introduce(&mut conn, &alice, &bob.identity, w.server.did()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while registered() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the mailbox ended the registration");
+    assert!(w.recorder.pushes().is_empty(), "{:?}", w.recorder.pushes());
+
+    let mut bob_conn = bind(&w.server, &bob).await;
+    let a = register(&w, &bob, &mut bob_conn, "fcm-token-bob").await;
+    assert_eq!(a["type"], "wake-accepted", "{a}");
+    bob_conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "asleep").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    introduce(&mut conn, &keys(), &bob.identity, w.server.did()).await;
+    assert_eq!(pushes(&w.recorder, 1).await.len(), 1);
     let _ = std::fs::remove_dir_all(&w.dir);
 }

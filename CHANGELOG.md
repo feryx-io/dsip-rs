@@ -9,6 +9,29 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **Ending a waker's permission at the gateway** (Wake Profile W§5.3, W§9, DSIP spec-gap 243). A device sends the push
+  gateway `wake-revoke`, signed by the handle's wake key, for one waker of the handle or for every one. From then, and
+  for W-Registration + 300 s (30 days and 5 minutes) after it came, the gateway answers that waker's wakes for the handle
+  `wake.registration-ended`, also under a registration signed later; the relay or mailbox then ends the registration, as
+  before. **A device that returns to a waker it revoked enrols again** and registers the new handle.
+  - The gateway holds a registration to the times a waker asks for: at most 30 days, `issued_at` before `expires_at` and
+    at most 300 s ahead. Any other is `wake.not-authorized`; before, only `expires_at` was read.
+  - Push gateway: revocations are in `<state>/revoked.redb`, on disk before the device is answered, and dropped once
+    over. A gateway that cannot read the file does not start; one that cannot write to it answers `503`, and the device
+    sends again. One process at a time has the file open. The state of an earlier release opens as it is.
+    `GatewayConfig::revocations` (`dsip_push::Revocations`): an embedder that gives none has a gateway that takes no
+    `wake-revoke` (`transport.routing-refused`) (Impl).
+  - Impl: one wake key has at most 64 live revocations and a gateway at most 1,000,000. Repeating one takes no more
+    room, and one for every waker takes the place of those that name one. Past a bound the gateway answers
+    `transport.rate-limited` with `retry_after` and drops none it holds.
+  - `dsip-wake`: `check_revoke`, `Revocation`, `revoke_message`, `REGISTRATION_ENDED`; `check_wake` takes `revoked`.
+  - `dsip-transport`: `wake::revoke` and `wake::Stopped`. `Phone::wake_stop` and `Messenger::wake_stop` send `remove` to
+    the waker and `wake-revoke` to the gateway together, each whatever becomes of the other. `wake_remove` is unchanged.
+  - Order of deployment: none is needed. A gateway from before this answers `wake-revoke` `transport.routing-refused`,
+    and `remove` alone ends the registration there. Relays and mailboxes on `v2026.12.20` end a registration at
+    `wake.registration-ended`, and the registrations that release signs last exactly 30 days from the device's clock,
+    which the gateway takes. A gateway put back to an earlier release honours no revocation while it runs.
+  - `spec/` moves to the DSIP commit with the spec-gap 243 vectors (3,148).
 - **Whom a waker wakes a device for** (Wake Profile W§4.2, W§5.1 "Whose call", §19.4, DSIP spec-gap 242). A device
   says with `callers` in its `wake-register` whom it is woken for: `any`, as when it says nothing, or `granted`. An
   unknown token is kept and read as `granted`. An `invite` presents the signed grant it is sent under in `claims`.

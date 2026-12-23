@@ -1,10 +1,11 @@
 //! `dsip-wake` — the rules of the DSIP Wake Profile (draft `wake/0.1`, `v1.0/dsip-wake-profile-v1.0-draft.md`, cited
 //! `W§n`). Pure: no network, no push provider. A relay and a mailbox use [`Waker`] and [`check_register`]; a push
-//! gateway uses [`check_enrol`] and [`check_wake`]; a woken app uses [`open_hint`].
+//! gateway uses [`check_enrol`], [`check_wake`] and [`check_revoke`]; a woken app uses [`open_hint`].
 //!
 //! Spec: sections owned by this crate — W§3 (enrolment at the gateway — [`check_enrol`]), W§4 (the registration
 //! credential, `wake-register`, when a registration ends — [`verify_registration`], [`check_register`], [`Waker`]),
-//! W§5 (when a waker wakes, whose call it wakes for — [`caller_admitted`] —, the gateway's checks and what it forwards — [`Waker`], [`check_wake`]), W§6 (the sealed
+//! W§5 (when a waker wakes, whose call it wakes for — [`caller_admitted`] —, the gateway's checks and what it forwards,
+//! and the end of a waker's permission there — [`Waker`], [`check_wake`], [`check_revoke`]), W§6 (the sealed
 //! hint — [`seal_hint`], [`open_hint`]), W§7 (timers), W§8 (reason tokens).
 //!
 //! Every rule is pinned by `impl/vectors/wake/`; the Python reference is `impl/tools/dsipvec/wake.py`.
@@ -33,6 +34,9 @@ pub const W_COALESCE_S: i64 = 60;
 pub const W_CALL_ENDED_S: i64 = 60;
 /// How far ahead a registration's `issued_at` may be: the replay window (§12.9). Spec: W§4.2 step 3
 pub const FUTURE_S: i64 = 300;
+/// How long a gateway keeps a `wake-revoke`: W-Registration, and the 300 s a registration may be issued ahead, so that none
+/// signed before the revocation outlives it. Spec: W§5.3 (2.0, spec-gap 243)
+pub const REVOCATION_S: i64 = W_REGISTRATION_S + FUTURE_S;
 /// `wake-register` `callers`: the device is woken for every held invite and stored item, as when it says nothing.
 /// Spec: W§4.2 (registry `dsip-wake-callers`; 2.0, spec-gap 242)
 pub const CALLERS_ANY: &str = "any";
@@ -89,6 +93,8 @@ pub const GATEWAY_UNKNOWN: Refusal = Refusal::token("wake.gateway-unknown", "gat
 pub const UNSUPPORTED_APP: Refusal = Refusal::token("wake.unsupported-app", "unsupported-app");
 /// Spec: W§8.1 `wake.not-authorized`.
 pub const NOT_AUTHORIZED: Refusal = Refusal::token("wake.not-authorized", "not-authorized");
+/// The device revoked the waker at this gateway. Spec: W§5.3 step 2 (2.0, spec-gap 243), W§8.1 `wake.registration-ended`.
+pub const REGISTRATION_ENDED: Refusal = Refusal::token("wake.registration-ended", "registration-ended");
 /// Spec: W§8.1 `wake.expired`.
 pub const EXPIRED: Refusal = Refusal::token("wake.expired", "expired");
 
@@ -447,6 +453,15 @@ pub fn check_enrol(enrol: &Value, apps: &[(String, String)]) -> Result<Value, Re
     Ok(out)
 }
 
+/// Whether a registration's times are ones a waker and a gateway take at `now`: `issued_at` < `expires_at` ≤
+/// `issued_at` + W-Registration, `expires_at` after `now`, and `issued_at` at most 300 s ahead.
+///
+/// Spec: W§4.2 step 3, W§5.3 step 1 (2.0, spec-gap 243: the gateway asks the same).
+fn registration_times_ok(r: &Value, now: i64) -> bool {
+    let (issued, expires) = (i64_of(r, "issued_at"), i64_of(r, "expires_at"));
+    issued < expires && expires.saturating_sub(issued) <= W_REGISTRATION_S && expires > now && issued <= now + FUTURE_S
+}
+
 /// What a waker accepted from a `wake-register`. Spec: W§4.2
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Registered {
@@ -477,17 +492,13 @@ pub fn check_register(
     if str_of(&r, "waker") != waker {
         return Err(WAKER_MISMATCH);
     }
-    let (issued, expires) = (i64_of(&r, "issued_at"), i64_of(&r, "expires_at"));
-    if !(issued < expires && expires <= issued + W_REGISTRATION_S)
-        || expires <= now
-        || issued > now + FUTURE_S
-    {
+    if !registration_times_ok(&r, now) {
         return Err(REGISTRATION_INVALID);
     }
     if gateways.is_some_and(|g| !g.iter().any(|x| x == str_of(&r, "gateway"))) {
         return Err(GATEWAY_UNKNOWN);
     }
-    let mut out = json!({"device": device, "key": r["key"], "gateway": r["gateway"], "handle": r["handle"], "expires_at": expires});
+    let mut out = json!({"device": device, "key": r["key"], "gateway": r["gateway"], "handle": r["handle"], "expires_at": r["expires_at"]});
     if let Some(kinds) = register["kinds"].as_array() {
         let set: BTreeSet<&str> = kinds.iter().filter_map(Value::as_str).collect();
         out["kinds"] = json!(set);
@@ -517,27 +528,34 @@ pub struct Handle {
 }
 
 /// The gateway's checks on a verified `wake` from `signer`, and the push it forwards: `{provider, app, token, class,
-/// deliver_by, data, environment?}`. `handles` reads a handle the gateway issued.
+/// deliver_by, data, environment?}`. `handles` reads a handle the gateway issued. `revoked` gives the `until` of the
+/// [`Revocation`] the gateway holds for a handle and exactly that waker, `None` standing for every waker.
 ///
-/// Spec: W§5.3.
+/// Spec: W§5.3 (steps 1–3; 2.0, spec-gap 243: the registration's times, and a revoked waker).
 pub fn check_wake(
     wake: &Value,
     signer: &str,
     gateway: &str,
     now: i64,
     handles: impl Fn(&str) -> Option<Handle>,
+    revoked: impl Fn(&str, Option<&str>) -> Option<i64>,
 ) -> Result<Value, Refusal> {
     if !schema_ok("wake", wake) {
         return Err(SCHEMA_INVALID);
     }
     let r = verify_registration(&wake["registration"], now).ok_or(NOT_AUTHORIZED)?;
-    let h = handles(str_of(&r, "handle")).ok_or(NOT_AUTHORIZED)?;
+    let handle = str_of(&r, "handle");
+    let h = handles(handle).ok_or(NOT_AUTHORIZED)?;
     if str_of(&r, "key") != h.key
         || str_of(&r, "waker") != signer
         || str_of(&r, "gateway") != gateway
-        || i64_of(&r, "expires_at") <= now
+        || !registration_times_ok(&r, now)
     {
         return Err(NOT_AUTHORIZED);
+    }
+    // Spec: W§5.3 step 2 — when the registration was signed plays no part.
+    if [None, Some(signer)].into_iter().any(|w| revoked(handle, w).is_some_and(|until| until > now)) {
+        return Err(REGISTRATION_ENDED);
     }
     if i64_of(wake, "deliver_by") <= now {
         return Err(EXPIRED);
@@ -562,6 +580,42 @@ pub fn check_wake(
         out["environment"] = json!(h.environment.as_deref().unwrap_or("production"));
     }
     Ok(out)
+}
+
+/// A waker's permission to wake a handle, ended at the gateway by the device: what the gateway keeps of a
+/// `wake-revoke`, across a restart too.
+///
+/// Spec: W§5.3 (2.0, spec-gap 243).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revocation {
+    /// The handle.
+    pub handle: String,
+    /// The waker whose permission ended; `None`: every waker's.
+    pub waker: Option<String>,
+    /// The first instant it no longer refuses: [`REVOCATION_S`] after the gateway received it.
+    pub until: i64,
+}
+
+impl Revocation {
+    /// The vector form: `{handle, waker, until}`.
+    pub fn to_json(&self) -> Value {
+        json!({"handle": self.handle, "waker": self.waker, "until": self.until})
+    }
+}
+
+/// The gateway's checks on a verified `wake-revoke` it received at `now`, and the revocation it keeps. `handles` reads a
+/// handle the gateway issued.
+///
+/// Spec: W§5.3 (2.0, spec-gap 243).
+pub fn check_revoke(revoke: &Value, now: i64, handles: impl Fn(&str) -> Option<Handle>) -> Result<Revocation, Refusal> {
+    if !schema_ok("wake-revoke", revoke) {
+        return Err(SCHEMA_INVALID);
+    }
+    let handle = str_of(revoke, "handle");
+    if handles(handle).is_none_or(|h| h.key != str_of(revoke, "from")) {
+        return Err(NOT_AUTHORIZED);
+    }
+    Ok(Revocation { handle: handle.to_string(), waker: revoke["waker"].as_str().map(String::from), until: now + REVOCATION_S })
 }
 
 /// Seal a `call` wake's hint to a registration's `seal_key` (an X-Wing key): `{alg, enc, ct}`, or `None` when the
@@ -639,6 +693,16 @@ pub fn enrol_message(from: &str, gateway: &str, provider: &str, app: &str, token
     message("wake-enrol", from, gateway, now, f)
 }
 
+/// A `wake-revoke` payload from the wake key `from` to `gateway`, which issued it `handle`: it ends the permission of
+/// `waker`, or of every waker of the handle with `None`. Spec: W§5.3 (2.0, spec-gap 243)
+pub fn revoke_message(from: &str, gateway: &str, handle: &str, waker: Option<&str>, now: i64) -> Value {
+    let mut f = json!({"handle": handle});
+    if let Some(w) = waker {
+        f["waker"] = json!(w);
+    }
+    message("wake-revoke", from, gateway, now, f)
+}
+
 /// A `wake-accepted` payload answering `in_reply_to`, with the `handle` when it answers an enrolment. Spec: W§3,
 /// W§4.2, W§5.3
 pub fn accepted_message(from: &str, to: &str, in_reply_to: &str, handle: Option<&str>, now: i64) -> Value {
@@ -657,8 +721,10 @@ pub fn registration_payload(key: &str, waker: &str, gateway: &str, handle: &str,
 }
 
 /// A device's `WakeRegistration` for `waker` (W§4.1), signed by `wake_key` (the key it enrolled `handle` with at
-/// `gateway`) and good for W-Registration from `now`: what `wake-register` carries, as JSON.
-/// Spec: W§4.1, W§7.
+/// `gateway`) and good for W-Registration from `now`: what `wake-register` carries, as JSON. Once the device has
+/// revoked `waker` for `handle` ([`revoke_message`]), the gateway refuses this too: a device that returns to a waker
+/// enrols again first and registers the new handle.
+/// Spec: W§4.1, W§5.3, W§7.
 pub fn registration(wake_key: &dsip_core::keys::KeyPair, waker: &str, gateway: &str, handle: &str, now: i64) -> Value {
     let p = registration_payload(&wake_key.did(), waker, gateway, handle, now, now + W_REGISTRATION_S);
     serde_json::to_value(envelope::sign(&p, wake_key, &wake_key.kid())).expect("an envelope is JSON")
@@ -1117,6 +1183,17 @@ pub fn run_vector(v: &Value) -> Value {
         Ok(x) => json!({"verdict": "accept", key: x}),
         Err(e) => e.to_json(),
     };
+    // the handles the gateway of the vector issued
+    let issued = |h: &str| {
+        let e = c["handles"].get(h)?;
+        Some(Handle {
+            key: str_of(e, "key").to_string(),
+            provider: str_of(e, "provider").to_string(),
+            app: str_of(e, "app").to_string(),
+            token: str_of(e, "token").to_string(),
+            environment: e["environment"].as_str().map(String::from),
+        })
+    };
     match i["check"].as_str() {
         Some("schema") => {
             if schema_ok(str_of(i, "schema"), &i["value"]) {
@@ -1158,17 +1235,11 @@ pub fn run_vector(v: &Value) -> Value {
                 Err(e) => e.to_json(),
             }
         }
+        Some("gateway-revoke") => verdict(check_revoke(&i["revoke"], now, issued).map(|r| r.to_json()), "revocation"),
         Some("gateway") => {
-            let handles = &c["handles"];
-            let read = |h: &str| {
-                let e = handles.get(h)?;
-                Some(Handle {
-                    key: str_of(e, "key").to_string(),
-                    provider: str_of(e, "provider").to_string(),
-                    app: str_of(e, "app").to_string(),
-                    token: str_of(e, "token").to_string(),
-                    environment: e["environment"].as_str().map(String::from),
-                })
+            let revoked = |handle: &str, waker: Option<&str>| {
+                let of = c["revoked"].as_array().into_iter().flatten();
+                of.filter(|x| str_of(x, "handle") == handle && x["waker"].as_str() == waker).map(|x| i64_of(x, "until")).max()
             };
             verdict(
                 check_wake(
@@ -1176,7 +1247,8 @@ pub fn run_vector(v: &Value) -> Value {
                     str_of(i, "signer"),
                     str_of(c, "gateway"),
                     now,
-                    read,
+                    issued,
+                    revoked,
                 ),
                 "forward",
             )

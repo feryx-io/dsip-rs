@@ -31,6 +31,7 @@ base64.workspace = true
 rand.workspace = true
 ring.workspace = true
 sha2.workspace = true
+redb.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 
 # The .deb (packaging/build.sh): the static binary, the hardened DynamicUser unit, the config as a conffile. The unit is
@@ -44,7 +45,7 @@ priority = "optional"
 extended-description = """\
 A DSIP push gateway (Wake Profile, draft): an app's devices enrol their APNs or FCM token with it, and their relays \
 and mailboxes ask it to wake them for a call or a message. It keeps no table of devices: each handle it issues is \
-sealed under its own key."""
+sealed under its own key, and what a device ended is kept by its hash."""
 depends = "procps"   # /bin/kill, for the unit's ExecReload (SIGHUP)
 conf-files = ["/etc/dsip-push/push.toml"]
 maintainer-scripts = "packaging/debian/"

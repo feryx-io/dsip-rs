@@ -2,7 +2,7 @@
 //! relay, asleep, then woken for a call with a hint it opens; a registration the relay refuses, one removed, and a
 //! relay that wakes no one.
 //!
-//! Spec: W§3, W§4.2, W§4.4, W§5.1, W§6.
+//! Spec: W§3, W§4.2, W§4.4, W§5.1, W§5.3 (`wake-revoke`), W§6.
 
 use std::time::Duration;
 
@@ -136,6 +136,36 @@ async fn a_removed_registration_wakes_nothing() {
     let _call = alice.call(&bob_identity).await.expect("placed");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
+}
+
+/// W§5.3 (2.0, spec-gap 243): a phone that stops being woken by its relay says so to the relay and to the gateway. With
+/// the relay out of reach the gateway is told all the same.
+#[tokio::test]
+async fn a_phone_that_stops_being_woken_by_its_relay_ends_it_at_the_gateway_too() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    let bob = phone(&net, "Bob").await;
+    let wake_key = KeyPair::generate();
+    let handle = enrol(&gw.client, &gw.did, &wake_key, "fcm", push::APP, "fcm-token-bob", None).await.expect("enrolled");
+    let register = || dsip_wake::registration(&wake_key, bob.relay_did(), &gw.did, &handle, dsip_transport::now_s());
+    assert_eq!(bob.wake_register(register(), None, None, None).await.unwrap(), Answer::Accepted { handle: None });
+    let stopped = bob.wake_stop(&gw.client, &gw.did, &wake_key, &handle).await;
+    assert_eq!(stopped.removed.unwrap(), Answer::Accepted { handle: None });
+    stopped.revoked.expect("the gateway holds it");
+    // the relay takes a registration of the same handle, and it wakes nothing
+    assert_eq!(bob.wake_register(register(), None, None, None).await.unwrap(), Answer::Accepted { handle: None });
+    let bob_identity = bob.identity().to_string();
+    bob.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alice = phone(&net, "Alice").await;
+    let _call = alice.call(&bob_identity).await.expect("placed");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
+
+    // no relay to send `remove` to: the phone is closed
+    let stopped = bob.wake_stop(&gw.client, &gw.did, &wake_key, &handle).await;
+    assert!(stopped.removed.is_err());
+    stopped.revoked.expect("the gateway holds it");
 }
 
 #[tokio::test]

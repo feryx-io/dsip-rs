@@ -852,7 +852,8 @@ impl<S: Store> Messenger<S> {
     /// [`dsip_wake::CALLERS_GRANTED`] for all but introductions and grants that answer none of ours, which wait for the
     /// next sync (W§5.1 "Whose call"; 2.0, spec-gap 242). A mailbox from before `callers` refuses a registration that
     /// has it (`transport.routing-refused`). A mailbox seals no hint, so no seal key goes. Returns its verified answer:
-    /// `Accepted`, or `Refused` with its reason. Spec: W§4.2, W§4.3.
+    /// `Accepted`, or `Refused` with its reason. A handle revoked for this mailbox ([`Messenger::wake_stop`]) is not
+    /// registered again: the mailbox takes it, and it ends at the first wake (W§5.3). Spec: W§4.2, W§4.3.
     pub async fn wake_register(&mut self, host: &mut impl Host<S>, registration: Value, kinds: Option<Vec<String>>, callers: Option<String>)
         -> Result<dsip_transport::wake::Answer> {
         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
@@ -860,10 +861,28 @@ impl<S: Store> Messenger<S> {
         self.wake_request(host, msg).await
     }
 
-    /// End this device's registration at our mailbox (`remove: true`, W§4.2).
+    /// End this device's registration at our mailbox (`remove: true`, W§4.2). The gateway is not told: a device that
+    /// stops being woken by this mailbox ends it there too, with [`Messenger::wake_stop`].
     pub async fn wake_remove(&mut self, host: &mut impl Host<S>) -> Result<dsip_transport::wake::Answer> {
         let msg = dsip_wake::remove_message(&self.cfg.device.did(), &self.cfg.mailbox.0, Self::now() as i64);
         self.wake_request(host, msg).await
+    }
+
+    /// Stop being woken by our mailbox: `remove` to the mailbox (W§4.2) and, at the same time and whatever becomes of it,
+    /// `wake-revoke` naming the mailbox to `gateway`, which issued `handle` to `wake_key` (W§5.3). With the mailbox out
+    /// of reach the revocation is sent all the same. Another waker of the handle (a relay) keeps waking this device.
+    ///
+    /// The handle is not for this mailbox any more: a device that returns to it enrols again
+    /// ([`dsip_transport::wake::enrol`]) and registers the new handle. To give a handle up altogether, revoke it for
+    /// every waker with [`dsip_transport::wake::revoke`].
+    ///
+    /// Spec: W§5.3 (2.0, spec-gap 243: sent with `remove`, and when a `remove` is not acknowledged).
+    pub async fn wake_stop(&mut self, host: &mut impl Host<S>, client: &dsip_transport::wake::WakeClient, gateway: &str,
+                           wake_key: &dsip_core::keys::KeyPair, handle: &str) -> dsip_transport::wake::Stopped<Error> {
+        let mailbox = self.cfg.mailbox.0.clone();
+        let revoke = dsip_transport::wake::revoke(client, gateway, wake_key, handle, Some(&mailbox));
+        let (removed, revoked) = tokio::join!(self.wake_remove(host), revoke);
+        dsip_transport::wake::Stopped { removed, revoked }
     }
 
     /// Whether our mailbox keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then

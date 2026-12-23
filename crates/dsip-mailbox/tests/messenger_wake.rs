@@ -2,7 +2,9 @@
 //! mailbox's owner operation, spec-gap 176): the mailbox advertises waking, takes a registration naming it, refuses one
 //! naming another waker, and ends one removed. `tests/wake.rs` has the wakes a registration brings.
 //!
-//! Spec: W§4.2, W§4.4, M§4.1.
+//! It stops being woken by the mailbox with `remove` there and `wake-revoke` at the gateway (W§5.3, spec-gap 243).
+//!
+//! Spec: W§4.2, W§4.4, W§5.3, M§4.1.
 
 use dsip_core::keys::KeyPair;
 use dsip_mailbox::{MailboxConfig, MailboxServer};
@@ -76,5 +78,26 @@ async fn a_registration_naming_another_waker_is_refused_by_the_mailbox() {
     let reg = registration(&gw, "did:web:another.mailbox.example").await;
     let answer = mx.wake_register(&mut Quiet, reg, None, None).await.unwrap();
     assert!(matches!(&answer, Answer::Refused { reason, .. } if reason == "wake.waker-mismatch"), "{answer:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// W§5.3 (2.0, spec-gap 243): `remove` to the mailbox and `wake-revoke` to the gateway, each whatever becomes of the
+/// other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_stops_being_woken_by_its_mailbox_at_both_ends() {
+    let gw = PushGateway::start().await;
+    let (mut mx, mailbox, dir) = bound("stop", &gw).await;
+    let wake_key = KeyPair::generate();
+    let handle = enrol(&gw.client, &gw.did, &wake_key, "fcm", push::APP, "fcm-token-bob", None).await.expect("enrolled");
+    let reg = dsip_wake::registration(&wake_key, &mailbox, &gw.did, &handle, now_s());
+    assert_eq!(mx.wake_register(&mut Quiet, reg, None, None).await.unwrap(), Answer::Accepted { handle: None });
+    let stopped = mx.wake_stop(&mut Quiet, &gw.client, &gw.did, &wake_key, &handle).await;
+    assert_eq!(stopped.removed.unwrap(), Answer::Accepted { handle: None });
+    stopped.revoked.expect("the gateway holds it");
+    // another key's handle: the mailbox has nothing left to remove and says yes, the gateway refuses
+    let stopped = mx.wake_stop(&mut Quiet, &gw.client, &gw.did, &KeyPair::generate(), &handle).await;
+    assert!(stopped.removed.is_ok());
+    let err = stopped.revoked.unwrap_err();
+    assert!(matches!(&err, dsip_transport::wake::WakeError::Refused(r) if r == "wake.not-authorized"), "{err}");
     let _ = std::fs::remove_dir_all(dir);
 }
