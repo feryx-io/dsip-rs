@@ -1883,6 +1883,11 @@ function giveHeldGrants() {
   const file = JSON.parse(engine.contactsFile());
   messenger.note_grants(Object.entries(file.grants_held || {}).filter(([id]) => file.grant_frames?.[id])
     .map(([id, g]) => /** @type {[string, string]} */ ([g.identity, file.grant_frames[id]])));
+  // whom our user has dealt with: those we granted, those we introduced ourselves to, and those who answered (what this
+  // engine holds came over the relay, which passes on only an answer). A grant of theirs that came unasked is listed too
+  // (M§5.7, spec-gap 240)
+  messenger.dealt_with([...new Set([...Object.values(file.grants_issued || {}), ...Object.values(file.grants_held || {})]
+    .map((g) => g.identity).concat(Object.values(file.pending_sent || {})))]);
 }
 
 /** Start (or restart) the messaging device: a `Messenger` on this identity's mailbox (M§4.2), bound with our hello

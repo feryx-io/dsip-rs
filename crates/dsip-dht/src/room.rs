@@ -4,7 +4,8 @@
 //! farthest from the node's own id goes, with the bundle it names, and a newcomer only when it is the farthest; a hint is
 //! as far as the nearer of two keys, its own and that of the bundle it names (spec-gap 252); a node with no id sheds the hint nearest its `expires_at`.
 //!
-//! Impl: the bound has two parts, each for itself. Hints and the bundles they name have fifteen sixteenths; bundles no
+//! Spec: §4 (2.0, spec-gap 245) — "a bundle that no held hint names MUST NOT take the place of a hint and its bundle",
+//! and "a node SHOULD keep a part of its bound for them". Impl: the bound has two parts, each for itself. Hints and the bundles they name have fifteen sixteenths; bundles no
 //! held hint names have the last sixteenth ([`LOOSE_SHARE`]). A publisher puts a bundle before the hint that names it
 //! (§3), so there must be room for one; and since any number of bundles can be made that no hint will ever name, none of
 //! them may take the place of a hint and its bundle. Among themselves the unnamed ones go by the same order, each as the
