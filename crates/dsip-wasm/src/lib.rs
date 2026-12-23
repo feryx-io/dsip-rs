@@ -426,6 +426,7 @@ impl Endpoint {
                 Some(PresenceSealing {
                     sealed: std::iter::once(dsip_core::presence_seal::MAIN.to_string()).chain(audience_tags.values().cloned()).collect(),
                     t_rotate: cfgv.t_presence_rotate,
+                    audiences: cfgv.presence_audiences.iter().map(|l| l.to_string()).collect(),
                 })
             }
             _ => None,

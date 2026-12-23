@@ -52,6 +52,24 @@ pub fn verify_with(
     at: Option<i64>,
     subject: Option<&str>,
 ) -> Result<KeyAgreementDelegation, &'static str> {
+    let d = verify_undated(credential, ctx, carried, at, subject)?;
+    if at.unwrap_or(ctx.now) >= d.expires_at {
+        return Err("expired");
+    }
+    Ok(d)
+}
+
+/// [`verify_with`] without the `expired` check, every other included: what decides which delegation is current.
+///
+/// Spec: §7.3 "A sender never goes back" (2.0, spec-gap 236) — a delegation that has expired still supersedes the older
+/// ones and the `#ka` key.
+pub fn verify_undated(
+    credential: &Value,
+    ctx: &Context,
+    carried: &KeyRecords,
+    at: Option<i64>,
+    subject: Option<&str>,
+) -> Result<KeyAgreementDelegation, &'static str> {
     let now = at.unwrap_or(ctx.now);
     // as a delegation is: shape, header, kid resolution, signature, payload parse; no core fields, no replay window
     let env = Envelope::from_value(credential).map_err(|_| "credential-invalid")?;
@@ -77,20 +95,59 @@ pub fn verify_with(
     if issued_at > now + FUTURE_S {
         return Err("not-yet-valid");
     }
-    if now >= expires_at {
-        return Err("expired");
-    }
     Ok(KeyAgreementDelegation { subject: who, key, public, issued_at, expires_at })
 }
 
-/// Of the delegations that verify for `subject`, the current one: the greatest `issued_at`, ties to the smaller `key`.
+impl KeyAgreementDelegation {
+    /// Whether this one is current rather than `other`, of the same subject: the greater `issued_at`, ties to the
+    /// smaller `key`.
+    ///
+    /// Spec: §7.3.
+    pub fn supersedes(&self, other: &KeyAgreementDelegation) -> bool {
+        (other.issued_at, &self.key) < (self.issued_at, &other.key)
+    }
+}
+
+/// Of the delegations that verify for `subject`, expiry aside, the current one: the greatest `issued_at`, ties to the
+/// smaller `key`.
 ///
-/// Spec: §7.3.
+/// Spec: §7.3, "A sender never goes back" (2.0, spec-gap 236).
 pub fn current(delegations: &[Value], subject: &str, ctx: &Context) -> Option<KeyAgreementDelegation> {
     delegations
         .iter()
-        .filter_map(|d| verify(d, ctx, Some(subject)).ok())
-        .min_by(|a, b| b.issued_at.cmp(&a.issued_at).then_with(|| a.key.cmp(&b.key)))
+        .filter_map(|d| verify_undated(d, ctx, &KeyRecords::new(), None, Some(subject)).ok())
+        .reduce(|held, d| if d.supersedes(&held) { d } else { held })
+}
+
+/// Hold `credential` among `held`, one delegation per subject: the current one, which goes on counting after it has
+/// expired. Whether it verifies, expiry aside; one that is older than the one held changes nothing.
+///
+/// Spec: §7.3 "A sender never goes back" (2.0, spec-gap 236) — a sender keeps the current delegation of a subject for as
+/// long as it keeps anything else about the subject.
+pub fn hold(held: &mut Vec<Value>, credential: &Value, ctx: &Context) -> bool {
+    let Ok(new) = verify_undated(credential, ctx, &KeyRecords::new(), None, None) else { return false };
+    let of_subject = |c: &Value| subject_of(c).as_deref() == Some(new.subject.as_str());
+    let mine: Vec<Value> = held.iter().filter(|c| of_subject(c)).cloned().collect();
+    if mine.contains(credential) || current(&mine, &new.subject, ctx).is_some_and(|cur| !new.supersedes(&cur)) {
+        return true;
+    }
+    held.retain(|c| !of_subject(c));
+    held.push(credential.clone());
+    true
+}
+
+/// The subject a delegation names, unverified.
+pub fn subject_of(credential: &Value) -> Option<String> {
+    let p: Value = serde_json::from_slice(&b64::decode(credential["payload"].as_str()?)?).ok()?;
+    p["subject"].as_str().map(String::from)
+}
+
+/// Whether an identity that revoked a device with `reason` MUST replace its key agreement key; with any other reason,
+/// registered or not, it SHOULD.
+///
+/// Spec: §7.3 "After a device is revoked", §7.4 (2.0, spec-gap 236).
+pub fn must_replace_after(reason: &str) -> bool {
+    matches!(reason, "lost" | "compromised")
 }
 
 /// Where a DID's key agreement key came from.
@@ -115,8 +172,8 @@ impl Source {
 }
 
 /// The key agreement key of `did`, in this order: its document's X-Wing `keyAgreement` JWK (`document`; a JWK of
-/// another type or `alg` is ignored), else its current delegation's, else for a `did:dsip` the `#ka` key of its key
-/// record, when the verifier holds one; none for a DID with none of them.
+/// another type or `alg` is ignored), else its current delegation's, one that has expired included, else for a
+/// `did:dsip` the `#ka` key of its key record, when the verifier holds one; none for a DID with none of them.
 ///
 /// Spec: §7.3, §7.2, §10.4 rule 3.
 pub fn recipient_key(did: &str, document: Option<&Value>, delegations: &[Value], ctx: &Context) -> Option<(Source, Vec<u8>)> {
@@ -146,6 +203,40 @@ pub fn run_vector(v: &Value) -> Value {
                 None => json!({"verdict": "accept", "source": "none"}),
             }
         }
+        Some("after-revocation") => {
+            let new_key = if must_replace_after(i["reason"].as_str().unwrap_or_default()) { "must" } else { "should" };
+            json!({"verdict": "accept", "new_key": new_key})
+        }
         other => json!({"verdict": "error", "detail": format!("unknown key-agreement check {other:?}")}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsip_core::envelope::{encode_payload, sign_presenting};
+    use dsip_core::keys::KeyPair;
+
+    #[test]
+    fn one_delegation_per_subject_is_held_and_it_goes_on_counting_after_it_expired() {
+        let id = KeyPair::from_seed([7; 32]);
+        let now = 1_760_000_000;
+        let give = |secret: u8, issued_at: i64, expires_at: i64| -> Value {
+            let key = b64::encode(&dsip_core::hpke::xwing_public(&[secret; 32]));
+            let p = json!({"type": "KeyAgreementDelegation", "subject": id.did(), "key": key, "issued_at": issued_at, "expires_at": expires_at});
+            let env = sign_presenting(&encode_payload(&p), &id, &id.kid(), vec![], vec![id.record_b64()]);
+            json!({"protected": env.protected, "payload": env.payload, "signature": env.signature})
+        };
+        let resolver = dsip_core::did::StaticResolver::default();
+        let ctx = Context::new(now, &resolver);
+        let (old, new) = (give(1, now - 200, now + 1000), give(2, now - 100, now - 50));
+        let mut held = vec![];
+        assert!(hold(&mut held, &old, &ctx));
+        assert!(hold(&mut held, &new, &ctx), "an expired one still replaces an older one");
+        assert_eq!(held, vec![new.clone()]);
+        assert!(hold(&mut held, &old, &ctx), "it verifies");
+        assert_eq!(held, vec![new], "and the older one never comes back");
+        assert!(!hold(&mut held, &give(3, now + 301, now + 1000), &ctx), "one from the future is not held");
+        assert!(must_replace_after("lost") && must_replace_after("compromised") && !must_replace_after("superseded"));
     }
 }

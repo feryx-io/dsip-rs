@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use dsip_core::presence_seal::MAIN;
+use dsip_core::presence_seal::{is_audience_tag, MAIN};
 use dsip_core::registry::{effective_answered_by, effective_progress_status, resolve_reason, INFO_ABOUT};
 
 use crate::event::{DropReason, Emission, Event, KeysAction, LocalEvent, MediaCommand, Refusal, SendMsg, TimerAction, TimerName, UiEvent};
@@ -286,6 +286,11 @@ pub struct PresenceKeys {
     pub due: BTreeMap<String, i64>,
     /// Grantor identity → scope → the (at most two) highest epochs held (P§12.4).
     pub held: BTreeMap<String, BTreeMap<String, BTreeSet<i64>>>,
+    /// The audience tags of the identity's earlier key agreement keys: no grant carries a key for one and no record
+    /// under one counts, a sibling's that has not been given the new key yet included (P§12.5 "A new key agreement
+    /// key"; spec-gap 236). In no snapshot.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired: BTreeSet<String>,
 }
 
 impl PresenceKeys {
@@ -687,7 +692,8 @@ impl Endpoint {
         if !scope.iter().any(|s| s == "dsip.subscribe") || !(pk.sealed.contains(MAIN) || audience.is_some_and(|a| pk.sealed.contains(a))) {
             return vec![];
         }
-        std::iter::once(MAIN.to_string()).chain(audience.map(String::from)).collect()
+        // P§12.5 (spec-gap 236): a tag a new key agreement key replaced or dropped has no key any more
+        std::iter::once(MAIN.to_string()).chain(audience.filter(|a| !self.keys.retired.contains(*a)).map(String::from)).collect()
     }
 
     /// §19.4 outcome 1: a signed contact grant — the consent receipt (§19.3) in message form; P§6: it may name the
@@ -784,6 +790,66 @@ impl Endpoint {
             self.emit(Emission::Keys { action: KeysAction::Rotated, scope: sc.clone(), epoch });
         }
         self.regrant_carrying(&scopes);
+    }
+
+    /// The device was given its identity's new key agreement key: every scope rotates now, whatever T-Presence-Rotate
+    /// says, a sealed audience's under its new tag (`tags`: old → new). A tag whose label the device does not hold is
+    /// dropped; `main`, and an audience named in plain, keep their names. A rotation that was waiting is done by this
+    /// one, and nothing is revoked.
+    ///
+    /// Spec: P§12.5 "A new key agreement key" (spec-gaps 215, 236).
+    fn new_key_agreement_key(&mut self, tags: &BTreeMap<String, String>) {
+        let Some(pk) = self.cfg.presence_keys.as_mut() else { return };
+        // a tag of the new secret already (a rotation made again after a restart, before its grants had gone out)
+        let current: BTreeSet<&String> = tags.values().collect();
+        let name = |sc: &str| -> Option<String> {
+            match tags.get(sc) {
+                Some(new) => Some(new.clone()),
+                None => (!is_audience_tag(sc) || current.contains(&sc.to_string())).then(|| sc.to_string()),
+            }
+        };
+        let grants = self.contacts.grants_issued.values().filter_map(|g| g.presence_audience.as_ref());
+        let gone: BTreeSet<String> =
+            self.keys.epochs.keys().chain(&pk.sealed).chain(grants).chain(tags.keys()).filter(|sc| name(sc).as_ref() != Some(*sc)).cloned().collect();
+        self.keys.retired.extend(gone);
+        let mut epochs = BTreeMap::new();
+        for (sc, e) in &self.keys.epochs {
+            if let Some(n) = name(sc) {
+                let held = epochs.entry(n).or_insert(0);
+                *held = (*held).max(e + 1);
+            }
+        }
+        pk.sealed = pk.sealed.iter().filter_map(|sc| name(sc)).collect();
+        self.keys.due.clear();
+        self.keys.last_rotated = epochs.keys().map(|sc| (sc.clone(), self.now)).collect();
+        for g in self.contacts.grants_issued.values_mut() {
+            g.keys = g.keys.iter().filter_map(|sc| name(sc)).collect();
+            let Some(n) = g.presence_audience.as_deref().and_then(name) else { continue };
+            // one that admits presence to a sealed audience is followed for the new tag even if it carried no keys
+            if g.keys.is_empty() && g.presence_audience.as_ref() != Some(&n) && g.scope.iter().any(|s| s == "dsip.subscribe") {
+                g.keys.push(n.clone());
+            }
+            g.presence_audience = Some(n);
+        }
+        let mut scopes: Vec<(String, i64)> = epochs.iter().map(|(s, e)| (s.clone(), *e)).collect();
+        scopes.sort_by_key(|(s, _)| (s != MAIN, s.clone()));
+        self.keys.epochs = epochs;
+        for (scope, epoch) in &scopes {
+            self.emit(Emission::Keys { action: KeysAction::Rotated, scope: scope.clone(), epoch: *epoch });
+        }
+        let scopes: Vec<String> = scopes.into_iter().map(|(s, _)| s).collect();
+        self.regrant_carrying(&scopes);
+    }
+
+    /// Seal `scopes` and `main` from now on; one that has no epoch yet starts at 0.
+    ///
+    /// Spec: P§12.5, P§12.6.
+    pub fn seal_presence(&mut self, scopes: Vec<String>) {
+        let Some(pk) = self.cfg.presence_keys.as_mut() else { return };
+        pk.sealed.extend(scopes.iter().cloned());
+        for sc in std::iter::once(MAIN.to_string()).chain(scopes) {
+            self.keys.epochs.entry(sc).or_insert(0);
+        }
     }
 
     /// P§12.5: a grant that follows each live grant carrying a key of `scopes`, with the same scope, `valid_until` and
@@ -941,6 +1007,10 @@ impl Endpoint {
                 self.issue_grant_in_chain(id, &old.identity, old.scope.clone(), *valid_until, grant, old.presence_audience.as_deref(), chain);
                 return;
             }
+            LocalEvent::NewKeyAgreementKey { tags } => {
+                self.new_key_agreement_key(tags);
+                return;
+            }
             LocalEvent::RejectIntroduction { introduction, reason } => {
                 let Some((identity, _)) = self.contacts.requests.remove(introduction) else {
                     self.emit(Emission::Refused(Refusal::UnknownIntroduction));
@@ -993,6 +1063,7 @@ impl Endpoint {
             | LocalEvent::Regrant { .. }
             | LocalEvent::RegrantCard { .. }
             | LocalEvent::RenewGrant { .. }
+            | LocalEvent::NewKeyAgreementKey { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
             | LocalEvent::Delegation { .. }
@@ -1345,7 +1416,8 @@ impl Endpoint {
             return;
         }
         let Some((scope, epoch)) = m.kid.as_deref().and_then(split_kid) else { return };
-        if self.keys.epochs.get(scope).is_some_and(|e| epoch <= *e) {
+        // P§12.5 (spec-gap 236): the epoch of a tag our new key agreement key replaced or dropped is ignored
+        if self.keys.retired.contains(scope) || self.keys.epochs.get(scope).is_some_and(|e| epoch <= *e) {
             return;
         }
         self.keys.epochs.insert(scope.into(), epoch);

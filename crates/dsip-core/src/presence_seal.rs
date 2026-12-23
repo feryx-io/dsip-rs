@@ -91,6 +91,14 @@ pub fn audience_tag(secret: &[u8; 32], subject: &str, label: &str) -> String {
     format!("k-{}", base32_lower(&raw))
 }
 
+/// Whether `scope` has the form of an audience's tag: `k-` and 16 characters of `a`–`z` and `2`–`7`. An audience named
+/// in plain never has it.
+///
+/// Spec: P§12.1.
+pub fn is_audience_tag(scope: &str) -> bool {
+    scope.strip_prefix("k-").is_some_and(|t| t.len() == 16 && t.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+}
+
 /// The 32-byte key that `kid` names.
 ///
 /// Spec: P§12.1.

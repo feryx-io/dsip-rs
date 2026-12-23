@@ -165,6 +165,13 @@ pub enum LocalEvent {
         /// The new grant's lifetime: later than the followed grant's.
         valid_until: i64,
     },
+    /// The device is given its identity's new key agreement key: every presence key and every audience's tag changes
+    /// with it, so every scope rotates now (P§12.5 "A new key agreement key"; spec-gaps 215, 236).
+    NewKeyAgreementKey {
+        /// The tag of each sealed audience whose label the device holds → its tag under the new secret.
+        #[serde(default)]
+        tags: std::collections::BTreeMap<String, String>,
+    },
     /// Decline a pending introduction.
     RejectIntroduction {
         /// Introduction id.
@@ -212,6 +219,7 @@ impl LocalEvent {
             | LocalEvent::Regrant { .. }
             | LocalEvent::RegrantCard { .. }
             | LocalEvent::RenewGrant { .. }
+            | LocalEvent::NewKeyAgreementKey { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
             | LocalEvent::IssueToken { .. }

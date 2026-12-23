@@ -90,6 +90,10 @@ pub struct CoreConfig {
 pub struct PresenceSealing {
     /// The scopes sealed: `main` (records with no audience) and audience tags ([`Core::audience_tag`]).
     pub sealed: BTreeSet<String>,
+    /// The labels of the sealed audiences this device holds (P§12.1): the tag of each is sealed as if [`Self::sealed`]
+    /// named it, and follows the identity's key agreement key when that changes (P§12.5, spec-gap 236). A grant that
+    /// names a tag whose label is not here loses its audience's keys at that change.
+    pub audiences: BTreeSet<String>,
     /// T-Presence-Rotate override (seconds; clamped to P§8's bounds).
     pub t_rotate: Option<i64>,
 }
@@ -428,6 +432,8 @@ pub struct Core {
     key_agreements: Vec<Value>,
     /// [`ContactFile::presence_secret`] as loaded: a run that seals nothing derives no keys, and leaves it as it was.
     presence_secret: Option<String>,
+    /// What the engine emitted while the contacts were loaded ([`Core::load_contacts`]), for the next step.
+    deferred: Vec<Emission>,
     ep: Endpoint,
     seen: SeenIds,
     /// Offers by session id (invite) or update id, ours and theirs.
@@ -525,8 +531,10 @@ impl Core {
             c.t_ring_local = t.clamp(30, 300);
         }
         c.first_contact_required = cfg.first_contact_required;
+        let secret = cfg.unseal_keys.iter().find(|(did, _)| *did == keys.identity).map(|(_, sk)| *sk);
+        let tag = |label: &String| secret.map(|sk| presence_seal::audience_tag(&sk, &keys.identity, label));
         c.presence_keys = cfg.presence.as_ref().map(|p| PresenceKeysConfig {
-            sealed: p.sealed.clone(),
+            sealed: p.sealed.iter().cloned().chain(p.audiences.iter().filter_map(tag)).collect(),
             t_rotate: p.t_rotate.unwrap_or(dsip_session::endpoint::T_PRESENCE_ROTATE.0).clamp(dsip_session::endpoint::T_PRESENCE_ROTATE.1, dsip_session::endpoint::T_PRESENCE_ROTATE.2),
             grant_ids: vec![],
         });
@@ -545,6 +553,7 @@ impl Core {
             cfg,
             key_agreements: vec![],
             presence_secret: None,
+            deferred: vec![],
             supported: Supported::all_known(),
             resolver,
             ep,
@@ -668,19 +677,71 @@ impl Core {
         records.iter().filter(|r| dsip_core::b64::decode(r).and_then(|raw| self.resolver.insert_record(&raw)).is_some()).count()
     }
 
-    /// Hold another identity's key agreement delegation, when it verifies (as a hint carries it): what is sealed to
-    /// that identity from now on goes to its key. Whether it was taken.
+    /// Hold another identity's key agreement delegation, when it verifies, its expiry aside (as a hint carries it): what
+    /// is sealed to that identity from now on goes to its key, unless a later one is held already. Whether it verifies.
     ///
-    /// Spec: §7.3 (spec-gap 179).
+    /// Spec: §7.3 (spec-gap 179), "A sender never goes back" (2.0, spec-gap 236).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
         let ctx = dsip_core::envelope::Context::new(now, &self.resolver);
-        if dsip_schema::key_agreement::verify(credential, &ctx, None).is_err() {
-            return false;
+        dsip_schema::key_agreement::hold(&mut self.key_agreements, credential, &ctx)
+    }
+
+    /// This identity's key agreement key is `secret` from now on (§7.3): one it made after it revoked a device, or one
+    /// another of its devices made and passed on. The keys held until now stay, to open what was sealed to them. Every
+    /// presence scope rotates at once, a sealed audience's under its new tag, and the grants that carry their keys are
+    /// followed: what this returns has them. Nothing happens when `secret` is the current one.
+    ///
+    /// Until the host has sent what this returned it can store [`ContactFile::presence_secret`] as it was before the
+    /// call: a start from that file does the change again, with later epochs, so no grantee is left without the keys.
+    ///
+    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub fn set_key_agreement(&mut self, secret: [u8; 32], now: i64) -> Result<Vec<CoreEvent>> {
+        let mut out = self.tick(now)?;
+        if self.identity_secret() == Some(secret) {
+            return Ok(out);
         }
-        // the expired go; the same one is held once
-        self.key_agreements.retain(|c| dsip_schema::key_agreement::verify(c, &ctx, None).is_ok() && c != credential);
-        self.key_agreements.push(credential.clone());
-        true
+        let identity = self.keys.identity.clone();
+        self.cfg.unseal_keys.retain(|(did, sk)| *did != identity || *sk != secret);
+        self.cfg.unseal_keys.insert(0, (identity, secret));
+        let em = self.new_presence_secret();
+        out.extend(self.handle(em, now)?);
+        Ok(out)
+    }
+
+    /// The engine's step for a key agreement secret that is not the one the presence keys were derived from.
+    fn new_presence_secret(&mut self) -> Vec<Emission> {
+        let em = self.ep.step(&Event::Local(LocalEvent::NewKeyAgreementKey { tags: self.replaced_audience_tags() }));
+        self.seal_audiences();
+        em
+    }
+
+    /// Seal every audience whose label is held, one that no key state has yet from epoch 0.
+    fn seal_audiences(&mut self) {
+        let tags: Vec<String> = self.sealed_audience_tags().into_values().collect();
+        self.ep.seal_presence(tags);
+    }
+
+    /// The labels of the sealed audiences held ([`PresenceSealing::audiences`]) → their wire tags now.
+    ///
+    /// Spec: P§12.1.
+    pub fn sealed_audience_tags(&self) -> BTreeMap<String, String> {
+        let labels = self.cfg.presence.iter().flat_map(|p| &p.audiences);
+        labels.filter_map(|l| Some((l.clone(), self.audience_tag(l)?))).collect()
+    }
+
+    /// The tag each sealed audience had under each earlier key agreement secret of the identity held here → its tag
+    /// now. What a host publishes or displays by tag moves accordingly.
+    ///
+    /// Spec: P§12.1, P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub fn replaced_audience_tags(&self) -> BTreeMap<String, String> {
+        let now = self.sealed_audience_tags();
+        let mut tags = BTreeMap::new();
+        for old in self.identity_secrets().skip(1) {
+            for (label, tag) in &now {
+                tags.insert(presence_seal::audience_tag(&old, &self.keys.identity, label), tag.clone());
+            }
+        }
+        tags
     }
 
     /// The unseal key for an inbound frame: the configured secret of the DID its payload is addressed `to`.
@@ -897,29 +958,25 @@ impl Core {
         self.grant_frames = file.grant_frames.clone();
         if let Some(k) = &file.presence_keys {
             self.ep.keys = k.clone();
-            // a scope sealed since the state was saved starts at epoch 0, as at creation
-            let sealed: Option<Vec<String>> = self.ep.presence_keys_config().map(|pk| pk.sealed.iter().cloned().collect());
-            for sc in sealed.into_iter().flat_map(|s| std::iter::once(presence_seal::MAIN.to_string()).chain(s)) {
-                self.ep.keys.epochs.entry(sc).or_insert(0);
-            }
         }
         // P§12.1: every key is derived from the identity's key agreement secret, so with another secret every `kid`
         // names another key, and the keys our grants carried open nothing we seal now.
-        // Impl: the secret changes when the identity is given a delegated key agreement key (§7.3) or that key is
-        // replaced. Nothing in P§12.5 rotates for it, so it is treated as what it is to the grantees, a change of
-        // keys: every scope rotates at once, and the live grants carrying them are followed by ones with the new
-        // keys. A state saved before the mark was kept cannot say whether the secret changed: it rotates once too.
+        // P§12.5 "A new key agreement key" (2.0, spec-gap 236): it is a rotation of every scope, a sealed audience's
+        // under its new tag, and the live grants that carry a key are followed; what it emits goes out with the next
+        // step. Impl (spec-gap 236): a state saved before the mark was kept cannot say whether the secret changed: it
+        // rotates once too.
         self.presence_secret = file.presence_secret.clone();
         if self.ep.presence_keys_config().is_some() {
             let mark = self.presence_secret_mark();
-            let keyed = self.ep.contacts.grants_issued.values().any(|g| !g.keys.is_empty() && !g.ended);
+            let tagged = |g: &Grant| g.presence_audience.as_deref().is_some_and(presence_seal::is_audience_tag);
+            let keyed = self.ep.contacts.grants_issued.values().any(|g| (!g.keys.is_empty() || tagged(g)) && !g.ended);
             if keyed && mark.is_some() && file.presence_secret != mark {
-                let now = self.ep.now;
-                let scopes: Vec<String> = self.ep.keys.epochs.keys().cloned().collect();
-                for sc in scopes {
-                    let at = self.ep.keys.due.entry(sc).or_insert(now);
-                    *at = (*at).min(now);
-                }
+                self.deferred = self.new_presence_secret();
+            }
+            // a scope sealed since the state was saved starts at epoch 0, as at creation
+            if file.presence_keys.is_some() {
+                let sealed: Vec<String> = self.ep.presence_keys_config().into_iter().flat_map(|pk| pk.sealed.iter().cloned()).collect();
+                self.ep.seal_presence(sealed);
             }
         }
         self.key_agreements = file.key_agreements.clone();
@@ -979,6 +1036,16 @@ impl Core {
 
     /// Export first-contact state.
     pub fn contacts(&self) -> ContactFile {
+        // §7.3 "A sender never goes back" (2.0, spec-gap 236): the current delegation of an identity is kept for as
+        // long as anything else is kept about it, expired or not; of one nothing else is known of, until it expires
+        let known = self.known_identities();
+        let ctx = dsip_core::envelope::Context::new(self.ep.now, &self.resolver);
+        let key_agreements: Vec<Value> = self
+            .key_agreements
+            .iter()
+            .filter(|c| dsip_schema::key_agreement::subject_of(c).is_some_and(|s| known.contains(s.as_str())) || dsip_schema::key_agreement::verify(c, &ctx, None).is_ok())
+            .cloned()
+            .collect();
         ContactFile {
             allow: self.ep.contacts.allow.iter().cloned().collect(),
             grants_issued: self.ep.contacts.grants_issued.clone(),
@@ -1009,17 +1076,38 @@ impl Core {
                 .collect(),
             key_records: {
                 let c = &self.ep.contacts;
-                let named: std::collections::BTreeSet<&str> = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.as_str()).collect();
-                named.into_iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
+                let delegated = key_agreements.iter().filter_map(dsip_schema::key_agreement::subject_of);
+                let named: BTreeSet<String> = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.clone()).chain(delegated).collect();
+                named.iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
             },
-            key_agreements: self.key_agreements.clone(),
+            key_agreements,
             presence_secret: match self.ep.presence_keys_config() {
+                // not done until what it emitted has gone out: a start from this file does it again
+                Some(_) if !self.deferred.is_empty() => self.presence_secret.clone(),
                 Some(_) => self.presence_secret_mark(),
                 None => self.presence_secret.clone(),
             },
             introductions_seen: self.ep.contacts.introductions_seen.iter().filter(|(_, until)| **until > self.ep.now).map(|(k, t)| (k.clone(), *t)).collect(),
             replay_ids: self.replay_ids(),
         }
+    }
+
+    /// Whether the key agreement key changed since the loaded state was saved, and what that emitted has not gone out
+    /// yet: the next [`Core::tick`] returns it.
+    ///
+    /// Spec: P§12.5 (2.0, spec-gap 236).
+    pub fn presence_change_waits(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// The identities the first-contact state names.
+    fn known_identities(&self) -> BTreeSet<&str> {
+        let c = &self.ep.contacts;
+        let grants = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.as_str());
+        let withdrawn = self.withdrawn.values().map(|w| w.grantee.as_str());
+        let asked = c.requests.values().map(|(who, _)| who.as_str()).chain(c.pending_sent.values().map(|p| p.as_str()));
+        let revoked = c.grants_revoked.values().map(|g| g.identity.as_str());
+        grants.chain(revoked).chain(withdrawn).chain(asked).chain(c.allow.iter().map(String::as_str)).chain(self.ep.identities().values().map(String::as_str)).collect()
     }
 
     /// The ids tracked for the replay window, each with when it may be forgotten, for a host that keeps them across a
@@ -1066,12 +1154,14 @@ impl Core {
     pub fn tick(&mut self, now: i64) -> Result<Vec<CoreEvent>> {
         self.clock.store(now, Ordering::Relaxed);
         let delta = now - self.ep.now;
+        let waiting = std::mem::take(&mut self.deferred);
+        let mut out = if waiting.is_empty() { vec![] } else { self.handle(waiting, now)? };
         if delta <= 0 {
-            return Ok(vec![]);
+            return Ok(out);
         }
         let em = self.ep.step(&Event::Advance { advance: delta });
         self.ep.contacts.forget_introductions(now);
-        let mut out = self.handle(em, now)?;
+        out.extend(self.handle(em, now)?);
         // Frames that waited too long are verified with what the core holds.
         let (late, waiting): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held).into_iter().partition(|h| now - h.since >= RESOLVE_WAIT_S);
         self.held = waiting;
@@ -1088,7 +1178,8 @@ impl Core {
 
     /// When [`Core::tick`] next has work: the engine's next timer, or the time a held frame stops waiting.
     pub fn next_deadline(&self) -> Option<i64> {
-        let held = self.held.iter().map(|h| h.since + RESOLVE_WAIT_S).min();
+        let deferred = (!self.deferred.is_empty()).then_some(self.ep.now);
+        let held = self.held.iter().map(|h| h.since + RESOLVE_WAIT_S).chain(deferred).min();
         match (self.ep.next_deadline(), held) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

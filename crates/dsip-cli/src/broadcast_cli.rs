@@ -294,7 +294,7 @@ pub async fn presence_publish(c: &Conn, state: &str, audiences: &[String], then:
         })
         .collect::<Result<_>>()?;
     let named: Vec<Option<String>> = audiences.iter().map(|a| audience_state(a, tag).map(|(au, _)| au)).collect::<Result<_>>()?;
-    let presence = sealed.then(|| dsip_transport::PresenceSealing {
+    let presence = sealed.then(|| dsip_transport::PresenceSealing { audiences: Default::default(),
         // P§12.6: sealing is per audience; here every scope this device publishes
         sealed: std::iter::once("main".to_string()).chain(named.into_iter().flatten()).chain(plan.iter().filter_map(|(_, a, _)| a.clone())).collect(),
         t_rotate: None,

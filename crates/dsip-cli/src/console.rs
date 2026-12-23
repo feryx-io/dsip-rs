@@ -511,7 +511,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         t_ring_local: opts.t_ring_local,
         first_contact_required: matches!(&mode, Mode::Answer { first_contact: true, .. }),
         pq_media: false,
-        presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), t_rotate: None }),
+        presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { audiences: Default::default(), sealed: ["main".to_string()].into(), t_rotate: None }),
         peer_dialer: None,
         dialer: None,
         did_resolver: None,

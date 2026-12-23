@@ -750,7 +750,7 @@ impl PhoneBuilder {
             calls: Some(calls),
             dialer: self.dialer,
             // P§12.6: sealing is per audience; the phone publishes only the records with none
-            presence: self.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), t_rotate: None }),
+            presence: self.seal_presence.then(|| dsip_transport::PresenceSealing { audiences: Default::default(), sealed: ["main".to_string()].into(), t_rotate: None }),
             peer_dialer: None,
         };
         if let Some(f) = self.configure {
