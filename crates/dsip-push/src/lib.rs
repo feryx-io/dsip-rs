@@ -422,10 +422,11 @@ mod tests {
     /// A `wake` signed by a device for its identity under a delegation that lasts `lasts` seconds: what the gateway
     /// answers under `mode`.
     async fn delegated_request(mode: dsip_core::delegation::DelegationLifetime, lasts: i64) -> Reply {
+        // before the clock is read: what was issued before the gateway started is refused (§12.9)
+        let g = Gateway::new(GatewayConfig { delegation_lifetime: mode, ..gateway().cfg });
         let now = dsip_transport::now_s();
         let (identity, device) = (KeyPair::from_seed([5; 32]), KeyPair::from_seed([6; 32]));
         let d = dsip_core::delegation::issue(&identity, &identity.kid(), &identity.did(), &device.did(), &["dsip.signaling"], None, now - 60, now - 60 + lasts);
-        let g = Gateway::new(GatewayConfig { delegation_lifetime: mode, ..gateway().cfg });
         let p = serde_json::json!({
             "dsip": dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]),
             "type": "wake", "id": dsip_core::ulid::Ulid::generate().as_str(), "from": identity.did(), "to": g.did(),
