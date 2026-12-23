@@ -16,7 +16,8 @@ listen = ["/ip4/0.0.0.0/tcp/4610"]
 # Multiaddrs with /p2p/<PeerId>; /dns4/ names let an operator rotate nodes behind a name.
 bootstrap = []
 # Seconds between re-announcing held records to the peers now closest to them. A third of a hint's 3600 s life: a
-# peer that joined near a key gets the record about twice before its publisher re-signs it (at 2/3).
+# peer that joined near a key gets the record about twice before its publisher re-signs it (at 2/3). Not more than
+# 1200: the profile asks for that (the node warns at start).
 republish_secs = 1200
 # The most records held (about 2.3 KB each on disk, in overlay-records.redb in state_dir); past it new keys are
 # refused. /dsip/v1/node shows stored against it.

@@ -9,6 +9,28 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A hint is also put beside the credential bundle it names** (DHT Hints Profile §3, §4, DSIP spec-gap 252). In an
+  overlay of more than 20 nodes the nodes closest to a hint's key and those closest to its bundle's differ. The
+  bundle's nodes held no hint that names it and dropped it after 300 s, and a reader then found the hint and nothing to
+  verify it with. Now whoever puts a hint puts the bundle first, and then the hint at the nodes closest to its own key
+  and at those closest to the bundle's: a node that a client publishes through, and every node for what it holds.
+  Measured with 80 nodes in one process, for 20 identities a run: 48 to 88 of 160 lookups found a hint that verifies
+  301 s after it was put; now 160 of 160.
+  - `dsip-dht`: a put that fails, in part or whole, does not stop the others. The bundle's puts have ended before the
+    hint's begin; they ran at once before. A hint that a newer one overtakes meanwhile is not put:
+    `Handle::publish` returns `Error::Superseded` (HTTP: 409).
+  - `dsip-dht`: `PublishOutcome::acknowledged` (HTTP: `acknowledged`) counts the nodes of both places, each once: up to
+    40, 20 before. In an overlay of 20 nodes or fewer nothing changes: each node is sent a hint once.
+  - `dsip-dht`: a node stores a record however many nodes it knows to be nearer to its key. libp2p's record lifetime,
+    which made it acknowledge and drop such a record, is off: a hint carries its own.
+  - `dsip-dht`: the paced pass goes round a store of a few records in one `republish_interval`; one of two records took
+    half as long again. At most `node::MAX_PUTTING_AGAIN` (1,024) hints are put again at a time (Impl). A
+    `republish_interval` over `node::MAX_REPUBLISH_S` (1,200 s) is used, with a warning at start.
+  - `dsip-dht`: new `record::puts`, `Put`, `PutKind` and `run_puts_vector`; `dsip vectors run` runs `check: "puts"`.
+  - Cost, in an overlay of more than 20 nodes: a hint takes two lookups, as before, and 60 requests in place of 40; up
+    to 40 nodes hold it with its bundle and put it again, 20 before. A reader asks for nothing more.
+  - Configuration: no new keys; keep `[overlay] republish_secs` at 1200 or less. Order of deployment: none is needed.
+    A node on `v2026.12.20` drops some of the hints put beside a bundle, so the gain is whole once the nodes are upgraded.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other

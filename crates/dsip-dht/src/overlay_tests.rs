@@ -243,7 +243,7 @@ async fn measure_keys_as_they_fall() {
 /// What the overlay does over the first 2,400 s of a hint's life with every node putting again every 1,200 s, sped up
 /// 30 times: a measurement, printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a measurement of over two minutes"]
+#[ignore = "a measurement of a minute and a half"]
 async fn measure_a_hint_over_its_life_while_nodes_put_again() {
     const SPEED: i64 = 30;
     let o = Overlay::start(from_env("OVERLAY_NODES", NODES), Duration::from_secs(1200 / SPEED as u64)).await;

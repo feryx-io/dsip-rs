@@ -47,7 +47,9 @@ a key (`dsip-node --help`), and a misspelt key is an error.
   device-signed hint takes about 2.9 KB on disk, so the default `[overlay] max_records = 1000000` needs about 3 GB.
   Memory is the store's page cache, `store_cache_mb` (default 256), however many records it holds. Past
   `max_records` new keys are refused. `/dsip/v1/node` shows `records` against `max_records`, plus `replicated` and
-  `pruned` from the paced pass that re-announces the store once per `republish_secs` (default 1200). A node upgraded
+  `pruned` from the paced pass that re-announces the store once per `republish_secs` (default 1200, and at most that:
+  DHT Hints Profile §3). In an overlay of more than 20 nodes a hint and its bundle are held by up to 40 of them, the
+  20 closest to each one's key, so a node holds up to twice the hints its share of the subjects is. A node upgraded
   from an `overlay-records.jsonl` imports it once, then renames it `.imported`. Measured with
   `cargo run --release -p dsip-dht --example store_stress -- --records 1000000 --dir <disk path>`.
 - **Behind a reverse proxy on the same host** (dsip-relay's `--node-proxy`, or a TLS proxy): set `[limits]

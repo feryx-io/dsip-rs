@@ -82,8 +82,11 @@ pub struct OverlaySection {
     pub max_records: Option<usize>,
     /// Memory for the record store's page cache, MB (default 256): what bounds the node's memory for records.
     pub store_cache_mb: Option<usize>,
-    /// Seconds between re-announcing held records to the closest peers (default 1200: a third of a hint's 3600 s life,
-    /// so a record reaches peers that joined near its key about twice before its publisher re-signs it at ⅔).
+    /// Seconds between two puts of each hint held, with the bundle it names (default 1200: a third of a hint's 3600 s
+    /// life, so a hint reaches peers that joined near its key about twice before its publisher re-signs it at ⅔).
+    /// More than 1200 is used, with a warning at start.
+    ///
+    /// Spec: DHT Hints Profile §3 "Where a record is put" (2.0, spec-gap 252).
     pub republish_secs: Option<u64>,
 }
 

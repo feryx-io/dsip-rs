@@ -30,6 +30,8 @@ pub mod node;
 #[cfg(all(test, feature = "node"))]
 mod overlay_tests;
 #[cfg(feature = "node")]
+mod puts;
+#[cfg(feature = "node")]
 pub mod store;
 pub mod record;
 
