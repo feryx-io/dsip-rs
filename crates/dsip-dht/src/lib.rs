@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod bundles;
 #[cfg(feature = "node")]
 pub mod control;
 #[cfg(feature = "node")]
