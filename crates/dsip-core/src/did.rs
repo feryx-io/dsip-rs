@@ -83,9 +83,10 @@ fn record_ka_pub(record: &[u8]) -> &[u8] {
 /// `(sig_pub, ka_pub)` when `record` is a key record of `did`, else `None`. `next` is not read (2.0 defines no
 /// succession).
 ///
-/// Spec: §7.2. Impl (spec-gap 207): the DID is compared after lowercasing, here and nowhere else.
+/// Spec: §7.2 (spec-gap 246) — a record is a DID's when the base32 computed from it equals the DID as a string:
+/// nothing is decoded and nothing is folded.
 pub fn record_keys<'a>(did: &str, record: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
-    if !is_key_record(record) || did.to_ascii_lowercase() != did_from_record(record) {
+    if !is_key_record(record) || did != did_from_record(record) {
         return None;
     }
     Some((record_sig_pub(record), record_ka_pub(record)))
@@ -145,9 +146,9 @@ impl KeyRecords {
         out
     }
 
-    /// The record of `did`, if held. The DID is lowercased for the lookup (§7.2).
+    /// The record of `did`, if held. The DID is looked up as the string it is (§7.2, spec-gap 246).
     pub fn get(&self, did: &str) -> Option<&[u8]> {
-        self.by_did.get(&did.to_ascii_lowercase()).map(Vec::as_slice)
+        self.by_did.get(did).map(Vec::as_slice)
     }
 
     /// The record of `did` as unpadded base64url, if held.
@@ -206,6 +207,8 @@ pub fn jwk_ka(ka_public: &[u8]) -> Value {
 /// Is this string syntactically a DID (`did:method:method-specific-id`)?
 ///
 /// Mirrors the schema `did` pattern: `^did:[a-z0-9]+:[A-Za-z0-9.%_:-]+$`.
+/// This is the syntax of any DID. A `did:dsip`'s one spelling is [`did_dsip_spelling_holds`]: the `kid` is held to
+/// it at the envelope and every DID-valued member by the schemas (§7.2).
 pub fn is_did(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("did:") else { return false };
     let Some((method, id)) = rest.split_once(':') else { return false };
@@ -215,12 +218,30 @@ pub fn is_did(s: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b".%_:-".contains(&b))
 }
 
-/// Split a DID URL `did#fragment` into (did, fragment). `None` unless both halves are valid and non-empty.
+/// Whether `did` is spelled as a `did:dsip` is: `did:dsip:`, 52 characters of `a`–`z` and `2`–`7`, then any number
+/// of `:`-separated extensions (§22), each one or more of `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `%`, `_`, `-`. A string that
+/// does not begin `did:dsip:` is not judged here (`true`): other methods have their own rules.
 ///
-/// Spec: §10.2 — `kid` MUST be a DID URL identifying the verification method.
+/// Spec: §7.2 (spec-gap 246) — a `did:dsip` has one spelling, and a receiver refuses any other wherever a DID is
+/// carried. The test is of the string as written; nothing is decoded and nothing is folded. This is the schemas'
+/// `did` rule for the method.
+pub fn did_dsip_spelling_holds(did: &str) -> bool {
+    let Some(rest) = did.strip_prefix("did:dsip:") else { return true };
+    let mut parts = rest.split(':');
+    let id = parts.next().unwrap_or("");
+    id.len() == 52
+        && id.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+        && parts.all(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b".%_-".contains(&b)))
+}
+
+/// Split a DID URL `did#fragment` into (did, fragment). `None` unless both halves are valid and non-empty, and a
+/// `did:dsip` is in its one spelling.
+///
+/// Spec: §10.2 — `kid` MUST be a DID URL identifying the verification method; §7.2 (spec-gap 246) — a `kid` whose
+/// DID begins `did:dsip:` in another spelling is `kid-invalid`. The fragment is not part of the spelling.
 pub fn split_did_url(kid: &str) -> Option<(&str, &str)> {
     let (did, frag) = kid.split_once('#')?;
-    if is_did(did) && !frag.is_empty() {
+    if is_did(did) && did_dsip_spelling_holds(did) && !frag.is_empty() {
         Some((did, frag))
     } else {
         None
@@ -538,7 +559,41 @@ mod tests {
         assert_eq!(records.insert_b64("bm90IGEgcmVjb3Jk"), None);
         let none = StaticResolver::default();
         assert_eq!(resolve_kid(&k.kid(), &none, &records).as_deref(), Some(k.public()));
-        assert_eq!(resolve_kid(&format!("{}#sig", did.to_uppercase().replace("DID:DSIP:", "did:dsip:")), &none, &records).as_deref(), Some(k.public()));
+        assert_eq!(resolve_kid(&format!("{did}#ka"), &none, &records), None);
+        assert_eq!(resolve_kid(&k.kid(), &none, &KeyRecords::new()), None);
+        assert_eq!(records.ka_public(&did), Some(k.ka_public()));
+    }
+
+    #[test]
+    fn a_did_dsip_has_one_spelling() {
+        // §7.2 (spec-gap 246): 52 characters of a-z and 2-7, then any `:`-separated extensions; nothing is folded
+        let k = KeyPair::from_fixture_name("alice");
+        let did = k.did();
+        let id = &did[DID_DSIP.len()..];
+        let upper = format!("{DID_DSIP}{}", id.to_uppercase());
+        let one_upper = format!("{DID_DSIP}{}{}", id[..1].to_uppercase(), &id[1..]);
+        assert!(did_dsip_spelling_holds(&did));
+        assert!(did_dsip_spelling_holds(&format!("{did}:radio:Main.1")), "extensions keep their own alphabet");
+        for other in [upper.clone(), one_upper, format!("{DID_DSIP}{}", &id[..51]), format!("{did}a"), format!("{did}:"), format!("{did}::x"),
+                      format!("{DID_DSIP}{}", id.replacen(&id[..1], "1", 1)), DID_DSIP.to_string()] {
+            assert!(!did_dsip_spelling_holds(&other), "{other}");
+            assert_eq!(split_did_url(&format!("{other}#sig")), None, "{other}");
+        }
+        // other methods are not judged by this rule
+        assert!(did_dsip_spelling_holds("did:web:Example.COM"));
+        assert!(split_did_url("did:web:Example.COM#key-1").is_some());
+        // a record is a DID's when its base32 equals the DID as a string: resolution folds nothing
+        let record = crate::b64::decode(&k.record_b64()).unwrap();
+        assert!(record_keys(&did, &record).is_some());
+        assert!(record_keys(&upper, &record).is_none());
+        let mut records = KeyRecords::new();
+        records.insert(&record);
+        assert!(records.get(&did).is_some());
+        assert!(records.get(&upper).is_none());
+        let none = StaticResolver::default();
+        assert_eq!(resolve_kid(&format!("{upper}#sig"), &none, &records), None);
+        // an extended DID is well spelled, and no record hashes to it
+        assert_eq!(resolve_kid(&format!("{did}:radio#sig"), &none, &records), None);
         assert_eq!(resolve_kid(&format!("{did}#ka"), &none, &records), None);
         assert_eq!(resolve_kid(&k.kid(), &none, &KeyRecords::new()), None);
         assert_eq!(records.ka_public(&did), Some(k.ka_public()));

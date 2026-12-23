@@ -55,6 +55,17 @@ const now = () => Date.now() / 1000;
 const slot = new URLSearchParams(location.search).get('as') || '';
 const key = (k) => (slot ? `${slot}.${k}` : k);
 const short = (d) => (d && d.length > 32 ? d.slice(0, 20) + '…' + d.slice(-8) : d || '');
+/** §7.2 (DSIP spec-gap 246): a did:dsip has one spelling, `did:dsip:` and 52 characters of a–z and 2–7, then any
+ *  `:`-separated extensions. Nothing on the wire is another spelling of it. */
+const DID_DSIP_SPELLING = /^did:dsip:[a-z2-7]{52}(:[A-Za-z0-9.%_-]+)*$/;
+/** A DID from what a person typed, pasted or scanned. Case-insensitivity is a property of input (§8.1 rule 1): a
+ *  did:dsip's prefix and 52 characters are lowercased here, before it is a DID; its extensions and the DIDs of other
+ *  methods are left as written. */
+function didFromInput(text) {
+  const t = String(text || '').trim();
+  const m = /^did:dsip:([a-z2-7]{52})((?::.*)?)$/i.exec(t);
+  return m ? `did:dsip:${m[1].toLowerCase()}${m[2]}` : t;
+}
 
 let identity = null, settings = {}, contacts = [];
 /** @type {Engine | null} */
@@ -1427,8 +1438,9 @@ function releasePeerRelay(r) {
 // ---------------------------------------------------------------- contacts
 
 async function addContact(name, did, number = '') {
-  did = did.trim();
+  did = didFromInput(did);
   if (!/^did:(dsip|web):/.test(did)) return notify('a DID starts with did:dsip: or did:web:');
+  if (did.startsWith('did:dsip:') && !DID_DSIP_SPELLING.test(did)) return notify('a did:dsip is did:dsip: and 52 characters of a–z and 2–7 (§7.2)');
   if (did === identity.identity) return notify('that is you');
   number = number.trim();
   if (number && !/^\+[1-9][0-9]{1,14}$/.test(number)) return notify('a number is E.164: +15551234567');
@@ -2879,15 +2891,15 @@ function renderMessages() {
     try { settings.ice = $('set-ice').value.trim() ? JSON.parse($('set-ice').value) : undefined; } catch { return alert('ICE servers must be a JSON array'); }
     settings.nodes = noneable($('set-nodes').value, true);
     settings.publish_hint = $('set-publish-hint').checked;
-    const mbUri = noneable($('set-mailbox').value), mbDid = $('set-mailbox-did').value.trim();
+    const mbUri = noneable($('set-mailbox').value), mbDid = didFromInput($('set-mailbox-did').value);
     settings.mailbox = mbUri === null ? null : mbUri ? { uri: mbUri, did: mbDid } : undefined;
     await saveSettings(); ice = null; renderSettings(); connect(); startMessaging();
   };
   $('btn-export').onclick = exportToFile;
   $('device-add').onsubmit = async (e) => {
     e.preventDefault();
-    const did = $('device-did').value.trim();
-    if (!/^did:dsip:/.test(did)) return alert('a device DID starts with did:dsip:');
+    const did = didFromInput($('device-did').value);
+    if (!DID_DSIP_SPELLING.test(did)) return alert('a device DID is did:dsip: and 52 characters of a–z and 2–7 (§7.2)');
     if (!devices.some((d) => d.device === did)) devices.push({ device: did });
     await store.set(key('devices'), devices);
     $('device-did').value = '';

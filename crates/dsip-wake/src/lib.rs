@@ -1207,6 +1207,9 @@ fn hex(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A caller's DID, shaped as a `did:dsip` is spelled (§7.2): it names no key record.
+    const CALLER: &str = "did:dsip:calleraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     #[test]
     fn a_sealed_hint_opens() {
         let secret = [7u8; 32];
@@ -1214,7 +1217,7 @@ mod tests {
         let s = seal_hint(
             &pk,
             "01K8S0E8M3000000000000000A",
-            "did:dsip:caller",
+            CALLER,
             Some("did:web:alice.example"),
             &[9u8; 64],
         )
@@ -1222,7 +1225,7 @@ mod tests {
         let h = open_hint(&s, "01K8S0E8M3000000000000000A", &secret).unwrap();
         assert_eq!(
             h,
-            json!({"from": "did:dsip:caller", "on_behalf_of": "did:web:alice.example"})
+            json!({"from": CALLER, "on_behalf_of": "did:web:alice.example"})
         );
         assert_eq!(
             open_hint(&s, "01K8S0E8M3000000000000000B", &secret),
@@ -1235,6 +1238,6 @@ mod tests {
         let long = format!("did:web:{}", "a".repeat(250));
         assert!(seal_hint(&hpke::xwing_public(&[1u8; 32]), "s", &long, None, &[2u8; 64]).is_none());
         // a key that is not an X-Wing key seals nothing either
-        assert!(seal_hint(&[1u8; 32], "s", "did:dsip:caller", None, &[2u8; 64]).is_none());
+        assert!(seal_hint(&[1u8; 32], "s", CALLER, None, &[2u8; 64]).is_none());
     }
 }
