@@ -1,10 +1,11 @@
 //! Talking to a push gateway: one signed envelope POSTed to its `DSIPWake` endpoint, one signed envelope back.
-//! A waker (relay, mailbox) sends `wake` with it; a device sends `wake-enrol` ([`enrol`]). A waker's own answer to a
+//! A waker (relay, mailbox) sends `wake` with it; a device sends `wake-enrol` ([`enrol`]) and `wake-revoke`
+//! ([`revoke`]). A waker's own answer to a
 //! device's `wake-register` is read the same way ([`read_reply`]).
 //!
 //! Spec: W§2.1 (the endpoint in the gateway's DID document, `POST` with `application/dsip+json`, a `200` answered with
 //! `wake-accepted` or a core `error` naming the request in `in_reply_to`; any other status is a transport failure),
-//! W§3, W§5.2, §8.1 (the gateway's document is authoritative for its endpoint and its keys).
+//! W§3, W§5.2, W§5.3 (`wake-revoke`), §8.1 (the gateway's document is authoritative for its endpoint and its keys).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +54,7 @@ pub enum WakeError {
         /// Why.
         detail: String,
     },
-    /// The gateway refused the enrolment ([`enrol`]): its reason.
+    /// The gateway refused the enrolment ([`enrol`]) or the revocation ([`revoke`]): its reason.
     #[error("refused: {0}")]
     Refused(String),
     /// The answer was not a signed envelope from the gateway answering this request.
@@ -170,4 +171,44 @@ pub async fn enrol(client: &WakeClient, gateway: &str, wake_key: &dsip_core::key
         Answer::Accepted { handle: None } => Err(WakeError::BadAnswer { did: gateway.into(), detail: "wake-accepted with no handle".into() }),
         Answer::Refused { reason, .. } => Err(WakeError::Refused(reason)),
     }
+}
+
+/// End a waker's permission to wake `handle`, at the `gateway` that issued it (W§5.3): `wake_key`, the key the handle was
+/// enrolled with, sends `wake-revoke` for `waker` (a relay's or a mailbox's DID), or for every waker of the handle with
+/// `None`. Once this returns `Ok` the gateway refuses that waker's wakes for this handle with `wake.registration-ended`,
+/// whatever the waker did with a `remove`, for W-Registration (30 days), after a restart of the gateway too.
+///
+/// That holds for a registration signed afterwards as well: **a device that returns to a waker it revoked enrols again**
+/// ([`enrol`], under a new wake key) and registers the new handle. A registration for the old handle is accepted by the
+/// waker, which cannot know, and ends at its first wake.
+///
+/// A device sends this when it sends `remove`, when it stops using a waker, and when a `remove` is not acknowledged;
+/// `Phone::wake_stop` and `Messenger::wake_stop` send both. The refusal's reason comes as [`WakeError::Refused`]:
+/// `wake.not-authorized` (the handle is not this gateway's, or not this key's), `transport.rate-limited` (the gateway has
+/// no place for another revocation of this key: revoke the handle for every waker, which takes the place of the others),
+/// and `transport.routing-refused` from a gateway from before `wake-revoke`, where only `remove` ends a registration. Any
+/// other error says nothing of what the gateway did: send it again.
+///
+/// Spec: W§5.3 (2.0, spec-gap 243).
+pub async fn revoke(client: &WakeClient, gateway: &str, wake_key: &dsip_core::keys::KeyPair, handle: &str, waker: Option<&str>) -> Result<(), WakeError> {
+    let msg = dsip_wake::revoke_message(&wake_key.did(), gateway, handle, waker, crate::now_s());
+    match client.send(gateway, &envelope::sign(&msg, wake_key, &wake_key.kid())).await? {
+        Answer::Accepted { .. } => Ok(()),
+        Answer::Refused { reason, .. } => Err(WakeError::Refused(reason)),
+    }
+}
+
+/// What came of ending a waker's permission in both places: `remove` at the waker and `wake-revoke` at the gateway
+/// (`Phone::wake_stop`, `Messenger::wake_stop`). Once the gateway holds the revocation the waker cannot wake this device
+/// through the handle, whatever it does; an accepted `remove` alone is the waker's word. A part that failed is sent
+/// again.
+///
+/// Spec: W§4.2, W§5.3 (2.0, spec-gap 243).
+#[derive(Debug)]
+#[must_use = "a part that failed is sent again"]
+pub struct Stopped<E> {
+    /// The waker's answer to `remove`, or why there was none.
+    pub removed: Result<Answer, E>,
+    /// Whether the gateway holds the revocation ([`revoke`]).
+    pub revoked: Result<(), WakeError>,
 }

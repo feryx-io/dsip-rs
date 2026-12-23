@@ -1,10 +1,11 @@
 //! A sleeping phone woken for a call, end to end in one process: a push gateway over HTTPS with a recording
 //! provider, a relay that wakes, Bob's phone enrolling, registering and going away, Alice calling. A phone registered
-//! `callers: granted` is woken for the callers its identity granted, and receives every call when it binds.
+//! `callers: granted` is woken for the callers its identity granted, and receives every call when it binds. A phone that
+//! revoked its relay at the gateway sleeps through its calls.
 //!
 //! Spec: W§3 (enrolment), W§4.2 (registration), W§5.1–W§5.3 (`call`, `call-ended`, "Whose call" (2.0,
 //! spec-gap 242), the gateway's checks and what it
-//! forwards, `wake.registration-ended`), W§6 (the sealed hint), §13.3 (the held invite flushed on the binding).
+//! forwards, `wake.registration-ended`, `wake-revoke` (2.0, spec-gap 243)), W§4.3 (the registration it ends), W§6 (the sealed hint), §13.3 (the held invite flushed on the binding).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,6 +128,7 @@ async fn world(tag: &str) -> World {
         limits: Limits::default(),
         delegation_lifetime: Default::default(),
         ended: Some(dir.join("ended.json")),
+        revocations: Some(Arc::new(dsip_push::Revocations::open(&dir.join("revoked.redb")).unwrap())),
     }));
     let mut docs = StaticResolver::default();
     docs.insert(gateway.document(&endpoint));
@@ -145,13 +147,24 @@ async fn enrol_and_register(w: &World, bob: &IdentityKeys, conn: &mut Connection
 
 /// [`enrol_and_register`], to be woken for `callers` (W§4.2).
 async fn register_for(w: &World, bob: &IdentityKeys, conn: &mut Connection, token: &str, callers: Option<&str>) -> [u8; 32] {
-    let now = now_s();
+    let (wake_key, handle) = enrolled(w, token).await;
+    register_handle(w, bob, conn, &wake_key, &handle, callers).await
+}
+
+/// A wake key and the handle the gateway gave it for `token` (W§3).
+async fn enrolled(w: &World, token: &str) -> (KeyPair, String) {
     let wake_key = KeyPair::generate();
-    let enrol = dsip_wake::enrol_message(&wake_key.did(), &w.gateway, "fcm", "dsip-test", token, None, now);
+    let enrol = dsip_wake::enrol_message(&wake_key.did(), &w.gateway, "fcm", "dsip-test", token, None, now_s());
     let answer = w.client.send(&w.gateway, &sign(&enrol, &wake_key, &wake_key.kid())).await.expect("the gateway answered");
     let Answer::Accepted { handle: Some(handle) } = answer else { panic!("enrolment refused: {answer:?}") };
-    let reg = dsip_wake::registration_payload(&wake_key.did(), w.relay.did(), &w.gateway, &handle, now - 1, now + 86_400);
-    let reg = serde_json::to_value(sign(&reg, &wake_key, &wake_key.kid())).unwrap();
+    (wake_key, handle)
+}
+
+/// Bob's phone registers `handle` with the relay; returns its seal secret.
+async fn register_handle(w: &World, bob: &IdentityKeys, conn: &mut Connection, wake_key: &KeyPair, handle: &str, callers: Option<&str>) -> [u8; 32] {
+    let now = now_s();
+    let reg = dsip_wake::registration_payload(&wake_key.did(), w.relay.did(), &w.gateway, handle, now - 1, now + 86_400);
+    let reg = serde_json::to_value(sign(&reg, wake_key, &wake_key.kid())).unwrap();
     let secret: [u8; 32] = rand::random();
     let seal_key = dsip_core::hpke::xwing_public(&secret);
     let msg = dsip_wake::register_message(&bob.device.did(), w.relay.did(), &reg, Some(&seal_key), None, callers, now);
@@ -441,5 +454,47 @@ async fn a_grant_admits_after_the_delegation_it_presents_has_run_out() {
     call(&mut conn, &alice, &bob.identity, &[grant(&lost, &lost.did(), ended(&lost), &alice.identity, "dsip.invite", until)]).await;
     let woken = call(&mut conn, &alice, &bob.identity, &[grant(&bob.device, &bob.device.did(), ended(&bob.device), &alice.identity, "dsip.invite", until)]).await;
     assert_eq!(called(&w.recorder, 1).await, vec![woken]);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// The devices the relay holds a wake registration of, as it keeps them on disk.
+fn registered(w: &World) -> Vec<String> {
+    let held: Value = serde_json::from_slice(&std::fs::read(w.dir.join("wake-registrations.json")).unwrap()).unwrap();
+    held.as_object().unwrap().keys().cloned().collect()
+}
+
+/// W§5.3 `wake-revoke` (2.0, spec-gap 243): the relay is told nothing by the phone. Its next wake is refused, nothing is
+/// pushed, and it ends the registration (W§4.3). A registration of the same handle is refused as well; a new handle works.
+#[tokio::test]
+async fn a_phone_that_revoked_its_relay_at_the_gateway_is_not_woken_until_it_enrols_again() {
+    let w = world("revoked").await;
+    let (alice, bob) = (keys(23, "Alice"), keys(24, "Bob"));
+    let mut bob_conn = bind(&w.relay, &bob).await;
+    let (wake_key, handle) = enrolled(&w, "fcm-token-bob").await;
+    let mut conn = bind(&w.relay, &alice).await;
+    for signed_again in [false, true] {
+        register_handle(&w, &bob, &mut bob_conn, &wake_key, &handle, None).await;
+        if !signed_again {
+            dsip_transport::wake::revoke(&w.client, &w.gateway, &wake_key, &handle, Some(w.relay.did())).await.expect("revoked");
+        }
+        assert_eq!(registered(&w), vec![bob.device.did()], "the relay does not know yet");
+        sleep_phone(bob_conn).await;
+        call(&mut conn, &alice, &bob.identity, &[]).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !registered(&w).is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the relay ended the registration");
+        assert!(w.recorder.pushes().is_empty(), "{:?}", w.recorder.pushes());
+        // the call was held all the same (§13.3)
+        bob_conn = bind(&w.relay, &bob).await;
+        next(&mut bob_conn, |p| p["type"] == "invite").await;
+    }
+    enrol_and_register(&w, &bob, &mut bob_conn, "fcm-token-bob").await;
+    sleep_phone(bob_conn).await;
+    let sid = call(&mut conn, &alice, &bob.identity, &[]).await;
+    assert_eq!(called(&w.recorder, 1).await, vec![sid]);
     let _ = std::fs::remove_dir_all(&w.dir);
 }

@@ -5,7 +5,7 @@
 did = "did:web:push.example.com"                   # the gateway's DID: it serves the document at https://<host>/.well-known/did.json
 app = ["fcm:example-project"]                      # provider:app, repeatable: apns:<bundle id>.voip (calls), apns:<bundle id> (messages), fcm:<Firebase project id>
 listen = "0.0.0.0:8445"                            # a did:web without a port is fetched from 443: see below
-state = "/var/lib/dsip-push"                       # its signing key seed, its handle key, and the certificate
+state = "/var/lib/dsip-push"                       # its signing key seed, its handle key, the certificate, and what ended (ended.json, revoked.redb)
 
 # Push credentials: the service runs as a DynamicUser and cannot read root's files. Install each into its state
 # directory, readable by the service alone:

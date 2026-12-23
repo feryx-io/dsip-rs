@@ -13,7 +13,10 @@ did = "did:web:push.example.com"                   # it serves this DID's docume
 
 # --- listening and TLS
 # listen = "0.0.0.0:8445"
-# state = "/var/lib/dsip-push"                     # its signing key seed, its handle key, the self-signed certificate
+# state = "/var/lib/dsip-push"                     # its signing key seed, its handle key, the self-signed certificate,
+#                                                  #   the handles that ended (ended.json) and the wakers devices revoked
+#                                                  #   (revoked.redb: one process at a time; keep it with the keys, a
+#                                                  #   gateway without it wakes for a waker a device ended, W§5.3)
 # cert = "/var/lib/dsip-push/tls/fullchain.pem"
 # key = "/var/lib/dsip-push/tls/privkey.pem"
 

@@ -521,7 +521,8 @@ impl Phone {
     /// that present a grant from our identity (W§5.1 "Whose call"; 2.0, spec-gap 242). Any other call is still held for
     /// us and delivered when we bind; a phone that admits callers without a grant registers `None`. A relay from before
     /// `callers` refuses a registration that has it (`transport.routing-refused`). Returns the relay's answer:
-    /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
+    /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last. A handle revoked for this
+    /// relay ([`Phone::wake_stop`]) is not registered again: the relay takes it, and it ends at the first wake (W§5.3).
     /// The relay ends a registration when the delegation this device last said `hello` under ends (W§4.3, §7.4):
     /// a device whose delegation ran out before it was renewed registers again once it is bound.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
@@ -530,9 +531,27 @@ impl Phone {
         self.wake(WakeAsk::Register { registration, seal_key, kinds, callers }).await
     }
 
-    /// End this device's registration at our relay (`remove: true`, W§4.2).
+    /// End this device's registration at our relay (`remove: true`, W§4.2). The gateway is not told: a device that stops
+    /// being woken by this relay ends it there too, with [`Phone::wake_stop`].
     pub async fn wake_remove(&self) -> Result<dsip_transport::wake::Answer> {
         self.wake(WakeAsk::Remove).await
+    }
+
+    /// Stop being woken by our relay: `remove` to the relay (W§4.2) and, at the same time and whatever becomes of it,
+    /// `wake-revoke` naming the relay to `gateway`, which issued `handle` to `wake_key` (W§5.3). The relay may be out of
+    /// reach, or this phone closed: the revocation is sent all the same. Another waker of the handle (a mailbox) keeps
+    /// waking this device.
+    ///
+    /// The handle is not for this relay any more: a device that returns to it enrols again
+    /// ([`dsip_transport::wake::enrol`]) and registers the new handle. To give a handle up altogether, revoke it for
+    /// every waker with [`dsip_transport::wake::revoke`].
+    ///
+    /// Spec: W§5.3 (2.0, spec-gap 243: sent with `remove`, and when a `remove` is not acknowledged).
+    pub async fn wake_stop(&self, client: &dsip_transport::wake::WakeClient, gateway: &str, wake_key: &dsip_core::keys::KeyPair, handle: &str)
+        -> dsip_transport::wake::Stopped<Error> {
+        let revoke = dsip_transport::wake::revoke(client, gateway, wake_key, handle, Some(&self.relay_did));
+        let (removed, revoked) = tokio::join!(self.wake_remove(), revoke);
+        dsip_transport::wake::Stopped { removed, revoked }
     }
 
     /// Whether our relay keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then
