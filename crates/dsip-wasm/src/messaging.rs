@@ -115,9 +115,9 @@ impl Messenger {
     }
 
     /// Every grant the calling engine holds, `[identity, compact]` each, the oldest first (`grant_frames` of its contact
-    /// file). The device lists at its mailbox those that did not come through it, on its next `tick`, so that the grants
-    /// that follow them are not counted there as first contact (M§5.7 `grants_held`, 2.0, spec-gap 241; M§14.1). Say
-    /// them at start and whenever they change; one said before costs nothing.
+    /// file). The device lists them at its mailbox, on its next `tick`, each once, so that the grants that follow them are
+    /// not counted there as first contact (M§5.7 `grants_held`, 2.0, spec-gap 241; M§14.1). Say them at start and whenever
+    /// they change; one said before costs nothing.
     pub fn note_grants(&mut self, grants: Ts<HeldGrantFrames>) {
         self.0.note_grants(&lenient(&grants).0)
     }

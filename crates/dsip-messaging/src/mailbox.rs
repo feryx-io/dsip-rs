@@ -510,11 +510,26 @@ impl Mailbox {
 
     /// Whether a first-contact deposit (the `first_contact` event's object) is one the owner's lists admit whatever the
     /// first-contact budgets have taken: a `grant` that answers an introduction it sent
-    /// ([`Mailbox::answers_introduction`]) or follows a grant it holds. Nothing is consumed here.
+    /// ([`Mailbox::answers_introduction`]) or follows a grant it holds, or that is one of those deposited again. Nothing
+    /// is consumed here.
     ///
     /// Spec: M§5.7, M§14.1 (spec-gaps 81, 239, 241).
     pub fn solicited(&self, e: &Value) -> bool {
-        self.answers_introduction(e) || self.follows_held(e)
+        self.answers_introduction(e) || self.follows_held(e) || self.deposited_again(e)
+    }
+
+    /// Whether a first-contact deposit is a `grant` whose own id is entered with its signer's identity: one deposited
+    /// again, whose first `accepted` was lost after it had taken the entry it names.
+    ///
+    /// Spec: M§5.7 (2.0, spec-gap 241). Impl: asked after the two rules that change an entry.
+    fn deposited_again(&self, e: &Value) -> bool {
+        let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("");
+        s(&e["kind"]) == "grant" && self.holds(id, e["sender_identity"].as_str().unwrap_or(""))
+    }
+
+    /// Whether grant `id` is entered with `from` as the identity that issued it, the two compared as strings.
+    fn holds(&self, id: &str, from: &str) -> bool {
+        self.grants_held.iter().any(|(held, by)| held == id && *by == issuer(from))
     }
 
     /// Whether a first-contact deposit is a `grant` that follows one the owner listed in `grants_held`: its `session`
@@ -527,7 +542,7 @@ impl Mailbox {
         s(&e["kind"]) == "grant"
             && !self.introductions.contains_key(session)
             && !self.introductions_sent.iter().any(|x| x == session)
-            && self.grants_held.iter().any(|(id, from)| id == session && *from == issuer(e["sender_identity"].as_str().unwrap_or("")))
+            && self.holds(session, e["sender_identity"].as_str().unwrap_or(""))
     }
 
     /// Enter grant `id`, issued by `from`, as the latest of those held. An id held already keeps one entry.
@@ -539,6 +554,12 @@ impl Mailbox {
         self.grants_held.push((id, issuer(from)));
         let over = self.grants_held.len().saturating_sub(GRANTS_HELD_KEPT);
         self.grants_held.drain(..over);
+    }
+
+    /// Enter the grant a `first_contact` event carries, by its own id, with the identity its signer acts for.
+    fn enter(&mut self, e: &Value) {
+        let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("").to_string();
+        self.hold_grant(id, e["sender_identity"].as_str().unwrap_or(""));
     }
 
     /// Whether a first-contact deposit (the `first_contact` event's object) is the answer to an introduction the owner
@@ -577,8 +598,8 @@ impl Mailbox {
     /// contact token the host found valid), are outside both counts and do not give way. An unknown recipient is accepted
     /// without holding; what is held is held until the envelope expires (spec-gap 54).
     ///
-    /// `grant` is the carried grant's own id, which takes the place of the held grant it follows (M§5.7). Impl: a trace
-    /// gives one id, the event's, for the deposit and for the grant in it; a host gives both.
+    /// `grant` is the carried grant's own id, the one entered in `grants_held` (M§5.7): a trace gives one id, the
+    /// event's, for the deposit and for the grant in it; a host gives both.
     fn first_contact(&mut self, e: &Value) -> Vec<Value> {
         let recipient = s(&e["recipient"]);
         let kind = s(&e["kind"]);
@@ -586,19 +607,35 @@ impl Mailbox {
         // M§14.1 (spec-gap 81): a grant answering an introduction the owner sent is the reply it asked for — not
         // metered, and the entry is consumed: one introduction, one answer. Any other grant is an unsolicited write
         // into the mailbox and takes the introduction budget below.
+        //
+        // M§4.4 (2.0, spec-gap 241): the inbox does not bound what an existing contact sends, so the quota does: a follower
+        // or one deposited again is counted, and refused past it with nothing changed, so its retry is solicited too
+        let answers = self.answers_introduction(e);
+        let contacts = !answers && (self.follows_held(e) || self.deposited_again(e));
+        if contacts && self.serves.contains(&s(&e["recipient"])) && self.over_quota(e) {
+            return Self::error(&e["from"], &e["id"], "mailbox.quota-exceeded");
+        }
         if self.follows_held(e) {
             // M§14.1 (2.0, spec-gap 241): what an existing contact sends. Its own id takes the entry's place, whether or
             // not the deposit is then held, so the grant that follows it is solicited in turn
             let session = e["session"].as_str().unwrap_or("");
             self.grants_held.retain(|(id, _)| id != session);
-            let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("").to_string();
-            self.hold_grant(id, e["sender_identity"].as_str().unwrap_or(""));
+            self.enter(e);
             counted = false;
-        } else if self.answers_introduction(e) {
+        } else if answers {
             // M§5.7 (spec-gap 239): an id listed both ways is one introduction, and its answer consumes both entries
             let session = e["session"].as_str().unwrap_or("");
-            self.introductions.remove(session);
+            let named = self.introductions.remove(session).is_some();
             self.introductions_sent.retain(|x| x != session);
+            // M§5.7 (2.0, spec-gap 241): the answer of the identity the introduction was sent to is a grant held from
+            // here on, whether or not the deposit is then held. An entry of `introductions_sent` alone "does not say
+            // whose answer was expected": the device lists that one
+            if named {
+                self.enter(e);
+            }
+            counted = false;
+        } else if self.deposited_again(e) {
+            // M§5.7 (2.0, spec-gap 241): the entries stay as its first deposit left them, and it is stored as any other
             counted = false;
         }
         let (now, window, limit) = (self.now, self.intro_window, self.intro_limit);
@@ -635,6 +672,10 @@ impl Mailbox {
         if let Some(it) = self.items.last_mut() {
             it.expires_at = e["expires_at"].as_i64();
             it.counted = Some(if counted { recipient } else { String::new() });
+            // M§4.4 (2.0, spec-gap 241): never both, so an item that gives way is never one the quota counts
+            if contacts {
+                it.size = e["size"].as_i64().unwrap_or(0);
+            }
         }
         let mut out = vec![json!({"accepted": {"to": e["from"], "in_reply_to": e["id"], "cursor": c}})];
         out.extend(pushes);
@@ -883,6 +924,21 @@ impl Mailbox {
             }
         }
         self.revoked.extend(e["revoked_grants"].as_array().into_iter().flatten().map(s));
+        // M§5.7 (2.0, spec-gap 241): what the owner's lists held of an identity it no longer keeps as a contact goes, before
+        // this message's own lists are added; nothing is kept of the drop
+        for dropped in e["dropped_contacts"].as_array().into_iter().flatten().map(s) {
+            let by = issuer(&dropped);
+            self.grants_held.retain(|(_, from)| *from != by);
+            // an id listed both ways is one introduction: its entry of `introductions_sent` goes with it
+            let (introductions, sent) = (&mut self.introductions, &mut self.introductions_sent);
+            introductions.retain(|id, to| {
+                let stays = *to != dropped;
+                if !stays {
+                    sent.retain(|x| x != id);
+                }
+                stays
+            });
+        }
         for id in e["introductions_sent"].as_array().into_iter().flatten().map(s) {
             if !self.introductions_sent.contains(&id) {
                 self.introductions_sent.push(id);
@@ -1188,6 +1244,13 @@ mod tests {
                "expires_at": 2000})
     }
 
+    /// As [`follow`], a grant with an id of its own that was not deposited before.
+    fn another(session: &str, from: &str) -> Value {
+        let mut e = follow(session, from);
+        e["grant"] = json!("another");
+        e
+    }
+
     #[test]
     fn listing_again_and_again_keeps_a_bounded_list() {
         let mut m = mailbox();
@@ -1223,7 +1286,49 @@ mod tests {
         assert!(!m.answers_introduction(&follow("g0", A)), "it answers no introduction (W§5.1)");
         let out = m.step(&json!({"first_contact": follow("g0", A)}));
         assert!(out[0]["accepted"]["cursor"].is_string(), "{out:?}");
-        assert!(m.solicited(&follow("next", A)) && !m.solicited(&follow("deposit", A)) && !m.solicited(&follow("g0", A)));
+        assert!(m.solicited(&another("next", A)) && !m.solicited(&another("deposit", A)) && !m.solicited(&another("g0", A)));
+    }
+
+    #[test]
+    fn the_answer_to_an_introduction_is_held_when_the_entry_says_whose_it_is() {
+        let mut m = mailbox();
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": A}], "introductions_sent": ["i", "j"]}}));
+        m.step(&json!({"first_contact": follow("i", A)}));
+        assert!(m.solicited(&another("next", A)) && !m.solicited(&another("next", B)) && !m.solicited(&another("deposit", A)));
+        let mut answer = follow("j", A);
+        answer["grant"] = json!("other");
+        m.step(&json!({"first_contact": answer}));
+        assert!(!m.solicited(&another("other", A)), "nobody was named");
+    }
+
+    #[test]
+    fn a_dropped_contacts_entries_go_however_long_its_identity() {
+        let mut m = mailbox();
+        let long = format!("did:key:z{}", "a".repeat(1000));
+        list(&mut m, &long, 0..2);
+        list(&mut m, A, 2..3);
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": long}, {"id": "j", "to": A}]}}));
+        // one listed in the same message is entered after the drop
+        m.step(&json!({"config": {"id": "c", "device": "d", "dropped_contacts": [long], "grants_held": [{"id": "g9", "from": long}]}}));
+        assert!(!m.solicited(&follow("g0", &long)) && !m.solicited(&follow("g1", &long)) && !m.solicited(&follow("i", &long)));
+        // an id listed both ways is one introduction, and goes with it; one listed by its id alone says nothing of whom
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": long}], "introductions_sent": ["i", "k"]}}));
+        m.step(&json!({"config": {"id": "c", "device": "d", "dropped_contacts": [long], "grants_held": [{"id": "g9", "from": long}]}}));
+        assert!(!m.solicited(&follow("i", &long)) && m.solicited(&follow("k", &long)));
+        assert!(m.solicited(&follow("g9", &long)) && m.solicited(&follow("g2", A)) && m.solicited(&follow("j", A)));
+    }
+
+    #[test]
+    fn a_grant_deposited_again_changes_no_entry() {
+        let mut m = mailbox();
+        list(&mut m, A, 0..1);
+        for _ in 0..3 {
+            let out = m.step(&json!({"first_contact": follow("g0", A)}));
+            assert!(out[0]["accepted"]["cursor"].is_string(), "{out:?}");
+            assert_eq!(m.grants_held, [("next".to_string(), A.to_string())]);
+        }
+        assert!(!m.solicited(&follow("g0", B)), "the same id from another identity is another grant");
+        assert!(!m.answers_introduction(&follow("g0", A)), "it wakes as a follower does (W§5.1)");
     }
 
     #[test]

@@ -1876,7 +1876,7 @@ function heldGrantFrames() {
 }
 
 /** Hand the messaging device the grants the calling engine holds: one from each identity to present (M§14.2), and all of
- *  them, for it to list at our mailbox those that did not come through it (M§5.7 `grants_held`, spec-gap 241). */
+ *  them, for it to list at our mailbox (M§5.7 `grants_held`, spec-gap 241). */
 function giveHeldGrants() {
   if (!messenger) return;
   messenger.set_grants(heldGrantFrames());
