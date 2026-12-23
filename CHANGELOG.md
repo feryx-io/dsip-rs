@@ -49,6 +49,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
   - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
+- **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
+  state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
+  hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
+  after it. Now the configuration holds for every owner, configured or enrolled, for the first contact of those not served
+  here, and for every hub, a state of an earlier release included.
+  - A lowered first-contact limit removes nothing by itself: what is held stays until the next introduction needs the
+    room, and then the oldest go until the bound is kept to. With `inbox_cap` 0 nothing new is held, and what is held
+    stays for its owner. A shorter `mls_retention` counts for what a hub has queued already, as M§6.5 has it: a member
+    that has acknowledged nothing for longer loses its queues when the hub's clock next runs.
+  - `admit` is as it was: the owner's, set with `mailbox-config` (M§5.7), and the configured one is what a new owner
+    starts with. An owner served before a change of the configured one keeps what it had (Impl: a state does not say
+    whether the owner chose it).
+  - `retry_after` of a sender over a limit that was lowered says when there is room for it again.
+  - **Before updating, check these settings**: one changed since the mailbox first ran takes effect with this release.
+  - `dsip-messaging`: `Mailbox::set_limits`, `Hub::set_retention`.
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
