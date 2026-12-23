@@ -32,6 +32,9 @@ try {
   check('a new device is delegated for 30 days, and nothing is due', fresh.expires_at - fresh.issued_at === D_DELEGATION && !fresh.due && !fresh.over_bound && fresh.can_renew, JSON.stringify(fresh));
   check('nothing is renewed before half its lifetime', (await page.evaluate(() => window.dsip.renewDelegation())) === false);
 
+  // a delegation's times are whole seconds and its signature is deterministic: one renewed within the second the
+  // first was issued in is that same delegation, which the leaf already carries. Renew in a later second.
+  await sleep(1100);
   // sixteen days on: past half its lifetime
   const old = await page.evaluate(() => window.dsip.backdateDelegation(16));
   const aged = await page.evaluate(() => window.dsip.delegationStatus());

@@ -3004,7 +3004,8 @@ function renderMessages() {
       identity = JSON.parse(redelegate(JSON.stringify(identity), now() - days * 86400));
       await store.set(key('identity'), identity);
       engine?.ep.set_delegation(identity.delegation);
-      messenger?.set_delegation(identity.delegation);
+      // not given to the messenger: its leaves keep the delegation they have, so the only Update that follows is
+      // the one for the renewal under test (an aged delegation would itself be a renewal to the messenger)
       return identity.delegation;
     },
     isRecorder: () => !!messenger?.is_recorder(),
