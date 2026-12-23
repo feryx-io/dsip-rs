@@ -10,15 +10,18 @@
 //! one entry however often it is listed; one listed after its follower reached the mailbox is entered anew, beside the
 //! follower, for the same identity. One that a later grant held follows is not listed any more.
 //!
+//! `dropped_contacts` (M§5.7) goes the same way: when the user blocks an identity the mailbox is told to drop its entries,
+//! and nothing of a blocked identity is listed.
+//!
 //! Impl: a list goes in a `mailbox-config` of its own, one at a time. A mailbox from before `grants_held` refuses the
 //! whole message (`schema-invalid`), and then nothing else the device configures is refused with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// How many grants one `mailbox-config` lists.
+/// How many grants one `mailbox-config` lists, and how many identities one drops.
 ///
 /// Spec: M§5.7 (2.0, spec-gap 241).
 pub const GRANTS_LISTED_MAX: usize = 256;
@@ -47,73 +50,117 @@ struct Entry {
     followed: bool,
 }
 
+/// What one `mailbox-config` says of the grants held.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Told {
+    /// `grants_held`, with these ids.
+    Listed(Vec<String>),
+    /// `dropped_contacts`: these identities.
+    Dropped(Vec<String>),
+}
+
 /// The grants held, by id, and what the mailbox knows of them. Kept with the device's state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HeldGrants {
     #[serde(default)]
     grants: BTreeMap<String, Entry>,
-    /// When the mailbox last refused a list.
+    /// When the mailbox last refused a list, or a drop.
     #[serde(default)]
     refused_at: Option<i64>,
+    /// The blocked identities whose entries the mailbox has dropped.
+    #[serde(default)]
+    dropped: BTreeSet<String>,
+}
+
+/// The first of `items` that go in one message: at most [`GRANTS_LISTED_MAX`], their identities (`of`) in [`LIST_BYTES`].
+fn part<T>(items: impl Iterator<Item = T>, of: impl Fn(&T) -> usize) -> Vec<T> {
+    let mut bytes = 0;
+    items
+        .take(GRANTS_LISTED_MAX)
+        .take_while(|i| {
+            let first = bytes == 0;
+            bytes += of(i);
+            first || bytes <= LIST_BYTES
+        })
+        .collect()
 }
 
 impl HeldGrants {
     /// Hold `compact`, a signed grant `from` issued, whichever way it came. One held already is not listed again, nor is
     /// the grant that it follows. Something that is not a grant with an id is passed over: it could not be listed.
-    pub fn hold(&mut self, from: &str, compact: &str) {
+    /// Whether it was held already.
+    pub fn hold(&mut self, from: &str, compact: &str) -> bool {
         let payload: Option<Value> = compact.split('.').nth(1).and_then(dsip_core::b64::decode).and_then(|b| serde_json::from_slice(&b).ok());
-        let Some(p) = payload.filter(|p| p["type"] == "grant") else { return };
-        let (Some(id), Some(until)) = (p["id"].as_str().and_then(dsip_core::ulid::Ulid::parse), p["valid_until"].as_i64()) else { return };
+        let Some(p) = payload.filter(|p| p["type"] == "grant") else { return false };
+        let (Some(id), Some(until)) = (p["id"].as_str().and_then(dsip_core::ulid::Ulid::parse), p["valid_until"].as_i64()) else { return false };
         if let Some(g) = p["session"].as_str().filter(|s| *s != id.as_str()).and_then(|s| self.grants.get_mut(s)).filter(|g| g.from == from) {
             g.followed = true;
         }
+        if self.grants.get(id.as_str()).is_some_and(|g| g.from == from) {
+            return true;
+        }
         self.grants.entry(id.as_str().to_string()).or_insert(Entry { from: from.to_string(), until, known: false, followed: false });
+        false
+    }
+
+    /// The user's block list went from `before` to `now`. A newly blocked identity is dropped at the mailbox with the next
+    /// message, also when it refused the last one; what is still held of one no longer blocked is listed again.
+    pub fn blocked(&mut self, before: &BTreeSet<String>, now: &BTreeSet<String>) {
+        for identity in before.difference(now) {
+            self.dropped.remove(identity);
+            self.grants.values_mut().filter(|g| g.from == *identity).for_each(|g| g.known = false);
+        }
+        if now.difference(before).next().is_some() {
+            self.refused_at = None;
+        }
     }
 
     /// The mailbox knows none of the grants held: it lost what it held, released this identity, or is another one.
     pub fn forgotten(&mut self) {
         self.grants.values_mut().for_each(|g| g.known = false);
+        self.dropped.clear();
         self.refused_at = None;
     }
 
-    /// The next list for the mailbox at `now`, the oldest grants first: the ids, and the `grants_held` member. `None`
-    /// when it was told of every live grant held, or refused a list less than [`GRANTS_RETRY_S`] ago.
-    pub fn next_list(&mut self, now: i64) -> Option<(Vec<String>, Value)> {
+    /// What to tell the mailbox next at `now`, and the `mailbox-config` member that says it: first the `blocked`
+    /// identities it has not dropped, then the grants it does not know, the oldest first, none of a blocked identity.
+    /// `None` when it was told of all of them, or refused one less than [`GRANTS_RETRY_S`] ago.
+    pub fn next(&mut self, blocked: &BTreeSet<String>, now: i64) -> Option<(Told, Value)> {
         self.grants.retain(|_, g| g.until > now);
         // a clock set back does not hold a list off for longer
         if self.refused_at.is_some_and(|at| (at..at + GRANTS_RETRY_S).contains(&now)) {
             return None;
         }
-        let mut bytes = 0;
-        let list: Vec<(&String, &Entry)> = self
-            .grants
-            .iter()
-            .filter(|(_, g)| !g.known && !g.followed)
-            .take(GRANTS_LISTED_MAX)
-            .take_while(|(_, g)| {
-                let first = bytes == 0;
-                bytes += g.from.len();
-                first || bytes <= LIST_BYTES
-            })
-            .collect();
+        let drop = part(blocked.difference(&self.dropped).cloned(), String::len);
+        if !drop.is_empty() {
+            let member = json!({"dropped_contacts": drop});
+            return Some((Told::Dropped(drop), member));
+        }
+        let list = part(self.grants.iter().filter(|(_, g)| !g.known && !g.followed && !blocked.contains(&g.from)), |(_, g)| g.from.len());
         if list.is_empty() {
             return None;
         }
-        let ids = list.iter().map(|(id, _)| id.to_string()).collect();
-        Some((ids, list.iter().map(|(id, g)| json!({"id": id, "from": g.from})).collect()))
+        let member = json!({"grants_held": list.iter().map(|(id, g)| json!({"id": id, "from": g.from})).collect::<Vec<_>>()});
+        Some((Told::Listed(list.iter().map(|(id, _)| id.to_string()).collect()), member))
     }
 
-    /// The mailbox accepted the list naming `ids`.
-    pub fn listed(&mut self, ids: &[String]) {
-        for id in ids {
-            if let Some(g) = self.grants.get_mut(id) {
-                g.known = true;
+    /// The mailbox accepted `told`, `blocked` being the block list now: an identity unblocked since is not taken for
+    /// dropped, should it be blocked again.
+    pub fn accepted(&mut self, told: Told, blocked: &BTreeSet<String>) {
+        match told {
+            Told::Listed(ids) => {
+                for id in ids {
+                    if let Some(g) = self.grants.get_mut(&id) {
+                        g.known = true;
+                    }
+                }
             }
+            Told::Dropped(identities) => self.dropped.extend(identities.into_iter().filter(|i| blocked.contains(i))),
         }
         self.refused_at = None;
     }
 
-    /// The mailbox refused a list at `now`.
+    /// The mailbox refused a list, or a drop, at `now`.
     pub fn refused(&mut self, now: i64) {
         self.refused_at = Some(now);
     }
@@ -136,6 +183,54 @@ mod tests {
         format!("e30.{}.AA", dsip_core::b64::encode(p.to_string().as_bytes()))
     }
 
+    /// The next list, with nobody blocked: its ids, and the member.
+    fn next_list(h: &mut HeldGrants, now: i64) -> Option<(Vec<String>, Value)> {
+        match h.next(&BTreeSet::new(), now)? {
+            (Told::Listed(ids), member) => Some((ids, member["grants_held"].clone())),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn listed(h: &mut HeldGrants, ids: &[String]) {
+        h.accepted(Told::Listed(ids.to_vec()), &BTreeSet::new());
+    }
+
+    #[test]
+    fn a_blocked_identity_is_dropped_once_and_listed_again_when_unblocked() {
+        let of = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let (nobody, a) = (of(&[]), of(&["did:dsip:a"]));
+        let mut h = HeldGrants::default();
+        assert!(!h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 9 * GRANTS_RETRY_S)));
+        h.hold("did:dsip:b", &grant(&id(2), "x", NOW + 9 * GRANTS_RETRY_S));
+        assert!(h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 9 * GRANTS_RETRY_S)), "held already");
+        listed(&mut h, &[id(1), id(2)]);
+        h.refused(NOW);
+        // said at once, though the mailbox refused something today; a second refusal waits
+        h.blocked(&nobody, &a);
+        let (told, member) = h.next(&a, NOW).unwrap();
+        assert_eq!(member, json!({"dropped_contacts": ["did:dsip:a"]}));
+        h.refused(NOW);
+        assert!(h.next(&a, NOW + 1).is_none());
+        assert_eq!(h.next(&a, NOW + GRANTS_RETRY_S).unwrap().0, told);
+        h.accepted(told.clone(), &a);
+        // what it sends while blocked is not listed, nor is anything of it at a mailbox that lost its state
+        h.hold("did:dsip:a", &grant(&id(3), &id(1), NOW + 9 * GRANTS_RETRY_S));
+        let mut h: HeldGrants = serde_json::from_value(serde_json::to_value(&h).unwrap()).unwrap();
+        assert!(h.next(&a, NOW).is_none());
+        h.forgotten();
+        assert_eq!(h.next(&a, NOW).unwrap().0, told);
+        h.accepted(told.clone(), &a);
+        assert_eq!(h.next(&a, NOW).unwrap().0, Told::Listed(vec![id(2)]));
+        listed(&mut h, &[id(2)]);
+        // unblocked while a list or a drop is on its way: listed, and dropped again when blocked again
+        h.blocked(&a, &nobody);
+        h.accepted(told.clone(), &nobody);
+        assert_eq!(next_list(&mut h, NOW).unwrap().0, [id(3)]);
+        listed(&mut h, &[id(3)]);
+        h.blocked(&nobody, &a);
+        assert_eq!(h.next(&a, NOW).unwrap().0, told);
+    }
+
     #[test]
     fn a_long_list_is_split_and_each_part_is_listed_once() {
         let mut h = HeldGrants::default();
@@ -143,19 +238,19 @@ mod tests {
             h.hold("did:dsip:a", &grant(&id(n), "x", NOW + 60));
         }
         let mut sizes = vec![];
-        while let Some((ids, member)) = h.next_list(NOW) {
+        while let Some((ids, member)) = next_list(&mut h, NOW) {
             assert_eq!(member.as_array().unwrap().len(), ids.len());
             assert_eq!(ids[0], id(sizes.iter().sum()), "the oldest first");
             sizes.push(ids.len());
-            h.listed(&ids);
+            listed(&mut h, &ids);
         }
         assert_eq!(sizes, [256, 256, 88]);
         // held again, nothing is new; expired, nothing is left even for a mailbox that lost them
         h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 60));
-        assert!(h.next_list(NOW).is_none());
+        assert!(next_list(&mut h, NOW).is_none());
         h.forgotten();
-        assert_eq!(h.next_list(NOW).unwrap().0.len(), 256);
-        assert!(h.next_list(NOW + 60).is_none());
+        assert_eq!(next_list(&mut h, NOW).unwrap().0.len(), 256);
+        assert!(next_list(&mut h, NOW + 60).is_none());
     }
 
     #[test]
@@ -165,7 +260,7 @@ mod tests {
         for n in 0..5 {
             h.hold(&long, &grant(&id(n), "x", NOW + 60));
         }
-        assert_eq!(h.next_list(NOW).unwrap().0.len(), 2);
+        assert_eq!(next_list(&mut h, NOW).unwrap().0.len(), 2);
     }
 
     #[test]
@@ -174,20 +269,20 @@ mod tests {
         h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 60));
         // another identity's grant naming it replaces nothing
         h.hold("did:dsip:b", &grant(&id(2), &id(1), NOW + 60));
-        assert_eq!(h.next_list(NOW).unwrap().0, [id(1), id(2)]);
+        assert_eq!(next_list(&mut h, NOW).unwrap().0, [id(1), id(2)]);
         h.hold("did:dsip:a", &grant(&id(3), &id(1), NOW + 60));
-        assert_eq!(h.next_list(NOW).unwrap().0, [id(2), id(3)]);
-        h.listed(&[id(2), id(3)]);
-        assert!(h.next_list(NOW).is_none());
+        assert_eq!(next_list(&mut h, NOW).unwrap().0, [id(2), id(3)]);
+        listed(&mut h, &[id(2), id(3)]);
+        assert!(next_list(&mut h, NOW).is_none());
         // the followed ones said again, as by a calling engine that was not given the last: nothing new
         h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 60));
         h.hold("did:dsip:a", &grant(&id(3), &id(1), NOW + 60));
-        assert!(h.next_list(NOW).is_none());
+        assert!(next_list(&mut h, NOW).is_none());
         // not grants with an id: passed over
         for junk in ["", "a.b.c", &grant("01HZINVITEABC", "x", NOW + 60)] {
             h.hold("did:dsip:a", junk);
         }
-        assert!(h.next_list(NOW).is_none());
+        assert!(next_list(&mut h, NOW).is_none());
     }
 
     #[test]
@@ -196,11 +291,11 @@ mod tests {
         h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 10 * GRANTS_RETRY_S));
         h.refused(NOW);
         let mut h: HeldGrants = serde_json::from_value(serde_json::to_value(&h).unwrap()).unwrap();
-        assert!(h.next_list(NOW + GRANTS_RETRY_S - 1).is_none());
-        assert!(h.next_list(NOW + GRANTS_RETRY_S).is_some());
-        assert!(h.next_list(NOW - 1).is_some(), "a clock set back does not hold it off");
+        assert!(next_list(&mut h, NOW + GRANTS_RETRY_S - 1).is_none());
+        assert!(next_list(&mut h, NOW + GRANTS_RETRY_S).is_some());
+        assert!(next_list(&mut h, NOW - 1).is_some(), "a clock set back does not hold it off");
         // another mailbox is asked at once
         h.forgotten();
-        assert!(h.next_list(NOW).is_some());
+        assert!(next_list(&mut h, NOW).is_some());
     }
 }

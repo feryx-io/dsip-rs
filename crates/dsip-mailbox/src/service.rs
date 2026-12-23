@@ -1084,8 +1084,8 @@ impl Service {
                         // W§5.1: `message`, coalesced, never for `ephemeral`; "Whose call" (2.0, spec-gap 242): a
                         // device that asks so sleeps through an introduction, and a grant "that answers no
                         // introduction its owner sent".
-                        // Impl: a grant that follows a held grant (M§5.7, spec-gap 241) answers no introduction, so it
-                        // wakes no such device either, though it is solicited at the mailbox (M§14.1)
+                        // Impl: a grant that follows a held grant, or is deposited again (M§5.7, spec-gap 241), answers
+                        // no introduction, so it wakes no such device either, though it is solicited (M§14.1)
                         w.store(now_s(), owner, &class, answers, key);
                     }
                 }
@@ -2467,7 +2467,7 @@ fn dispatch(
                 return refused;
             }
             let mut e = json!({"id": id, "device": device});
-            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held"] {
+            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held", "dropped_contacts"] {
                 if let Some(v) = p.get(k) {
                     e[k] = v.clone();
                 }

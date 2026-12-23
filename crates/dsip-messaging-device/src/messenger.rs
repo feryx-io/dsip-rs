@@ -43,7 +43,7 @@ use dsip_endpoint::hello::{client_hello, verify_relay_hello, RelayHello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::IdentityKeys;
 use crate::commits::{self, Answer, Change, Synced};
-use crate::held_grants::HeldGrants;
+use crate::held_grants::{HeldGrants, Told};
 use crate::history::{self, Decision, Restored};
 use crate::receipts::{self, Emission};
 use crate::successors::{self, Converge, Create, Successors};
@@ -219,8 +219,8 @@ enum Pending {
     Config { fields: Value },
     /// An archive record deposited to our mailbox (M§12.2) with these fields; acknowledged, nothing else to do.
     Archive { fields: Value },
-    /// A `mailbox-config` listing these held grants (M§5.7, spec-gap 241), and nothing else.
-    HeldGrants { ids: Vec<String> },
+    /// A `mailbox-config` listing held grants, or dropping blocked contacts (M§5.7, spec-gap 241), and nothing else.
+    HeldGrants { told: Told },
     /// A Remove proposal of this device's leave (M§7.3): sequenced by the hub, nothing to merge.
     Proposal { gid: String },
 }
@@ -640,7 +640,11 @@ impl<S: Store> Messenger<S> {
         // knows none of them
         match serde_json::from_value(st["held_grants"].clone()) {
             Ok(held) => m.held = held,
-            Err(_) => m.grants_held.iter().for_each(|(from, grant)| m.held.hold(from, grant)),
+            Err(_) => {
+                for (from, grant) in &m.grants_held {
+                    m.held.hold(from, grant);
+                }
+            }
         }
         if m.moved_from.is_some() {
             m.held.forgotten();
@@ -756,8 +760,8 @@ impl<S: Store> Messenger<S> {
         }
     }
 
-    /// The `mailbox-config` that lists held grants this mailbox does not know, if there are any to list, the device has
-    /// caught up, and no list is waiting for its answer.
+    /// The `mailbox-config` that drops the blocked contacts this mailbox has not dropped, or lists the held grants it does
+    /// not know, if there are any, the device has caught up, and no such message is waiting for its answer.
     ///
     /// Spec: M§5.7 (2.0, spec-gap 241). Impl: after a sync was answered through to its end, not at the binding: by then
     /// the mailbox serves the identity, has said when it lost what it held, and has delivered the grants it stored.
@@ -765,18 +769,22 @@ impl<S: Store> Messenger<S> {
         if !self.caught_up || self.pending.iter().any(|(_, p)| matches!(p, Pending::HeldGrants { .. })) {
             return None;
         }
-        let (ids, list) = self.held.next_list(now)?;
-        let env = wire::message(&self.keys.device, "mailbox-config", &self.mailbox.0, now, wire::TTL_S,
-            json!({"subject": self.keys.identity, "grants_held": list}));
-        self.pending.insert(wire::payload_of(&env).map(|p| s_of(&p["id"])).unwrap_or_default(), Pending::HeldGrants { ids });
+        let (told, mut fields) = self.held.next(&self.blocked, now)?;
+        fields["subject"] = json!(self.keys.identity);
+        let env = wire::message(&self.keys.device, "mailbox-config", &self.mailbox.0, now, wire::TTL_S, fields);
+        self.pending.insert(wire::payload_of(&env).map(|p| s_of(&p["id"])).unwrap_or_default(), Pending::HeldGrants { told });
         Some(Event::send(env.frame()))
     }
 
-    /// The mailbox refused the list of held grants it was sent: the next goes in a day
+    /// The mailbox refused the list of held grants, or of dropped contacts, it was sent: the next goes in a day
     /// ([`crate::held_grants::GRANTS_RETRY_S`]). Impl: said as a drop, not a refusal: nothing the user did was refused.
-    fn held_grants_refused(&mut self, reason: &str, now: i64) -> Event {
+    fn held_grants_refused(&mut self, told: &Told, reason: &str, now: i64) -> Event {
         self.held.refused(now);
-        Event::Drop { drop: format!("the list of held grants (M§5.7): {reason}; the next in {} h", crate::held_grants::GRANTS_RETRY_S / 3600) }
+        let what = match told {
+            Told::Listed(_) => "held grants",
+            Told::Dropped(_) => "dropped contacts",
+        };
+        Event::Drop { drop: format!("the list of {what} (M§5.7): {reason}; the next in {} h", crate::held_grants::GRANTS_RETRY_S / 3600) }
     }
 
     /// The signed grant held from `identity` (compact), as received through the mailbox or set with
@@ -1257,9 +1265,18 @@ impl<S: Store> Messenger<S> {
     }
 
     /// The owner's block list, by identity (M§7.5, spec-gap 226: an introduction from a blocked identity is never
-    /// answered of the device's own accord). Replaces the list held.
+    /// answered of the device's own accord). Replaces the list held; the same list again changes nothing.
+    ///
+    /// The mailbox is told to drop the contacts newly blocked (`mailbox-config` `dropped_contacts`), on the next
+    /// [`Messenger::tick`] once the device has caught up, and again until it accepted: what they send next is first contact
+    /// there. Grants of a blocked identity are not listed; those still held when it is unblocked are, again. The host says
+    /// the list on each of the identity's devices: one that was not told goes on listing.
+    ///
+    /// Spec: M§5.7 (2.0, spec-gap 241).
     pub fn set_blocked(&mut self, identities: &[String]) {
-        self.blocked = identities.iter().cloned().collect();
+        let now = identities.iter().cloned().collect();
+        self.held.blocked(&self.blocked, &now);
+        self.blocked = now;
     }
 
     /// Whether a grant from `from` is held whose `valid_until` is after `at` (§19.4).
@@ -3060,8 +3077,8 @@ impl<S: Store> Messenger<S> {
             Pending::PersonalReady { .. } => {}
             Pending::KeyPackages { count } => out.push(Ui::KeyPackagesUploaded { count }.into()),
             Pending::Config { .. } => {}
-            Pending::HeldGrants { ids } => {
-                self.held.listed(&ids);
+            Pending::HeldGrants { told } => {
+                self.held.accepted(told, &self.blocked);
                 out.extend(self.list_held_grants(now)); // M§5.7: at most 256 a message, one at a time
             }
             Pending::Archive { .. } => out.push(Ui::Archived { duplicate: p["duplicate"].as_bool() }.into()),
@@ -3075,12 +3092,15 @@ impl<S: Store> Messenger<S> {
         let reason = s_of(&p["reason"]);
         let id = s_of(&p["in_reply_to"]);
         // Impl: a mailbox names no request when it refuses a message's shape, which it does of a list of held grants when
-        // it is from before `grants_held`. While such a list waits, that refusal is taken as its answer.
+        // it is from before `grants_held` and `dropped_contacts`. While such a list waits, that refusal is taken as its answer.
         if id.is_empty() && p["detail"] == "schema-invalid" {
-            let list = self.pending.iter().find(|(_, p)| matches!(p, Pending::HeldGrants { .. })).map(|(id, _)| id.clone());
-            if let Some(list) = list {
-                self.pending.remove(&list);
-                out.push(self.held_grants_refused("schema-invalid", now));
+            let list = self.pending.iter().find_map(|(id, p)| match p {
+                Pending::HeldGrants { told } => Some((id.clone(), told.clone())),
+                _ => None,
+            });
+            if let Some((id, told)) = list {
+                self.pending.remove(&id);
+                out.push(self.held_grants_refused(&told, "schema-invalid", now));
                 return out;
             }
         }
@@ -3173,7 +3193,7 @@ impl<S: Store> Messenger<S> {
             Pending::PersonalReady { .. } => {}
             Pending::KeyPackages { .. } => out.push(Event::refused(format!("key packages: {reason}"))),
             Pending::Config { .. } => out.push(Event::refused(format!("mailbox-config: {reason}"))),
-            Pending::HeldGrants { .. } => out.push(self.held_grants_refused(&reason, now)),
+            Pending::HeldGrants { told } => out.push(self.held_grants_refused(&told, &reason, now)),
             Pending::Archive { .. } => out.push(Event::refused(format!("archive record: {reason}"))),
         }
         out
@@ -4429,7 +4449,12 @@ impl<S: Store> Messenger<S> {
                                           profile: req.profile, profile_cards: req.profile_cards }.into()];
             }
             first_contact::Received::Grant(g) => {
-                self.held.hold(&g.from, &g.envelope); // M§5.7: listed at the mailbox, however it came
+                // M§5.7: listed at the mailbox, however it came. One held already was deposited again: "a device that
+                // holds the grant already ignores the copy"
+                if self.held.hold(&g.from, &g.envelope) {
+                    self.grants_held.entry(g.from).or_insert(g.envelope);
+                    return vec![];
+                }
                 self.grants_held.insert(g.from.clone(), g.envelope);
                 return vec![Ui::Granted { by: g.from, scope: g.scope, request: g.request, profile: g.profile,
                                           profile_sent: g.profile_sent, profile_cards: g.profile_cards }.into()];

@@ -329,6 +329,118 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// Stop the messenger and the mailbox `from`, and start both again from what they kept, the mailbox as `to`.
+async fn restarted(w: &World, mx: Messenger<MemoryStore>, host: &mut Said, from: &str, to: &str) -> (MailboxServer, Messenger<MemoryStore>) {
+    let state = mx.engine().state();
+    drop(mx);
+    copy_dir(&w.dir.join(from), &w.dir.join(to));
+    let (server, uri) = served(w, to, 1).await;
+    let mut mx = messenger(w, (server.did().to_string(), uri), &state);
+    mx.connect(host).await.unwrap();
+    mx.sync(host, true).await.unwrap();
+    run(&mut mx, host, 800).await;
+    (server, mx)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_contacts_next_grant_is_first_contact_until_it_is_unblocked() {
+    let w = world("blocked");
+    let (server, uri) = served(&w, "one", 1).await;
+    let hub = server.did().to_string();
+    let me = w.id.meta.identity.clone();
+    let (bob, carol) = (keys(), keys());
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    let (hers, also) = grant(&carol, &me, &wire::new_id(now_s()));
+    let held = [(bob.identity.did(), relayed), (carol.identity.did(), also)];
+    mx.engine_mut().note_grants(&held);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    // an introduction to Bob is out too: its entry goes with the grants'
+    mx.engine_mut().hold_key_record(&bob.identity.record_b64());
+    let intro = mx.engine_mut().introduce(&bob.identity.did(), "lunch?", false, now_s() as f64).unwrap();
+    mx.send_frame(&mut host, &intro.send).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+
+    let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
+    let (his, envelope) = grant(&bob, &me, &his);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    run(&mut mx, &mut host, 500).await;
+    assert_eq!(host.granted, 1);
+
+    mx.engine_mut().set_blocked(&[bob.identity.did()]);
+    run(&mut mx, &mut host, 500).await;
+    // what Bob sends next is counted, then limited; Carol's passes
+    let (next, envelope) = grant(&bob, &me, &his);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &intro.id).1).await, limited());
+    let (hers, envelope) = grant(&carol, &me, &hers);
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+
+    // after a restart of each side, with the calling side saying all it holds again, nothing of Bob's is listed
+    drop((b, c));
+    let (server, mut mx) = restarted(&w, mx, &mut host, "one", "two").await;
+    mx.engine_mut().note_grants(&held);
+    run(&mut mx, &mut host, 500).await;
+    let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
+    let (hers, envelope) = grant(&carol, &me, &hers);
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+
+    // unblocked, the latest of his she holds is listed again
+    mx.engine_mut().set_blocked(&[]);
+    run(&mut mx, &mut host, 500).await;
+    let (next, envelope) = grant(&bob, &me, &next);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    run(&mut mx, &mut host, 500).await;
+
+    // blocked while the mailbox is away: it is told at the next binding
+    mx.lost_connection();
+    mx.engine_mut().set_blocked(&[bob.identity.did()]);
+    drop((b, c));
+    let (server, _mx) = restarted(&w, mx, &mut host, "two", "three").await;
+    let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(true));
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_deposited_again_is_stored_and_the_device_ignores_the_copy() {
+    let w = world("again");
+    let (server, uri) = served(&w, "one", 1).await;
+    let hub = server.did().to_string();
+    let me = w.id.meta.identity.clone();
+    let (bob, mallory) = (keys(), keys());
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    mx.engine_mut().note_grants(&[(bob.identity.did(), relayed)]);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    // the budget is spent by someone else
+    let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &his).1).await, Ok(true));
+    run(&mut mx, &mut host, 500).await;
+    assert_eq!(host.granted, 1);
+
+    // Bob's follower twice, as after a lost answer, and the one after it
+    let (next, envelope) = grant(&bob, &me, &his);
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    run(&mut mx, &mut host, 500).await;
+    assert_eq!(host.granted, 2, "one event for the two");
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, Ok(true));
+    run(&mut mx, &mut host, 500).await;
+    assert_eq!(host.granted, 3);
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// A front of `server` that answers a `mailbox-config` with `grants_held` as one from before spec-gap 241 does:
 /// `schema-invalid`, naming no request. Everything else passes. Returns its URI, and every `mailbox-config` seen.
 async fn from_before(w: &World, server: MailboxServer, key: KeyPair) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
@@ -355,7 +467,7 @@ async fn from_before(w: &World, server: MailboxServer, key: KeyPair) -> (String,
                             if p["type"] == "mailbox-config" {
                                 configs.lock().unwrap().push(p.clone());
                             }
-                            if p.get("grants_held").is_some() {
+                            if p.get("grants_held").is_some() || p.get("dropped_contacts").is_some() {
                                 let to = p["from"].as_str().unwrap();
                                 let e = wire::error(&key, to, now_s(), None, "transport.routing-refused", Some("schema-invalid"));
                                 client.send(Ws::Text(e.frame().into())).await.unwrap();
@@ -412,6 +524,13 @@ async fn a_mailbox_that_does_not_take_the_list_refuses_nothing_else() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 1000).await;
     assert_eq!(lists().len(), 1);
+    // a contact blocked is said once too, and refused alone
+    mx.engine_mut().set_blocked(&[bob.identity.did()]);
+    run(&mut mx, &mut host, 1000).await;
+    assert_eq!(configs.lock().unwrap().iter().filter(|c| c.get("dropped_contacts").is_some()).count(), 1);
+    assert_eq!((lists().len(), host.refused.len()), (1, 2), "{:?}", host.refused);
+    assert!(host.refused[1].contains("dropped contacts"), "{:?}", host.refused);
+    assert!(mx.engine().settled());
     // the introduction is listed: Carol's answer passes when the inbox's budget is spent
     let (mut c, mut m) = (bind(&server, &carol).await, bind(&server, &mallory).await);
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, Ok(true));

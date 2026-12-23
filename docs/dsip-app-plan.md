@@ -94,8 +94,13 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   - the messenger's clock, `Messenger::tick` once a second, and its `sync` after connecting, as before: the lists go out
     on them, each in a `mailbox-config` of its own. Nothing is to be sent or retried by the app;
   - `set_grants` as before, for the one grant of each identity that is presented to its mailbox (M§14.2);
-  - a `drop` event that names the list of held grants comes from a mailbox not updated yet: log it, show nothing. The
-    messenger sends the list again a day later. Mailboxes are updated before the app that lists.
+  - blocking: `mx.engine_mut().set_blocked(&identities)` with the whole block list, at start and whenever it changes, on
+    each of the identity's devices. The messenger has its mailbox drop what it held of a blocked contact
+    (`dropped_contacts`), and lists nothing of it until it is unblocked. It hides nothing: messages, calls and requests
+    of a blocked identity are the app's to refuse or not show;
+  - a `drop` event that names the list of held grants or of dropped contacts comes from a mailbox not updated yet: log
+    it, show nothing. The messenger sends it again a day later. Until then the introduction such a mailbox still holds
+    an entry for is answered outside the limits, once. Mailboxes are updated before the app that lists.
 - **A2. The running client (`dsip-app` crate).** The app as a long-lived thing, as Anvil's `anvil-app` is: it owns
   the identity, a `dsip-phone` and a `dsip-messenger`, keeps the state a screen shows (identity, devices, contacts and
   their grants, conversations, calls, presence, settings), and publishes every change on one stream. Commands go in;
