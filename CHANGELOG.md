@@ -9,6 +9,31 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The answer to an introduction is the introduced identity's** (§19.4 "Outcomes", M§5.7, M§14.1, DSIP spec-gap
+  239). `dsip-session`: a `grant` whose `session` names an introduction this endpoint sent answers it only when its
+  signer acts for the identity the introduction was sent to (its `to`, or the identity the device in `to` acts
+  for). From any other signer it names nothing (`drop unknown-introduction` unless it follows a grant held from
+  that signer) and the request stays pending. Before, any signer's grant naming the introduction was held and
+  ended the request. A `reject` already had this rule (spec-gap 217).
+  - `dsip-endpoint`: `Core::hold_grant` leaves an introduction the engine sent to the engine's rule: a grant
+    naming it from another identity is not held and the request stays pending. Before, it was held and the
+    request ended. A grant naming no introduction of the engine's is held as before.
+  - `dsip-messaging` (`Mailbox`): `mailbox-config` takes `introductions: [{id, to}]`, durable like
+    `introductions_sent`. A `grant` deposit whose `session` is such an `id` is solicited only when its sender
+    identity is that `to` (compared as strings), and consumes the entry; from another identity it is an
+    unsolicited grant, counted and limited, and the entry stays. An id listed both ways is held to its `to`, and
+    its answer consumes both entries. `Mailbox::solicited` says whether a first-contact deposit is such an answer.
+  - `dsip-mailbox`: the service passes `introductions` to the owner's mailbox. A solicited grant for an identity
+    the service serves is no longer counted by the service-wide first-contact budget (per sender and per
+    recipient inbox) either. Before, that budget counted every first-contact deposit, so a solicited grant was
+    refused `policy.rate-limited` once its sender or the recipient's inbox was over it.
+  - `dsip-messaging-device`: `Messenger::introduce`, `introduce_with_card` and `introduce_successor` return a
+    `mailbox-config` that lists the introduction as `introductions: [{id, to}]`. Before, `introductions_sent:
+    [id]`. `dsip-wasm` and the browser client send what the Messenger returns. A mailbox that does not know the
+    member refuses that `mailbox-config` (`schema-invalid`, in an `error` that names no request): the introduction
+    is still deposited, its answer is an unsolicited grant there, and the device sends the `mailbox-config` again
+    at each binding until a mailbox accepts it.
+  - `spec/` moves to the DSIP commit with the spec-gap 239 vectors (3,047).
 - **A `subscribe` is answered by the classes its authority serves** (§9.3, DSIP spec-gap 238). `dsip-broadcast`
   (`Authority`, and so `dsip-relay`): the classes served are `presence` and `publication`; any other entry of
   `events` contributes nothing: it admits nothing, caps nothing and has no body. A `subscribe` is admitted when it

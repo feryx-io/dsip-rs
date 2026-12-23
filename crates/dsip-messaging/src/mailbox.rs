@@ -2,7 +2,8 @@
 //!
 //! Spec: M§4.4 (`sync` retains; `queue` deletes once every registered device has acknowledged),
 //! M§5.4 (cursors, pagination, live push), M§5.5 (single-use KeyPackages, last resort, per-device
-//! bound), M§5.7 (configuration and grant revocation), M§6.6 (pending registration, bound, TTL,
+//! bound), M§5.7 (configuration and grant revocation; the introductions the owner sent, each answered by the
+//! identity it was sent to), M§6.6 (pending registration, bound, TTL,
 //! hub match), M§11.2 (ephemeral never stored), M§12.2 (archive first-wins, refused in `queue`),
 //! M§14.2 (first-contact authorization, `origin` on hub-forwarded welcomes), M§15.5 (unknown recipients),
 //! M§5.2 (forwarding an owner device's deposit to its group's hub), M§5.6 and M§8.4 (the blob endpoint —
@@ -125,6 +126,10 @@ pub struct Mailbox {
     /// Introductions the owner sent and has no answer for yet (`mailbox-config` `introductions_sent`, spec-gap 81).
     #[serde(default)]
     introductions_sent: Vec<String>,
+    /// Introductions the owner sent and has no answer for yet, each with the identity it was sent to
+    /// (`mailbox-config` `introductions`, M§5.7, spec-gap 239): id → that identity.
+    #[serde(default)]
+    introductions: BTreeMap<String, String>,
     /// Cursors stored and dropped since the host last saved them ([`Mailbox::changes`]): not state.
     #[serde(skip)]
     changes: Changes,
@@ -234,6 +239,7 @@ impl Mailbox {
             inbox_cap: ctx["inbox_cap"].as_u64().unwrap_or(16) as usize,
             intro_log: HashMap::new(),
             introductions_sent: Vec::new(),
+            introductions: BTreeMap::new(),
             changes: Changes::default(),
         }
     }
@@ -418,6 +424,25 @@ impl Mailbox {
         (c, pushes)
     }
 
+    /// Whether a first-contact deposit (the `first_contact` event's object) is the answer to an introduction the owner
+    /// listed: a `grant` whose `session` names one. For an introduction listed with the identity it was sent to
+    /// (`introductions`), only a grant of that identity is; from another identity it is unsolicited and the entry
+    /// stays for the answer. An id listed both ways is held to that identity. The two identities are compared as the
+    /// strings they are. Nothing is consumed here.
+    ///
+    /// Spec: M§5.7, M§14.1 (spec-gaps 81, 239), core §19.4 (the answer to an introduction is the introduced
+    /// identity's).
+    pub fn solicited(&self, e: &Value) -> bool {
+        if s(&e["kind"]) != "grant" {
+            return false;
+        }
+        let session = e["session"].as_str().unwrap_or("");
+        match self.introductions.get(session) {
+            Some(to) => *to == s(&e["sender_identity"]),
+            None => self.introductions_sent.iter().any(|x| x == session),
+        }
+    }
+
     /// Spec: core §19.4 carried to mailboxes. Impl (spec-gap 54): rate-limited per sender identity and per recipient
     /// inbox; an unknown recipient or a full inbox is accepted without holding (indistinguishable from delivery); held
     /// until the envelope expires.
@@ -426,11 +451,12 @@ impl Mailbox {
         // M§14.1 (spec-gap 81): a grant answering an introduction the owner sent is the reply it asked for — not
         // metered, and the entry is consumed: one introduction, one answer. Any other grant is an unsolicited write
         // into the mailbox and takes the introduction budget below.
-        if s(&e["kind"]) == "grant" {
-            if let Some(i) = e["session"].as_str().and_then(|id| self.introductions_sent.iter().position(|x| x == id)) {
-                self.introductions_sent.remove(i);
-                keys.clear();
-            }
+        if self.solicited(e) {
+            // M§5.7 (spec-gap 239): an id listed both ways is one introduction, and its answer consumes both entries
+            let session = e["session"].as_str().unwrap_or("");
+            self.introductions.remove(session);
+            self.introductions_sent.retain(|x| x != session);
+            keys.clear();
         }
         let (now, window) = (self.now, self.intro_window);
         for k in &keys {
@@ -699,6 +725,10 @@ impl Mailbox {
             if !self.introductions_sent.contains(&id) {
                 self.introductions_sent.push(id);
             }
+        }
+        // M§5.7 (spec-gap 239): added to what the mailbox holds, each id with the identity it was sent to
+        for i in e["introductions"].as_array().into_iter().flatten() {
+            self.introductions.insert(s(&i["id"]), s(&i["to"]));
         }
         let mut out = vec![json!({"accepted": {"to": e["device"], "in_reply_to": e["id"]}})];
         for d in e["revoked_devices"].as_array().into_iter().flatten().map(s) {

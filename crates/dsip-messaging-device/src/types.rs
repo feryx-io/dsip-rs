@@ -289,7 +289,8 @@ pub struct Introduction {
     pub id: String,
     /// The compact envelope to deposit at the target's mailbox.
     pub envelope: String,
-    /// The `mailbox-config` telling this identity's own mailbox first.
+    /// The `mailbox-config` telling this identity's own mailbox first: the introduction's id and the identity it goes
+    /// to (M§5.7 `introductions`).
     pub send: String,
 }
 

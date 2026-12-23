@@ -2135,7 +2135,12 @@ fn dispatch(
                 // §19.4: the sender's budget is the service's, whoever the recipient is (an introduction for an identity
                 // not served here costs the same as one held): the drop box counts every first-contact deposit and
                 // refuses `policy.rate-limited` first; the recipient's own machine then holds what it accepts.
-                let gate = st.drop_box.step(&event);
+                //
+                // M§14.1 (spec-gaps 81, 239): a grant that answers an introduction the recipient listed, from the
+                // identity it was sent to when the entry names one, is the reply the owner asked for: it is not
+                // counted and not limited, here or at the owner's machine, which consumes the entry.
+                let solicited = st.owned.get(&to).is_some_and(|o| o.mailbox.solicited(&event["first_contact"]));
+                let gate = if solicited { vec![] } else { st.drop_box.step(&event) };
                 let emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
                 } else {
@@ -2297,7 +2302,7 @@ fn dispatch(
                 return refused;
             }
             let mut e = json!({"id": id, "device": device});
-            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent"] {
+            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions"] {
                 if let Some(v) = p.get(k) {
                     e[k] = v.clone();
                 }

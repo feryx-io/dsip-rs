@@ -1067,9 +1067,12 @@ impl Core {
     /// frame. Returns whether it is held, and what holding it emitted.
     ///
     /// Spec: §19.4 (the grantee holds the signed grant; one that follows a held grant replaces it, spec-gap 150), M§14.1,
-    /// P§6, P§12.3, P§12.4 (the keys of the two highest epochs per scope). Impl: a grant that follows none held is taken
-    /// as the answer to an introduction the host sent (the mailbox's `introductions_sent`, not the engine's); keys that do
-    /// not open are ignored (spec-gap 162).
+    /// P§6, P§12.3, P§12.4 (the keys of the two highest epochs per scope). An introduction this engine sent is
+    /// answered only by the identity it was sent to (§19.4, spec-gap 239): a grant naming it from anyone else is not
+    /// held, and the request stays pending. Impl: a grant that names no introduction of the engine's and follows none
+    /// held is taken as the answer to an introduction the host sent (one listed in its mailbox's `introductions`,
+    /// M§5.7, which admits that answer only from the identity it was sent to); keys that do not open are ignored
+    /// (spec-gap 162).
     pub fn hold_grant(&mut self, grant: &str, now: i64) -> Result<(bool, Vec<CoreEvent>)> {
         let compact = match Envelope::from_frame(grant) {
             Ok(e) => format!("{}.{}.{}", e.protected, e.payload, e.signature),
@@ -1091,12 +1094,17 @@ impl Core {
             .and_then(|raw| self.open_grant_keys(&raw));
         msg.presence_keys = opened.as_ref().map(|k| k.keys().cloned().collect());
         let session = msg.session.clone().unwrap_or_default();
-        if !self.ep.contacts.grants_held.contains_key(&session) {
+        // §19.4 (spec-gap 239): an introduction the engine sent keeps the identity it was sent to, and the engine
+        // judges the signer against it; only a session the engine does not know is the host's
+        let ours = self.ep.contacts.pending_sent.contains_key(&session);
+        if !ours && !self.ep.contacts.grants_held.contains_key(&session) {
             self.ep.contacts.pending_sent.insert(session.clone(), by.clone());
         }
         let mut out = self.tick(now)?;
         let em = self.ep.step(&Event::Recv { recv: msg });
-        self.ep.contacts.pending_sent.remove(&session);
+        if !ours {
+            self.ep.contacts.pending_sent.remove(&session);
+        }
         let held = self.ep.contacts.grants_held.contains_key(&id);
         if held {
             self.grant_frames.insert(id.clone(), compact.to_string());

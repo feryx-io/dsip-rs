@@ -4055,7 +4055,9 @@ impl<S: Store> Messenger<S> {
 
     /// An introduction to `target` asking permission to message (M§14.1), its purpose sealed to the key agreement key
     /// in `target`'s document (M§6.9) unless `plain`: the compact envelope the host deposits at `target`'s mailbox ([`Messenger::first_contact_frame`]), and the `mailbox-config` that tells this identity's own
-    /// mailbox first, so the grant that answers it is not rate-limited there (spec-gap 81).
+    /// mailbox first, so the grant that answers it is not rate-limited there (spec-gap 81). That `mailbox-config` lists
+    /// the introduction in `introductions`, with `target` as the identity whose grant is the answer (M§5.7, core
+    /// §19.4, spec-gap 239).
     pub fn introduce(&mut self, target: &str, purpose: &str, plain: bool, now: f64) -> Result<Introduction, Error> {
         self.introduce_with_card(target, purpose, plain, None, now)
     }
@@ -4115,7 +4117,8 @@ impl<S: Store> Messenger<S> {
         if envelope.len() > dsip_core::profile_card::introduction_cap(&p) {
             return Err(Error::from(format!("the introduction is {} bytes, over its cap (§19.4)", envelope.len())));
         }
-        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions_sent": [id]}), now);
+        // M§5.7 (spec-gap 239): listed with the identity it goes to, whose grant alone is the answer (§19.4)
+        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions": [{"id": id, "to": target}]}), now);
         Ok(Introduction { id, envelope, send: notice.frame() })
     }
 
