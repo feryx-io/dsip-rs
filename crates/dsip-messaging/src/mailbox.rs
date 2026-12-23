@@ -578,6 +578,14 @@ impl Mailbox {
         // M§14.1 (spec-gap 81): a grant answering an introduction the owner sent is the reply it asked for — not
         // metered, and the entry is consumed: one introduction, one answer. Any other grant is an unsolicited write
         // into the mailbox and takes the introduction budget below.
+        //
+        // M§4.4 (2.0, spec-gap 241): the inbox does not bound what an existing contact sends, so the quota does: a follower
+        // or one deposited again is counted, and refused past it with nothing changed, so its retry is solicited too
+        let answers = self.answers_introduction(e);
+        let contacts = !answers && (self.follows_held(e) || self.deposited_again(e));
+        if contacts && self.serves.contains(&s(&e["recipient"])) && self.over_quota(e) {
+            return Self::error(&e["from"], &e["id"], "mailbox.quota-exceeded");
+        }
         if self.follows_held(e) {
             // M§14.1 (2.0, spec-gap 241): what an existing contact sends. Its own id takes the entry's place, whether or
             // not the deposit is then held, so the grant that follows it is solicited in turn
@@ -585,7 +593,7 @@ impl Mailbox {
             self.grants_held.retain(|(id, _)| id != session);
             self.enter(e);
             keys.clear();
-        } else if self.answers_introduction(e) {
+        } else if answers {
             // M§5.7 (spec-gap 239): an id listed both ways is one introduction, and its answer consumes both entries
             let session = e["session"].as_str().unwrap_or("");
             let named = self.introductions.remove(session).is_some();
@@ -624,6 +632,9 @@ impl Mailbox {
         let (c, pushes) = self.store(&kind, "", None);
         if let Some(it) = self.items.last_mut() {
             it.expires_at = e["expires_at"].as_i64();
+            if contacts {
+                it.size = e["size"].as_i64().unwrap_or(0);
+            }
         }
         let mut out = vec![json!({"accepted": {"to": e["from"], "in_reply_to": e["id"], "cursor": c}})];
         out.extend(pushes);

@@ -41,13 +41,22 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
     `Messenger::note_grants`, every grant the calling engine holds; `set_grants` notes those it is given.
     `Messenger::release` takes `&mut self`.
+  - What an existing contact sends counts toward the owner's quota (M§4.4): a grant that follows a held one, or is
+    deposited again, is refused `mailbox.quota-exceeded` past it, with nothing changed, so its retry passes once there is
+    room. The answer to an introduction and unsolicited deposits are not counted, as before. Grants stored by an
+    earlier release count as 0 bytes (Impl); they are held no longer than their `expires_at`.
+  - `dsip-messenger`: `Messenger::deposit_grant` deposits a grant this identity issued and keeps one the mailbox could not
+    store, or that had no answer, with the device's state: deposited again on `tick` until its `expires_at` (Impl: a
+    mailbox takes the same envelope no longer), then `Output::GrantUndelivered`. Before, a host had to do this itself
+    with `first_contact_frame`, which stays. `dsip-messaging-device`: `grant_outbox`, `Messenger::queue_grant`,
+    `grants_due`, `grant_answered`, `grants_undelivered`.
   - The list goes in a `mailbox-config` of its own. So does `dropped_contacts`. A mailbox from before
     this refuses either (`schema-invalid`) and nothing else: the messenger says so as a `drop`, and sends the next a day
     later, or when another identity is blocked (Impl).
   - `dsip-endpoint`: `Core::held_grants`. `dsip-transport`: `Agent::held_grants`. `dsip-phone`: `Phone::held_grants`, the
     signed grants held, now and as they change. `dsip-wasm`: `Messenger.note_grants`; the browser client calls it.
   - **Order of deployment: mailboxes before clients.** A client that is first loses nothing but the lists.
-  - `spec/` moves to the DSIP commit with the spec-gap 241 vectors (3,179).
+  - `spec/` moves to the DSIP commit with the spec-gap 241 vectors (3,181).
 - **Which credential bundles a hints node keeps** (DHT Hints Profile §4, DSIP spec-gap 244). The bundle that the held,
   unexpired hint of a subject names is kept, whatever else arrives. One that no held hint names is kept 300 s from when
   it was put or stopped being named; there are at most four of those a subject, and a fifth takes the place of the one

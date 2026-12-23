@@ -441,6 +441,76 @@ async fn a_grant_deposited_again_is_stored_and_the_device_ignores_the_copy() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contacts_grant_refused_at_the_quota_is_delivered_when_there_is_room() {
+    let w = world("quota");
+    let bob = Identity::init(&w.dir.join("bob"), "Bob", None, None).unwrap();
+    let his = Keys { identity: bob.identity_key().unwrap().clone(), device: bob.device.clone(), delegation: bob.delegation.clone() };
+    let me = w.id.meta.identity.clone();
+    let (held, first) = grant(&his, &me, &wire::new_id(now_s()));
+    // room for one grant and a half
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("wss://127.0.0.1:{}/dsip", tcp.local_addr().unwrap().port());
+    let mut cfg = MailboxConfig::new(w.dir.join("one"), uri.replace("wss://", "https://").replace("/dsip", "/blobs"));
+    cfg.serve_any = Some(8);
+    cfg.quota_bytes = first.len() as i64 * 3 / 2;
+    let server = MailboxServer::open(cfg).unwrap();
+    let hub = server.did().to_string();
+    let (s, tls) = (server.clone(), w.tls.clone());
+    tokio::spawn(async move { s.serve_tls(tcp, tls).await });
+
+    // a mailbox in `queue` mode lets go of what her device has acknowledged (M§4.4)
+    let hers = Keys { identity: w.id.identity_key().unwrap().clone(), device: w.id.device.clone(), delegation: w.id.delegation.clone() };
+    {
+        let mut a = bind(&server, &hers).await;
+        let queue = wire::message(&hers.device, "mailbox-config", &hub, now_s(), wire::TTL_S, json!({"subject": me, "mode": "queue"}));
+        assert_eq!(answer(&mut a, &queue).await["type"], "accepted");
+    }
+    // Alice holds a grant of Bob's, and goes away
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri.clone()), &Value::Null);
+    mx.engine_mut().note_grants(&[(his.identity.did(), first)]);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    let state = mx.engine().state();
+    drop(mx);
+
+    // Bob's messenger finds her mailbox in her document
+    let mut doc = dsip_messenger::did_document(&me, w.id.identity_key().unwrap(), &hub, &uri);
+    doc["id"] = json!(me);
+    let file = w.dir.join("alice.json");
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let engine_identity = dsip_messenger::engine_identity(&bob.meta.identity, &bob.device, bob.identity_key().unwrap(), &bob.delegation, "Bob");
+    let engine = Engine::open(&engine_identity, &hub, &uri, MemoryStore::default(), &Value::Null, now_s() as f64).unwrap();
+    let cfg = Config { identity: bob.meta.identity.clone(), device: bob.device.clone(), delegation: bob.delegation.clone(), mailbox: (hub.clone(), uri.clone()),
+                       resolver_files: vec![file], ca: Some(w.cert.clone()), media_dir: w.dir.join("bobs"), host_key: "test".into() };
+    let mut bobs = Messenger::new(engine, cfg, vec![]).unwrap();
+    let mut said = Said::default();
+    let (second, envelope) = grant(&his, &me, &held);
+    assert!(bobs.deposit_grant(&said, &me, &envelope).await.unwrap(), "stored");
+    let (_, envelope) = grant(&his, &me, &second);
+    assert!(!bobs.deposit_grant(&said, &me, &envelope).await.unwrap(), "no room: kept");
+    run(&mut bobs, &mut said, 1500).await;
+    assert_eq!(bobs.engine().grants_due(now_s() as f64 + 20.0).len(), 1, "refused again, and still kept");
+
+    // Alice comes back, takes the first and acknowledges it: the second is accepted, and reaches her
+    let mut mx = messenger(&w, (hub.clone(), uri), &state);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 500).await;
+    assert_eq!(host.granted, 1);
+    mx.sync(&mut host, true).await.unwrap(); // its `ack_through` makes the room
+    for _ in 0..24 {
+        run(&mut bobs, &mut said, 250).await;
+        run(&mut mx, &mut host, 250).await;
+    }
+    assert_eq!(host.granted, 2);
+    assert!(bobs.engine().grants_due(now_s() as f64 + 20.0).is_empty(), "accepted once, not deposited again");
+    assert!(host.refused.is_empty() && said.refused.is_empty(), "{:?} {:?}", host.refused, said.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// A front of `server` that answers a `mailbox-config` with `grants_held` as one from before spec-gap 241 does:
 /// `schema-invalid`, naming no request. Everything else passes. Returns its URI, and every `mailbox-config` seen.
 async fn from_before(w: &World, server: MailboxServer, key: KeyPair) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {

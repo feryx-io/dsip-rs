@@ -2287,7 +2287,7 @@ fn dispatch(
                 }
                 item.expires_at = Some(expires_at);
                 let mut event = json!({"first_contact": {"id": id, "from": device, "sender_identity": sender, "recipient": to,
-                    "kind": class, "expires_at": expires_at}});
+                    "kind": class, "expires_at": expires_at, "size": item.stored_bytes()}});
                 if let Some((grant, session)) = grant {
                     // M§5.7 (2.0, spec-gap 241): the grant's own id, not the deposit's, is what the next grant names
                     event["first_contact"]["grant"] = json!(grant);

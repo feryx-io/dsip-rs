@@ -94,6 +94,9 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   - the messenger's clock, `Messenger::tick` once a second, and its `sync` after connecting, as before: the lists go out
     on them, each in a `mailbox-config` of its own. Nothing is to be sent or retried by the app;
   - `set_grants` as before, for the one grant of each identity that is presented to its mailbox (M§14.2);
+  - what the phone issues (`Phone::issued_grant`, a renewal, a changed card): `mx.deposit_grant(&host, &to, &grant)`. `false`
+    is not a failure: the grantee's mailbox was full or away, and the messenger deposits it again on its clock until the
+    grant's `expires_at` (30 s after it was signed). `Output::GrantUndelivered` says it did not succeed: issue it again;
   - blocking: `mx.engine_mut().set_blocked(&identities)` with the whole block list, at start and whenever it changes, on
     each of the identity's devices. The messenger has its mailbox drop what it held of a blocked contact
     (`dropped_contacts`), and lists nothing of it until it is unblocked. It hides nothing: messages, calls and requests

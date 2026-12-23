@@ -503,7 +503,9 @@ impl Phone {
         answer.await.map_err(|_| Error::Closed)?
     }
 
-    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed.
+    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed. A host
+    /// that runs a messenger gives it to its `deposit_grant`, which keeps one the grantee's mailbox cannot store and
+    /// deposits it again (M§9.3).
     pub async fn issued_grant(&self) -> Option<IssuedGrant> {
         self.issued.lock().await.recv().await
     }

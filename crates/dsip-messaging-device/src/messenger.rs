@@ -43,6 +43,7 @@ use dsip_endpoint::hello::{client_hello, verify_relay_hello, RelayHello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::IdentityKeys;
 use crate::commits::{self, Answer, Change, Synced};
+use crate::grant_outbox::{Delivery, GrantOutbox, Outgoing};
 use crate::held_grants::{HeldGrants, Told};
 use crate::history::{self, Decision, Restored};
 use crate::receipts::{self, Emission};
@@ -364,6 +365,8 @@ pub struct Messenger<S: Store = MemoryStore> {
     grants_held: BTreeMap<String, String>,
     /// Every grant held, by id, and whether this mailbox knows it (M§5.7 `grants_held`, spec-gap 241).
     held: HeldGrants,
+    /// The grants issued that no mailbox of their grantee has accepted yet (M§9.3, spec-gap 241).
+    grant_outbox: GrantOutbox,
     /// Archive keys by `akid`: `(key, created_at)` (M§12.1).
     archive_keys: BTreeMap<String, (Vec<u8>, i64)>,
     /// The latest GroupInfo per group (M§6.8), base64url: kept, and not acted on until this device joins from it.
@@ -567,6 +570,7 @@ impl<S: Store> Messenger<S> {
                 .chain(st["forgotten"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from))).collect(),
             grants_held: serde_json::from_value(st["grants_held"].clone()).unwrap_or_default(),
             held: HeldGrants::default(),
+            grant_outbox: serde_json::from_value(st["grant_outbox"].clone()).unwrap_or_default(),
             archive_keys: st["archive_keys"].as_object().into_iter().flatten()
                 .map(|(a, v)| (a.clone(), (unb64(&v["key"]), v["created_at"].as_i64().unwrap_or(0)))).collect(),
             group_info: serde_json::from_value(st["group_info"].clone()).unwrap_or_default(),
@@ -707,6 +711,7 @@ impl<S: Store> Messenger<S> {
         st["successor_first_ask"] = json!(self.successor_first_ask);
         st["successor_left_out"] = json!(self.successor_left_out);
         st["held_grants"] = json!(self.held);
+        st["grant_outbox"] = json!(self.grant_outbox);
         // M§6.2 (2.0, spec-gap 228): the keys verified for the identities of this device's groups
         st["verified_keys"] = self.verified.snapshot(&self.group_identities());
         // §12.9 (2.0, spec-gap 235): the ids tracked for the replay window
@@ -4226,6 +4231,32 @@ impl<S: Store> Messenger<S> {
             json!({"class": class, "recipient": recipient, "envelope": envelope})).frame()
     }
 
+    /// Keep `grant`, a signed grant this identity issued to `to`, until `to`'s mailbox accepted it: a renewal, a changed
+    /// share or card. The host deposits what [`Messenger::grants_due`] gives ([`Messenger::first_contact_frame`]) and says
+    /// how it was answered ([`Messenger::grant_answered`]). `false` for what is no grant, or one past its `expires_at`.
+    ///
+    /// Spec: M§9.3, M§4.4 (2.0, spec-gap 241).
+    pub fn queue_grant(&mut self, to: &str, grant: &str, now: f64) -> bool {
+        self.grant_outbox.queue(to, grant, now as i64)
+    }
+
+    /// The queued grants to deposit now.
+    pub fn grants_due(&self, now: f64) -> Vec<Outgoing> {
+        self.grant_outbox.due(now as i64)
+    }
+
+    /// The payload that answered a queued grant's deposit, or `None` when there was no answer or no connection. One a
+    /// mailbox could not store (`mailbox.quota-exceeded`) stays queued.
+    pub fn grant_answered(&mut self, grant: &str, answer: Option<&Value>, now: f64) -> Delivery {
+        self.grant_outbox.answered(grant, answer, now as i64)
+    }
+
+    /// The queued grants whose `expires_at` came first, taken out: no mailbox takes them any more, and the host issues
+    /// another.
+    pub fn grants_undelivered(&mut self, now: f64) -> Vec<Outgoing> {
+        self.grant_outbox.undelivered(now as i64)
+    }
+
     /// Answer request `id` (M§14.1) with a `dsip.message` grant, to deposit at the requester's mailbox. The request is kept until [`Messenger::forget_request`], once that deposit is accepted.
     pub fn accept_request(&self, id: &str, now: f64) -> Result<Granted, Error> {
         let r = self.requests.get(id).ok_or_else(|| Error::from("no such request"))?;
@@ -4494,7 +4525,7 @@ struct LeftOut {
 const VOUCH_VALID_S: i64 = 7 * 86_400;
 
 /// Whether a refusal of a deposit to the hub is an outage (M§9.4): unreachable, or unable to store (spec-gap 99).
-fn is_outage(reason: &str) -> bool {
+pub(crate) fn is_outage(reason: &str) -> bool {
     matches!(reason, "mailbox.hub-unreachable" | "mailbox.quota-exceeded")
 }
 
