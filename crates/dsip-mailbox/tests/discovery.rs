@@ -98,7 +98,7 @@ async fn device_and_keys(dir: &std::path::Path, name: &str, mailbox: (String, St
     mx.settle(&mut ears).await;
     // M§4.2: a did:dsip identity's mailbox is in its hint, published once the mailbox has bound it
     let advertised = dsip_transport::hints::endpoints(None, Some((&mailbox.0, &mailbox.1)));
-    let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, now, 3600);
+    let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, 3600);
     let published = HintsClient::new(vec![hints.into()], None).unwrap().publish(&hint).await;
     assert!(matches!(published[0].1, Published::Accepted { .. }), "{published:?}");
     (mx, ears, identity, id)
@@ -221,7 +221,7 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
     let advertised = dsip_transport::hints::endpoints(None, Some((&b_box.0, &b_box.1)));
     let scheduled: Vec<_> = [now + 3, now + 3 + dsip_transport::hints::SCHEDULE_STEP_S]
         .into_iter()
-        .map(|at| dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, at, 3600))
+        .map(|at| dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, 3600))
         .collect();
     // the schedule carries the credential bundle its hints name (W§4.5): without it the mailbox, which holds none
     // for this device, refuses the hints
@@ -232,7 +232,7 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
     assert!(matches!(left, dsip_transport::wake::Answer::Accepted { .. }), "{left:?}");
 
     // a hint of another identity in Bob's schedule is refused whole (W§4.5 check 1)
-    let alices = dsip_transport::hints::reachability(&alice.config().identity, &alice.config().device, &alice.config().delegation, &advertised, now + 9, now + 9, 3600);
+    let alices = dsip_transport::hints::reachability(&alice.config().identity, &alice.config().device, &alice.config().delegation, &advertised, now + 9, 3600);
     let refused = bob.hint_schedule(&mut b_ears, std::slice::from_ref(&alices.hint), Some(&alices.credentials)).await.unwrap();
     assert!(matches!(&refused, dsip_transport::wake::Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
 
@@ -308,7 +308,7 @@ async fn a_welcome_follows_a_member_that_moved_while_its_mailbox_was_still_remem
     bob.settle(&mut b_ears).await;
     let advertised = dsip_transport::hints::endpoints(None, Some((&b_box.0, &b_box.1)));
     let at = now_s() + 1;
-    let hint = dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, now_s(), 3600);
+    let hint = dsip_transport::hints::reachability(&bob_did, &bob_id.device, &bob_id.delegation, &advertised, at, 3600);
     let published = HintsClient::new(vec![hints.clone()], None).unwrap().publish(&hint).await;
     assert!(matches!(published[0].1, Published::Accepted { .. }), "{published:?}");
 

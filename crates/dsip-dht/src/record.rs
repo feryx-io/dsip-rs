@@ -257,19 +257,24 @@ impl Endpoint {
     }
 }
 
-/// Build a hint payload with a fresh id. `credentials` is the name of the bundle that verifies it
-/// ([`bundle_name`]); `None` for a `did:web` subject's hint signed by a key of its document, which needs none.
-pub fn hint_payload(subject: &str, from: &str, endpoints: &[Endpoint], seq: i64, issued_at: i64, ttl_s: i64, credentials: Option<&str>) -> Value {
-    hint_payload_with_id(subject, from, endpoints, seq, issued_at, ttl_s, credentials, Ulid::generate().as_str())
+/// Build a hint payload with a fresh id, issued at `issued_at`, which is also its `seq`. `credentials` is the name of
+/// the bundle that verifies it ([`bundle_name`]); `None` for a `did:web` subject's hint signed by a key of its
+/// document, which needs none.
+///
+/// Spec: DHT Hints Profile §2 (2.0, spec-gap 233) — a hint's `seq` is its `issued_at`: a publisher orders its hints by
+/// the time it issues them.
+pub fn hint_payload(subject: &str, from: &str, endpoints: &[Endpoint], issued_at: i64, ttl_s: i64, credentials: Option<&str>) -> Value {
+    hint_payload_with_id(subject, from, endpoints, issued_at, ttl_s, credentials, Ulid::generate().as_str())
 }
 
-/// Build a hint payload under a caller-supplied id (a host whose clock and randomness are its own, such as wasm).
-#[allow(clippy::too_many_arguments)]
+/// Build a hint payload under a caller-supplied id (a host whose clock and randomness are its own, such as wasm); its
+/// `seq` is `issued_at`.
+///
+/// Spec: DHT Hints Profile §2 (2.0, spec-gap 233).
 pub fn hint_payload_with_id(
     subject: &str,
     from: &str,
     endpoints: &[Endpoint],
-    seq: i64,
     issued_at: i64,
     ttl_s: i64,
     credentials: Option<&str>,
@@ -286,7 +291,8 @@ pub fn hint_payload_with_id(
     if let Some(c) = credentials {
         p["credentials"] = json!(c);
     }
-    p["seq"] = seq.into();
+    // Hints Profile §2 (2.0, spec-gap 233): `seq` is `issued_at`
+    p["seq"] = issued_at.into();
     p["issued_at"] = issued_at.into();
     p["expires_at"] = (issued_at + ttl_s).into();
     p

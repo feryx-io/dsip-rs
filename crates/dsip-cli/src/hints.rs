@@ -66,7 +66,7 @@ pub async fn publish(handle: &Handle, id: &Identity, relay_uri: &str, ttl_s: i64
     let file: dsip_endpoint::ContactFile =
         std::fs::read(id.dir.join("contacts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let revocations = file.presented_revocations(&id.meta.identity, now);
-    let signed = dsip_transport::hints::reachability_presenting(&id.meta.identity, &id.device, &id.delegation, &[Endpoint::signaling(relay_uri)], now, now, ttl_s, ka, &[], &revocations);
+    let signed = dsip_transport::hints::reachability_presenting(&id.meta.identity, &id.device, &id.delegation, &[Endpoint::signaling(relay_uri)], now, ttl_s, ka, &[], &revocations);
     handle.publish_bundle(signed.credentials.text.clone().into_bytes()).await?;
     let out = handle.publish(signed.frame()).await?;
     println!("hint       published {} → {relay_uri}  seq {now}  ttl {ttl_s} s  acknowledged by {} peer(s)   §8.3 signed, expiring",

@@ -492,7 +492,7 @@ mod key_agreement_tests {
 
         // a device's hint whose bundle carries it passes a node's check (DHT Hints Profile §2.1, §4)
         let endpoints = [dsip_dht::record::Endpoint::signaling("wss://relay.example.com/dsip")];
-        let hint = crate::hints::reachability_with(&id.meta.identity, &id.device, &id.delegation, &endpoints, now, now, 3600, Some(&ka.delegation));
+        let hint = crate::hints::reachability_with(&id.meta.identity, &id.device, &id.delegation, &endpoints, now, 3600, Some(&ka.delegation));
         let bundle = hint.credentials.text.clone().into_bytes();
         assert!(bundle.len() <= dsip_dht::record::BUNDLE_MAX_BYTES, "the bundle is {} bytes", bundle.len());
         assert!(hint.frame().len() <= dsip_dht::record::HINT_MAX_BYTES, "the hint is {} bytes", hint.frame().len());

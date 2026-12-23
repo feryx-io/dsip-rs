@@ -29,7 +29,7 @@ async fn overlay_routes_verify_before_store() {
     let now = now_s();
     // a thin hint names its credential bundle (profile §2, §2.1): here the subject's key record alone
     let bundle = String::from_utf8(bundle_bytes(&did, &[k.record_b64()], None, None)).unwrap();
-    let frame = |seq: i64| sign_hint(&hint_payload(&did, &did, &ep, seq, now, 1800, Some(&bundle_name(bundle.as_bytes()))), &k).frame();
+    let frame = |at: i64| sign_hint(&hint_payload(&did, &did, &ep, at, 1800, Some(&bundle_name(bundle.as_bytes()))), &k).frame();
     let post_bundle = |body: String| http.post(format!("{base}/dsip/v1/credentials")).body(body).send();
 
     // the node lacks the bundle: 424, and nothing is stored
@@ -56,7 +56,7 @@ async fn overlay_routes_verify_before_store() {
     assert_eq!(http.post(format!("{base}/dsip/v1/hints")).body(frame(now - 10)).send().await.unwrap().status(), 409,
                "§8.3: a lower seq loses to the held record");
     // a hint that presents credentials in its header is not a 2.0 hint (profile §2)
-    let fat = dsip_core::envelope::sign(&hint_payload(&did, &did, &ep, now + 5, now, 1800, Some(&bundle_name(bundle.as_bytes()))), &k, &k.kid()).frame();
+    let fat = dsip_core::envelope::sign(&hint_payload(&did, &did, &ep, now + 5, 1800, Some(&bundle_name(bundle.as_bytes()))), &k, &k.kid()).frame();
     assert_eq!(http.post(format!("{base}/dsip/v1/hints")).body(fat).send().await.unwrap().status(), 400);
     let info: serde_json::Value = http.get(format!("{base}/dsip/v1/node")).send().await.unwrap().json().await.unwrap();
     assert_eq!(info["peer_id"], id.to_string());
@@ -71,7 +71,7 @@ fn delegated_hint(lasts: i64) -> (String, String, String) {
     let d = dsip_core::delegation::issue(&identity, &identity.kid(), &identity.did(), &device.did(), &["dsip.signaling"], None, now - 60, now - 60 + lasts);
     let bundle = String::from_utf8(bundle_bytes(&identity.did(), &[identity.record_b64(), device.record_b64()], Some(&d), None)).unwrap();
     let ep = [Endpoint::signaling("wss://relay.example/dsip")];
-    let frame = sign_hint(&hint_payload(&identity.did(), &identity.did(), &ep, now, now, 1800, Some(&bundle_name(bundle.as_bytes()))), &device).frame();
+    let frame = sign_hint(&hint_payload(&identity.did(), &identity.did(), &ep, now, 1800, Some(&bundle_name(bundle.as_bytes()))), &device).frame();
     (identity.did(), bundle, frame)
 }
 

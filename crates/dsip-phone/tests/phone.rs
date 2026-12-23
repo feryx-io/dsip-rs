@@ -319,7 +319,7 @@ async fn a_did_key_bound_elsewhere_is_called_through_the_relay_its_hint_names() 
     let bob_id = theirs.identity("Bob");
     let now = dsip_transport::now_s();
     let endpoints = dsip_transport::hints::endpoints(Some(theirs.url()), None);
-    let hint = dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, now, 3600);
+    let hint = dsip_transport::hints::reachability(&bob_id.meta.identity, &bob_id.device, &bob_id.delegation, &endpoints, now, 3600);
     hints.publish(&hint).await;
     let bob = Phone::builder().identity(bob_id).relay(theirs.url()).dialer(theirs.dialer()).answer(AnswerPolicy::Ring).build().await.unwrap();
 

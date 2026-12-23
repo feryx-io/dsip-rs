@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         // a thin hint (DHT Hints Profile §2): it names its credential bundle, which a node holds once
         let bundle = dsip_dht::record::bundle_bytes(&identity.did(), &[identity.record_b64(), device.record_b64()], Some(&deleg), None);
-        let p = hint_payload(&identity.did(), &identity.did(), &endpoints, at, at, 3600, Some(&dsip_dht::record::bundle_name(&bundle)));
+        let p = hint_payload(&identity.did(), &identity.did(), &endpoints, at, 3600, Some(&dsip_dht::record::bundle_name(&bundle)));
         let frame = sign_hint(&p, &device).frame();
         let key = key_for(&identity.did());
         value_bytes += frame.len();

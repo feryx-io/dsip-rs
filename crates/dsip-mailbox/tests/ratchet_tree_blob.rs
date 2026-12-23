@@ -99,7 +99,7 @@ async fn device(dir: &std::path::Path, name: &str, mailbox: &(String, String), h
     Box::pin(mx.sync(&mut ears, true)).await.unwrap();
     Box::pin(mx.settle(&mut ears)).await;
     let advertised = dsip_transport::hints::endpoints(None, Some((&mailbox.0, &mailbox.1)));
-    let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, now, 3600);
+    let hint = dsip_transport::hints::reachability(&identity, &id.device, &id.delegation, &advertised, now, 3600);
     let published = HintsClient::new(vec![hints.into()], None).unwrap().publish(&hint).await;
     assert!(matches!(published[0].1, Published::Accepted { .. }), "{published:?}");
     (mx, ears, identity)

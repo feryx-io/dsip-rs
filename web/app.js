@@ -92,7 +92,7 @@ let ice = null;       // {servers, until}: ICE servers in effect, from Settings,
 let hintTimer = null; // re-signs the published reachability hint at ⅔ of its life
 let delegationWarned = 0;                     // when this device last said it cannot renew its delegation (§7.4)
 let hintBusy = false, hintAgain = false; // a publish is in flight; another was asked for meanwhile
-let hintSeq = 0;      // the last `seq` this browser published (§8.3: newer wins; a re-sign within the same second must still be newer)
+let hintSeq = 0;      // the issue time (= `seq`, spec-gap 233) of the last hint this browser published (§8.3: newer wins)
 /** @type {Messenger | null} */
 let messenger = null; // the wasm messaging device (stage 6), when a mailbox is configured
 /** @type {Relay | null} */
@@ -1019,11 +1019,12 @@ async function publishReachability() {
 async function publishReachabilityOnce() {
   clearTimeout(hintTimer); hintTimer = null;
   if (!publishHint() || !relay?.bound) return;
-  // Impl: `seq` is the issue time, as the CLI's, but never at or below the last one this browser published: a relay
-  // changed within the same second would otherwise tie with the held record and lose to it (§8.3, same seq, live).
-  // The last seq is kept in storage, so a reload stays newer too. Two devices of one identity on different relays
-  // are not reconciled here (each publishes its own, and the newest wins at a node).
-  const seq = Math.max(Math.floor(now()), hintSeq + 1);
+  // Profile §2 (2.0, spec-gap 233): `seq` is the issue time. Impl: the hint is issued at the current second, but never
+  // at or before the last one this browser published: a relay changed within the same second would otherwise tie
+  // with the held record and lose to it (§8.3, same seq, live), so it is then issued a second later (within the
+  // 300 s a hint may be ahead, §12.9). The last is kept in storage, so a reload stays newer too. Two devices of one
+  // identity on different relays are not reconciled here (each publishes its own, and the newest wins at a node).
+  const t = Math.floor(now()), seq = Math.max(t, Math.min(hintSeq + 1, t + 300));   // never past the 300 s a hint may be ahead
   hintSeq = seq; store.set(key('hint_seq'), seq);
   const uri = relayUrl();
   // M§4.2: a did:dsip identity advertises its mailbox in the hint, as a DSIPMailbox endpoint carrying the service
@@ -1033,8 +1034,8 @@ async function publishReachabilityOnce() {
   if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/2.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
   // §7.4 "Presented alongside", profile §2.1 (2.0, spec-gap 232): the bundle carries this identity's revocations; the
   // credentials posted below are made with the same ones at the same time, so they are the bundle the hint names
-  const at = now(), revocations = revoked.map((r) => r.frame);
-  const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, seq, at, revocations);
+  const at = seq, revocations = revoked.map((r) => r.frame);
+  const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, at, revocations);
   for (const n of nodesInEffect()) {
     try {
       const post = () => fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });

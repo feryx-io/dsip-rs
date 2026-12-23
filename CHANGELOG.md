@@ -9,6 +9,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A reachability hint's `seq` is its `issued_at`** (DHT Hints Profile §2, §4, W§4.5, DSIP spec-gap 233). A hint
+  whose `seq` is an integer other than its `issued_at` is refused `hint-seq` (stage 9, after `hint-validity`) by
+  nodes, readers and wakers (a scheduled hint included). Before, any integer ≥ 0 was a `seq`.
+  - `dsip-core`: `RejectCode::HintSeq`.
+  - `dsip-dht`: `record::hint_payload` and `hint_payload_with_id` take no `seq`: it is the `issued_at` given.
+  - `dsip-transport`: `hints::reachability`, `reachability_with`, `reachability_listing` and
+    `reachability_presenting` take no `seq`: a hint is issued at `now`, and one that replaces another is issued
+    later. Scheduled hints already had `seq` = `issued_at`.
+  - `dsip-wasm`, browser client: `hint_frame` takes no `seq`; the client issues its hint at the current second, or a
+    second after the last one it published when that is not earlier (at most 300 s ahead), so a re-sign within a
+    second still wins (Impl).
+  - A node, reader or waker from before this accepts every hint these publishers sign. A publisher from before
+    this that numbers its hints otherwise (a counter, or `issued_at` plus one, as the browser client did when it
+    re-signed within a second) is refused by a node with this rule: publishers move first, then nodes.
+  - `spec/` moves to the DSIP commit with the spec-gap 233 vectors (3,101).
 - **A revocation presented alongside** (§7.4 "Presented alongside", DSIP Hints Profile §2.1, §4 steps 1–2, DSIP
   spec-gap 232). A protected header MAY carry `revocations`, at most 4 `delegation-revocation` records as envelope
   objects, and a credential bundle at most 2. Each that verifies as a revocation by its subject counts for the

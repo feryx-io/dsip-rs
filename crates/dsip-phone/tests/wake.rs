@@ -130,7 +130,7 @@ async fn a_sleeping_phone_stays_findable_through_the_hints_its_relay_publishes_f
     let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
     let scheduled: Vec<_> = [now + 2, now + 2 + dsip_transport::hints::SCHEDULE_STEP_S]
         .into_iter()
-        .map(|at| dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, at, at, 3600))
+        .map(|at| dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, at, 3600))
         .collect();
     // the schedule carries the credential bundle its hints name (W§4.5): without it the relay, which holds none for
     // this device, refuses the hints
@@ -141,7 +141,7 @@ async fn a_sleeping_phone_stays_findable_through_the_hints_its_relay_publishes_f
 
     // another identity's hint in Bob's schedule: refused (W§4.5 check 1), and what he left stays
     let eve = net.identity("Eve");
-    let hers = dsip_transport::hints::reachability(&eve.meta.identity, &eve.device, &eve.delegation, &advertised, now + 9, now + 9, 3600);
+    let hers = dsip_transport::hints::reachability(&eve.meta.identity, &eve.device, &eve.delegation, &advertised, now + 9, 3600);
     let refused = bob.hint_schedule(std::slice::from_ref(&hers.hint), Some(&hers.credentials)).await.expect("an answer");
     assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "wake.schedule-invalid"), "{refused:?}");
 
@@ -172,7 +172,7 @@ async fn a_relay_with_no_hints_node_keeps_no_schedules_and_says_so() {
     assert!(bob.relay_wake().is_some() && !bob.relay_keeps_schedules(), "it wakes, and keeps no schedules");
     let now = dsip_transport::now_s();
     let advertised = dsip_transport::hints::endpoints(Some(net.url()), None);
-    let hint = dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, now + 60, now + 60, 3600);
+    let hint = dsip_transport::hints::reachability(&bob_did, &device, &delegation, &advertised, now + 60, 3600);
     let refused = bob.hint_schedule(std::slice::from_ref(&hint.hint), Some(&hint.credentials)).await.expect("an answer");
     assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "transport.routing-refused"), "{refused:?}");
 }

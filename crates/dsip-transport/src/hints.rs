@@ -282,15 +282,17 @@ pub fn schedule(identity: &str, device: &KeyPair, credentials: &Credentials, end
     (1..=count as i64)
         .map(|k| now + k * SCHEDULE_STEP_S)
         .take_while(|at| at + dsip_core::HINT_MAX_VALIDITY_S <= until)
-        .map(|at| sign_naming(identity, device, &credentials.name, endpoints, at, at, dsip_core::HINT_MAX_VALIDITY_S, extensions))
+        .map(|at| sign_naming(identity, device, &credentials.name, endpoints, at, dsip_core::HINT_MAX_VALIDITY_S, extensions))
         .collect()
 }
 
-/// This device's reachability hint for `identity`, advertising `endpoints` ([`endpoints`]), signed by `device`, `seq`
-/// (newer than any it published before), valid `ttl_s` from `now` (at most [`dsip_core::HINT_MAX_VALIDITY_S`]); with
-/// the credential bundle it names, made of `delegation`.
-pub fn reachability(identity: &str, device: &KeyPair, delegation: &Envelope, endpoints: &[Endpoint], seq: i64, now: i64, ttl_s: i64) -> Signed {
-    reachability_with(identity, device, delegation, endpoints, seq, now, ttl_s, None)
+/// This device's reachability hint for `identity`, advertising `endpoints` ([`endpoints`]), signed by `device`, issued
+/// at `now`, which is its `seq`, valid `ttl_s` from then (at most [`dsip_core::HINT_MAX_VALIDITY_S`]); with the
+/// credential bundle it names, made of `delegation`. A hint that is to replace one published before is issued later.
+///
+/// Spec: DHT Hints Profile §2 (2.0, spec-gap 233) — a hint's `seq` is its `issued_at`.
+pub fn reachability(identity: &str, device: &KeyPair, delegation: &Envelope, endpoints: &[Endpoint], now: i64, ttl_s: i64) -> Signed {
+    reachability_with(identity, device, delegation, endpoints, now, ttl_s, None)
 }
 
 /// As [`reachability`], with the identity's key agreement delegation in the bundle (`key_agreement`, DHT Hints
@@ -302,12 +304,11 @@ pub fn reachability_with(
     device: &KeyPair,
     delegation: &Envelope,
     endpoints: &[Endpoint],
-    seq: i64,
     now: i64,
     ttl_s: i64,
     key_agreement: Option<&Envelope>,
 ) -> Signed {
-    reachability_listing(identity, device, delegation, endpoints, seq, now, ttl_s, key_agreement, &[])
+    reachability_listing(identity, device, delegation, endpoints, now, ttl_s, key_agreement, &[])
 }
 
 /// As [`reachability_with`], listing `extensions` in the hint's own `dsip.extensions` (DHT Hints Profile §3): the
@@ -319,13 +320,12 @@ pub fn reachability_listing(
     device: &KeyPair,
     delegation: &Envelope,
     endpoints: &[Endpoint],
-    seq: i64,
     now: i64,
     ttl_s: i64,
     key_agreement: Option<&Envelope>,
     extensions: &[&str],
 ) -> Signed {
-    reachability_presenting(identity, device, delegation, endpoints, seq, now, ttl_s, key_agreement, extensions, &[])
+    reachability_presenting(identity, device, delegation, endpoints, now, ttl_s, key_agreement, extensions, &[])
 }
 
 /// As [`reachability_listing`], its credential bundle carrying the identity's `revocations`
@@ -338,7 +338,6 @@ pub fn reachability_presenting(
     device: &KeyPair,
     delegation: &Envelope,
     endpoints: &[Endpoint],
-    seq: i64,
     now: i64,
     ttl_s: i64,
     key_agreement: Option<&Envelope>,
@@ -346,18 +345,18 @@ pub fn reachability_presenting(
     revocations: &[Envelope],
 ) -> Signed {
     let credentials = credentials_presenting(identity, device, delegation, key_agreement, revocations);
-    let hint = sign_naming(identity, device, &credentials.name, endpoints, seq, now, ttl_s, extensions);
+    let hint = sign_naming(identity, device, &credentials.name, endpoints, now, ttl_s, extensions);
     Signed { hint, credentials }
 }
 
 /// A hint of `identity` signed by `device`, naming the credential bundle `credentials` by its name. Its protected
-/// header carries `alg` and `kid` and nothing else (DHT Hints Profile §2).
-#[allow(clippy::too_many_arguments)] // a hint's fields
-fn sign_naming(identity: &str, device: &KeyPair, credentials: &str, endpoints: &[Endpoint], seq: i64, now: i64, ttl_s: i64, extensions: &[&str]) -> Envelope {
+/// header carries `alg` and `kid` and nothing else, and its `seq` is `now`, its `issued_at` (DHT Hints Profile §2;
+/// 2.0, spec-gap 233).
+fn sign_naming(identity: &str, device: &KeyPair, credentials: &str, endpoints: &[Endpoint], now: i64, ttl_s: i64, extensions: &[&str]) -> Envelope {
     let ttl = ttl_s.clamp(3, dsip_core::HINT_MAX_VALIDITY_S);
     // its id's time is its issue time (§12.9: a ULID consistent with `issued_at`)
     let id = dsip_core::ulid::Ulid::generate_at((now.max(0) as u64) * 1000);
-    let mut payload = dsip_dht::record::hint_payload_with_id(identity, identity, endpoints, seq, now, ttl, Some(credentials), id.as_str());
+    let mut payload = dsip_dht::record::hint_payload_with_id(identity, identity, endpoints, now, ttl, Some(credentials), id.as_str());
     if !extensions.is_empty() {
         payload["dsip"]["extensions"] = json!(extensions);
     }
@@ -396,7 +395,7 @@ mod tests {
         let delegation = dsip_core::envelope::sign(&p, &controller, &controller.kid());
         let mailbox = KeyPair::generate().did();
         let advertised = endpoints(Some("wss://relay.test/dsip"), Some((&mailbox, "wss://mbx.test/dsip")));
-        let hint = reachability(&controller.did(), &device, &delegation, &advertised, 7, now, 99_999);
+        let hint = reachability(&controller.did(), &device, &delegation, &advertised, now, 99_999);
         let resolver = StaticResolver::default();
         // DHT Hints Profile §2: the hint is thin and presents nothing; its bundle verifies it
         assert!(hint.frame().len() <= dsip_dht::record::HINT_MAX_BYTES && hint.credentials.text.len() <= dsip_dht::record::BUNDLE_MAX_BYTES);
@@ -405,7 +404,7 @@ mod tests {
         let h = records.winner(&controller.did(), &resolver, now).expect("it verifies with its bundle");
         assert_eq!(h.credentials.as_deref(), Some(hint.credentials.name.as_str()));
         assert_eq!(h.keys.len(), 2, "the identity's and the device's key records");
-        assert_eq!((h.subject.as_str(), h.seq, h.expires_at - h.issued_at), (controller.did().as_str(), 7, dsip_core::HINT_MAX_VALIDITY_S));
+        assert_eq!((h.subject.as_str(), h.seq, h.expires_at - h.issued_at), (controller.did().as_str(), now, dsip_core::HINT_MAX_VALIDITY_S));
         assert_eq!(relay_of(&h).as_deref(), Some("wss://relay.test/dsip"));
         let entries = mailbox_entries(&h);
         assert_eq!(entries.len(), 1);
@@ -425,9 +424,9 @@ mod tests {
         let listed = |hint: &Signed| {
             Records { hints: vec![hint.frame()], credentials: vec![hint.credentials.text.clone()] }.winner(&controller.did(), &resolver, now).expect("it verifies").extensions
         };
-        let with = reachability_listing(&controller.did(), &device, &delegation, &advertised, 7, now, 3600, None, &["profile-card/1.0"]);
+        let with = reachability_listing(&controller.did(), &device, &delegation, &advertised, now, 3600, None, &["profile-card/1.0"]);
         assert_eq!(listed(&with), ["profile-card/1.0"]);
-        let without = reachability(&controller.did(), &device, &delegation, &advertised, 7, now, 3600);
+        let without = reachability(&controller.did(), &device, &delegation, &advertised, now, 3600);
         assert!(listed(&without).is_empty());
     }
 
