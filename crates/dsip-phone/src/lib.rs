@@ -46,7 +46,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 pub use dsip_endpoint::calls::AcceptPolicy;
-pub use dsip_endpoint::{AnswerPolicy, Invite};
+pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite};
 pub use dsip_transport::agent::AgentConfig;
 pub use dsip_transport::conn::Dialer;
 pub use dsip_transport::identity::Identity;
@@ -617,6 +617,7 @@ pub struct PhoneBuilder {
     turn: Option<dsip_transport::turn::TurnClient>,
     seal_presence: bool,
     pq_media: bool,
+    grant_claims: GrantClaims,
 }
 
 /// An adjustment to the agent configuration ([`PhoneBuilder::configure`]).
@@ -705,6 +706,15 @@ impl PhoneBuilder {
         self
     }
 
+    /// Whether the phone's invites present the signed grants it holds (§19.4); [`GrantClaims::Presented`] when unset.
+    /// [`GrantClaims::Omitted`] is for the time callees or relays from before spec-gap 242 are in use, which refuse
+    /// such an invite: the phone then names its grant by id only, and a callee registered `granted`
+    /// ([`Phone::wake_register`]) is not woken by its calls. Spec: W§5.1 "Whose call"
+    pub fn grant_claims(mut self, claims: GrantClaims) -> PhoneBuilder {
+        self.grant_claims = claims;
+        self
+    }
+
     /// Adjust the agent configuration the builder made (timers, sealing, first contact) before it connects.
     pub fn configure(mut self, f: impl FnOnce(&mut AgentConfig) + Send + 'static) -> PhoneBuilder {
         self.configure = Some(Box::new(f));
@@ -760,7 +770,8 @@ impl PhoneBuilder {
         if let Some(f) = self.configure {
             f(&mut cfg);
         }
-        let agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        let mut agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        agent.set_grant_claims(self.grant_claims);
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();

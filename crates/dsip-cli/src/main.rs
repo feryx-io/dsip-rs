@@ -435,6 +435,10 @@ struct ConnOpts {
     /// Offer video in invites.
     #[arg(long)]
     video: bool,
+    /// Whether an invite sent under a held grant presents the signed grant (§19.4): `presented`, or `omitted` while
+    /// callees or relays from before spec-gap 242 are in use (they refuse such an invite).
+    #[arg(long, default_value_t)]
+    grant_claims: dsip_transport::GrantClaims,
     /// Scripted commands, `;`-separated, e.g. "sleep 2; update; sleep 2; hangup; quit".
     #[arg(long)]
     script: Option<String>,
@@ -455,7 +459,7 @@ struct ConnOpts {
 impl ConnOpts {
     fn into_console(self) -> console::ConsoleOpts {
         console::ConsoleOpts {
-            identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, script: self.script,
+            identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, grant_claims: self.grant_claims, script: self.script,
             did_documents: self.did_document, t_establish: self.t_establish, t_ring: self.t_ring, t_ring_local: self.t_ring_local,
             dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal_presence: self.seal_presence,
             tn_binding: self.tn_binding, tn_policy: self.tn_policy, contacts: self.contacts, tn_nodes: self.tn_nodes,

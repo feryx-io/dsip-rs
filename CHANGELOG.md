@@ -31,11 +31,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `Authority::grant_revoked`.
   - `dsip-phone`: `Phone::wake_register` takes `callers`. `dsip-messenger`: `Messenger::wake_register` takes `callers`.
     `None` registers as before. The app registers `granted` only when its policy admits no caller without a grant.
+  - Whether an invite presents the signed grants is a host's setting, `GrantClaims`: `presented`, the default, or
+    `omitted`, for the time callees or relays on `v2026.12.20` or earlier are in use. With `omitted` an invite carries
+    the grant's id alone, as before, and a callee registered `granted` is not woken by it; `subscribe` is unchanged
+    (Impl). `CoreConfig::grant_claims`, `Core::set_grant_claims`, `Agent::set_grant_claims`,
+    `PhoneBuilder::grant_claims`; `grant_claims` in the browser `Endpoint`'s configuration and in the client's
+    `config.json`; `--grant-claims` of `dsip call` and `dsip-gateway`. `AgentConfig` is unchanged; a `CoreConfig`
+    written out in full gains the field.
   - Order of deployment: an earlier release refuses both new members as `schema-invalid`. A relay or a callee from
     before this refuses an `invite` that carries `claims`, so relays move first, then clients that are called, and a
-    client that calls contacts on earlier releases last. A relay or a mailbox from before this refuses a
-    `wake-register` that carries `callers` (`transport.routing-refused`), and the registration it holds stays. Earlier
-    clients work with the new services.
+    client that calls contacts on earlier releases last, or omits them until then (above). A relay or a mailbox from
+    before this refuses a `wake-register` that carries `callers` (`transport.routing-refused`), and the registration
+    it holds stays. Earlier clients work with the new services.
   - `spec/` moves to the DSIP commit with the spec-gap 242 vectors (3,131).
 - **What survives a restart** (§12.9, §13.3, §7.4, §19.4, DSIP spec-gap 235). What a component holds in order to
   refuse something later, and what a relay holds for delivery, outlasts a restart.

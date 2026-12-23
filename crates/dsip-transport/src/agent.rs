@@ -312,6 +312,7 @@ impl Agent {
             pq_media: cfg.pq_media,
             resolve_on_demand: true,
             presence: cfg.presence.clone(),
+            grant_claims: Default::default(), // [`Agent::set_grant_claims`]
             // the identity's key agreement secrets, the delegated one first (P§12.1's `s`, §7.3), then the device's
             unseal_keys: id
                 .key_agreement_secrets()
@@ -727,6 +728,14 @@ impl Agent {
     /// Whether `device` presented a delegation granting `capability` (Recording Profile C§6).
     pub fn peer_has_capability(&self, device: &str, capability: &str) -> bool {
         self.core.peer_has_capability(device, capability, crate::now_s())
+    }
+
+    /// Whether the invites from now on present the signed grants held in `claims`: presented, unless a host says
+    /// otherwise ([`dsip_endpoint::GrantClaims`]). [`Agent::presence_claims`] are not affected.
+    ///
+    /// Spec: §19.4, W§5.1 "Whose call" (2.0, spec-gap 242).
+    pub fn set_grant_claims(&mut self, claims: dsip_endpoint::GrantClaims) {
+        self.core.set_grant_claims(claims);
     }
 
     /// This side's recording declaration from now on (Recording Profile C§3).

@@ -1827,7 +1827,7 @@ async function startEngine() {
   // Impl: one call at a time in this client; a second invite is declined user.busy (§15) by the call glue
   // P§12: sealing presence is fixed for the engine's life: `main` and every audience named now (one added reloads)
   engine = new Engine(Endpoint, identity, { first_contact_required: !!settings.first_contact_required, one_call: true,
-    recording: settings.recording_accept || 'ask',
+    recording: settings.recording_accept || 'ask', grant_claims: setting('grant_claims') || 'presented',   // §19.4, spec-gap 242
     seal_presence: !!settings.seal_presence, presence_audiences: Object.keys(settings.presence_audiences || {}) }, now);
   sealing = engine.ep.presence_sealing();
   renderSealing();

@@ -75,7 +75,10 @@ async fn a_registered_phone_asleep_is_woken_for_a_call_with_a_hint_it_opens() {
 async fn a_phone_registered_for_granted_callers_sleeps_through_the_others() {
     let gw = PushGateway::start().await;
     let net = Network::waking(&gw);
-    let (alice, bob, carol) = (phone(&net, "Alice").await, phone(&net, "Bob").await, phone(&net, "Carol").await);
+    let alice = net.identity("Alice");
+    let alice_dir = alice.dir.clone();
+    let alice = Phone::builder().identity(alice).relay(net.url()).dialer(net.dialer()).build().await.expect("phone");
+    let (bob, carol) = (phone(&net, "Bob").await, phone(&net, "Carol").await);
     let request = dsip_phone::GrantRequest {
         introduction: dsip_core::ulid::Ulid::generate().to_string(),
         requester: alice.identity().into(),
@@ -94,7 +97,13 @@ async fn a_phone_registered_for_granted_callers_sleeps_through_the_others() {
     let hers = carol.call(&bob_identity).await.expect("placed");
     let call = alice.call(&bob_identity).await.expect("placed");
     pushes(&gw, 1).await;
+    // the same identity's phone, told to omit the signed grant: Bob sleeps through its call, which is held for him
+    alice.close().await.unwrap();
+    let alice = Phone::builder().identity(dsip_phone::Identity::load(&alice_dir).unwrap()).relay(net.url()).dialer(net.dialer())
+        .grant_claims(dsip_phone::GrantClaims::Omitted).build().await.expect("phone");
+    let quiet = alice.call(&bob_identity).await.expect("placed");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(quiet.state(), dsip_phone::CallState::Calling, "held, and its caller told nothing");
     let woken: Vec<Value> = gw.recorder.pushes().iter().map(|p| p["data"]["dsip-wake"]["session"].clone()).collect();
     assert_eq!(woken, vec![json!(call.session())], "Carol's is {}", hers.session());
 }

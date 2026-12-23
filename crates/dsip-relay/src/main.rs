@@ -94,7 +94,7 @@ struct Args {
     #[arg(long, requires = "cert")]
     key: Option<PathBuf>,
     /// A JSON file served as `/config.json`: the operator's defaults for the client it serves (`relay`, `nodes`,
-    /// `gateway`, `tn_policy`, `ice`, `publish_hint`); the client's own settings override them.
+    /// `gateway`, `tn_policy`, `ice`, `publish_hint`, `grant_claims`); the client's own settings override them.
     #[arg(long)]
     client_config: Option<PathBuf>,
     /// ICE server URI(s) (`turn:host:3478`, `stun:host:3478`; repeatable) minted into short-lived credentials at

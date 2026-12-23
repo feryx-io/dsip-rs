@@ -9,7 +9,7 @@
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_endpoint::{Core, CoreConfig, CoreEvent, GrantClaims, IdentityKeys};
 use dsip_session::LocalEvent;
 use serde_json::{json, Value};
 
@@ -111,6 +111,16 @@ fn an_invite_presents_the_signed_grant_it_is_sent_under() {
     let ev = bob.inbound(&frame, NOW).unwrap();
     assert!(ev.iter().any(|e| matches!(e, CoreEvent::Received { message, refused: false, .. } if message.msg_type == "invite")), "{ev:?}");
     assert!(frames(&ev, "reject").is_empty() && frames(&ev, "error").is_empty(), "{ev:?}");
+
+    // a host that calls peers from before `claims` names the grant by id only
+    alice.set_grant_claims(GrantClaims::Omitted);
+    let (frame, p) = invite(&mut alice, &to, &ulid("7"));
+    assert_eq!(p["grant"], payload(&first)["id"]);
+    assert!(p.get("claims").is_none(), "{p}");
+    let ev = bob.inbound(&frame, NOW).unwrap();
+    assert!(frames(&ev, "error").is_empty() && ev.iter().any(|e| matches!(e, CoreEvent::Received { refused: false, .. })), "{ev:?}");
+    alice.set_grant_claims(GrantClaims::Presented);
+    assert_eq!(invite(&mut alice, &to, &ulid("8")).1["claims"], json!([as_claim(&first)]));
 
     // the signed grant outlasts a restart with the contacts
     let kept = alice.contacts();
