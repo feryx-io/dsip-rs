@@ -46,7 +46,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 pub use dsip_endpoint::calls::AcceptPolicy;
-pub use dsip_endpoint::{AnswerPolicy, Invite};
+pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite};
 pub use dsip_transport::agent::AgentConfig;
 pub use dsip_transport::conn::Dialer;
 pub use dsip_transport::identity::Identity;
@@ -209,7 +209,7 @@ enum Cmd {
 
 /// What a device asks of its relay about waking it (W§4.2).
 enum WakeAsk {
-    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>> },
+    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>, callers: Option<String> },
     Remove,
     /// One `hint-schedule` message: its hints (envelope objects), and whether it replaces the schedule held.
     Schedule { hints: Vec<serde_json::Value>, replace: bool, credentials: Option<String> },
@@ -516,14 +516,18 @@ impl Phone {
 
     /// Register this device with our relay to be woken for calls (W§4.2): `registration` is the device's signed
     /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X-Wing public key (1,216 bytes)
-    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind). Returns the relay's answer:
+    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind), `callers` whom the device is
+    /// woken for: `None` (or [`dsip_wake::CALLERS_ANY`]) for every call, [`dsip_wake::CALLERS_GRANTED`] for the callers
+    /// that present a grant from our identity (W§5.1 "Whose call"; 2.0, spec-gap 242). Any other call is still held for
+    /// us and delivered when we bind; a phone that admits callers without a grant registers `None`. A relay from before
+    /// `callers` refuses a registration that has it (`transport.routing-refused`). Returns the relay's answer:
     /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
     /// The relay ends a registration when the delegation this device last said `hello` under ends (W§4.3, §7.4):
     /// a device whose delegation ran out before it was renewed registers again once it is bound.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
-    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>)
-        -> Result<dsip_transport::wake::Answer> {
-        self.wake(WakeAsk::Register { registration, seal_key, kinds }).await
+    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>,
+                               callers: Option<String>) -> Result<dsip_transport::wake::Answer> {
+        self.wake(WakeAsk::Register { registration, seal_key, kinds, callers }).await
     }
 
     /// End this device's registration at our relay (`remove: true`, W§4.2).
@@ -613,6 +617,7 @@ pub struct PhoneBuilder {
     turn: Option<dsip_transport::turn::TurnClient>,
     seal_presence: bool,
     pq_media: bool,
+    grant_claims: GrantClaims,
 }
 
 /// An adjustment to the agent configuration ([`PhoneBuilder::configure`]).
@@ -701,6 +706,15 @@ impl PhoneBuilder {
         self
     }
 
+    /// Whether the phone's invites present the signed grants it holds (§19.4); [`GrantClaims::Presented`] when unset.
+    /// [`GrantClaims::Omitted`] is for the time callees or relays from before spec-gap 242 are in use, which refuse
+    /// such an invite: the phone then names its grant by id only, and a callee registered `granted`
+    /// ([`Phone::wake_register`]) is not woken by its calls. Spec: W§5.1 "Whose call"
+    pub fn grant_claims(mut self, claims: GrantClaims) -> PhoneBuilder {
+        self.grant_claims = claims;
+        self
+    }
+
     /// Adjust the agent configuration the builder made (timers, sealing, first contact) before it connects.
     pub fn configure(mut self, f: impl FnOnce(&mut AgentConfig) + Send + 'static) -> PhoneBuilder {
         self.configure = Some(Box::new(f));
@@ -756,7 +770,8 @@ impl PhoneBuilder {
         if let Some(f) = self.configure {
             f(&mut cfg);
         }
-        let agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        let mut agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        agent.set_grant_claims(self.grant_claims);
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();

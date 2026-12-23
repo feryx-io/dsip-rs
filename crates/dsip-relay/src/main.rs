@@ -94,7 +94,7 @@ struct Args {
     #[arg(long, requires = "cert")]
     key: Option<PathBuf>,
     /// A JSON file served as `/config.json`: the operator's defaults for the client it serves (`relay`, `nodes`,
-    /// `gateway`, `tn_policy`, `ice`, `publish_hint`); the client's own settings override them.
+    /// `gateway`, `tn_policy`, `ice`, `publish_hint`, `grant_claims`); the client's own settings override them.
     #[arg(long)]
     client_config: Option<PathBuf>,
     /// ICE server URI(s) (`turn:host:3478`, `stun:host:3478`; repeatable) minted into short-lived credentials at
@@ -121,7 +121,9 @@ struct Args {
     #[arg(long)]
     status_listen: Option<SocketAddr>,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): answer `wake-register`, advertise
-    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it.
+    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it. A
+    /// device that registers `callers: granted` is woken only for an invite that presents a grant from its identity
+    /// (W§5.1); every other invite is held and delivered to it as before.
     #[arg(long)]
     wake: bool,
     /// A push gateway (its DID) devices may register through (repeatable). None given: any gateway (W§4.2).

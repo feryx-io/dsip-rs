@@ -63,6 +63,14 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   device side's protocol is here for the app (A5d): `dsip_transport::wake::enrol`, `dsip_wake::registration` and
   `seal_keys`, `Phone::wake_register` (the relay, its answer read apart from the endpoint, which knows only the core's
   types) and `Messenger::wake_register` (the mailbox), tested against `dsip_testkit::PushGateway`.
+  Both take `callers` (W§4.2, spec-gap 242): with `granted` the device is woken for the callers its identity granted
+  and for messages, not for a stranger's call or introduction, which are there when it next binds. An app whose user
+  admits callers without a grant registers `None`.
+  The app's own invites present the grants it holds, which releases up to `v2026.12.20` refuse. Until the relays and the
+  installed apps have moved past it, the app builds its phone with `PhoneBuilder::grant_claims(GrantClaims::Omitted)`:
+  calls work as before, and a callee registered `granted` sleeps through them, so no app registers `granted` in that
+  time. The setting is removed (`Presented`, the default) once those releases are out of use, and `granted` is offered
+  from then on.
 - **A2. The running client (`dsip-app` crate).** The app as a long-lived thing, as Anvil's `anvil-app` is: it owns
   the identity, a `dsip-phone` and a `dsip-messenger`, keeps the state a screen shows (identity, devices, contacts and
   their grants, conversations, calls, presence, settings), and publishes every change on one stream. Commands go in;

@@ -108,6 +108,10 @@ every call. Reconnects with backoff (§13.2) happen inside the phone.
   (§12.7 rule 6), so a call to an identity that isn't bound still ends by T-Establish. `error()` tells you why,
   for example `transport.unknown-recipient`.
 
+A call to someone whose grant the phone holds (`hold_grant`) presents that grant in its invite (§19.4). The callee's
+relay can then wake a phone that registered with `wake_register(…, callers)` as `granted` (W§5.1 "Whose call"): such a
+phone sleeps through every other call, and is still given it if it binds while the call is held.
+
 ### Incoming calls
 
 **`phone.incoming().await`** yields an `IncomingCall`. Its `from` (the verified caller) and `display_name` (a claim,

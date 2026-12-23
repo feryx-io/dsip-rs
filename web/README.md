@@ -163,7 +163,9 @@ What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator woul
    ```json
    {"nodes": ["https://<this relay>:8443", "https://<another relay>:8443"], "publish_hint": true}
    ```
-   (`gateway`, `tn_policy`, `ice` and `relay` are the other keys; a person's own Settings override every one.) Then:
+   (`gateway`, `tn_policy`, `ice` and `relay` are other keys; a person's own Settings override every one. `"grant_claims":
+   "omitted"` keeps signed grants out of the client's invites while callees or relays from before spec-gap 242 are in use:
+   they refuse such an invite. A callee registered to be woken for `granted` callers is not woken by one without.) Then:
    ```bash
    ROLE=relay PREBUILT=<dir with the binaries> RELAY_HOST=<name> \
      RELAY_CERT=/etc/letsencrypt/live/<name>/fullchain.pem RELAY_KEY=/etc/letsencrypt/live/<name>/privkey.pem \

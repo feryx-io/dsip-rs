@@ -4,7 +4,7 @@
 //!
 //! Spec: sections owned by this crate — W§3 (enrolment at the gateway — [`check_enrol`]), W§4 (the registration
 //! credential, `wake-register`, when a registration ends — [`verify_registration`], [`check_register`], [`Waker`]),
-//! W§5 (when a waker wakes, the gateway's checks and what it forwards — [`Waker`], [`check_wake`]), W§6 (the sealed
+//! W§5 (when a waker wakes, whose call it wakes for — [`caller_admitted`] —, the gateway's checks and what it forwards — [`Waker`], [`check_wake`]), W§6 (the sealed
 //! hint — [`seal_hint`], [`open_hint`]), W§7 (timers), W§8 (reason tokens).
 //!
 //! Every rule is pinned by `impl/vectors/wake/`; the Python reference is `impl/tools/dsipvec/wake.py`.
@@ -33,6 +33,12 @@ pub const W_COALESCE_S: i64 = 60;
 pub const W_CALL_ENDED_S: i64 = 60;
 /// How far ahead a registration's `issued_at` may be: the replay window (§12.9). Spec: W§4.2 step 3
 pub const FUTURE_S: i64 = 300;
+/// `wake-register` `callers`: the device is woken for every held invite and stored item, as when it says nothing.
+/// Spec: W§4.2 (registry `dsip-wake-callers`; 2.0, spec-gap 242)
+pub const CALLERS_ANY: &str = "any";
+/// `wake-register` `callers`: the device is woken only for what its identity asked for ([`caller_admitted`]).
+/// Spec: W§4.2, W§5.1 "Whose call" (registry `dsip-wake-callers`; 2.0, spec-gap 242)
+pub const CALLERS_GRANTED: &str = "granted";
 /// The sealed hint's HPKE suite, M§6.9's. Spec: W§6
 pub const HINT_ALG: &str = hpke::ALG;
 /// The sealed hint's HPKE `info`. Spec: W§6
@@ -444,7 +450,7 @@ pub fn check_enrol(enrol: &Value, apps: &[(String, String)]) -> Result<Value, Re
 /// What a waker accepted from a `wake-register`. Spec: W§4.2
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Registered {
-    /// The device's registration, to keep: `{device, key, gateway, handle, expires_at, kinds?, seal_key?}`.
+    /// The device's registration, to keep: `{device, key, gateway, handle, expires_at, kinds?, seal_key?, callers?}`.
     Registration(Value),
     /// `remove: true`: the device's registration ends.
     Removed,
@@ -488,6 +494,9 @@ pub fn check_register(
     }
     if let Some(k) = register.get("seal_key") {
         out["seal_key"] = k.clone();
+    }
+    if let Some(c) = register.get("callers") {
+        out["callers"] = c.clone(); // W§4.2 (2.0, spec-gap 242): kept as it was sent, known or not
     }
     Ok(Registered::Registration(out))
 }
@@ -662,14 +671,20 @@ pub fn seal_keys() -> ([u8; 32], Vec<u8>) {
     (secret, hpke::xwing_public(&secret))
 }
 
-/// A `wake-register` payload from `device` to `waker`, carrying a signed registration. Spec: W§4.2
-pub fn register_message(device: &str, waker: &str, registration: &Value, seal_key: Option<&[u8]>, kinds: Option<&[&str]>, now: i64) -> Value {
+/// A `wake-register` payload from `device` to `waker`, carrying a signed registration. `callers` says whom the device
+/// is woken for ([`CALLERS_ANY`], [`CALLERS_GRANTED`]); `None` leaves it out, which reads as `any`. A waker from
+/// before `callers` refuses a registration that has it. Spec: W§4.2 (`callers`: 2.0, spec-gap 242)
+pub fn register_message(device: &str, waker: &str, registration: &Value, seal_key: Option<&[u8]>, kinds: Option<&[&str]>,
+                        callers: Option<&str>, now: i64) -> Value {
     let mut f = json!({"registration": registration});
     if let Some(k) = seal_key {
         f["seal_key"] = json!(b64::encode(k));
     }
     if let Some(k) = kinds {
         f["kinds"] = json!(k);
+    }
+    if let Some(c) = callers {
+        f["callers"] = json!(c);
     }
     message("wake-register", device, waker, now, f)
 }
@@ -749,11 +764,28 @@ impl Emit {
     }
 }
 
+/// Whether the grant an invite presents admits its caller at a relay: `from_identity` calls `to_identity`, and `grant`
+/// is `{id, verified, identity, to, scope, valid_until}` as the relay verified it (`identity` the granting identity, the
+/// one its signer acts for; `to` the grantee), or null for an invite that presents none. `revoked` says whether the relay
+/// holds a revocation of a grant id.
+///
+/// Spec: W§5.1 "Whose call" (2.0, spec-gap 242), §19.4 (a grant admits its grantee, to the operations in its `scope`),
+/// §12.9 (`valid_until` is the first instant the grant is over).
+pub fn caller_admitted(from_identity: &str, to_identity: &str, grant: &Value, now: i64, revoked: impl Fn(&str) -> bool) -> bool {
+    grant["verified"] == json!(true)
+        && grant["identity"] == to_identity
+        && grant["to"] == from_identity
+        && grant["scope"].as_array().is_some_and(|s| s.iter().any(|x| x == "dsip.invite"))
+        && grant["valid_until"].as_i64().is_some_and(|t| t > now)
+        && grant["id"].as_str().is_some_and(|id| !revoked(id))
+}
+
 #[derive(Debug, Clone)]
 struct Reg {
     identity: String,
     expires_at: i64,
     kinds: Option<Vec<String>>,
+    callers: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -761,13 +793,16 @@ struct Held {
     expires_at: i64,
     devices: BTreeSet<String>,
     woken: BTreeSet<String>,
+    /// Whether the invite presents a grant that admits its caller (W§5.1 "Whose call").
+    admitted: bool,
 }
 
 /// A relay's or a mailbox's wake state: registrations, bound devices, held invites, and the wakes it sends. Every
 /// operation takes the time `at`; [`Waker::settle`] first settles what has expired by then, held invites before
 /// registrations.
 ///
-/// Spec: W§4.3 (when a registration ends), W§5.1 (when a waker wakes), §13.3 (a binding flushes what is held).
+/// Spec: W§4.3 (when a registration ends), W§5.1 (when a waker wakes, and "Whose call": 2.0, spec-gap 242), §13.3 (a
+/// binding flushes what is held).
 #[derive(Debug, Clone, Default)]
 pub struct Waker {
     regs: BTreeMap<String, Reg>,
@@ -791,6 +826,15 @@ impl Waker {
             .get(d)
             .and_then(|r| r.kinds.as_ref())
             .is_none_or(|k| k.iter().any(|x| x == kind))
+    }
+
+    /// Whether `d` is woken only for what its identity asked for. Spec: W§4.2 (2.0, spec-gap 242) — `callers` absent
+    /// is `any`, and a token the waker does not know is read as `granted`.
+    fn granted_only(&self, d: &str) -> bool {
+        self.regs
+            .get(d)
+            .and_then(|r| r.callers.as_deref())
+            .is_some_and(|c| c != CALLERS_ANY)
     }
 
     fn end(&mut self, d: &str, cause: &'static str) -> Vec<Emit> {
@@ -850,13 +894,15 @@ impl Waker {
         self.regs.keys().cloned().collect()
     }
 
-    /// Keep `device`'s registration, replacing any (W§4.2).
+    /// Keep `device`'s registration, replacing any (W§4.2). `callers` is whom it is woken for, as registered: `None`
+    /// is `any`, and a token that is not `any` is read as `granted`.
     pub fn register(
         &mut self,
         device: &str,
         identity: &str,
         expires_at: i64,
         kinds: Option<Vec<String>>,
+        callers: Option<String>,
     ) {
         self.regs.insert(
             device.to_string(),
@@ -864,6 +910,7 @@ impl Waker {
                 identity: identity.to_string(),
                 expires_at,
                 kinds,
+                callers,
             },
         );
     }
@@ -898,14 +945,32 @@ impl Waker {
         self.bound.remove(device);
     }
 
+    /// Whether a [`Waker::hold`] of `session` for `devices` at `at` depends on who calls: the invite is not held yet, and
+    /// one of the devices it could wake is woken only for a caller its grant admits. When it does not, `admitted`
+    /// changes nothing and the relay need not verify what the invite presents.
+    ///
+    /// Spec: W§5.1 "Whose call" (2.0, spec-gap 242).
+    pub fn asks_who_calls(&self, at: i64, session: &str, devices: &[String]) -> bool {
+        !self.held.contains_key(session)
+            && devices.iter().any(|d| {
+                !self.bound.contains(d)
+                    && self.granted_only(d)
+                    && self.live(d, at)
+                    && self.wants(d, "call")
+            })
+    }
+
     /// A relay holds the invite `session` for `devices` (§13.3): each unbound, registered device that wants calls is
-    /// woken once (W§5.1).
+    /// woken once (W§5.1). `admitted` says that the invite presents a grant that admits its caller
+    /// ([`caller_admitted`]): without it a device registered `callers: granted` is not woken, and the invite is held
+    /// for it all the same. The first hold of a session fixes it, like its `expires_at` (2.0, spec-gap 242).
     pub fn hold(
         &mut self,
         at: i64,
         session: &str,
         devices: &[String],
         expires_at: i64,
+        admitted: bool,
     ) -> Vec<Emit> {
         if expires_at <= at {
             return vec![];
@@ -916,12 +981,14 @@ impl Waker {
             .collect();
         let wake: Vec<String> = {
             let h = self.held.get(session);
+            let admitted = h.map_or(admitted, |h| h.admitted);
             candidates
                 .iter()
                 .filter(|d| {
                     !h.is_some_and(|h| h.woken.contains(**d))
                         && self.live(d, at)
                         && self.wants(d, "call")
+                        && (admitted || !self.granted_only(d)) // W§5.1 "Whose call"
                 })
                 .map(|d| (*d).clone())
                 .collect()
@@ -933,6 +1000,7 @@ impl Waker {
                 expires_at,
                 devices: BTreeSet::new(),
                 woken: BTreeSet::new(),
+                admitted,
             });
         h.devices.extend(candidates.into_iter().cloned());
         h.woken.extend(wake.iter().cloned());
@@ -952,11 +1020,14 @@ impl Waker {
     }
 
     /// A mailbox stored an item of `class` for `identity` (M§5.2): a `message` wake to each unbound, registered device
-    /// of it that wants messages, at most once per W-Coalesce; never for `ephemeral` (W§5.1).
-    pub fn store(&mut self, at: i64, identity: &str, class: &str) -> Vec<Emit> {
+    /// of it that wants messages, at most once per W-Coalesce; never for `ephemeral` (W§5.1). A device registered
+    /// `callers: granted` is passed over for an `introduction`, and for a `grant` unless it is `solicited`: the answer
+    /// to an introduction its owner sent (M§14.1). Passing over does not count towards W-Coalesce (2.0, spec-gap 242).
+    pub fn store(&mut self, at: i64, identity: &str, class: &str, solicited: bool) -> Vec<Emit> {
         if class == "ephemeral" {
             return vec![];
         }
+        let unasked = class == "introduction" || (class == "grant" && !solicited);
         let due: Vec<String> = self
             .regs
             .iter()
@@ -965,6 +1036,7 @@ impl Waker {
                     && !self.bound.contains(*d)
                     && self.live(d, at)
                     && self.wants(d, "message")
+                    && !(unasked && self.granted_only(d)) // W§5.1 "Whose call"
                     && self
                         .last_message
                         .get(*d)
@@ -1002,6 +1074,7 @@ impl Waker {
                 str_of(r, "identity"),
                 i64_of(r, "expires_at"),
                 kinds,
+                r["callers"].as_str().map(String::from),
             );
         } else if ev.get("remove").is_some() {
             out.extend(self.end(&s("remove"), "removed"));
@@ -1021,11 +1094,12 @@ impl Waker {
                 .filter_map(Value::as_str)
                 .map(String::from)
                 .collect();
-            out.extend(self.hold(at, str_of(x, "session"), &devices, i64_of(x, "expires_at")));
+            let admitted = x["admitted"] == json!(true);
+            out.extend(self.hold(at, str_of(x, "session"), &devices, i64_of(x, "expires_at"), admitted));
         } else if let (Some(_), "relay") = (ev.get("drop"), component) {
             out.extend(self.drop_invite(at, &s("drop")));
         } else if let (Some(x), "mailbox") = (ev.get("store"), component) {
-            out.extend(self.store(at, str_of(x, "identity"), str_of(x, "class")));
+            out.extend(self.store(at, str_of(x, "identity"), str_of(x, "class"), x["solicited"] == json!(true)));
         } else if let Some(a) = ev.get("answer") {
             out.extend(self.answered(str_of(a, "device"), str_of(a, "reason")));
         }
@@ -1115,6 +1189,12 @@ pub fn run_vector(v: &Value) -> Value {
                 Some(Err(code)) => json!({"verdict": "reject", "code": code}),
                 None => json!({"error": "bad secret_hex"}),
             }
+        }
+        Some("caller-admitted") => {
+            let inv = &i["invite"];
+            let revoked = |id: &str| c["revoked"].as_array().is_some_and(|r| r.iter().any(|x| x == id));
+            let admitted = caller_admitted(str_of(inv, "from_identity"), str_of(inv, "to_identity"), &i["grant"], now, revoked);
+            json!({"verdict": "accept", "admitted": admitted})
         }
         Some("schedule") => {
             let resolver = Context::resolver_from_vector(c);

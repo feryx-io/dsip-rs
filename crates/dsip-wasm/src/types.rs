@@ -244,6 +244,10 @@ pub struct EndpointConfig {
     /// Whether an unknown caller must introduce themselves first (§19.4).
     #[tsify(optional)]
     pub first_contact_required: Option<bool>,
+    /// Whether an invite sent under a held grant presents the signed grant in `claims` (§19.4, W§5.1): `presented` when
+    /// left out or not one of these; `omitted` while callees or relays from before spec-gap 242 are in use.
+    #[tsify(optional, type = "\"presented\" | \"omitted\"")]
+    pub grant_claims: Option<String>,
     /// T-Establish, seconds (§12.9).
     #[tsify(optional)]
     pub t_establish: Option<i64>,

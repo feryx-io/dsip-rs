@@ -137,6 +137,17 @@ check('alice holds the grant', aev.some((e) => e.emission?.ui === 'granted') && 
 const sid3 = A.new_id(now());
 evs = A.local({ local: 'place_call', session: sid3, to: carol.identity }, now());
 check('granted invite carries the grant id', payloadOf(evs.find((e) => e.send).send.frame).grant !== undefined);
+// §19.4, W§5.1 "Whose call" (2.0, spec-gap 242): and the signed grant itself, as Carol's device signed it
+const claims = payloadOf(evs.find((e) => e.send).send.frame).claims;
+const signedGrant = JSON.parse(grantEv.find((e) => e.send).send.frame);
+check('granted invite presents the signed grant', claims?.length === 1 && claims[0].type === 'dsip-grant'
+  && ['protected', 'payload', 'signature'].every((k) => claims[0].grant[k] === signedGrant[k]), JSON.stringify(claims)?.slice(0, 120));
+for (const [grant_claims, presents] of [['omitted', false], ['presented', true]]) {
+  const A2 = new Endpoint(JSON.stringify(alice), { grant_claims }, now());
+  A2.load_contacts(A.contacts_json());
+  const p = payloadOf(A2.local({ local: 'place_call', session: A2.new_id(now()), to: carol.identity }, now()).find((e) => e.send).send.frame);
+  check(`grant_claims ${grant_claims}: the grant's id, ${presents ? 'and' : 'not'} the signed grant`, p.grant !== undefined && (p.claims !== undefined) === presents);
+}
 cev = C.inbound(evs.find((e) => e.send).send.frame, now());
 check('granted invite is offered (rings)', cev.some((e) => e.emission?.ui === 'offered'));
 

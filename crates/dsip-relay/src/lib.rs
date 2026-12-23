@@ -21,7 +21,8 @@
 //! and offline recipients treated identically — Impl, spec-gap 14), §13.6
 //! (service scope: open by default, private with [`RelayConfig::served`] — spec-gap 100), Presence Profile P§3 (a served
 //! device's `presence` record goes to this relay's authority, and notify bodies carry the signed record), Wake Profile
-//! W§4–W§6 (draft: with [`RelayConfig::wake`], `wake-register` and the wakes for held invites — [`wake`]; with
+//! W§4–W§6 (draft: with [`RelayConfig::wake`], `wake-register` and the wakes for held invites, for a device that asks so
+//! only those whose caller's presented grant admits it (W§5.1 "Whose call"; 2.0, spec-gap 242) — [`wake`]; with
 //! [`RelayConfig::hints`] too, `hint-schedule`: the hints devices leave are published at their times, W§4.5).
 //!
 //! Envelopes are forwarded as the exact text frames received (§10.2: the
@@ -710,27 +711,50 @@ impl State {
     /// `{type: dsip-grant, grant: {id, from, identity, to, scope, valid_until, presence_audience?}}`. One that does not
     /// verify is left out: it could not admit.
     fn presented_grants(&self, p: &Value) -> Value {
+        Value::Array(self.verified_grants(p, None, dsip_core::grant::credential))
+    }
+
+    /// Whether `invite` presents, in `claims`, a grant that admits `caller` to `invited` (W§5.1 "Whose call"), judged with
+    /// what this relay holds: nothing is fetched and nobody is asked. The grant's signer acts for `invited` by the
+    /// delegation the grant itself presents, or because this relay knows it to: it is bound here for `invited`, or it
+    /// holds a wake registration here made for it, under a delegation that has not ended.
+    ///
+    /// Spec: W§5.1 "Whose call" (2.0, spec-gap 242), §19.4, §7.4.
+    fn caller_admitted(&self, invite: &Value, invited: &str, caller: &str) -> bool {
+        let now = now_s();
+        let known = |device: &str| {
+            let bound = self.tracker.devices.get(device).is_some_and(|i| i == invited) && self.tracker.binding_until(device).is_some_and(|t| t > now);
+            bound || self.wakes.as_ref().is_some_and(|w| w.acts_for(device, invited, now))
+        };
+        self.verified_grants(invite, Some(invited), |env, ctx| dsip_core::grant::credential_of(env, invited, ctx, known))
+            .iter()
+            .any(|c| dsip_wake::caller_admitted(caller, invited, &c["grant"], now, |id| self.authority.grant_revoked(invited, id)))
+    }
+
+    /// The grants `p` presents in `claims` that `verify` takes, each summarised as [`State::presented_grants`] says.
+    /// `verify` is given the delegation revocations this relay holds: of `grantor` when it is known, else of the
+    /// subjects of the delegations the grant presents.
+    fn verified_grants(&self, p: &Value, grantor: Option<&str>, verify: impl Fn(&Envelope, &dsip_core::envelope::Context) -> Option<Value>) -> Vec<Value> {
         let resolver = Over(&self.resolver, self.web.as_deref());
         let mut ctx = dsip_core::envelope::Context::new(now_s(), &resolver);
         ctx.delegation_lifetime = self.delegation_lifetime.clone();
-        let out: Vec<Value> = p["claims"]
+        p["claims"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|c| c["type"] == "dsip-grant")
             .filter_map(|c| {
                 let env = dsip_core::envelope::Envelope::from_value(&c["grant"]).ok()?;
-                ctx.revocations = self.revocations.about(&env);
-                let g = dsip_core::grant::credential(&env, &ctx)?;
-                let mut summary = json!({"id": g["id"], "from": g["from"], "identity": g["from"], "to": g["to"],
+                ctx.revocations = grantor.map_or_else(|| self.revocations.about(&env), |i| self.revocations.of(i));
+                let g = verify(&env, &ctx)?;
+                let mut summary = json!({"id": g["id"], "verified": true, "from": g["from"], "identity": g["from"], "to": g["to"],
                                          "scope": g["scope"], "valid_until": g["valid_until"]});
                 if let Some(a) = g.get("presence_audience") {
                     summary["presence_audience"] = a.clone();
                 }
                 Some(json!({"type": "dsip-grant", "grant": summary}))
             })
-            .collect();
-        Value::Array(out)
+            .collect()
     }
 
     fn error_frame(&mut self, to: &str, reason: &str, in_reply_to: Option<&str>, session: Option<&str>, detail: Option<&str>) -> String {
@@ -1322,16 +1346,26 @@ impl State {
     }
 
     /// W§5.1: an invite this relay now holds (an attempt, or a queued envelope) wakes the registered devices it is
-    /// held for; an initiator's `cancel` ends the call it woke them for.
+    /// held for; an initiator's `cancel` ends the call it woke them for. A device registered `callers: granted` is woken
+    /// only when the invite presents a grant that admits its caller ("Whose call"; 2.0, spec-gap 242), which is
+    /// verified only when such a device could be woken. Otherwise it is held and delivered as any other, and its caller
+    /// is told nothing.
     fn wake_on(&mut self, t: &str, sid: &str, to: &str, sender: &str, sender_identity: &str, p: &Value) {
         let held = t == "invite"
             && (self.tracker.attempt_initiator(sid).is_some()
                 || self.tracker.inbox.get(to).is_some_and(|q| q.iter().any(|m| m.message.msg_type == "invite" && m.message.id == sid)));
+        let Some(w) = self.wakes.as_ref() else { return };
+        let devices = if held { w.devices_for(to) } else { vec![] };
+        let admitted = held && w.asks_who_calls(now_s(), sid, &devices) && {
+            // `to` names the identity, or one registered device of it
+            let invited = w.identity_of(to).unwrap_or(to);
+            self.caller_admitted(p, invited, sender_identity)
+        };
         let State { wakes, key, .. } = self;
         let Some(w) = wakes.as_mut() else { return };
         if held {
-            let devices = w.devices_for(to);
-            w.hold(now_s(), sid, &devices, p["expires_at"].as_i64().unwrap_or(0), (sender, sender_identity), key);
+            let caller = wake::Caller { device: sender, identity: sender_identity, admitted };
+            w.hold(now_s(), sid, &devices, p["expires_at"].as_i64().unwrap_or(0), caller, key);
         } else if t == "cancel" {
             w.drop_invite(now_s(), sid, key);
         }
@@ -1451,7 +1485,8 @@ fn claimed_id(frame: &str) -> Option<String> {
     p["id"].as_str().map(String::from)
 }
 
-/// The grants an unverified `subscribe` frame presents in `claims`, as frames; empty for anything else.
+/// The grants an unverified `subscribe` frame presents in `claims`, as frames; empty for anything else. An `invite` may
+/// present one too, but nothing is fetched for it: the relay judges it with what it holds (W§5.1 "Whose call").
 fn presented_grant_frames(frame: &str) -> Vec<String> {
     let Ok(env) = Envelope::from_frame(frame) else { return vec![] };
     let Some(p) = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return vec![] };

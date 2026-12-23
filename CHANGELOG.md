@@ -9,6 +9,41 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **Whom a waker wakes a device for** (Wake Profile W§4.2, W§5.1 "Whose call", §19.4, DSIP spec-gap 242). A device
+  says with `callers` in its `wake-register` whom it is woken for: `any`, as when it says nothing, or `granted`. An
+  unknown token is kept and read as `granted`. An `invite` presents the signed grant it is sent under in `claims`.
+  - Relay: a device registered `granted` gets a `call` wake only for an invite that presents a grant which admits its
+    caller: signed by a device that acts for the invited identity, to the caller's identity, with `dsip.invite`, live,
+    and not revoked here. Any other invite is held and delivered as before, and its caller is told nothing. The
+    grant is verified only when such a device could be woken, with what the relay holds: no document is fetched for
+    it. A grant whose own delegation has run out still counts when its device is bound here for that identity or holds
+    a wake registration here made for it (Impl).
+  - Mailbox: a device registered `granted` gets no `message` wake for a stored `introduction`, nor for a `grant` that
+    answers no introduction its owner sent; both wait for its next sync, and neither starts the 60 s count.
+  - Endpoint, native and browser: every `invite` sent under a held grant carries that grant as it was signed, and up to
+    three more the caller holds from the same identity, the latest first (Impl: a grantee is not told of a
+    revocation). A grant kept without its signed form is named by its id only, as before.
+  - `callers` is kept in `wake-registrations.json`; a registration kept by an earlier release loads and is `any`.
+  - `dsip-wake`: `register_message` takes `callers`; `Waker::register` takes it, `Waker::hold` takes `admitted` and
+    `Waker::store` takes `solicited`; `Waker::asks_who_calls`, `caller_admitted`, `CALLERS_ANY`, `CALLERS_GRANTED`.
+  - `dsip-transport`: `Wakes::hold` takes a `waker::Caller`; `Wakes::store` takes `solicited`;
+    `Wakes::asks_who_calls` and `Wakes::acts_for`. `dsip-core`: `grant::credential_of`. `dsip-broadcast`:
+    `Authority::grant_revoked`.
+  - `dsip-phone`: `Phone::wake_register` takes `callers`. `dsip-messenger`: `Messenger::wake_register` takes `callers`.
+    `None` registers as before. The app registers `granted` only when its policy admits no caller without a grant.
+  - Whether an invite presents the signed grants is a host's setting, `GrantClaims`: `presented`, the default, or
+    `omitted`, for the time callees or relays on `v2026.12.20` or earlier are in use. With `omitted` an invite carries
+    the grant's id alone, as before, and a callee registered `granted` is not woken by it; `subscribe` is unchanged
+    (Impl). `CoreConfig::grant_claims`, `Core::set_grant_claims`, `Agent::set_grant_claims`,
+    `PhoneBuilder::grant_claims`; `grant_claims` in the browser `Endpoint`'s configuration and in the client's
+    `config.json`; `--grant-claims` of `dsip call` and `dsip-gateway`. `AgentConfig` is unchanged; a `CoreConfig`
+    written out in full gains the field.
+  - Order of deployment: an earlier release refuses both new members as `schema-invalid`. A relay or a callee from
+    before this refuses an `invite` that carries `claims`, so relays move first, then clients that are called, and a
+    client that calls contacts on earlier releases last, or omits them until then (above). A relay or a mailbox from
+    before this refuses a `wake-register` that carries `callers` (`transport.routing-refused`), and the registration
+    it holds stays. Earlier clients work with the new services.
+  - `spec/` moves to the DSIP commit with the spec-gap 242 vectors (3,131).
 - **What survives a restart** (§12.9, §13.3, §7.4, §19.4, DSIP spec-gap 235). What a component holds in order to
   refuse something later, and what a relay holds for delivery, outlasts a restart.
   - Relay: `queue.redb` keeps, beside the queues and the known recipients, the replay ids, the introduction rate

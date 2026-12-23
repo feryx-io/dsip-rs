@@ -318,9 +318,9 @@ impl Runner {
             Cmd::Wake { ask, reply } => {
                 let (device, relay, now) = (self.agent.device_did().to_string(), self.agent.relay().did.clone(), dsip_transport::now_s());
                 let payload = match ask {
-                    crate::WakeAsk::Register { registration, seal_key, kinds } => {
+                    crate::WakeAsk::Register { registration, seal_key, kinds, callers } => {
                         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
-                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_deref(), kinds.as_deref(), now)
+                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_deref(), kinds.as_deref(), callers.as_deref(), now)
                     }
                     crate::WakeAsk::Remove => dsip_wake::remove_message(&device, &relay, now),
                     crate::WakeAsk::Schedule { hints, replace, credentials } => {
