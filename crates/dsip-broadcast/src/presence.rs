@@ -280,6 +280,20 @@ impl Publisher {
         }
     }
 
+    /// The audiences' tags changed (old → new) with the identity's key agreement key: each record published for one
+    /// goes on under its new tag, and goes out at the next [`Publisher::tick`]. The record under the old tag lapses at
+    /// its `expires_at`.
+    ///
+    /// Spec: P§12.1, P§12.5 "A new key agreement key" (2.0, spec-gap 236). Impl: P§8's interval is per audience, so a
+    /// tag the authority has no record for is not held back.
+    pub fn rename(&mut self, tags: &std::collections::BTreeMap<String, String>, now: i64) {
+        for (old, new) in tags {
+            let Some(mut r) = self.records.remove(&Some(old.clone())) else { continue };
+            (r.last_sent, r.due) = (None, Some(now));
+            self.records.entry(Some(new.clone())).or_insert(r);
+        }
+    }
+
     /// A payload to sign at `now`, if one is due: call until `None`.
     pub fn tick(&mut self, now: i64) -> Option<Value> {
         let key = self.records.iter().find(|(_, r)| r.ready_at().is_some_and(|t| t <= now)).map(|(k, _)| k.clone())?;

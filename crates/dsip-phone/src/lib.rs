@@ -49,7 +49,7 @@ pub use dsip_endpoint::calls::AcceptPolicy;
 pub use dsip_endpoint::{AnswerPolicy, Invite};
 pub use dsip_transport::agent::AgentConfig;
 pub use dsip_transport::conn::Dialer;
-pub use dsip_transport::identity::Identity;
+pub use dsip_transport::identity::{Adopted, Identity, KeyAgreement};
 
 mod error;
 mod presence;
@@ -194,6 +194,8 @@ enum Cmd {
     Unwatch(String),
     Grant { request: GrantRequest, reply: oneshot::Sender<Result<Option<String>>> },
     HoldGrant { grant: String, reply: oneshot::Sender<Result<bool>> },
+    RevokeDevice { device: String, reason: String, reply: oneshot::Sender<Result<dsip_core::envelope::Envelope>> },
+    AdoptKeyAgreement { key: Box<KeyAgreement>, reply: oneshot::Sender<Result<Adopted>> },
     HoldKeyAgreement(serde_json::Value),
     HoldKeyRecords(Vec<String>),
     Revoke { identity: String, reply: oneshot::Sender<Result<usize>> },
@@ -248,6 +250,8 @@ pub struct Phone {
     presence: watch::Receiver<std::collections::BTreeMap<String, Presence>>,
     /// The delegation this device presents: it changes when the phone renews it (§7.4 "Lifetime").
     delegation: watch::Receiver<dsip_core::envelope::Envelope>,
+    /// The identity's key agreement key as this device holds it (§7.3).
+    key_agreement: watch::Receiver<Option<KeyAgreement>>,
     identity: String,
     device: String,
     relay_did: String,
@@ -401,6 +405,42 @@ impl Phone {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// Revoke `device`, another device of our identity, with `reason` (a §7.4 token: `lost`, `compromised`, …). The
+    /// signed `delegation-revocation` is kept and goes to our relay; the identity's key agreement key is replaced by one
+    /// that device is not given ([`Phone::key_agreement`] shows it), and with it at once every presence key, the grants
+    /// that carry them following ([`Phone::issued_grant`]). Returns the revocation, for the host to publish with its hint
+    /// and at its mailbox. Only a phone that holds the identity key can.
+    ///
+    /// Spec: §7.4 "Revocation", §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub async fn revoke_device(&self, device: &str, reason: &str) -> Result<dsip_core::envelope::Envelope> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::RevokeDevice { device: device.into(), reason: reason.into(), reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// Take a key agreement key another device of our identity made and passed on: it becomes the current one when its
+    /// delegation is the later, and is otherwise kept to open what was sealed to it. When it becomes the current one the
+    /// presence keys change with it, as [`Phone::revoke_device`] says.
+    ///
+    /// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
+    pub async fn adopt_key_agreement(&self, key: KeyAgreement) -> Result<Adopted> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::AdoptKeyAgreement { key: Box::new(key), reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// The identity's key agreement key as this device holds it, now and as it changes ([`Phone::revoke_device`],
+    /// [`Phone::adopt_key_agreement`]); it is kept in the identity directory. A host follows it: it publishes the new
+    /// delegation in its hint, gives the key to its messaging device, stores it where it keeps its own copy, and passes
+    /// it to the identity's other devices, over no channel a device in [`KeyAgreement::withheld`] can read.
+    pub fn key_agreement(&self) -> watch::Receiver<Option<KeyAgreement>> {
+        self.key_agreement.clone()
     }
 
     /// Withdraw every live grant issued to `identity`: each, with its rotation chain, is revoked at our relay, which
@@ -767,9 +807,10 @@ impl PhoneBuilder {
         let (ended_tx, ended) = mpsc::unbounded_channel();
         let (presence_tx, presence) = watch::channel(Default::default());
         let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
+        let (key_agreement_tx, key_agreement) = watch::channel(agent.key_agreement().cloned());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx), (self.media, self.turn)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, identity, device,
+        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx, key_agreement_tx), (self.media, self.turn)).run());
+        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }
