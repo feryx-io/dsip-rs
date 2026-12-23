@@ -287,7 +287,7 @@ pub enum Ui {
         fresh: bool,
     },
     /// Another device of this identity passed on a key agreement key it made, in the personal group: the host takes the
-    /// state from [`crate::Messenger::key_agreement`] and keeps it with the identity, and gives it to its calling
+    /// state from [`crate::messenger::Messenger::key_agreement`] and keeps it with the identity, and gives it to its calling
     /// engine, which changes the presence keys (core §7.3 "After a device is revoked", P§12.5; 2.0, spec-gap 236).
     KeyAgreementKey {
         /// The device that sent it.

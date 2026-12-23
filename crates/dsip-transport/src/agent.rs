@@ -757,7 +757,7 @@ impl Agent {
     /// that device is not given ([`Identity::revoke_device`]). The presence keys change with it at once and the grants
     /// that carry them are followed ([`AgentEvent::KeyAgreementChanged`] says what is the host's to do). Returns the
     /// revocation, for the host to publish where else it does: its hint's bundle, its mailbox, a `did:web`'s document.
-    /// Only a device that holds the identity key can ([`Error::NoIdentityKey`]).
+    /// Only a device that holds the identity key can ([`crate::Error::NoIdentityKey`]).
     ///
     /// Spec: §7.4 "Revocation", §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
     /// Impl (DSIP spec-gap 236): all is kept before anything is sent, so what a stop in the middle leaves undone is done
