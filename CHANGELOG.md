@@ -99,10 +99,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-mailbox`: the sender of a `grant` deposit is the identity its signer acts for, also when the grant names the
     device in `from`, as every grant a calling engine issues does. Before, the device was compared with `introductions`,
     so such an answer was not the one asked for (since spec-gap 239), and the limits counted it by device.
-  - `dsip-messaging-device`: the messenger lists every grant it holds, whichever way it came, once it has caught up and
+  - `dsip-messaging-device`: the messenger lists the grants it holds, once it has caught up and
     on its ticks: at most 256 a message, each once, also one the mailbox has entered (Impl), and
-    all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
+    all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. New:
     `Messenger::note_grants`, every grant the calling engine holds; `set_grants` notes those it is given.
+  - `dsip-messaging-device`: a grant that came through the mailbox unasked, from an identity the user has not dealt with, is
+    held as before and not listed, so that the grants of many strangers do not put the contacts' entries out of the
+    mailbox's 512 (M§5.7, spec-gap 240). It is listed once the user deals with that identity: an introduction or a grant
+    made for or queued to it, a conversation opened with it, or content this identity sent in a direct one (Impl). New:
+    `Messenger::dealt_with` (also in `dsip-wasm`), for what the user did on the calling side; the web client says whom it
+    granted, introduced itself to, or holds a grant from. The 4,096 identities dealt with last are kept (Impl). A
+    grant said by `note_grants` or `set_grants` that the messenger does not hold counts as asked for; one it holds stays
+    what it was. A state of v2026.12.20 loads, and says only by the content sent whom the user dealt with, so its host
+    calls `dealt_with` for the others.
+  - `Messenger::grant` and `Messenger::accept_request` take `&mut self`.
     `Messenger::release` takes `&mut self`.
   - What an existing contact sends counts toward the owner's quota (M§4.4): a grant that follows a held one, or is
     deposited again, is refused `mailbox.quota-exceeded` past it, with nothing changed, so its retry passes once there is

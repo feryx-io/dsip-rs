@@ -229,7 +229,9 @@ other person out of band, or as a sealed introduction (M§6.9).
 
 An application that runs a phone beside the messenger hands it the grants the phone holds: `note_grants` with
 `Phone::held_grants`, at start and as they change. The messenger lists them at the mailbox, so that those contacts'
-renewals are not counted there as first contact (M§5.7).
+renewals are not counted there as first contact (M§5.7). It also gives `dealt_with` the identities its user granted
+or introduced themselves to on the phone: a grant that came through the mailbox unasked is listed only once its
+issuer is one of those, or the user dealt with it through the messenger.
 
 ### dsip-msg
 
