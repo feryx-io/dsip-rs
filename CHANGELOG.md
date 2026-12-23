@@ -9,6 +9,46 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
+  spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
+  (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other
+  and takes the place of the oldest one held for that recipient, for good: it does not come back after a restart.
+  Before, the first few in a window kept everyone else out: refused at the limit, not held at the bound.
+  - The inbox is the recipient identity's: what is sent `to` one of its devices is counted and held with what is sent
+    `to` the identity. A relay takes the devices it knows, a mailbox those registered with it; a mailbox did not hold
+    first contact `to` a device before.
+  - Mailbox: a grant nobody asked for is held in the same bound and gives way like an introduction. An answer the owner
+    asked for, and what follows a grant it holds, are in no count and do not give way. The item that goes and the one
+    that comes are one transaction. A sender's budget is still counted over the whole service, and answered.
+  - Mailbox: `accepted` for first contact carries no `cursor` (M§14.1). There was one only when the item was held, and it
+    counted the owner's items. Senders on `v2026.12.20` do not read it.
+  - Mailbox: what the owner's quota counts of first contact (spec-gap 241, below) is in no count of the inbox's, so what
+    gives way never changes the bytes used.
+  - `dsip-messaging-device`: a device takes a delivered introduction or grant that is `to` its identity, `to` itself, or
+    `to` another device of its identity, which it tells by a leaf of it in a group they share (its personal group) whose
+    delegation verifies. Before, only what was `to` the identity; anything else is dropped as before. New:
+    `first_contact::received_by`, and `Grant::to`; `received` and `received_with` are as they were. A grant `to` a device
+    does not take the place of one held `to` the identity, which is the one a mailbox admits (Impl). `introduce` with a
+    device this device shares a group with lists, and seals to, the identity it acts for (§19.4).
+  - Relay: at `inbox_cap` an envelope of any other type takes the place of the oldest introduction in its recipient's
+    queue, for good, and nobody is told; it is refused `transport.routing-refused` only when that queue holds none. Before,
+    introductions could fill the queue and have a contact's `invite` refused. The queue is the one that is full: an
+    identity's and each device's are bounded each by itself (Impl). An envelope that is refused for another reason (it
+    does not fit in `queue_budget_bytes`, or the recipient is not known) takes nobody's place.
+  - Relay: nothing but an introduction gives way. `inbox_cap` is, for an introduction, over the
+    queues of the identity and its devices together. Where nothing held can give way, or the new one does not fit in
+    `queue_budget_bytes`, it is dropped silently. Introductions delivered to a bound device count toward the limit too
+    (Impl). The relay follows 200,000 senders and as many recipients at once, each by itself; past that a new sender is
+    answered `policy.rate-limited`, as before, and a new recipient's inbox is at its limit (Impl).
+  - An introduction with a `contact_token` is counted like any other: neither service can tell a valid token (Impl).
+    `dsip-messaging` takes `token: true` in a `first_contact` event from a host that can.
+  - `dsip-messaging` (`Mailbox`): a state of an earlier release loads. The introductions in it count and can give way;
+    grants in it do not, since it does not say which were asked for (Impl). A limit of 0 is answered with the whole
+    window; it ended the connection before. The senders with nothing left in the window are looked for once in an eighth
+    of it, not at every deposit.
+  - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
+  - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
@@ -36,10 +76,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-mailbox`: the sender of a `grant` deposit is the identity its signer acts for, also when the grant names the
     device in `from`, as every grant a calling engine issues does. Before, the device was compared with `introductions`,
     so such an answer was not the one asked for (since spec-gap 239), and the limits counted it by device.
-  - `dsip-messaging-device`: the messenger lists every grant it holds, whichever way it came, once it has caught up and
+  - `dsip-messaging-device`: the messenger lists the grants it holds, once it has caught up and
     on its ticks: at most 256 a message, each once, also one the mailbox has entered (Impl), and
-    all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
+    all of them again at another mailbox, or at one that answers `mailbox.cursor-invalid` or released the identity. New:
     `Messenger::note_grants`, every grant the calling engine holds; `set_grants` notes those it is given.
+  - `dsip-messaging-device`: a grant that came through the mailbox unasked, from an identity the user has not dealt with, is
+    held as before and not listed, so that the grants of many strangers do not put the contacts' entries out of the
+    mailbox's 512 (M§5.7, spec-gap 240). It is listed once the user deals with that identity: an introduction or a grant
+    made for or queued to it, a conversation opened with it, or content this identity sent in a direct one (Impl). New:
+    `Messenger::dealt_with` (also in `dsip-wasm`), for what the user did on the calling side; the web client says whom it
+    granted, introduced itself to, or holds a grant from. The 4,096 identities dealt with last are kept (Impl). A
+    grant said by `note_grants` or `set_grants` that the messenger does not hold counts as asked for; one it holds stays
+    what it was. A state of v2026.12.20 loads, and says only by the content sent whom the user dealt with, so its host
+    calls `dealt_with` for the others.
+  - `Messenger::grant` and `Messenger::accept_request` take `&mut self`.
     `Messenger::release` takes `&mut self`.
   - What an existing contact sends counts toward the owner's quota (M§4.4): a grant that follows a held one, or is
     deposited again, is refused `mailbox.quota-exceeded` past it, with nothing changed, so its retry passes once there is

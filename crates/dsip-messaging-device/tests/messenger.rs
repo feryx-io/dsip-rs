@@ -701,3 +701,41 @@ fn an_add_too_large_for_one_commit_is_made_over_several() {
     assert!(a.state()["adds_waiting"].as_object().is_some_and(|w| w.is_empty()) && a.settled());
     assert!(a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap().members.contains(&big.did()));
 }
+
+/// The grants `m` may list at its mailbox, of those it holds.
+fn listable(m: &Messenger) -> Vec<bool> {
+    m.state()["held_grants"]["grants"].as_object().unwrap().values().map(|g| g["solicited"] == json!(true)).collect()
+}
+
+/// Being added to a conversation is not the user's dealing; sending in it is. A state that does not say whom the user
+/// has dealt with says it by what was sent.
+///
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[test]
+fn a_grant_nobody_asked_for_is_listed_once_the_conversation_is_accepted() {
+    let mut hub = Hub::new();
+    let (mut alice, _, _) = member(&hub, "alice");
+    let (mut bob, bob_id, kps) = member(&hub, "bob");
+    let grant = alice.grant(&bob_id, None, NOW as f64);
+    let out = alice.create_direct(&bob_id, &kps, None, NOW as f64).unwrap();
+    let (deposits, _) = drive_uploading(&mut hub, &mut alice, out);
+    let commit = deposits.iter().find(|d| d["welcome"].is_string()).expect("the add");
+    let gid = commit["group"].as_str().unwrap().to_string();
+    let push = items(&hub, "bob", json!([{"cursor": "c1", "stored_at": NOW, "class": "grant", "envelope": grant},
+        {"cursor": "c2", "stored_at": NOW, "class": "welcome", "group": gid, "mls": commit["welcome"], "seq": commit["seq"]}]));
+    let ev = events(bob.inbound(&push, NOW as f64));
+    assert_eq!((ui(&ev, "granted").len(), ui(&ev, "joined").len()), (1, 1), "{ev:?}");
+    assert_eq!(listable(&bob), [false]);
+
+    bob.send_text(&gid, "hello", NOW as f64).unwrap();
+    assert_eq!(listable(&bob), [true]);
+
+    let mut saved: Value = serde_json::from_str(&bob.save()).unwrap();
+    saved["state"].as_object_mut().unwrap().remove("held_grants");
+    let id = identity_json(&KeyPair::from_fixture_name("bob"), &KeyPair::from_fixture_name("bob-phone"));
+    let old = Messenger::new(&id, &hub.did(), "wss://mbx.example/dsip", Some(saved.to_string()), NOW as f64).unwrap();
+    assert_eq!(listable(&old), [true]);
+    saved["state"]["messages"] = json!([]);
+    let old = Messenger::new(&id, &hub.did(), "wss://mbx.example/dsip", Some(saved.to_string()), NOW as f64).unwrap();
+    assert_eq!(listable(&old), [false]);
+}

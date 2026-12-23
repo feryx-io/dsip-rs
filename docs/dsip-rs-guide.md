@@ -229,7 +229,9 @@ other person out of band, or as a sealed introduction (M§6.9).
 
 An application that runs a phone beside the messenger hands it the grants the phone holds: `note_grants` with
 `Phone::held_grants`, at start and as they change. The messenger lists them at the mailbox, so that those contacts'
-renewals are not counted there as first contact (M§5.7).
+renewals are not counted there as first contact (M§5.7). It also gives `dealt_with` the identities its user granted
+or introduced themselves to on the phone: a grant that came through the mailbox unasked is listed only once its
+issuer is one of those, or the user dealt with it through the messenger.
 
 ### dsip-msg
 
@@ -244,7 +246,7 @@ relay.spawn_clock();                                   // timers: invite expiry,
 relay.serve_tls(listener, dsip_transport::tls::acceptor(&cert, &key)?, Arc::new(www::Routes::default())).await?;
 ```
 
-- `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits, presence, queue budgets, which identities it serves and offline retention.
+- `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits (a sender past its own is refused; a recipient's inbox past its own lets the oldest introduction held give way and tells nobody, §19.4), presence, queue budgets, which identities it serves and offline retention.
 - `RelayConfig::queue_store` (`QueueStore::open(path)`) is what outlasts a restart (§13.3, §12.9): the envelopes held,
   the recipients known and what the relay refuses by. Without it, as in the lines above, the relay holds nothing for an
   offline device: it advertises `offline_retention_s: 0` and refuses such an envelope at once.

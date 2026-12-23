@@ -122,6 +122,13 @@ impl Messenger {
         self.0.note_grants(&lenient(&grants).0)
     }
 
+    /// The identities the user has dealt with on the calling side: those the engine issued a grant or sent an introduction
+    /// to. A grant that came through the mailbox unasked is listed there only once its issuer is one, or the user has
+    /// dealt with it through this device (M§5.7, 2.0, spec-gap 240). Say them at start and whenever they change.
+    pub fn dealt_with(&mut self, identities: Vec<String>) {
+        self.0.dealt_with(&identities)
+    }
+
     /// M§10.5: disclose read watermarks to the conversation (`true`) or keep them in the personal group (`false`,
     /// the default). Applies to every conversation's receipts machine.
     pub fn set_read_disclosed(&mut self, disclosed: bool, now: f64) {

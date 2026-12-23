@@ -17,7 +17,8 @@
 //! without a [`RelayConfig::queue_store`] it holds nothing and says so — 2.0, spec-gap 235), §12.9 ("What survives a
 //! restart": with that store the replay ids, the introduction rate window, the revocations it holds and what the authority
 //! refuses by),
-//! §19.4 (introductions: mandatory per-sender and per-inbox rate limits; unknown
+//! §19.4 (introductions: mandatory per-sender and per-inbox rate limits, of which only the sender's is answered; at the
+//! inbox's, and at the per-recipient bound, the oldest one held gives way — 2.0, spec-gap 240; unknown
 //! and offline recipients treated identically — Impl, spec-gap 14), §13.6
 //! (service scope: open by default, private with [`RelayConfig::served`] — spec-gap 100), Presence Profile P§3 (a served
 //! device's `presence` record goes to this relay's authority, and notify bodies carry the signed record), Wake Profile
@@ -75,8 +76,9 @@ pub use error::{Error, Result};
 /// How a relay behaves. The defaults are the binary's.
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
-    /// Introductions allowed per sender identity and per recipient inbox within [`RelayConfig::intro_window`] (§19.4
-    /// mandatory rate limit).
+    /// Introductions within [`RelayConfig::intro_window`] (§19.4 mandatory rate limit). Per sender identity: past it the
+    /// sender is answered `policy.rate-limited`. Per recipient inbox: past it the oldest introduction held for that
+    /// identity gives way to the new one, and nobody is told.
     pub intro_limit: usize,
     /// The introduction rate-limit window, seconds.
     pub intro_window: i64,
@@ -85,7 +87,9 @@ pub struct RelayConfig {
     /// Identities whose presence anyone may watch: this relay's own policy for them (P§6 rule 4). Every other
     /// identity's presence is private (P§6, §9.2).
     pub presence_public: Vec<String>,
-    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary).
+    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new envelope takes the place of
+    /// the oldest introduction held for that recipient; with none held an introduction is dropped silently and anything
+    /// else is refused.
     pub inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients; beyond it new envelopes for offline recipients are
     /// refused `transport.routing-refused` (§13.3).
@@ -226,7 +230,7 @@ impl RelayServer {
         let offline_retention = if kept.is_some() { cfg.offline_retention } else { 0 };
         let mut tracker = Relay::with_retention(now, offline_retention);
         let mut frames = HashMap::new();
-        let (mut seen, mut intro_log) = (SeenIds::starting_at(now), HashMap::new());
+        let (mut seen, mut intro_log, mut intro_inbox) = (SeenIds::starting_at(now), HashMap::new(), HashMap::new());
         let (mut records, mut statements, mut presence_frames) = (HashMap::new(), HashMap::new(), HashMap::new());
         let (mut queue_store, mut unsaved) = (None, Unsaved::default());
         let mut revocations = revocations::Revocations::restored(vec![], now, cfg.delegation_lifetime);
@@ -248,7 +252,7 @@ impl RelayServer {
                 // §12.9 (2.0, spec-gap 235): what this relay refuses by, for as long as it would have held it
                 seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
                 seen.follow_new();
-                intro_log = held.intro_rate;
+                (intro_inbox, intro_log) = held.intro_rate.into_iter().partition(|(key, _)| key.starts_with(TO));
                 revocations = revocations::Revocations::restored(held.revocations, now, cfg.delegation_lifetime);
                 authority.follow_changes();
                 let (live, ended): (Vec<store::AuthorityRow>, Vec<_>) = held.authority.into_iter().partition(|r| r.kept.until() > now);
@@ -308,6 +312,7 @@ impl RelayServer {
             reject_frames: HashMap::new(),
             frames,
             intro_log,
+            intro_inbox,
             intro_limit: cfg.intro_limit,
             intro_window: cfg.intro_window,
             inbox_cap: cfg.inbox_cap,
@@ -458,9 +463,24 @@ type Tx = mpsc::UnboundedSender<String>;
 /// How often the store is told that the relay runs, seconds.
 const RUNNING_EVERY_S: i64 = 60;
 
-/// How many senders and recipients the introduction rate window follows at once; past it an introduction from or to
-/// another is over the limit.
+/// How many senders, and how many recipients, the introduction rate window follows at once.
+///
+/// Impl (DSIP spec-gap 240): past it an introduction from another sender is answered as over its limit, since it cannot be
+/// counted and §19.4 makes the limit mandatory. That is the relay's bound, reached by senders alone, and says nothing of
+/// any recipient. Another recipient's inbox is taken to be at its limit, which nobody is told.
 const INTRO_KEYS: usize = 200_000;
+
+/// What the introduction rate window calls a recipient identity, in the store too.
+const TO: &str = "to:";
+
+fn to_key(identity: &str) -> String {
+    format!("{TO}{identity}")
+}
+
+/// What the introduction rate window calls a sender identity, in the store too.
+fn from_key(identity: &str) -> String {
+    format!("from:{identity}")
+}
 
 /// How long an invite's frame is kept for the devices that bind while its attempt is live (§12.7 rule 3), at most.
 const ATTEMPT_FRAME_S: i64 = 86_400;
@@ -615,8 +635,11 @@ struct State {
     reject_frames: HashMap<(String, String), String>,
     /// Every verified frame within the retention window, by envelope id (served for queued deliveries).
     frames: HashMap<String, (String, i64)>,
-    /// §19.4 rate limiting: key (sender identity or recipient) → recent introduction times.
+    /// §19.4 rate limiting: [`from_key`] of a sender identity → the times of its recent introductions.
     intro_log: HashMap<String, Vec<i64>>,
+    /// Likewise, [`to_key`] of a recipient identity → the times of the introductions taken for it, the latest
+    /// `intro_limit` of them.
+    intro_inbox: HashMap<String, Vec<i64>>,
     intro_limit: usize,
     intro_window: i64,
     inbox_cap: usize,
@@ -993,20 +1016,108 @@ impl State {
         }
     }
 
-    /// §19.4: sliding-window rate limit; returns seconds until a slot frees, or 0 if allowed (and records it).
-    fn intro_rate(&mut self, key: &str) -> i64 {
+    /// §19.4: the sender's own limit, a sliding window; returns seconds until a slot frees, or 0 if allowed (and records
+    /// it).
+    fn intro_rate(&mut self, sender: &str) -> i64 {
         let now = now_s();
-        if self.intro_log.len() >= INTRO_KEYS && !self.intro_log.contains_key(key) {
+        let key = from_key(sender);
+        if self.intro_log.len() >= INTRO_KEYS && !self.intro_log.contains_key(&key) {
             return self.intro_window;
         }
-        let log = self.intro_log.entry(key.to_string()).or_default();
+        let log = self.intro_log.entry(key.clone()).or_default();
         log.retain(|t| *t + self.intro_window > now);
         if log.len() >= self.intro_limit {
-            return log[0] + self.intro_window - now;
+            return log.first().map_or(self.intro_window, |t| t + self.intro_window - now);
         }
         log.push(now);
-        self.unsaved.intro.insert(key.to_string());
+        self.unsaved.intro.insert(key);
         0
+    }
+
+    /// Whether the inbox of `identity` has had `intro_limit` introductions within the window.
+    ///
+    /// Spec: §19.4 (2.0, spec-gap 240) — this limit is never answered.
+    fn inbox_at_limit(&self, identity: &str) -> bool {
+        let now = now_s();
+        match self.intro_inbox.get(&to_key(identity)) {
+            Some(log) => log.iter().filter(|t| **t + self.intro_window > now).count() >= self.intro_limit,
+            None => self.intro_limit == 0 || self.intro_inbox.len() >= INTRO_KEYS,
+        }
+    }
+
+    /// An introduction for `identity` was taken: delivered to its bound devices, or held.
+    ///
+    /// Impl (DSIP spec-gap 240): both count toward the inbox's limit, as at a mailbox, which stores what it also pushes;
+    /// one that this relay drops does not.
+    fn inbox_took(&mut self, identity: &str) {
+        let key = to_key(identity);
+        if self.intro_inbox.len() >= INTRO_KEYS && !self.intro_inbox.contains_key(&key) {
+            return;
+        }
+        let (now, window) = (now_s(), self.intro_window);
+        let log = self.intro_inbox.entry(key.clone()).or_default();
+        log.retain(|t| *t + window > now);
+        log.push(now);
+        log.drain(..log.len().saturating_sub(self.intro_limit)); // the latest `intro_limit` tell whether it is at its limit
+        self.unsaved.intro.insert(key);
+    }
+
+    /// Whether an introduction to `to`, `size` bytes long, is taken; the one held longest for the same identity gives
+    /// way to it when it has to.
+    ///
+    /// Spec: §19.4, §13.3 "Bounded store" (2.0, spec-gap 240) — at the inbox's limit and at the per-recipient bound the
+    /// oldest introduction held gives way, and only an introduction does; with none held the limit bounds nothing, and
+    /// the bound leaves no room; at the bound across recipients it is dropped. No sender is told any of this.
+    /// Impl (DSIP spec-gap 240): the per-recipient bound is over what the identity's queue and its devices' queues hold
+    /// together. The new one is dropped with nothing given up when it would not fit across recipients even in the place
+    /// of the other. A `contact_token` changes nothing here: tokens are the recipient's endpoint's, and this relay cannot
+    /// tell a valid one.
+    fn room_for_introduction(&mut self, to: &str, size: usize) -> bool {
+        if !self.tracker.legs_for(to).is_empty() {
+            return true; // delivered, not held
+        }
+        if self.offline_retention == 0 {
+            return false; // §13.3: this relay holds nothing
+        }
+        let identity = self.tracker.inbox_identity(to).to_string();
+        let full = self.tracker.held_for(&identity).count() >= self.inbox_cap;
+        let oldest = self.tracker.oldest_introduction(&identity).map(|(queue, e)| (queue.to_string(), e.message.id.clone()));
+        if full && oldest.is_none() {
+            return false;
+        }
+        let gives_way = oldest.filter(|_| full || self.inbox_at_limit(&identity));
+        let freed = gives_way.as_ref().and_then(|(_, id)| self.frames.get(id)).map_or(0, |(frame, _)| frame.len());
+        if self.queued_bytes() + size > self.queue_budget_bytes + freed {
+            tracing::warn!("queue budget of {} bytes reached: dropping an introduction", self.queue_budget_bytes);
+            return false;
+        }
+        if let Some((queue, id)) = gives_way {
+            self.gives_way(queue, &id);
+        }
+        true
+    }
+
+    /// Introduction `id`, held in `queue`, gives way, and nobody is told (§19.4, §13.3).
+    fn gives_way(&mut self, queue: String, id: &str) {
+        tracing::info!("introduction {id} held for {queue} gives way (§19.4)");
+        self.tracker.give_up(&queue, id);
+        self.frames.remove(id);
+        // the store loses it in the commit that writes the new one (or, if that fails, the next): it does not come back
+        self.unsaved.touched.insert(queue);
+    }
+
+    /// The introduction held longest in the queue of `to`, when that queue is full: what makes room there for an envelope
+    /// of any other type.
+    ///
+    /// Spec: §13.3 "Bounded store" (2.0, spec-gap 240) — "at the per-recipient bound any other envelope takes the place
+    /// of the oldest introduction held for that recipient, silently, and is refused only when none is held".
+    /// Impl (DSIP spec-gap 240): the bound for other envelopes is per queue, an identity's and each device's its own, so
+    /// it is an introduction in the full queue that goes. One held for the same identity in another queue makes no room
+    /// in this one, and stays.
+    fn introduction_in_the_way(&self, to: &str) -> Option<String> {
+        let queue = self.tracker.inbox.get(to).filter(|q| q.len() >= self.inbox_cap)?;
+        let oldest = queue.iter().filter(|e| e.message.msg_type == "introduction").min_by_key(|e| e.arrival)?;
+        Some(oldest.message.id.clone())
     }
 
     /// Advance the tracker's clock to now (expires queues) and forget frames past retention.
@@ -1057,13 +1168,15 @@ impl State {
         self.reject_frames.retain(|(sid, _), _| tracker.attempt_initiator(sid).is_some());
         let window = self.intro_window;
         let unsaved = &mut self.unsaved;
-        self.intro_log.retain(|key, log| {
-            log.retain(|t| *t + window > now);
-            if log.is_empty() {
-                unsaved.intro.insert(key.clone());
-            }
-            !log.is_empty()
-        });
+        for logs in [&mut self.intro_log, &mut self.intro_inbox] {
+            logs.retain(|key, log| {
+                log.retain(|t| *t + window > now);
+                if log.is_empty() {
+                    unsaved.intro.insert(key.clone());
+                }
+                !log.is_empty()
+            });
+        }
         unsaved.seen.retain(|(_, forget_at)| *forget_at > now);
         let current: HashSet<&str> = self.authority.publications.values().map(|p| p.publication.as_str()).collect();
         self.records.retain(|id, _| current.contains(id.as_str()));
@@ -1099,7 +1212,7 @@ impl State {
         let queues: Vec<(String, Vec<Queued>)> = unsaved.touched.iter().map(|to| (to.clone(), self.tracker.inbox.get(to).cloned().unwrap_or_default())).collect();
         let ids = queues.iter().flat_map(|(_, q)| q).map(|e| &e.message.id);
         let frames = ids.filter_map(|id| Some((id.clone(), self.frames.get(id)?.0.clone()))).collect();
-        let intro = unsaved.intro.iter().map(|k| (k.clone(), self.intro_log.get(k).cloned())).collect();
+        let intro = unsaved.intro.iter().map(|k| (k.clone(), self.intro_log.get(k).or_else(|| self.intro_inbox.get(k)).cloned())).collect();
         let rows = unsaved.authority.values().map(|held| held.clone().map(|h| self.authority_row(h))).collect();
         let revocations = unsaved.revocations.iter().map(|s| (s.clone(), self.revocations.of(s))).collect();
         Some((store, Taken { queues, frames, known, intro, rows, revocations, running, asked: self.asked, unsaved }))
@@ -1244,8 +1357,9 @@ impl State {
         self.stats.frame_in(&t);
 
         if t == "introduction" {
-            // §19.4: relays MUST rate-limit introductions per sender identity and per recipient inbox.
-            let wait = self.intro_rate(&format!("from:{sender_identity}")).max(self.intro_rate(&format!("to:{to}")));
+            // §19.4: relays MUST rate-limit introductions per sender identity and per recipient inbox. The sender's own
+            // limit is the only one answered (2.0, spec-gap 240); the inbox's bounds what is held, below.
+            let wait = self.intro_rate(sender_identity);
             if wait > 0 {
                 let mut f = self.error_frame(sender, "policy.rate-limited", Some(&id), None, None);
                 if let Ok(mut env) = Envelope::from_frame(&f) {
@@ -1268,27 +1382,34 @@ impl State {
             }
             return;
         }
+        if t == "introduction" {
+            if !self.room_for_introduction(&to, inbound.frame.len()) {
+                return; // §19.4: silently, as from a recipient that ignores it
+            }
+            let identity = self.tracker.inbox_identity(&to).to_string();
+            self.inbox_took(&identity);
+        }
         // A cancel for an invite still queued for this recipient only shrinks the queue (§12.11): neither bound
         // below refuses it.
         let shrinks_queue = t == "cancel"
             && self.tracker.inbox.get(&to).is_some_and(|q| q.iter().any(|m| m.message.msg_type == "invite" && m.message.id == sid));
-        // Inbox cap (§13.3 boundary): refuse when the recipient's queue is full.
-        if !shrinks_queue && self.tracker.legs_for(&to).is_empty() && self.tracker.inbox.get(&to).map(|q| q.len()).unwrap_or(0) >= self.inbox_cap {
-            if t != "introduction" {
-                let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("recipient inbox full"));
-                self.deliver(sender, &f);
-            }
+        // Inbox cap (§13.3 boundary): refuse when the recipient's queue is full and holds no introduction, which gives way
+        // once this envelope is in the queue, below. An introduction has made room above, and is not refused.
+        let bounded = !shrinks_queue && t != "introduction" && self.tracker.legs_for(&to).is_empty();
+        let in_the_way = self.introduction_in_the_way(&to).filter(|_| bounded);
+        if bounded && in_the_way.is_none() && self.tracker.inbox.get(&to).map(|q| q.len()).unwrap_or(0) >= self.inbox_cap {
+            let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("recipient inbox full"));
+            self.deliver(sender, &f);
             return;
         }
         // Memory budget across all recipients (§13.3: refuse, never drop silently). Impl (spec-gap 99): a relay holds
         // queued envelopes in memory, so the per-recipient cap alone lets traffic to many recipients grow it without
-        // bound. Introductions are dropped silently, as at the inbox cap, so a full relay reveals nothing (§19.4).
-        if !shrinks_queue && self.tracker.legs_for(&to).is_empty() && self.queued_bytes() + inbound.frame.len() > self.queue_budget_bytes {
+        // bound. An introduction was dropped silently above, so a full relay reveals nothing (§19.4).
+        let freed = in_the_way.as_ref().and_then(|id| self.frames.get(id)).map_or(0, |(frame, _)| frame.len());
+        if bounded && self.queued_bytes() + inbound.frame.len() > self.queue_budget_bytes + freed {
             tracing::warn!("queue budget of {} bytes reached: refusing {t} for {to}", self.queue_budget_bytes);
-            if t != "introduction" {
-                let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("relay queue full"));
-                self.deliver(sender, &f);
-            }
+            let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("relay queue full"));
+            self.deliver(sender, &f);
             return;
         }
         // Keep the frame within retention so queued deliveries and mid-attempt legs can be served.
@@ -1338,6 +1459,11 @@ impl State {
         let to_identity = self.identity_of(&to);
         self.stats.observe(&t, &sid, sender_identity, &to_identity, now_s());
         let em = self.tracker.step(&RelayEvent::Recv { recv: msg });
+        // §13.3: only an envelope that was put in the queue takes a place there (one for a recipient this relay does not
+        // know is refused, whatever strangers sent that recipient)
+        if let Some(introduction) = in_the_way.filter(|_| em.iter().any(|e| matches!(e, Emission::Queue { to: queue, .. } if *queue == to))) {
+            self.gives_way(to.clone(), &introduction);
+        }
         self.apply(em, Some(sender), Some(inbound), &sid);
         // an invite put in a queue wakes nobody until it is written ([`State::wrote`])
         if t != "invite" || self.unsaved.queued.last().is_none_or(|q| q.id != id) {

@@ -646,7 +646,7 @@ impl<S: Store> Messenger<S> {
             Ok(held) => m.held = held,
             Err(_) => {
                 for (from, grant) in &m.grants_held {
-                    m.held.hold(from, grant);
+                    m.held.hold(from, grant, false);
                 }
             }
         }
@@ -676,6 +676,12 @@ impl<S: Store> Messenger<S> {
                 joined_epoch: c["joined_epoch"].as_u64().unwrap_or(0),
             };
             m.convs.insert(gid.clone(), conv);
+        }
+        if !m.held.knows_dealings() {
+            // M§5.7 (2.0, spec-gap 240): a state from before says only this of whom the user has dealt with
+            let mine: BTreeSet<String> = m.messages.iter().filter(|x| x["mine"] == json!(true)).map(|x| s_of(&x["group"])).collect();
+            let peers: Vec<String> = m.convs.iter().filter(|(g, c)| c.kind == "direct" && mine.contains(*g)).filter_map(|(_, c)| c.peer.clone()).collect();
+            m.dealt_with(&peers);
         }
         let _ = m.recording_changes(now_i); // what each conversation is recorded by at start is not a change
         Ok(m)
@@ -745,23 +751,41 @@ impl<S: Store> Messenger<S> {
     /// hold is listed at its mailbox, as [`Messenger::note_grants`] says.
     pub fn set_grants(&mut self, grants: &BTreeMap<String, String>) {
         for (k, v) in grants {
-            self.held.hold(k, v);
+            self.held.hold(k, v, true);
             self.grants_held.insert(k.clone(), v.clone());
         }
     }
 
     /// Every grant the calling engine holds, `(identity, compact)` each, the oldest first: `Core::held_grants`, or the
     /// `grant_frames` of its contact file. [`Messenger::set_grants`] takes one from each identity; an identity may have
-    /// given several, each followed by its own renewals and changes. This device lists them at its mailbox, beside those
-    /// that arrive through it, so that the grants that follow them are not counted there as first contact: once the device
-    /// has caught up, on the next [`Messenger::tick`], at most 256 in a `mailbox-config` of their own, and again after the
-    /// mailbox lost them or is another one. The host calls this at start and whenever the calling engine's grants
-    /// change; one said before costs nothing.
+    /// given several, each followed by its own renewals and changes. This device lists them at its mailbox, beside those of
+    /// identities the user has dealt with that arrive through it ([`Messenger::dealt_with`]), so that the grants that
+    /// follow them are not counted there as first contact: once the device has caught up, on the next
+    /// [`Messenger::tick`], at most 256 in a `mailbox-config` of their own, and again after the mailbox lost them or is
+    /// another one. The host calls this at start and whenever the calling engine's grants change; one said before costs
+    /// nothing.
     ///
-    /// Spec: M§5.7 (2.0, spec-gap 241), M§14.1.
+    /// Spec: M§5.7 (2.0, spec-gap 241), M§14.1. Impl (spec-gap 240): one this device does not hold is taken for solicited,
+    /// which every grant that came over the relay is. A calling engine told to hold what the mailbox delivered
+    /// (`Core::hold_grant`) says that too: this device held it first, and its being said again changes nothing.
     pub fn note_grants(&mut self, grants: &[(String, String)]) {
         for (from, grant) in grants {
-            self.held.hold(from, grant);
+            self.held.hold(from, grant, true);
+        }
+    }
+
+    /// The user has dealt with these identities on the calling side: a grant or an introduction was sent to each. Grants of
+    /// theirs that came through the mailbox unasked are listed there from now on ([`Messenger::note_grants`]); until then
+    /// a stranger's is held and not listed. What the user does through this device it knows itself: an introduction or a
+    /// grant it makes or queues for them, a conversation it opens with them, content this identity sends in a direct one.
+    /// The host calls this at start and whenever the calling engine issued a grant; said again it costs nothing.
+    ///
+    /// Spec: M§5.7 (2.0, spec-gap 240). Impl: what another device of this identity did is known here only by the content it
+    /// sent; that device lists the grant. A grant this device gives a successor's creator of its own accord (M§7.5), or a
+    /// conversation others added it to, is not the user's dealing.
+    pub fn dealt_with(&mut self, identities: &[String]) {
+        for identity in identities {
+            self.held.dealt_with(identity);
         }
     }
 
@@ -2099,6 +2123,7 @@ impl<S: Store> Messenger<S> {
         if let Some(c) = self.convs.get_mut(&gid) {
             c.peer = Some(target.to_string());
         }
+        self.held.dealt_with(target);
         let grants: Vec<String> = self.grants_held.get(target).cloned().into_iter().collect();
         let op = Op::Add { peer: target.to_string(), kps, grants, device: None };
         if let Some(id) = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])) {
@@ -2126,6 +2151,7 @@ impl<S: Store> Messenger<S> {
             kps.extend(self.pick_key_packages(&me, own, now_i).unwrap_or_default());
         }
         let (gid, frames) = self.new_group("group", now_i)?;
+        targets.keys().for_each(|t| self.held.dealt_with(t));
         let peer = targets.keys().next().cloned().unwrap_or_default();
         let op = Op::Add { peer, kps, grants, device: None };
         if let Some(id) = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])) {
@@ -2143,6 +2169,7 @@ impl<S: Store> Messenger<S> {
         }
         let kps = self.pick_key_packages(target, key_packages, now_i)?;
         let grants: Vec<String> = self.grants_held.get(target).cloned().into_iter().collect();
+        self.held.dealt_with(target);
         self.propose_add(gid, &Op::Add { peer: target.to_string(), kps, grants, device: None }, now_i)
     }
 
@@ -2491,6 +2518,15 @@ impl<S: Store> Messenger<S> {
 
     fn ctx(&self, now: i64) -> Context<'_> {
         Context::new(now, &self.resolver)
+    }
+
+    /// The identity `device` is a device of, when a group this device is in has a leaf of it whose delegation verifies at
+    /// `now` (M§6.2): an identity's own devices are together in its personal group (M§7.1).
+    fn identity_of_leaf(&self, device: &str, now: i64) -> Option<String> {
+        let ctx = self.ctx(now);
+        self.convs.values().find_map(|c| {
+            commits::device_leaves(&c.group, device).into_iter().find_map(|l| member_identity(&c.group, l, &ctx).ok()).map(|leaf| leaf.identity)
+        })
     }
 
     fn new_receipts(&self, now: i64) -> Receipts {
@@ -2843,6 +2879,13 @@ impl<S: Store> Messenger<S> {
         self.send_item(gid, obj, now).map(|(_, frame)| frame)
     }
 
+    /// This identity sent content in `gid`: in a direct conversation, its user has dealt with the peer (M§5.7).
+    fn content_sent(&mut self, gid: &str) {
+        if let Some(peer) = self.convs.get(gid).filter(|c| c.kind == "direct").and_then(|c| c.peer.clone()) {
+            self.held.dealt_with(&peer);
+        }
+    }
+
     /// As [`Messenger::send_object`], with the outbox item id the object went out under (`None`: kept for a
     /// successor, M§9.4).
     fn send_item(&mut self, gid: &str, obj: &Value, now: i64) -> Result<(Option<String>, String), Error> {
@@ -2865,6 +2908,7 @@ impl<S: Store> Messenger<S> {
             Deposit::Send => false,
         };
         if obj["object"] == "content" {
+            self.content_sent(gid);
             // shown at once as ours; its seq is filled in by the hub's accepted (M§8.5)
             let key = history::object_key(obj);
             self.shown.insert(key.clone());
@@ -3629,6 +3673,9 @@ impl<S: Store> Messenger<S> {
                     return out;
                 }
                 // a sibling device's content is this identity's own (M§12.3: sent messages reach every device)
+                if sender == self.keys.identity {
+                    self.content_sent(gid);
+                }
                 self.messages.push(json!({"group": gid, "key": key, "sender": sender, "sender_device": sender_device, "object": object,
                     "seq": seq, "mine": sender == self.keys.identity, "item": null, "blobs": item["blobs"]}));
                 self.batch.content(gid, seq, &object);
@@ -4119,7 +4166,8 @@ impl<S: Store> Messenger<S> {
     /// A contact grant for `peer` (§19.4, scope `dsip.message`), answering introduction `session` if any, valid 30 days;
     /// the compact envelope. The device's delegation rides in its header, so a verifier binds the signer to this
     /// identity (§7.4).
-    pub fn grant(&self, peer: &str, session: Option<String>, now: f64) -> String {
+    pub fn grant(&mut self, peer: &str, session: Option<String>, now: f64) -> String {
+        self.held.dealt_with(peer);
         self.grant_valid(peer, session, 30 * 86400, now as i64)
     }
 
@@ -4188,14 +4236,17 @@ impl<S: Store> Messenger<S> {
         let mut p = json!({"dsip": wire::version_block(), "type": "introduction", "id": wire::new_id(now), "from": self.keys.identity,
             "to": target, "identity": {"display_name": self.keys.display_name}, "purpose": purpose, "issued_at": now,
             "expires_at": now + INTRODUCTION_TTL_S});
+        // §19.4: whom it goes to is its `to`, "or the identity the device in `to` acts for", where a group shows that
+        let asked = self.identity_of_leaf(target, now).unwrap_or_else(|| target.to_string());
+        let asked = asked.as_str();
         if !plain {
             // core §7.3, §10.4 rule 3: the document's key agreement key, else the current held delegation's, else for a
             // did:dsip the `#ka` key of its key record, when this device holds it
-            let document = dsip_core::did::Resolver::resolve(&self.resolver, target)
+            let document = dsip_core::did::Resolver::resolve(&self.resolver, asked)
                 .and_then(|d| d.xwing_key_agreement())
                 .map(|k| dsip_core::did::jwk_ka(&k));
             let ctx = Context::new(now, &self.resolver);
-            let pk = dsip_schema::key_agreement::recipient_key(target, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
+            let pk = dsip_schema::key_agreement::recipient_key(asked, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
             let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
             let eseed = dsip_core::hpke::fresh_eseed();
             let sealed = match (card, successor_of) {
@@ -4214,13 +4265,14 @@ impl<S: Store> Messenger<S> {
                 return Err(Error::from(format!("the introduction to {target} could not be sealed")));
             }
         }
+        self.held.dealt_with(asked);
         let id = s_of(&p["id"]);
         let envelope = compact(&self.sign_delegated(&p));
         if envelope.len() > dsip_core::profile_card::introduction_cap(&p) {
             return Err(Error::from(format!("the introduction is {} bytes, over its cap (§19.4)", envelope.len())));
         }
         // M§5.7 (spec-gap 239): listed with the identity it goes to, whose grant alone is the answer (§19.4)
-        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions": [{"id": id, "to": target}]}), now);
+        let notice = self.config_env(json!({"subject": self.keys.identity, "introductions": [{"id": id, "to": asked}]}), now);
         Ok(Introduction { id, envelope, send: notice.frame() })
     }
 
@@ -4237,6 +4289,7 @@ impl<S: Store> Messenger<S> {
     ///
     /// Spec: M§9.3, M§4.4 (2.0, spec-gap 241).
     pub fn queue_grant(&mut self, to: &str, grant: &str, now: f64) -> bool {
+        self.held.dealt_with(to);
         self.grant_outbox.queue(to, grant, now as i64)
     }
 
@@ -4258,7 +4311,7 @@ impl<S: Store> Messenger<S> {
     }
 
     /// Answer request `id` (M§14.1) with a `dsip.message` grant, to deposit at the requester's mailbox. The request is kept until [`Messenger::forget_request`], once that deposit is accepted.
-    pub fn accept_request(&self, id: &str, now: f64) -> Result<Granted, Error> {
+    pub fn accept_request(&mut self, id: &str, now: f64) -> Result<Granted, Error> {
         let r = self.requests.get(id).ok_or_else(|| Error::from("no such request"))?;
         let requester = s_of(&r["from"]);
         let envelope = self.grant(&requester, Some(id.to_string()), now);
@@ -4445,7 +4498,9 @@ impl<S: Store> Messenger<S> {
     fn first_contact_in(&mut self, item: &Value, now: i64) -> Vec<Event> {
         let ctx = self.ctx(now);
         // sealed purposes (M§6.9) open with the identity's key agreement key, derived from the identity key (spec-gap 55)
-        let why = match first_contact::received_with(item, &self.keys.identity, &ctx, now, &self.key_agreement_secrets) {
+        // M§14.1 (2.0, spec-gap 240): to the identity, this device, or another it can verify as the identity's
+        let own = |to: &str| to == self.keys.identity || to == self.keys.device.did() || self.identity_of_leaf(to, now).as_deref() == Some(self.keys.identity.as_str());
+        let why = match first_contact::received_by(item, own, &ctx, now, &self.key_agreement_secrets) {
             first_contact::Received::Request(req) => {
                 if let Some(dead) = req.successor_of.clone() {
                     // M§7.5 (2.0, spec-gap 226): the device, which knows the roster, grants a member of the dead group
@@ -4482,11 +4537,14 @@ impl<S: Store> Messenger<S> {
             first_contact::Received::Grant(g) => {
                 // M§5.7: listed at the mailbox, however it came. One held already was deposited again: "a device that
                 // holds the grant already ignores the copy"
-                if self.held.hold(&g.from, &g.envelope) {
+                if self.held.hold(&g.from, &g.envelope, false) {
                     self.grants_held.entry(g.from).or_insert(g.envelope);
                     return vec![];
                 }
-                self.grants_held.insert(g.from.clone(), g.envelope);
+                // Impl: a grant is presented for this identity, so one addressed to a device takes no other's place
+                if g.to == self.keys.identity || !self.grants_held.contains_key(&g.from) {
+                    self.grants_held.insert(g.from.clone(), g.envelope);
+                }
                 return vec![Ui::Granted { by: g.from, scope: g.scope, request: g.request, profile: g.profile,
                                           profile_sent: g.profile_sent, profile_cards: g.profile_cards }.into()];
             }

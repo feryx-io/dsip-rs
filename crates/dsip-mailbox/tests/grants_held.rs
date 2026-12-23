@@ -79,11 +79,11 @@ fn grant(by: &Keys, to: &str, session: &str) -> (String, String) {
     (id, format!("{}.{}.{}", g.protected, g.payload, g.signature))
 }
 
-/// Deposit `envelope`, a grant for `to`: whether it was accepted, and stored; or the reason it was refused.
-async fn deposit(conn: &mut Connection, by: &Keys, hub: &str, to: &str, envelope: &str) -> Result<bool, String> {
+/// Deposit `envelope`, a grant for `to`: the reason it was refused, if it was.
+async fn deposit(conn: &mut Connection, by: &Keys, hub: &str, to: &str, envelope: &str) -> Result<(), String> {
     let env = wire::message(&by.device, "deposit", hub, now_s(), wire::TTL_S, json!({"class": "grant", "recipient": to, "envelope": envelope}));
     let a = answer(conn, &env).await;
-    if a["type"] == "accepted" { Ok(a["cursor"].is_string()) } else { Err(a["reason"].as_str().unwrap_or("").to_string()) }
+    if a["type"] == "accepted" { Ok(()) } else { Err(a["reason"].as_str().unwrap_or("").to_string()) }
 }
 
 fn temp(tag: &str) -> PathBuf {
@@ -91,6 +91,13 @@ fn temp(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Use up the budget `by` has at a mailbox that takes one first-contact deposit a sender: from here on only what is
+/// solicited is accepted from it.
+async fn spend(conn: &mut Connection, by: &Keys, hub: &str) {
+    let nobody = KeyPair::generate().did();
+    assert_eq!(deposit(conn, by, hub, &nobody, &grant(by, &nobody, &wire::new_id(now_s())).1).await, Ok(()));
 }
 
 /// Everything in a directory, copied: what a mailbox that stopped leaves for the one that starts.
@@ -102,7 +109,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A mailbox that takes `limit` first-contact deposits an hour, for one sender and for one inbox.
+/// A mailbox that takes `limit` first-contact deposits an hour from one sender.
 fn open(state: &Path, limit: usize) -> MailboxServer {
     let mut cfg = MailboxConfig::new(state.to_path_buf(), "https://mailbox.invalid/blobs".into());
     cfg.serve_any = Some(8);
@@ -110,7 +117,7 @@ fn open(state: &Path, limit: usize) -> MailboxServer {
     MailboxServer::open(cfg).unwrap()
 }
 
-fn limited() -> Result<bool, String> {
+fn limited() -> Result<(), String> {
     Err("policy.rate-limited".into())
 }
 
@@ -129,17 +136,18 @@ async fn what_a_contact_sends_next_passes_whatever_first_contact_has_taken() {
         assert_eq!(answer(&mut a, &listed).await["type"], "accepted");
     }
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
-    // a grant naming it from another identity is an unsolicited grant; it takes the inbox's budget, and the entry stays
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, Ok(true));
+    // a grant naming it from another identity is an unsolicited grant; it takes its sender's budget, and the entry stays
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &held).1).await, limited());
     // so does Bob's own when it follows nothing Alice holds
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &wire::new_id(now_s())).1).await, Ok(()));
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &wire::new_id(now_s())).1).await, limited());
 
     // his renewal passes, and the changed share that follows it, with nothing listed in between
     let (renewal, envelope) = grant(&bob, &me, &held);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     let (share, envelope) = grant(&bob, &me, &renewal);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     // one follows one: a second that names the renewal is unsolicited
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &renewal).1).await, limited());
 
@@ -149,7 +157,7 @@ async fn what_a_contact_sends_next_passes_whatever_first_contact_has_taken() {
     assert_eq!(server.did(), hub);
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &share).1).await, limited());
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &share).1).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &share).1).await, Ok(()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -169,12 +177,15 @@ async fn what_follows_the_answer_to_an_introduction_passes_with_nothing_listed()
         assert_eq!(answer(&mut a, &listed).await["type"], "accepted");
     }
     let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &to_bob).1).await, Ok(true));
+    // the budgets of Bob and Carol are spent: only what is solicited passes from here on
+    spend(&mut b, &bob, &hub).await;
+    spend(&mut c, &carol, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &to_bob).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &to_bob).1).await, limited());
     let (first, envelope) = grant(&bob, &me, &to_bob);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     let (hers, envelope) = grant(&carol, &me, &to_carol);
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
 
     // the mailbox starts again; Bob's first renewal passes, and the next in turn; nobody else's
     drop((b, c, m));
@@ -183,8 +194,8 @@ async fn what_follows_the_answer_to_an_introduction_passes_with_nothing_listed()
     let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &first).1).await, limited());
     let (renewal, envelope) = grant(&bob, &me, &first);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &renewal).1).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &renewal).1).await, Ok(()));
     // Carol's answer was entered by nobody: her device has to list it
     assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, limited());
     let _ = std::fs::remove_dir_all(&dir);
@@ -272,10 +283,11 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 500).await;
 
-    // Carol's grant comes through the mailbox, unsolicited; it takes the inbox's budget
+    // Carol's grant comes through the mailbox, unsolicited; it takes her budget. The user has granted her in a call
+    mx.engine_mut().dealt_with(&[carol.identity.did()]);
     let (hers, envelope) = grant(&carol, &me, &wire::new_id(now_s()));
     let mut c = bind(&server, &carol).await;
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
     // Bob's came over the relay: the calling side holds both by now, and says so
     let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
     run(&mut mx, &mut host, 500).await;
@@ -285,11 +297,13 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
 
     // both are listed: what each sends next passes, and nobody else's
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
+    spend(&mut b, &bob, &hub).await;
+    spend(&mut m, &mallory, &hub).await;
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, limited());
     let (hers, envelope) = grant(&carol, &me, &hers);
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
     let (second, envelope) = grant(&bob, &me, &his);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
     assert_eq!(host.granted, 3);
 
@@ -303,11 +317,13 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 800).await;
     let (mut b, mut c, mut m) = (bind(&server, &bob).await, bind(&server, &carol).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, Ok(true));
+    spend(&mut b, &bob, &hub).await;
+    spend(&mut c, &carol, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &hers).1).await, limited());
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(()));
     let (third, envelope) = grant(&bob, &me, &second);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
 
     // that mailbox loses its state and keeps its key: her cursor is not one of its own, and she lists them again
@@ -322,9 +338,128 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 800).await;
     let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, Ok(true));
+    spend(&mut b, &bob, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, limited());
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &third).1).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &third).1).await, Ok(()));
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// Whether what `by` sends after `follows` passes at a mailbox that takes one first-contact deposit a sender: its id.
+async fn follows(server: &MailboxServer, by: &Keys, me: &str, follows: &str) -> Option<String> {
+    let hub = server.did().to_string();
+    let mut conn = bind(server, by).await;
+    // its budget is spent, by this or by what it sent before
+    let nobody = KeyPair::generate().did();
+    let _ = deposit(&mut conn, by, &hub, &nobody, &grant(by, &nobody, &wire::new_id(now_s())).1).await;
+    let (id, envelope) = grant(by, me, follows);
+    let answer = deposit(&mut conn, by, &hub, me, &envelope).await;
+    assert!(answer == Ok(()) || answer == limited(), "{answer:?}");
+    answer.is_ok().then_some(id)
+}
+
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_of_many_strangers_leave_the_contacts_entries_alone() {
+    let w = world("strangers");
+    let many = dsip_messaging::mailbox::GRANTS_HELD_KEPT + 8;
+    let (server, uri) = served(&w, "one", 1).await;
+    let hub = server.did().to_string();
+    let me = w.id.meta.identity.clone();
+    let bob = keys();
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    let his_grant = (bob.identity.did(), relayed);
+    mx.engine_mut().note_grants(std::slice::from_ref(&his_grant));
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 500).await;
+
+    // more strangers than the mailbox keeps entries each send one; the device takes them all
+    let mut strangers = vec![];
+    for n in 0..many {
+        let k = keys();
+        let (id, envelope) = grant(&k, &me, &wire::new_id(now_s()));
+        assert_eq!(deposit(&mut bind(&server, &k).await, &k, &hub, &me, &envelope).await, Ok(()));
+        strangers.push((k, id, envelope));
+        // her inbox holds one that nobody asked for: each is delivered before the next comes
+        for _ in 0..500 {
+            if host.granted <= n {
+                run(&mut mx, &mut host, 20).await;
+            }
+        }
+        assert_eq!(host.granted, n + 1);
+    }
+    // the calling side was given two of them to hold, and says so
+    let said: Vec<_> = strangers[..2].iter().map(|(k, _, e)| (k.identity.did(), e.clone())).chain([his_grant]).collect();
+    mx.engine_mut().note_grants(&said);
+    run(&mut mx, &mut host, 800).await;
+
+    let (server, mut mx) = restarted(&w, mx, &mut host, "one", "two").await;
+    let (first, second) = (&strangers[0], &strangers[1]);
+    let his = follows(&server, &bob, &me, &his).await.expect("the contact's entry is there");
+    assert!(follows(&server, &first.0, &me, &first.1).await.is_none());
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+
+    // the user answers the first: what it sent is listed, and the second's is not
+    mx.engine_mut().grant(&first.0.identity.did(), None, now_s() as f64);
+    run(&mut mx, &mut host, 800).await;
+    let hers = follows(&server, &first.0, &me, &first.1).await.expect("listed once the user dealt with them");
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+    run(&mut mx, &mut host, 500).await;
+
+    // both sides start again
+    let (server, mut mx) = restarted(&w, mx, &mut host, "two", "three").await;
+    let hers = follows(&server, &first.0, &me, &hers).await.expect("still listed");
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+
+    // and a mailbox that has no list is told of the two, and of no stranger
+    let state = mx.engine().state();
+    drop(mx);
+    let (server, uri) = served(&w, "other", 1).await;
+    let mut mx = messenger(&w, (server.did().to_string(), uri), &state);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_some());
+    assert!(follows(&server, &first.0, &me, &hers).await.is_some());
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A state of v2026.12.20 has one grant of each identity and not how it came.
+///
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_upgraded_lists_the_grants_of_those_its_user_dealt_with() {
+    let w = world("upgraded");
+    let (server, uri) = served(&w, "one", 1).await;
+    let me = w.id.meta.identity.clone();
+    let (bob, carol) = (keys(), keys());
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    let (hers, unasked) = grant(&carol, &me, &wire::new_id(now_s()));
+    let held = [(bob.identity.did(), relayed), (carol.identity.did(), unasked)];
+    let mut old = messenger(&w, (server.did().to_string(), uri.clone()), &Value::Null);
+    old.engine_mut().set_grants(&held.iter().cloned().collect());
+    let mut state = old.engine().state();
+    drop(old);
+    assert!(state.as_object_mut().unwrap().remove("held_grants").is_some());
+
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (server.did().to_string(), uri), &state);
+    mx.engine_mut().note_grants(&held);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_none(), "neither says that it was asked for");
+    mx.engine_mut().dealt_with(&[bob.identity.did()]);
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_some());
+    assert!(follows(&server, &carol, &me, &hers).await.is_none());
     assert!(host.refused.is_empty(), "{:?}", host.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
@@ -364,8 +499,9 @@ async fn a_blocked_contacts_next_grant_is_first_contact_until_it_is_unblocked() 
     run(&mut mx, &mut host, 800).await;
 
     let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
+    spend(&mut c, &carol, &hub).await;
     let (his, envelope) = grant(&bob, &me, &his);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
     assert_eq!(host.granted, 1);
 
@@ -373,11 +509,11 @@ async fn a_blocked_contacts_next_grant_is_first_contact_until_it_is_unblocked() 
     run(&mut mx, &mut host, 500).await;
     // what Bob sends next is counted, then limited; Carol's passes
     let (next, envelope) = grant(&bob, &me, &his);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &intro.id).1).await, limited());
     let (hers, envelope) = grant(&carol, &me, &hers);
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
 
     // after a restart of each side, with the calling side saying all it holds again, nothing of Bob's is listed
     drop((b, c));
@@ -387,13 +523,13 @@ async fn a_blocked_contacts_next_grant_is_first_contact_until_it_is_unblocked() 
     let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
     let (hers, envelope) = grant(&carol, &me, &hers);
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
 
     // unblocked, the latest of his she holds is listed again
     mx.engine_mut().set_blocked(&[]);
     run(&mut mx, &mut host, 500).await;
     let (next, envelope) = grant(&bob, &me, &next);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
 
     // blocked while the mailbox is away: it is told at the next binding
@@ -403,7 +539,7 @@ async fn a_blocked_contacts_next_grant_is_first_contact_until_it_is_unblocked() 
     let (server, _mx) = restarted(&w, mx, &mut host, "two", "three").await;
     let (mut b, mut c) = (bind(&server, &bob).await, bind(&server, &carol).await);
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, limited());
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &hers).1).await, Ok(()));
     assert!(host.refused.is_empty(), "{:?}", host.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
@@ -414,7 +550,7 @@ async fn a_grant_deposited_again_is_stored_and_the_device_ignores_the_copy() {
     let (server, uri) = served(&w, "one", 1).await;
     let hub = server.did().to_string();
     let me = w.id.meta.identity.clone();
-    let (bob, mallory) = (keys(), keys());
+    let bob = keys();
     let mut host = Said::default();
     let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
     let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
@@ -422,21 +558,18 @@ async fn a_grant_deposited_again_is_stored_and_the_device_ignores_the_copy() {
     mx.connect(&mut host).await.unwrap();
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 800).await;
-    // the budget is spent by someone else
-    let (mut b, mut m) = (bind(&server, &bob).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &his).1).await, Ok(true));
-    run(&mut mx, &mut host, 500).await;
-    assert_eq!(host.granted, 1);
+    let mut b = bind(&server, &bob).await;
+    spend(&mut b, &bob, &hub).await;
 
     // Bob's follower twice, as after a lost answer, and the one after it
     let (next, envelope) = grant(&bob, &me, &his);
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(true));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &envelope).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
-    assert_eq!(host.granted, 2, "one event for the two");
-    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, Ok(true));
+    assert_eq!(host.granted, 1, "one event for the two");
+    assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &next).1).await, Ok(()));
     run(&mut mx, &mut host, 500).await;
-    assert_eq!(host.granted, 3);
+    assert_eq!(host.granted, 2);
     assert!(host.refused.is_empty(), "{:?}", host.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
@@ -601,10 +734,11 @@ async fn a_mailbox_that_does_not_take_the_list_refuses_nothing_else() {
     assert_eq!((lists().len(), host.refused.len()), (1, 2), "{:?}", host.refused);
     assert!(host.refused[1].contains("dropped contacts"), "{:?}", host.refused);
     assert!(mx.engine().settled());
-    // the introduction is listed: Carol's answer passes when the inbox's budget is spent
+    // the introduction is listed: Carol's answer passes when her budget is spent
     let (mut c, mut m) = (bind(&server, &carol).await, bind(&server, &mallory).await);
-    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, Ok(true));
+    spend(&mut c, &carol, &hub).await;
+    assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &intro.id).1).await, limited());
-    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &intro.id).1).await, Ok(true));
+    assert_eq!(deposit(&mut c, &carol, &hub, &me, &grant(&carol, &me, &intro.id).1).await, Ok(()));
     let _ = std::fs::remove_dir_all(&w.dir);
 }
