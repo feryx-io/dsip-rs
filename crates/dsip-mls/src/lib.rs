@@ -441,6 +441,13 @@ pub fn own_leaf_delegation(group: &MlsGroup) -> Option<String> {
     Some(format!("{}.{}.{}", d.protected, d.payload, d.signature))
 }
 
+/// When the delegation the leaf at `index` carries was issued, unverified; `None` when it carries no single one.
+///
+/// Spec: core §7.4 — a revocation covers the delegations issued at or before its `revoked_at`.
+pub fn leaf_delegated_at(group: &MlsGroup, index: LeafNodeIndex) -> Option<i64> {
+    dsip_core::delegation::times(&leaf_delegation(group.public_group().leaf(index)?)?).map(|(issued_at, _)| issued_at)
+}
+
 /// [`leaf_subject`] of a leaf node.
 fn leaf_node_subject(leaf: &LeafNode) -> Option<String> {
     let device = BasicCredential::try_from(leaf.credential().clone()).ok().map(|b| b.identity().to_vec())?;

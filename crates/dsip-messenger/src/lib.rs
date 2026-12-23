@@ -42,6 +42,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
+pub use dsip_messaging_device::KeyAgreement;
 use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
@@ -366,25 +367,26 @@ pub fn engine_identity(identity: &str, device: &KeyPair, controller: &KeyPair, d
     engine_identity_with(identity, device, Some(controller), delegation, display_name, None)
 }
 
-/// As [`engine_identity`], with the X-Wing seed of a key agreement key the identity delegated (core §7.3,
-/// spec-gap 179): sealed introductions open with it first. A device that joined without the identity key passes no
-/// `controller`, and opens with the key agreement key alone.
+/// As [`engine_identity`], with the key agreement key the identity delegated and those it replaced (core §7.3,
+/// spec-gaps 179, 236): sealed introductions open with them first. A device that joined without the identity key passes
+/// no `controller`, and opens with them alone. The engine keeps them too, and the later state counts, so what another
+/// device of the identity passed on is not lost with a host that stopped before it stored it
+/// ([`Engine::key_agreement`]).
 pub fn engine_identity_with(
     identity: &str,
     device: &KeyPair,
     controller: Option<&KeyPair>,
     delegation: &Envelope,
     display_name: &str,
-    key_agreement: Option<&[u8; 32]>,
+    key_agreement: Option<&KeyAgreement>,
 ) -> String {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut v = json!({"identity": identity, "device_seed_hex": device.secret_hex(), "delegation": delegation.frame(),
            "display_name": display_name});
     if let Some(c) = controller {
         v["controller_seed_hex"] = json!(c.secret_hex());
     }
-    if let Some(sk) = key_agreement {
-        v["key_agreement_secret_hex"] = json!(hex(sk));
+    if let Some(ka) = key_agreement {
+        v["key_agreement"] = json!(ka);
     }
     v.to_string()
 }

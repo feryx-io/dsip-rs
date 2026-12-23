@@ -440,8 +440,7 @@ impl Identity {
     /// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
     pub fn adopt_key_agreement(&mut self, new: KeyAgreement, resolver: &dyn dsip_core::did::Resolver, now: i64) -> Result<Adopted> {
         // the identity's key record: its own key's, or the one its delegation of this device presents
-        let header = dsip_core::b64::decode(&self.delegation.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok());
-        let mut carried = header.map(|h| h.key_records()).unwrap_or_default();
+        let mut carried = own_key_agreement::presented_records(&self.delegation);
         for r in self.identity_records() {
             carried.insert_b64(&r);
         }

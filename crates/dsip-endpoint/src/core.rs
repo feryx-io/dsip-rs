@@ -708,6 +708,18 @@ impl Core {
         Ok(out)
     }
 
+    /// Hold `secrets`, key agreement keys of this identity that are not its current one: what was sealed to them opens
+    /// from now on, and a grant under an audience tag made with one is followed when the current key changes.
+    ///
+    /// Spec: §7.3, P§12.1 (2.0, spec-gap 236).
+    pub fn hold_earlier_secrets(&mut self, secrets: impl IntoIterator<Item = [u8; 32]>) {
+        for sk in secrets {
+            if self.identity_secrets().all(|s| s != sk) {
+                self.cfg.unseal_keys.push((self.keys.identity.clone(), sk));
+            }
+        }
+    }
+
     /// Make the last change of the presence keys again, with later epochs: the grants that carried them were not all
     /// sent ([`Core::set_key_agreement`]).
     ///

@@ -717,6 +717,8 @@ impl Console {
             Ui::Resync => println!("RESYNC from null"),
             Ui::ArchiveKey { akid, from, fresh: true } => println!("ARCHIVE-KEY {akid} from {from}"),
             Ui::ArchiveKeyCreated { akid, .. } => println!("OK archive-key {akid}"),
+            Ui::KeyAgreementKey { from_device, current, .. } => println!("KEY-AGREEMENT-KEY from {from_device} current={current}"),
+            Ui::KeyAgreementKeySent { .. } => println!("OK key-agreement-key sent to the personal group"),
             Ui::Archive { seq, akid, .. } => println!("ARCHIVED seq={seq} akid={akid}"),
             Ui::ArchiveHeld { cursor, akid } => println!("HELD archive {cursor} akid={akid}"),
             Ui::History { seq, from, kind, text, .. } => {
@@ -1014,28 +1016,51 @@ impl Client {
     }
 
     /// Revoke a device's delegation (spec-gap 57): a `delegation-revocation` signed by the identity key, published in
-    /// the identity's DID document (authoritative, §8.1) and sent to its mailbox, which closes the device's binding.
-    async fn revoke_device(&mut self, device: &str) -> Result<()> {
+    /// the identity's DID document (authoritative, §8.1) and sent to its mailbox, which closes the device's binding. The
+    /// identity's key agreement key is replaced with it (§7.3 "After a device is revoked"; 2.0, spec-gap 236): the
+    /// document names the new one, and the identity's other devices are given it in the personal group once the revoked
+    /// device's leaf is gone (`remove-device`).
+    async fn revoke_device(&mut self, args: &str) -> Result<()> {
+        let (device, reason) = args.split_once(' ').map_or((args, "lost"), |(d, r)| (d, r.trim()));
+        anyhow::ensure!(device != self.c.keys.device.did(), "a device does not revoke itself");
         let now = now_s();
         let p = json!({"dsip": wire::version_block(), "type": "delegation-revocation", "id": wire::new_id(now), "from": self.c.identity,
-            "subject": self.c.identity, "device": device, "revoked_at": now, "reason": "lost", "issued_at": now, "expires_at": now + 300});
+            "subject": self.c.identity, "device": device, "revoked_at": now, "reason": reason, "issued_at": now, "expires_at": now + 300});
         let rev = sign(&p, &self.c.keys.controller, &format!("{}#key-1", self.c.identity));
-        // Publish: the identity's document is one of the files this device resolves from.
-        let doc_file = self.mx.config().resolver_files.iter().find(|f| {
-            std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|d| d["id"] == json!(self.c.identity))
-        });
-        let doc_file = doc_file.cloned().context("this identity's DID document is not among --resolver-file")?;
-        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&doc_file)?)?;
-        let list = doc.as_object_mut().context("document")?.entry("dsipDelegationRevocations").or_insert(json!([]));
-        list.as_array_mut().context("revocations")?.push(json!(compact(&rev)));
-        std::fs::write(&doc_file, serde_json::to_string_pretty(&doc)?)?;
-        self.mx.refresh_docs();
+        let doc_file = self.replace_key_agreement(&[(device.to_string(), now)], Some(&rev)).await?;
         let env = wire::message(&self.c.keys.device, "mailbox-config", &self.mx.config().mailbox.0, now, wire::TTL_S,
             json!({"subject": self.c.identity, "revoked_delegations": [compact(&rev)]}));
         let reply = self.mx.request(&mut self.c, &env.frame()).await?;
         anyhow::ensure!(reply["type"] == "accepted", "mailbox refused the revocation: {}", reply["reason"]);
         println!("OK revoked {device} published={} mailbox=accepted", doc_file.display());
         Ok(())
+    }
+
+    /// Replace the identity's key agreement key with a random one that none of `revoked` is given, kept before anything
+    /// is published; publish it, and `revocation`, in the identity's DID document, whose file is returned.
+    ///
+    /// Spec: §7.3 "After a device is revoked", §8.1 (2.0, spec-gap 236).
+    async fn replace_key_agreement(&mut self, revoked: &[(String, i64)], revocation: Option<&Envelope>) -> Result<PathBuf> {
+        let now = now_s();
+        // Publish: the identity's document is one of the files this device resolves from.
+        let doc_file = self.mx.config().resolver_files.iter().find(|f| {
+            std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|d| d["id"] == json!(self.c.identity))
+        });
+        let doc_file = doc_file.cloned().context("this identity's DID document is not among --resolver-file")?;
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&doc_file)?)?;
+        let ka = dsip_schema::own_key_agreement::replace(self.mx.engine().key_agreement(), &self.c.identity, &self.c.keys.controller,
+            &format!("{}#key-1", self.c.identity), rand::random(), revoked, now).context("the key was replaced before")?;
+        dsip_core::did::set_key_agreement(&mut doc, &self.c.identity, &ka.public());
+        if let Some(rev) = revocation {
+            dsip_core::did::add_revocation(&mut doc, rev);
+        }
+        let out = self.mx.engine_mut().set_key_agreement(ka, now_f());
+        self.mx.save(&self.c)?;
+        std::fs::write(&doc_file, serde_json::to_string_pretty(&doc)?)?;
+        self.mx.refresh_docs();
+        println!("OK key-agreement replaced published={}", doc_file.display());
+        self.mx.handle(&mut self.c, out).await?;
+        Ok(doc_file)
     }
 
     /// M§14.1: ask `target` for permission to message, the purpose sealed to its key agreement key unless `plain`.
@@ -1444,6 +1469,17 @@ async fn main() -> Result<()> {
     if let Some(path) = &args.write_doc {
         let doc = dsip_messenger::did_document(&args.identity, &keys.controller, args.mailbox_did.as_deref().context("--mailbox-did")?,
             args.mailbox_uri.as_deref().context("--mailbox-uri")?);
+        let mut doc = doc;
+        // §7.3 "A sender never goes back" (2.0, spec-gap 236): a document written before keeps the key agreement key it
+        // names, which may have replaced the identity key's own, and its revocations
+        let before: Option<Value> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if let Some(b) = before.filter(|b| b["id"] == doc["id"]) {
+            for k in ["keyAgreement", "dsipDelegationRevocations"] {
+                if let Some(v) = b.get(k) {
+                    doc[k] = v.clone();
+                }
+            }
+        }
         std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
         println!("OK wrote {}", path.display());
         return Ok(());
@@ -1595,6 +1631,12 @@ async fn main() -> Result<()> {
             }
             _ = ticker.tick() => {
                 client.mx.tick(&mut client.c).await;
+                // §7.3 (2.0, spec-gap 236): two devices revoked at the same time, and neither key accounts for both
+                if client.mx.engine().key_agreement().is_some_and(|k| !k.due.is_empty()) {
+                    if let Err(e) = client.replace_key_agreement(&[], None).await {
+                        println!("ERR {e}");
+                    }
+                }
                 if let Err(e) = client.mx.check_reconnect(&mut client.c).await {
                     println!("ERR {e}");
                 }

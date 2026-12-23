@@ -794,6 +794,7 @@ impl Agent {
         if due {
             self.id.replace_key_agreement(&[], now)?;
         }
+        self.core.hold_earlier_secrets(self.id.key_agreement.iter().flat_map(|k| k.retired.clone()));
         if due || adopted == Adopted::Current {
             self.key_agreement_changed().await?;
         }

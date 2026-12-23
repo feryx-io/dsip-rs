@@ -84,9 +84,15 @@ echo "send Sent just before the revocation" >&5; wait_for "$DIR/bl.log" "^OK sen
 
 echo "=== the laptop is lost: Bob's phone revokes its delegation (spec-gap 57)"
 KEYS=$(seen "$DIR/bp.log" "^OK archive-key")
+KA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["keyAgreement"][0]["publicKeyJwk"]["pub"])' "$DIR/docs/bob.json")
 echo "revoke-device $LAPTOP" >&4
 wait_for "$DIR/bp.log" "^OK revoked $LAPTOP published=.*bob.json mailbox=accepted" 15
 grep -q dsipDelegationRevocations "$DIR/docs/bob.json" || { echo "FAIL: the revocation is not in Bob's document"; exit 1; }
+# §7.3 "After a device is revoked" (2.0, spec-gap 236): the document names a new key agreement key, and it is not sent
+# to the personal group while the laptop has a leaf there
+wait_for "$DIR/bp.log" "^OK key-agreement replaced published=.*bob.json" 5
+[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["keyAgreement"][0]["publicKeyJwk"]["pub"])' "$DIR/docs/bob.json")" != "$KA" ] \
+  || { echo "FAIL: Bob's document names the key agreement key the laptop holds"; exit 1; }
 wait_for "$DIR/bl.log" "^DISCONNECTED by the mailbox" 15
 wait_for "$DIR/mbx-b.log" "closed the binding of revoked device $LAPTOP" 5
 
@@ -117,6 +123,9 @@ wait_for "$DIR/bp.log" "$REMOVED" 30
 echo "remove-leaf $LAPTOP" >&3; wait_for "$DIR/a.log" "^ERR no leaf for that device" 15
 wait_for "$DIR/bp.log" "^OK removed device $LAPTOP from personal" 30
 wait_more "$DIR/bp.log" "^OK archive-key" "$KEYS" 30
+# M§12.4: the key agreement key follows, in the epoch the laptop is no longer in
+wait_for "$DIR/bp.log" "^OK key-agreement-key sent to the personal group" 15
+if grep -q "^KEY-AGREEMENT-KEY" "$DIR/bl.log"; then echo "FAIL: the revoked laptop was given the new key agreement key"; exit 1; fi
 echo "send Just your phone now" >&3
 wait_for "$DIR/bp.log" "^RECV $ALICE: Just your phone now" 30
 sleep 1

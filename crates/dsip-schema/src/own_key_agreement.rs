@@ -136,6 +136,33 @@ pub fn replace(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair
     Some(ka)
 }
 
+/// The key records (§7.2) an identity's delegation of a device presents in its header: what a device that does not hold
+/// the identity key verifies the identity's credentials with ([`adopt`]'s `carried`).
+pub fn presented_records(delegation: &Envelope) -> KeyRecords {
+    let header = b64::decode(&delegation.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok());
+    header.map(|h| h.key_records()).unwrap_or_default()
+}
+
+/// Of two copies of this device's own state, kept by its host and by its messaging device, the later, with every secret
+/// either holds. Neither is verified again: both were when they were taken.
+///
+/// Spec: §7.3 (which one is current; 2.0, spec-gap 236).
+pub fn later(a: Option<KeyAgreement>, b: Option<KeyAgreement>) -> Option<KeyAgreement> {
+    let (Some(a), Some(b)) = (&a, &b) else { return a.or(b) };
+    let key = |k: &KeyAgreement| b64::encode(&k.public());
+    let b_later = b.issued_at() > a.issued_at() || (b.issued_at() == a.issued_at() && key(b) < key(a));
+    let (mut now, other) = if b_later { (b.clone(), a) } else { (a.clone(), b) };
+    if other.secret == now.secret {
+        now.withheld.extend(other.withheld.clone());
+        now.due.extend(other.due.clone());
+    }
+    // the latest first, as they were retired
+    for s in other.retired.iter().rev().copied().chain((!now.retired.contains(&other.secret)).then_some(other.secret)) {
+        now.retire(s);
+    }
+    Some(now)
+}
+
 /// Hold `new`, a key another device of `identity` made and passed on, in `held`: the one whose delegation is the later
 /// (ties to the smaller key) is current, and the other is kept to open what was sealed to it. An error, and nothing
 /// held, when its delegation does not verify, is not `identity`'s, or names another key than its secret's. `carried`
@@ -231,6 +258,7 @@ mod frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const NOW: i64 = 1_760_000_000;
 
@@ -286,7 +314,12 @@ mod tests {
         assert_eq!(take(&mut at_b, &c), Ok(Adopted::Current));
         assert_eq!(take(&mut at_b, &a), Ok(Adopted::Older), "one that comes late changes nothing");
         assert_eq!(take(&mut at_b, &c), Ok(Adopted::Same));
-        assert!(at_b.unwrap().due.is_empty());
+        let at_b = at_b.unwrap();
+        assert!(at_b.due.is_empty());
+        // a copy kept from before is the earlier, whichever way round, and what it held is kept
+        for k in [later(Some(at_b.clone()), Some(shared.clone())), later(Some(shared), Some(at_b.clone()))] {
+            assert_eq!(k.unwrap().secrets().collect::<BTreeSet<_>>(), at_b.secrets().collect());
+        }
     }
 
     #[test]

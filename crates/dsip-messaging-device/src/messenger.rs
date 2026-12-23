@@ -39,6 +39,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
+use dsip_schema::own_key_agreement::{self, KeyAgreement};
 use dsip_endpoint::hello::{client_hello, verify_relay_hello, RelayHello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::IdentityKeys;
@@ -324,9 +325,13 @@ impl Pending {
 /// Messaging Profile asks a device to keep (M§5.4, M§8.5). The host moves frames between it and the mailbox.
 pub struct Messenger<S: Store = MemoryStore> {
     keys: IdentityKeys,
-    /// The identity's X-Wing key agreement secrets (32-byte seeds), the delegated key's first, then the identity
-    /// key's own `#ka` (core §7.2, §7.3, spec-gap 179).
-    key_agreement_secrets: Vec<[u8; 32]>,
+    /// The identity's delegated key agreement key and those it replaced, when it has one (core §7.3, spec-gaps 179, 236).
+    key_agreement: Option<KeyAgreement>,
+    /// The other X-Wing secrets of the identity held (32-byte seeds): a delegated one the host gave without its
+    /// credential, then the identity key's own `#ka` (core §7.2, §7.3).
+    other_secrets: Vec<[u8; 32]>,
+    /// The key agreement key (its public half) last sent to, or taken from, the personal group.
+    key_agreement_shared: Option<String>,
     /// Verified key agreement delegations of other identities, from their hints (core §7.3): introductions to them are
     /// sealed to the key the current one names.
     key_agreements: Vec<Value>,
@@ -517,7 +522,11 @@ impl<S: Store> Messenger<S> {
             display_name: id["display_name"].as_str().unwrap_or("").to_string(),
         };
         let controller = id["controller_seed_hex"].as_str().and_then(KeyPair::from_hex);
-        let key_agreement_secrets: Vec<[u8; 32]> = id["key_agreement_secret_hex"]
+        // Impl (spec-gap 236): both the host and this device keep the key agreement state; the later one counts, so that
+        // a host that stopped before it stored what a sibling passed on finds it here
+        let given: Option<KeyAgreement> = serde_json::from_value(id["key_agreement"].clone()).ok();
+        let key_agreement = own_key_agreement::later(given, serde_json::from_value(state["key_agreement"].clone()).ok());
+        let other_secrets: Vec<[u8; 32]> = id["key_agreement_secret_hex"]
             .as_str()
             .and_then(|h| unhex(h).ok())
             .into_iter()
@@ -528,8 +537,10 @@ impl<S: Store> Messenger<S> {
         let now_i = now as i64;
         let mut m = Messenger {
             keys,
-            key_agreement_secrets,
-            key_agreements: vec![],
+            key_agreement,
+            other_secrets,
+            key_agreement_shared: st["key_agreement_shared"].as_str().map(String::from),
+            key_agreements: st["key_agreements"].as_array().cloned().unwrap_or_default(),
             mls,
             mailbox: (mailbox_did.to_string(), mailbox_uri.to_string()),
             resolver: StaticResolver::default(),
@@ -620,6 +631,10 @@ impl<S: Store> Messenger<S> {
             expiring_said: None,
             caught_up: false,
         };
+        // core §7.3 "A sender never goes back" (2.0, spec-gap 236): what the held delegations verify with
+        for r in st["key_records"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            m.hold_key_record(r);
+        }
         if let Some(t) = st["hub_timeout"].as_i64() {
             m.outbox.hub_timeout = t;
         }
@@ -656,6 +671,7 @@ impl<S: Store> Messenger<S> {
             };
             m.convs.insert(gid.clone(), conv);
         }
+        m.prune_key_agreements(now_i);
         let _ = m.recording_changes(now_i); // what each conversation is recorded by at start is not a change
         Ok(m)
     }
@@ -693,7 +709,111 @@ impl<S: Store> Messenger<S> {
         st["verified_keys"] = self.verified.snapshot(&self.group_identities());
         // §12.9 (2.0, spec-gap 235): the ids tracked for the replay window
         st["seen"] = json!(self.seen.entries());
+        // core §7.3 (2.0, spec-gap 236): the identity's key agreement key, and the current delegation of each contact,
+        // expired or not, for as long as anything else is kept about it
+        st["key_agreement"] = json!(self.key_agreement);
+        st["key_agreement_shared"] = json!(self.key_agreement_shared);
+        let subjects: Vec<String> = self.key_agreements.iter().filter_map(dsip_schema::key_agreement::subject_of).collect();
+        st["key_records"] = json!(subjects.iter().filter_map(|did| self.resolver.records().get_b64(did)).collect::<Vec<_>>());
+        st["key_agreements"] = json!(self.key_agreements);
         st
+    }
+
+    /// Forget the held key agreement delegations that have expired and are of identities this device knows nothing else
+    /// about; the others stay, expired or not.
+    ///
+    /// Spec: core §7.3 "A sender never goes back" (2.0, spec-gap 236).
+    fn prune_key_agreements(&mut self, now: i64) {
+        let mut known = self.group_identities();
+        known.extend(self.grants_held.keys().cloned());
+        known.extend(self.requests.values().filter_map(|r| r["from"].as_str().map(String::from)));
+        known.extend(self.messages.iter().filter_map(|m| m["sender"].as_str().map(String::from)));
+        let ctx = Context::new(now, &self.resolver);
+        self.key_agreements.retain(|c| {
+            dsip_schema::key_agreement::subject_of(c).is_some_and(|s| known.contains(&s)) || dsip_schema::key_agreement::verify(c, &ctx, None).is_ok()
+        });
+    }
+
+    /// The identity's key agreement key as this device holds it, with the secrets it replaced; none when the identity
+    /// delegated none, or the host gave its secret alone.
+    ///
+    /// Spec: core §7.3 (spec-gap 179; 2.0, spec-gap 236).
+    pub fn key_agreement(&self) -> Option<&KeyAgreement> {
+        self.key_agreement.as_ref()
+    }
+
+    /// Every key agreement secret of the identity held, the current one first (core §7.3).
+    fn key_agreement_secrets(&self) -> Vec<[u8; 32]> {
+        self.key_agreement.iter().flat_map(KeyAgreement::secrets).chain(self.other_secrets.iter().copied()).collect()
+    }
+
+    /// The identity's key agreement key is `ka` from now on, as its host replaced it or was given it. What was sealed
+    /// to the keys before still opens. When it replaced another, it goes to the identity's other messaging devices in
+    /// the personal group, at once or as soon as no device it is withheld from has a leaf there
+    /// ([`Messenger::remove_device`]); on its ticks this device looks again. One that is not later than the one held
+    /// only adds its secrets.
+    ///
+    /// Spec: core §7.3 "After a device is revoked", M§12.4 (2.0, spec-gap 236).
+    pub fn set_key_agreement(&mut self, ka: KeyAgreement, now: f64) -> Vec<Event> {
+        self.key_agreement = own_key_agreement::later(Some(ka), self.key_agreement.take());
+        self.share_key_agreement(now as i64)
+    }
+
+    /// Send the identity's key agreement key to the personal group, when it replaced another, was not sent there yet,
+    /// and no leaf of a device it is withheld from is left.
+    ///
+    /// Spec: core §7.3 "After a device is revoked" — over no channel the revoked device can read; M§12.4 — it can reach
+    /// the remaining messaging devices as the archive key does, once the personal group no longer contains the removed
+    /// device.
+    /// Impl (DSIP spec-gap 236): an object of its own, `key-agreement-key`; the spec leaves the method open and
+    /// registers no object for it. A device that does not know it ignores it (M§8.1). It names the devices the key is
+    /// withheld from, so that two devices that revoked at the same time see that neither key accounts for both.
+    fn share_key_agreement(&mut self, now: i64) -> Vec<Event> {
+        let (Some(ka), Some(personal)) = (&self.key_agreement, self.personal.clone()) else { return vec![] };
+        let key = b64(&ka.public());
+        let replaced = !ka.retired.is_empty() || !ka.withheld.is_empty();
+        if !replaced || self.key_agreement_shared.as_ref() == Some(&key) || !self.may_share_key_agreement(&personal) {
+            return vec![];
+        }
+        let obj = Self::key_agreement_object(ka);
+        match self.send_object(&personal, &obj, now) {
+            Ok(f) => {
+                self.key_agreement_shared = Some(key);
+                vec![Event::send(f), Ui::KeyAgreementKeySent { group: personal }.into()]
+            }
+            // not a member yet, or a commit of its own on its way: looked at again on a tick
+            Err(_) => vec![],
+        }
+    }
+
+    fn key_agreement_object(ka: &KeyAgreement) -> Value {
+        json!({"object": "key-agreement-key", "key": b64(&ka.secret), "delegation": ka.delegation, "withheld": ka.withheld})
+    }
+
+    /// Whether `personal` holds no leaf of a device the key agreement key is withheld from.
+    fn may_share_key_agreement(&self, personal: &str) -> bool {
+        self.convs.contains_key(personal) && self.withheld_in(personal).next().is_none()
+    }
+
+    /// The devices the key agreement key is withheld from that have a leaf in `gid` under a delegation their revocation
+    /// covers; one given to the device after that counts as another device's.
+    fn withheld_in<'a>(&'a self, gid: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        self.convs.get(gid).into_iter().flat_map(move |c| {
+            self.key_agreement.iter().flat_map(|ka| &ka.withheld).filter_map(move |(device, revoked_at)| {
+                commits::device_leaves(&c.group, device).into_iter()
+                    .any(|l| dsip_mls::leaf_delegated_at(&c.group, l).is_none_or(|at| at <= *revoked_at)).then_some(device)
+            })
+        })
+    }
+
+    /// The revoked devices of this identity, by the key agreement state held, that still have a leaf in one of its
+    /// groups: a host removes each ([`Messenger::remove_device`]), and once the personal group has none the key
+    /// agreement key goes to the devices that stay.
+    ///
+    /// Spec: M§12.4, core §7.3 "After a device is revoked" (2.0, spec-gap 236).
+    pub fn devices_to_remove(&self) -> Vec<String> {
+        let found: std::collections::BTreeSet<&String> = self.convs.keys().flat_map(|g| self.withheld_in(g)).collect();
+        found.into_iter().cloned().collect()
     }
 
     /// Seconds a seq gap may stay open before the group counts as lost (M§6.5, spec-gap 69).
@@ -798,6 +918,7 @@ impl<S: Store> Messenger<S> {
             self.rejoin_held.insert(gid.clone());
             out.extend(self.start_join(&gid, now_i));
         }
+        out.extend(self.share_key_agreement(now_i));
         out.extend(self.remove_lapsed_leaves(now_i));
         out.extend(self.renew_own_leaves(now_i));
         out.extend(self.recording_changes(now_i));
@@ -1279,7 +1400,8 @@ impl<S: Store> Messenger<S> {
     }
 
     /// M§12.3 step 3: every live archive key, as `archive-key` objects to the personal group, so a device just added
-    /// can read the archive. Frames to send.
+    /// can read the archive; and the identity's key agreement key when it replaced another, since the one the device was
+    /// enrolled with may be the one before (core §7.3; 2.0, spec-gap 236). Frames to send.
     pub fn resend_archive_keys(&mut self, now: f64) -> Vec<String> {
         let now_i = now as i64;
         let Some(personal) = self.personal.clone() else { return vec![] };
@@ -1288,6 +1410,13 @@ impl<S: Store> Messenger<S> {
         for (akid, key, at) in keys {
             let obj = json!({"object": "archive-key", "akid": akid, "key": b64(&key), "created_at": at});
             if let Ok(f) = self.send_object(&personal, &obj, now_i) {
+                frames.push(f);
+            }
+        }
+        let again = self.key_agreement.as_ref().filter(|k| !k.retired.is_empty() || !k.withheld.is_empty()).filter(|_| self.may_share_key_agreement(&personal));
+        if let Some((obj, key)) = again.map(|ka| (Self::key_agreement_object(ka), b64(&ka.public()))) {
+            if let Ok(f) = self.send_object(&personal, &obj, now_i) {
+                self.key_agreement_shared = Some(key);
                 frames.push(f);
             }
         }
@@ -2947,6 +3076,7 @@ impl<S: Store> Messenger<S> {
                 if let Some(Op::RemoveDevice { rotate: true, .. }) = &op {
                     // M§12.4: the new archive key goes out in the epoch the removed device is no longer in
                     out.extend(self.new_archive_key(&gid, now));
+                    out.extend(self.share_key_agreement(now));
                 }
                 // M§6.8 (2.0, spec-gap 220): a record when the commit changed the group's roster or hub; and one for
                 // every group, in the first epoch after this device added one to the personal group
@@ -3466,6 +3596,16 @@ impl<S: Store> Messenger<S> {
                 }
                 out.push(Ui::ArchiveKey { akid, from: sender.to_string(), fresh }.into());
             }
+            // core §7.3 "After a device is revoked", M§12.4 (2.0, spec-gap 236): taken from this identity's own devices only
+            Some("key-agreement-key") if self.personal.as_deref() == Some(gid) && sender == self.keys.identity => {
+                match self.key_agreement_in(&object, now) {
+                    Ok(current) => {
+                        let due = self.key_agreement.as_ref().is_some_and(|k| !k.due.is_empty());
+                        out.push(Ui::KeyAgreementKey { from_device: sender_device.to_string(), current, due }.into());
+                    }
+                    Err(why) => out.push(Ui::Dropped { why: format!("key-agreement-key from {sender_device}: {why}") }.into()),
+                }
+            }
             Some("call-event") => {
                 // M§13.3: every device of the identity shows one entry per call, whichever device sent it
                 let key = history::object_key(&object);
@@ -3543,6 +3683,22 @@ impl<S: Store> Messenger<S> {
             _ => {}
         }
         out
+    }
+
+    /// Take the key agreement key a `key-agreement-key` object carries ([`own_key_agreement::adopt`]): whether it is the
+    /// current one now.
+    fn key_agreement_in(&mut self, object: &Value, now: i64) -> Result<bool, String> {
+        let secret: [u8; 32] = unb64(&object["key"]).try_into().map_err(|_| "not a key".to_string())?;
+        let delegation = Envelope::from_value(&object["delegation"]).map_err(|_| "not a delegation".to_string())?;
+        let withheld = serde_json::from_value(object["withheld"].clone()).unwrap_or_default();
+        let new = KeyAgreement { withheld, ..KeyAgreement::new(secret, delegation) };
+        let key = b64(&new.public());
+        let carried = own_key_agreement::presented_records(&self.keys.delegation);
+        let adopted = own_key_agreement::adopt(&mut self.key_agreement, new, &self.keys.identity, &self.resolver, &carried, now)?;
+        if adopted == own_key_agreement::Adopted::Current {
+            self.key_agreement_shared = Some(key);
+        }
+        Ok(adopted == own_key_agreement::Adopted::Current)
     }
 
     /// Check the latest GroupInfo held for `gid` against what this device knows of the group, build the external commit
@@ -4041,19 +4197,14 @@ impl<S: Store> Messenger<S> {
         dsip_core::b64::decode(record).and_then(|raw| self.resolver.insert_record(&raw)).is_some()
     }
 
-    /// Hold another identity's key agreement delegation, when it verifies (its hint's bundle carries it; hold the
-    /// bundle's key records first, [`Messenger::hold_key_record`]): introductions to it are sealed to its key from
-    /// now on. Whether it was taken.
+    /// Hold another identity's key agreement delegation, when it verifies, its expiry aside (its hint's bundle carries
+    /// it; hold the bundle's key records first, [`Messenger::hold_key_record`]): introductions to it are sealed to its
+    /// key from now on, unless a later one is held. Whether it verifies.
     ///
-    /// Spec: core §7.3 (spec-gap 179).
+    /// Spec: core §7.3 (spec-gap 179), "A sender never goes back" (2.0, spec-gap 236).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
         let ctx = Context::new(now, &self.resolver);
-        if dsip_schema::key_agreement::verify(credential, &ctx, None).is_err() {
-            return false;
-        }
-        self.key_agreements.retain(|c| dsip_schema::key_agreement::verify(c, &ctx, None).is_ok() && c != credential);
-        self.key_agreements.push(credential.clone());
-        true
+        dsip_schema::key_agreement::hold(&mut self.key_agreements, credential, &ctx)
     }
 
     /// An introduction to `target` asking permission to message (M§14.1), its purpose sealed to the key agreement key
@@ -4317,7 +4468,7 @@ impl<S: Store> Messenger<S> {
     fn first_contact_in(&mut self, item: &Value, now: i64) -> Vec<Event> {
         let ctx = self.ctx(now);
         // sealed purposes (M§6.9) open with the identity's key agreement key, derived from the identity key (spec-gap 55)
-        let why = match first_contact::received_with(item, &self.keys.identity, &ctx, now, &self.key_agreement_secrets) {
+        let why = match first_contact::received_with(item, &self.keys.identity, &ctx, now, &self.key_agreement_secrets()) {
             first_contact::Received::Request(req) => {
                 if let Some(dead) = req.successor_of.clone() {
                     // M§7.5 (2.0, spec-gap 226): the device, which knows the roster, grants a member of the dead group
