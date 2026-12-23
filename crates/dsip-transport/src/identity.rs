@@ -434,10 +434,11 @@ impl Identity {
     /// when its delegation is the later, and otherwise is kept to open what was sealed to it
     /// ([`dsip_schema::own_key_agreement::adopt`]). On [`Adopted::Current`] the host gives it to its engine
     /// (`Agent::adopt_key_agreement` does both). When the current key was then made without knowing of a device another
-    /// one revoked, [`KeyAgreement::due`] says so, and a device that holds the identity key replaces it once more
-    /// ([`Identity::replace_key_agreement`]).
+    /// one revoked, [`KeyAgreement::is_due`] says so, and a device that holds the identity key replaces it once more
+    /// ([`Identity::replace_key_agreement`]). However it came: in the personal group (`dsip-messaging-device`), or with
+    /// a code that enrols this device again.
     ///
-    /// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
+    /// Spec: M§12.4 "Receiving" (2.0, spec-gap 251).
     pub fn adopt_key_agreement(&mut self, new: KeyAgreement, resolver: &dyn dsip_core::did::Resolver, now: i64) -> Result<Adopted> {
         // the identity's key record: its own key's, or the one its delegation of this device presents
         let mut carried = own_key_agreement::presented_records(&self.delegation);

@@ -215,3 +215,30 @@ async fn two_devices_that_revoke_at_the_same_time_come_to_one_key_that_neither_r
     }
     assert_eq!(a.agent.audience_tag("work"), b.agent.audience_tag("work"));
 }
+
+/// M§12.4 "Receiving" (spec-gap 251): a device given the key with a code that enrols it again takes it; a second copy that
+/// excludes another device leaves the key and the presence keys, and the host is told to store it.
+#[tokio::test]
+async fn a_key_given_with_a_code_is_taken_and_another_copy_of_it_is_joined() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let mut second = net.device_of(&id, "Alice's tablet");
+    second.adopt_key_agreement(id.key_agreement.clone().unwrap(), &StaticResolver::default(), now_s()).unwrap();
+    let lost = net.device_of(&id, "Alice's laptop").device.did();
+    id.revoke_device(&lost, "lost", now_s()).unwrap();
+    let given = id.key_agreement.clone().unwrap();
+
+    let mut b = net.connect(second, sealing(&net)).await;
+    assert_eq!(b.agent.adopt_key_agreement(given.clone()).await.unwrap(), Adopted::Current);
+    b.expect("the change", |e| matches!(e, AgentEvent::KeyAgreementChanged { .. }).then_some(())).await;
+    let tag = b.agent.audience_tag("work");
+
+    let mut copy = given.clone();
+    copy.withheld.insert("did:dsip:other".into(), now_s());
+    assert_eq!(b.agent.adopt_key_agreement(copy.clone()).await.unwrap(), Adopted::Same);
+    b.expect("the change", |e| matches!(e, AgentEvent::KeyAgreementChanged { .. }).then_some(())).await;
+    let held = b.agent.key_agreement().unwrap();
+    assert_eq!((held.secret, &held.withheld, held.secrets().count()), (given.secret, &copy.withheld, 2));
+    assert_eq!(b.agent.audience_tag("work"), tag);
+}

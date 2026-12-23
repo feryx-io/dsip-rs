@@ -9,6 +9,23 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The object that carries a replaced key agreement key** (M§8.1, M§12.4, DSIP spec-gap 251). The object of the entry
+  below, `key-agreement-key`, is registered, and the rules for it are the specification's.
+  - It is checked against its schema, whose `key` is exactly 32 bytes of base64url, and refused outside the personal
+    group and from another identity's leaf.
+  - The delegation of the key held is not verified again when another arrives: an identity that signs with another key
+    since does not go back to an older key agreement key.
+  - Two copies of one key are joined: the later delegation, and every device either excludes, with the later time for a
+    device in both. An unaccounted device (`KeyAgreement::due`) is kept until a current key accounts for it, or for the
+    30 days a delegation its revocation covers can last (`KeyAgreement::is_due`).
+  - What a key excludes is kept for as long as the key: a leaf of a device revoked long ago, its delegation expired or
+    not, still holds the object back.
+  - `dsip-schema`: `own_key_agreement::{may_send, excluded}`, `KeyAgreement::{is_due, to_object, from_object}`; `later`
+    takes the time; the `own-key` and `own-key-send` vectors. `adopt` takes the older keys and the unaccounted devices of
+    the state it is given too, as from a code that enrols a device again.
+  - `AgentEvent::KeyAgreementChanged` is said, and `Phone::key_agreement` follows, also when the key stays and the rest of
+    the state changes: a host stores it.
+  - `spec/` does not move here: the build needs the DSIP commit that has the object's schema.
 - **A revoked device and the identity's key agreement key** (§7.3, §10.4, M§6.9, M§12.4, P§12.1, P§12.5, DSIP spec-gap
   236). A sender that learned an identity's delegated key agreement key keeps to it: a later delegation replaces it, an
   earlier one, an expired one's end or a source that names none does not take the sender back, to an older key or to the
@@ -19,7 +36,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     runs. The new key is random, never derived (Impl), and replaced whatever the reason (Impl; a MUST for `lost` and
     `compromised`). It is kept before anything is sent, and what a stop leaves undone is done at the next start.
   - The identity's other devices get it in the personal group, as an object `key-agreement-key`, once no device it is
-    withheld from has a leaf there (Impl); a device without a personal group is given it by its host, with
+    withheld from has a leaf there; a device without a personal group is given it by its host, with
     `adopt_key_agreement`. Two devices that revoke at the same time end with one key that neither revoked device has.
   - `dsip-schema`: `own_key_agreement` (`KeyAgreement`, `Adopted`); `key_agreement::{hold, current, verify_undated,
     must_replace_after}`; the `after-revocation` vectors.

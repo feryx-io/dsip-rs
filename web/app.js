@@ -1630,7 +1630,7 @@ async function removeRevoked() {
 }
 
 /** Another device of ours passed on a key agreement key it made (`key_agreement_key`): the identity takes it. When two
- *  devices revoked at the same time neither key accounts for both, and it is replaced once more (§7.3). */
+ *  devices revoked at the same time neither key accounts for both, and it is replaced once more. Spec: M§12.4 (2.0, spec-gap 251). */
 async function takeKeyAgreement() {
   const theirs = messenger?.key_agreement();
   if (!theirs) return;

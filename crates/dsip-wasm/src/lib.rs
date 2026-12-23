@@ -165,10 +165,11 @@ pub fn replace_key_agreement(identity_json: &str, revoked: Ts<Json>, now: f64) -
 
 /// Hold `key_agreement` (JSON, as [`messaging::Messenger::key_agreement`] gives it), which another device of the
 /// identity passed on: the identity JSON with it. The later of the two keys is current and the other only opens what
-/// was sealed to it. An error when its delegation does not verify or is not this identity's. `document` is the
+/// was sealed to it; `key_agreement.due` of the result names the devices the current one does not account for, and a page
+/// that holds the identity key replaces it once more when there is one ([`replace_key_agreement`]). An error when its delegation does not verify or is not this identity's. `document` is the
 /// identity's own DID document when it is a `did:web`.
 ///
-/// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
+/// Spec: M§12.4 "Receiving", "Two devices that revoke at once" (2.0, spec-gap 251).
 #[wasm_bindgen]
 pub fn adopt_key_agreement(identity_json: &str, key_agreement: &str, document: Ts<Json>, now: f64) -> Result<String, JsValue> {
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;

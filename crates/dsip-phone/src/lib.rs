@@ -436,7 +436,7 @@ impl Phone {
     /// delegation is the later, and is otherwise kept to open what was sealed to it. When it becomes the current one the
     /// presence keys change with it, as [`Phone::revoke_device`] says.
     ///
-    /// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
+    /// Spec: M§12.4 "Receiving" (2.0, spec-gap 251).
     pub async fn adopt_key_agreement(&self, key: KeyAgreement) -> Result<Adopted> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::AdoptKeyAgreement { key: Box::new(key), reply }) {
