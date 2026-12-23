@@ -176,7 +176,7 @@ pub async fn enrol(client: &WakeClient, gateway: &str, wake_key: &dsip_core::key
 /// End a waker's permission to wake `handle`, at the `gateway` that issued it (W§5.3): `wake_key`, the key the handle was
 /// enrolled with, sends `wake-revoke` for `waker` (a relay's or a mailbox's DID), or for every waker of the handle with
 /// `None`. Once this returns `Ok` the gateway refuses that waker's wakes for this handle with `wake.registration-ended`,
-/// whatever the waker did with a `remove`, for W-Registration (30 days), after a restart of the gateway too.
+/// whatever the waker did with a `remove`, for 30 days and 5 minutes (W-Registration + 300 s), after a restart of the gateway too.
 ///
 /// That holds for a registration signed afterwards as well: **a device that returns to a waker it revoked enrols again**
 /// ([`enrol`], under a new wake key) and registers the new handle. A registration for the old handle is accepted by the

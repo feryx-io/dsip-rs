@@ -179,7 +179,7 @@ async fn a_key_has_so_many_revocations_and_none_is_dropped_for_another() {
     }
     let p = dsip_wake::revoke_message(&key.did(), &g.did, &handle, Some(&one_more.did()), now_s());
     let a = g.client.send(&g.did, &sign(&p, &key, &key.kid())).await.unwrap();
-    assert!(matches!(&a, Answer::Refused { reason, retry_after: Some(s) } if reason == "transport.rate-limited" && (1..=LIFE).contains(s)), "{a:?}");
+    assert!(matches!(&a, Answer::Refused { reason, retry_after: Some(s) } if reason == "transport.rate-limited" && (1..=dsip_wake::REVOCATION_S).contains(s)), "{a:?}");
     assert_eq!(g.wake(&relay, &key, &handle).await.as_deref(), ENDED);
     assert_eq!(g.wake(&one_more, &key, &handle).await, None);
     revoke(&g.client, &g.did, &key, &handle, None).await.expect("revoked for every waker");
