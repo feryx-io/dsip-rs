@@ -18,9 +18,13 @@ bootstrap = []
 # Seconds between re-announcing held records to the peers now closest to them. A third of a hint's 3600 s life: a
 # peer that joined near a key gets the record about twice before its publisher re-signs it (at 2/3).
 republish_secs = 1200
-# The most records held (about 2.3 KB each on disk, in overlay-records.redb in state_dir); past it new keys are
-# refused. /dsip/v1/node shows stored against it.
-max_records = 1000000
+# The most disk the records held take, MB, in overlay-records.redb in state_dir (the file may take some 200 more): about
+# 100,000 hints with their bundles, 41 KB each. At the bound the node sheds the hints farthest from its own id, which
+# nodes nearer to them hold, and goes on taking nearer ones. /dsip/v1/node shows bytes against max_bytes.
+max_store_mb = 4096
+# A bound on their number too, hints and bundles alike (default: none). Before max_store_mb this was the only bound; a
+# config that has it keeps it, and the node sheds at whichever it comes to first.
+# max_records = 1000000
 # Memory for the record store's page cache, MB: what bounds the node's memory for records, however many it holds.
 store_cache_mb = 256
 
@@ -36,6 +40,12 @@ ban_secs = 600
 # Also refuse the banned peer's IP before the handshake, and close its connection: its redials then cost a TCP accept.
 # PeerIds are free to mint, addresses are not — but honest peers behind the same NAT are refused too.
 ban_ip = false
+# The most one overlay peer may make this node store in 1200 s, MB (default: four times max_store_mb, at least
+# 16384; 0: no limit). What a peer puts again unchanged does not count.
+# accept_per_peer_mb = 16384
+# Hints and bundles accepted over HTTP from one client IP in 1200 s, answered 429 beyond (0: no limit). A device
+# publishes a hint every 40 minutes. A proxy on this host that sets no X-Forwarded-For is not limited so.
+http_accepted_per_ip = 20000
 # HTTP requests per client IP per minute, answered 429 beyond (0: no limit).
 http_requests_per_ip_per_min = 120
 # Behind a proxy on this host that sets X-Forwarded-For (dsip-relay's --node-proxy does), rate-limit by the client's

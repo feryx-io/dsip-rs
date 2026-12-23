@@ -23,7 +23,7 @@ use axum::extract::{ConnectInfo, MatchedPath, Path, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
@@ -42,6 +42,8 @@ pub struct Node {
     /// Counters for `/metrics`.
     pub metrics: Metrics,
     buckets: std::sync::Mutex<HashMap<IpAddr, (f64, std::time::Instant)>>,
+    /// Client → (window start, records accepted in it).
+    accepted: std::sync::Mutex<HashMap<IpAddr, (std::time::Instant, u32)>>,
     /// Number bindings (N§6 route 1), when this node serves them.
     pub numbers: Option<Numbers>,
 }
@@ -64,6 +66,15 @@ pub struct Numbers {
 pub struct Limits {
     /// Requests per client IP per minute (a token bucket of this size, refilled evenly); 0 turns it off.
     pub http_per_ip_per_min: u32,
+    /// Hints and credential bundles accepted from one client IP in [`ACCEPT_WINDOW_S`] (429 beyond); 0 turns it off. A
+    /// loopback address is not limited so: it is a proxy on this host that does not say who its clients are
+    /// ([`Limits::trust_forwarded_for`]).
+    ///
+    /// Spec: DHT Reachability Hints Profile §4 "A full store" (2.0, spec-gap 245).
+    /// Impl: the default, 20,000, is for the users behind one address: a device publishes a hint every 2,400 s and a
+    /// bundle about once a week, so it is what 40,000 of them need. With the default `http_per_ip_per_min` an address
+    /// reaches that limit first; this one is for a node whose limit on requests is raised or off.
+    pub accepted_per_ip: u32,
     /// Take the client IP from the first `X-Forwarded-For` entry on loopback connections (the co-located relay's
     /// proxy sets it, replacing any the client sent); other connections are limited by their own address.
     pub trust_forwarded_for: bool,
@@ -71,9 +82,12 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { http_per_ip_per_min: 120, trust_forwarded_for: false }
+        Limits { http_per_ip_per_min: 120, accepted_per_ip: 20_000, trust_forwarded_for: false }
     }
 }
+
+/// The period of [`Limits::accepted_per_ip`], in seconds.
+pub const ACCEPT_WINDOW_S: u64 = 1200;
 
 /// Counters exposed at `/metrics`.
 ///
@@ -87,7 +101,28 @@ pub struct Metrics {
 impl Node {
     /// A node with default limits and empty counters.
     pub fn new(overlay: Option<dsip_dht::node::Handle>, peer_id: String, state: Option<config::StateDir>) -> Node {
-        Node { overlay, peer_id, state, limits: Limits::default(), metrics: Metrics::default(), buckets: Default::default(), numbers: None }
+        Node { overlay, peer_id, state, limits: Limits::default(), metrics: Metrics::default(), buckets: Default::default(), accepted: Default::default(), numbers: None }
+    }
+
+    /// Whether another record may be accepted from `client`.
+    fn accepts(&self, client: Option<Client>) -> bool {
+        let (most, Some(Client(ip))) = (self.limits.accepted_per_ip, client) else { return true };
+        let a = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        most == 0 || ip.is_loopback() || a.get(&ip).is_none_or(|(start, n)| start.elapsed().as_secs() >= ACCEPT_WINDOW_S || *n < most)
+    }
+
+    /// Count a record accepted from `client`.
+    fn accepted(&self, client: Option<Client>) {
+        let Some(Client(ip)) = client.filter(|c| self.limits.accepted_per_ip > 0 && !c.0.is_loopback()) else { return };
+        let mut a = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() > 100_000 {
+            a.retain(|_, (start, _)| start.elapsed().as_secs() < ACCEPT_WINDOW_S);
+        }
+        let e = a.entry(ip).or_insert_with(|| (std::time::Instant::now(), 0));
+        if e.0.elapsed().as_secs() >= ACCEPT_WINDOW_S {
+            *e = (std::time::Instant::now(), 0);
+        }
+        e.1 = e.1.saturating_add(1);
     }
 
     /// Take one token from `ip`'s bucket; `false` when it is empty.
@@ -112,6 +147,23 @@ impl Node {
             false
         }
     }
+}
+
+/// The address a request is limited as ([`client_ip`]), for the routes.
+#[derive(Debug, Clone, Copy)]
+struct Client(IpAddr);
+
+/// The answer to a client over a limit.
+fn rate_limited(retry_after_s: u64) -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, retry_after_s.to_string())], "rate-limited").into_response()
+}
+
+/// The answer for a record that verified and is held nowhere, this node's store being full.
+///
+/// Spec: DHT Reachability Hints Profile §4 "A full store" (2.0, spec-gap 245), §10. Impl: `503` with `Retry-After`: it
+/// is no verdict on the record (`400`), nothing was stored (`202`), and it is not the client's doing (`429`).
+fn no_room() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "300")], "store-full").into_response()
 }
 
 fn now_s() -> i64 {
@@ -153,14 +205,17 @@ pub fn client_ip(trust: bool, peer: Option<IpAddr>, forwarded_for: Option<&str>)
 /// The per-IP rate limit (429) and the request counters, around every route.
 ///
 /// Spec: DHT Reachability Hints Profile §10 (a node MAY limit request rates, answering 429).
-async fn limit_and_count(State(node): State<Arc<Node>>, req: Request, next: axum::middleware::Next) -> Response {
+async fn limit_and_count(State(node): State<Arc<Node>>, mut req: Request, next: axum::middleware::Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_else(|| "other".into());
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let header = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
     let ip = client_ip(node.limits.trust_forwarded_for, peer, header);
     let resp = if route != "/metrics" && ip.is_some_and(|ip| !node.admit(ip)) {
-        (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")], "rate-limited").into_response()
+        rate_limited(60)
     } else {
+        if let Some(ip) = ip {
+            req.extensions_mut().insert(Client(ip));
+        }
         next.run(req).await
     };
     *node.metrics.http.lock().unwrap_or_else(|e| e.into_inner()).entry((route, resp.status().as_u16())).or_default() += 1;
@@ -212,7 +267,11 @@ async fn metrics(State(node): State<Arc<Node>>) -> Response {
         if let Ok(s) = h.stats().await {
             gauge("dsip_node_overlay_peers", "Peers in the overlay routing table.", "gauge", vec![(String::new(), s.routing_peers as f64)]);
             gauge("dsip_node_overlay_records", "Overlay records held.", "gauge", vec![(String::new(), s.stored as f64)]);
-            gauge("dsip_node_overlay_max_records", "The bound on overlay records held (max_records).", "gauge", vec![(String::new(), s.max_records as f64)]);
+            gauge("dsip_node_overlay_max_records", "The bound on overlay records held (max_records; 0: none).", "gauge", vec![(String::new(), s.max_records as f64)]);
+            gauge("dsip_node_overlay_bytes", "Bytes of disk the overlay records held take.", "gauge", vec![(String::new(), s.bytes as f64)]);
+            gauge("dsip_node_overlay_max_bytes", "The bound on them (max_store_mb).", "gauge", vec![(String::new(), s.max_bytes as f64)]);
+            gauge("dsip_node_overlay_shed_total", "Hints, each with its bundle, and unnamed bundles shed because the store was full.", "counter", vec![(String::new(), s.shed as f64)]);
+            gauge("dsip_node_overlay_no_room_total", "Records dropped on arrival: the store is full of nearer ones.", "counter", vec![(String::new(), s.no_room as f64)]);
             gauge("dsip_node_overlay_replicated_total", "Records the paced pass re-announced.", "counter", vec![(String::new(), s.replicated as f64)]);
             gauge("dsip_node_overlay_pruned_total", "Records the paced pass deleted because they no longer verify.", "counter", vec![(String::new(), s.pruned as f64)]);
             gauge("dsip_node_overlay_puts_accepted_total", "Inbound overlay PUTs stored.", "counter", vec![(String::new(), s.puts_accepted as f64)]);
@@ -262,15 +321,25 @@ fn credentials_named(frame: &str) -> Option<String> {
 }
 
 /// `POST /dsip/v1/hints`: a §2 record, verified before it is stored and put on the overlay: 202 stored; 409 a held
-/// record wins (§8.3); 424 the node does not hold the bundle it names; 400 rejected.
+/// record wins (§8.3); 424 the node does not hold the bundle it names; 400 rejected. Of a node whose store is full and
+/// that keeps nearer hints only: 202 with `held: false` when peers took it, 503 when none did. 429 past
+/// [`Limits::accepted_per_ip`].
 ///
 /// Spec: DHT Reachability Hints Profile §10, §4.
-async fn overlay_post(State(node): State<Arc<Node>>, body: String) -> Response {
+async fn overlay_post(State(node): State<Arc<Node>>, client: Option<Extension<Client>>, body: String) -> Response {
     let Some(h) = &node.overlay else { return StatusCode::NOT_FOUND.into_response() };
+    let client = client.map(|c| c.0);
+    if !node.accepts(client) {
+        return rate_limited(ACCEPT_WINDOW_S);
+    }
     // the overlay verifies before it stores: `Ok` is stored (here, and on the peers that acknowledged), an error
     // is a refusal (§4: unverifiable, or its bundle is not held; §8.3: superseded by a held record) or a stopped node
     match h.publish(body.trim().to_string()).await {
-        Ok(out) => (StatusCode::ACCEPTED, Json(json!({"key": out.key, "acknowledged": out.acknowledged}))).into_response(),
+        Ok(out) => {
+            node.accepted(client);
+            (StatusCode::ACCEPTED, Json(json!({"key": out.key, "acknowledged": out.acknowledged, "held": out.held}))).into_response()
+        }
+        Err(dsip_dht::error::Error::NoRoom) => no_room(),
         Err(e) => {
             let status = match &e {
                 dsip_dht::error::Error::Unverifiable(_) => StatusCode::BAD_REQUEST,
@@ -284,16 +353,25 @@ async fn overlay_post(State(node): State<Arc<Node>>, body: String) -> Response {
 }
 
 /// `POST /dsip/v1/credentials`: a §2.1 bundle, as its bytes, checked before it is stored and put on the overlay
-/// under its own key: 204 stored, or held already; 400 rejected.
+/// under its own key: 204 stored, or held already; 400 rejected; 503 when the store is full and has no place for it;
+/// 429 past [`Limits::accepted_per_ip`].
 ///
 /// Spec: DHT Reachability Hints Profile §10, §2.1, §3. The body is taken as it was sent: a bundle is its bytes.
-async fn credentials_post(State(node): State<Arc<Node>>, body: Bytes) -> Response {
+async fn credentials_post(State(node): State<Arc<Node>>, client: Option<Extension<Client>>, body: Bytes) -> Response {
     let Some(h) = &node.overlay else { return StatusCode::NOT_FOUND.into_response() };
+    let client = client.map(|c| c.0);
+    if !node.accepts(client) {
+        return rate_limited(ACCEPT_WINDOW_S);
+    }
     if body.len() > dsip_dht::record::BUNDLE_MAX_BYTES {
         return (StatusCode::BAD_REQUEST, "credentials-invalid").into_response();
     }
     match h.publish_bundle(body.to_vec()).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            node.accepted(client);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(dsip_dht::error::Error::NoRoom) => no_room(),
         Err(e @ dsip_dht::error::Error::Unverifiable(_)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
@@ -305,6 +383,7 @@ async fn credentials_post(State(node): State<Arc<Node>>, body: Bytes) -> Respons
 async fn node_info(State(node): State<Arc<Node>>) -> Json<Value> {
     let overlay = match &node.overlay {
         Some(h) => h.stats().await.ok().map(|s| json!({"peers": s.routing_peers, "records": s.stored, "max_records": s.max_records,
+                                                        "bytes": s.bytes, "max_bytes": s.max_bytes, "shed": s.shed, "no_room": s.no_room,
                                                         "replicated": s.replicated, "pruned": s.pruned})),
         None => None,
     };
