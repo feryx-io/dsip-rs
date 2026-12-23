@@ -75,12 +75,18 @@ struct Batch {
     answered: VecDeque<String>,
 }
 
+/// Where the runner says what a host follows ([`crate::Phone`]'s receivers).
+pub(crate) struct Followed {
+    pub(crate) presence: watch::Sender<std::collections::BTreeMap<String, crate::Presence>>,
+    pub(crate) ended: mpsc::UnboundedSender<crate::ShareEnded>,
+    pub(crate) delegation: watch::Sender<dsip_core::envelope::Envelope>,
+    pub(crate) key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
+}
+
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      (presence, ended, delegation, key_agreement): (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>,
-                                                                     watch::Sender<dsip_core::envelope::Envelope>,
-                                                                     watch::Sender<Option<dsip_transport::identity::KeyAgreement>>),
+                      Followed { presence, ended, delegation, key_agreement }: Followed,
                       (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -216,6 +222,12 @@ impl Runner {
             }
             Cmd::RevokeDevice { device, reason, reply } => {
                 let _ = reply.send(self.agent.revoke_device(&device, &reason).await.map_err(Into::into));
+            }
+            Cmd::GrantDelivered(grant) => {
+                let payload = grant.split('.').nth(1).and_then(dsip_core::b64::decode).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                if let Some(id) = payload.as_ref().and_then(|p| p["id"].as_str()) {
+                    self.agent.grant_delivered(id);
+                }
             }
             Cmd::AdoptKeyAgreement { key, reply } => {
                 let _ = reply.send(self.agent.adopt_key_agreement(*key).await.map_err(Into::into));

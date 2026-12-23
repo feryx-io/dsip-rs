@@ -115,7 +115,7 @@ async fn a_change_that_stopped_before_its_grants_went_out_is_made_at_the_next_st
     let grants = issued(&mut alice).await;
     assert_eq!(grants.len(), 1);
     // the contact was away meanwhile and is given the grant later, from its mailbox
-    bob.agent.hold_grant(&grants[0]).await.unwrap();
+    assert!(bob.agent.hold_grant(&grants[0]).await.unwrap());
     let kid = format!("{}.1", alice.agent.audience_tag("work"));
     assert!(bob.agent.presence_key(&alice_did, &kid).is_some());
     assert_ne!(stored(&dir)["presence_secret"], before, "done");
@@ -124,6 +124,68 @@ async fn a_change_that_stopped_before_its_grants_went_out_is_made_at_the_next_st
     // and once: the next start is quiet
     let mut alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
     assert_eq!(issued(&mut alice).await, Vec::<String>::new());
+}
+
+/// A dialer whose relay can go away: the streams it gave are cut, and it refuses to dial until the relay is back.
+struct Away {
+    to: std::sync::Arc<dyn dsip_transport::conn::Dialer>,
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cut: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl dsip_transport::conn::Dialer for Away {
+    fn dial(&self) -> dsip_transport::conn::DialFuture {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)) });
+        }
+        let (dial, cut) = (self.to.dial(), std::sync::Arc::clone(&self.cut));
+        Box::pin(async move {
+            let mut far = dial.await?;
+            let (ours, mut near) = tokio::io::duplex(1 << 17);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut far, &mut near) => {}
+                    _ = cut.notified() => {}
+                }
+            });
+            Ok(Box::new(ours) as Box<dyn dsip_transport::conn::Io>)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_change_stopped_while_the_relay_was_away_follows_the_grant_the_contact_holds() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let lost = net.device_of(&id, "Alice's laptop").device.did();
+    let dir = id.dir.clone();
+    let (down, cut) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let dialer = Away { to: net.dialer(), down: down.clone(), cut: cut.clone() };
+    let mut alice = net.connect(id, AgentConfig { dialer: Some(std::sync::Arc::new(dialer)), ..sealing(&net) }).await;
+    let mut bob = net.device("Bob").await;
+    share(&mut alice, &mut bob).await;
+    let alice_did = alice.identity();
+    issued(&mut alice).await;
+
+    // the relay goes away, the device is revoked, and the agent stops before the relay is back: the grants that carry
+    // the new keys are kept as issued, and none went out
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
+    cut.notify_waiters();
+    alice.pump(std::time::Duration::from_millis(300)).await;
+    alice.agent.revoke_device(&lost, "lost").await.unwrap();
+    assert_eq!(issued(&mut alice).await.len(), 1, "told to the host, which has not delivered it");
+    drop(alice);
+    assert_eq!(stored(&dir)["grants_unsent"].as_array().map(Vec::len), Some(1));
+
+    // started again, it sends one that the contact, who never saw the first, takes
+    let mut alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    let grants = issued(&mut alice).await;
+    assert_eq!(grants.len(), 1);
+    bob.expect("the grant", |e| matches!(e, AgentEvent::Received { payload, .. } if payload["type"] == "grant").then_some(())).await;
+    let kid = format!("{}.2", alice.agent.audience_tag("work"));
+    assert!(bob.agent.presence_key(&alice_did, &kid).is_some(), "the contact reads what is sealed now");
+    assert!(stored(&dir).get("grants_unsent").is_none());
 }
 
 #[tokio::test]

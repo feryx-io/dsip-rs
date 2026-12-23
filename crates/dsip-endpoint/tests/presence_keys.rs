@@ -340,6 +340,32 @@ fn a_change_of_key_agreement_key_that_was_not_finished_is_made_again() {
 /// §7.3 "A sender never goes back" (spec-gap 236): what is sealed to a contact goes to the latest key it delegated,
 /// also once that delegation has expired and after a restart; an earlier delegation does not come back.
 #[test]
+fn a_grant_that_was_lost_is_passed_over_by_the_next_one() {
+    let (mut alice, mut bob) = (core_work(1, 0xd1, Some([7; 32])), core_with(2, 0xd2, "Bob", false, None));
+    grant_work(&mut alice, &mut bob);
+    // the key changes twice; the grants of the first change are lost, across a restart too
+    let lost = frames(&alice.set_key_agreement([8; 32], NOW + 10).unwrap(), "grant");
+    assert_eq!((lost.len(), alice.unsent_grants().len()), (1, 1));
+    let file = stored(&alice);
+    let mut alice = core_work(1, 0xd1, Some([8; 32]));
+    alice.load_contacts(&file);
+    let ev = alice.tick(NOW + 20).unwrap();
+    let ev = if frames(&ev, "grant").is_empty() { alice.repeat_presence_change(NOW + 20).unwrap() } else { ev };
+    let again = frames(&ev, "grant");
+    assert_eq!(again.len(), 1);
+    assert_eq!(payload(&again[0])["session"], ulid("GRNT01").as_str(), "it follows the grant Bob holds");
+    let got = bob.inbound(&again[0], NOW + 21).unwrap();
+    assert!(got.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Ui(dsip_session::UiEvent::Granted { .. })))), "{got:?}");
+    let sent = payload(&again[0])["id"].as_str().unwrap().to_string();
+    alice.grant_sent(&sent);
+    assert!(alice.unsent_grants().is_empty() && stored(&alice).grants_unsent.is_empty());
+
+    // one that was sent is the one followed next
+    let next = frames(&alice.set_key_agreement([9; 32], NOW + 30).unwrap(), "grant");
+    assert_eq!(payload(&next[0])["session"], sent.as_str());
+}
+
+#[test]
 fn what_was_learned_of_a_contact_s_key_agreement_key_holds_after_it_expired_and_across_a_restart() {
     let bob = KeyPair::from_seed([2; 32]);
     let give = |secret: [u8; 32], issued_at: i64, expires_at: i64| {

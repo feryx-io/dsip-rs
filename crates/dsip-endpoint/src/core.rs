@@ -221,6 +221,12 @@ pub struct ContactFile {
     /// Spec: P§12.1, P§12.5. Impl: see [`Core::load_contacts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_secret: Option<String>,
+    /// The grants a change of the key agreement key issued that the host has not said it sent ([`Core::grant_sent`]):
+    /// their grantees hold the grant before, which the next one they are sent follows.
+    ///
+    /// Spec: P§12.5 "A new key agreement key" (2.0, spec-gap 236), §19.4 (a grant follows one its grantee holds).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub grants_unsent: BTreeSet<String>,
     /// The ids of introductions received → their `expires_at`: each is received once, across a restart too.
     ///
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235). A file written before it was kept has none.
@@ -432,6 +438,8 @@ pub struct Core {
     key_agreements: Vec<Value>,
     /// [`ContactFile::presence_secret`] as loaded: a run that seals nothing derives no keys, and leaves it as it was.
     presence_secret: Option<String>,
+    /// [`ContactFile::grants_unsent`].
+    grants_unsent: BTreeSet<String>,
     /// What the engine emitted while the contacts were loaded ([`Core::load_contacts`]), for the next step.
     deferred: Vec<Emission>,
     ep: Endpoint,
@@ -553,6 +561,7 @@ impl Core {
             cfg,
             key_agreements: vec![],
             presence_secret: None,
+            grants_unsent: BTreeSet::new(),
             deferred: vec![],
             supported: Supported::all_known(),
             resolver,
@@ -740,7 +749,42 @@ impl Core {
     fn new_presence_secret(&mut self) -> Vec<Emission> {
         let em = self.ep.step(&Event::Local(LocalEvent::NewKeyAgreementKey { tags: self.replaced_audience_tags() }));
         self.seal_audiences();
+        self.grants_unsent.extend(em.iter().filter_map(|e| match e {
+            Emission::Send(m) if m.msg_type == "grant" => m.id.clone(),
+            _ => None,
+        }));
         em
+    }
+
+    /// The grant `id` has gone out, or was given to its grantee some other way. A host says so of each grant that
+    /// [`Core::set_key_agreement`], [`Core::repeat_presence_change`] or the step after [`Core::load_contacts`] returned:
+    /// one that was lost is not what the grantee's next grant follows.
+    ///
+    /// Spec: §19.4, P§12.5 (2.0, spec-gap 236).
+    pub fn grant_sent(&mut self, id: &str) {
+        if self.grants_unsent.remove(id) {
+            for before in self.ep.contacts.grants_issued.get(id).iter().flat_map(|g| &g.chain) {
+                self.grants_unsent.remove(before);
+            }
+        }
+    }
+
+    /// The live grants of a change of the key agreement key that have not been sent, as far as the host said.
+    ///
+    /// Spec: P§12.5 (2.0, spec-gap 236).
+    pub fn unsent_grants(&self) -> BTreeSet<&String> {
+        let live = |id: &&String| self.ep.contacts.grants_issued.get(*id).is_some_and(|g| g.valid_until > self.ep.now && !g.ended);
+        self.grants_unsent.iter().filter(live).collect()
+    }
+
+    /// The grant that `m`, a grant that follows another, names on the wire: the latest of the chain its grantee can hold.
+    ///
+    /// Spec: §19.4 — the grantee takes a grant that follows one it holds. Impl (DSIP spec-gap 236): the ones between
+    /// never went out.
+    fn followed(&self, m: &SendMsg) -> Option<String> {
+        let session = m.session.as_ref().filter(|s| self.grants_unsent.contains(*s))?;
+        let chain = |g: Option<&Grant>| g.and_then(|g| g.chain.iter().find(|id| !self.grants_unsent.contains(*id)).cloned());
+        chain(m.id.as_ref().and_then(|id| self.ep.contacts.grants_issued.get(id))).or_else(|| chain(self.issued_before.get(session)))
     }
 
     /// Seal every audience whose label is held, one that no key state has yet from epoch 0.
@@ -994,6 +1038,7 @@ impl Core {
         // step. Impl (spec-gap 236): a state saved before the mark was kept cannot say whether the secret changed: it
         // rotates once too.
         self.presence_secret = file.presence_secret.clone();
+        self.grants_unsent = file.grants_unsent.clone();
         if self.ep.presence_keys_config().is_some() {
             let mark = self.presence_secret_mark();
             let tagged = |g: &Grant| g.presence_audience.as_deref().is_some_and(presence_seal::is_audience_tag);
@@ -1109,6 +1154,10 @@ impl Core {
                 named.iter().filter_map(|did| self.resolver.records().get_b64(did)).collect()
             },
             key_agreements,
+            grants_unsent: {
+                let g = &self.ep.contacts.grants_issued;
+                self.grants_unsent.iter().filter(|id| g.contains_key(*id) || g.values().any(|g| g.chain.contains(id))).cloned().collect()
+            },
             presence_secret: match self.ep.presence_keys_config() {
                 // not done until what it emitted has gone out: a start from this file does it again
                 Some(_) if !self.deferred.is_empty() => self.presence_secret.clone(),
@@ -1907,7 +1956,10 @@ impl Core {
         let mut out = vec![];
         for e in emissions {
             match e {
-                Emission::Send(m) => {
+                Emission::Send(mut m) => {
+                    if let Some(held) = (m.msg_type == "grant").then(|| self.followed(&m)).flatten() {
+                        m.session = Some(held);
+                    }
                     let env = self.build(&m, now)?;
                     out.push(CoreEvent::Send {
                         frame: env.frame(),

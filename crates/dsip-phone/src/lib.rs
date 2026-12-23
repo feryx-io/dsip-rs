@@ -161,7 +161,8 @@ pub struct GrantAgain {
 }
 
 /// A grant the phone issued that the host delivers: one following a grant it issued earlier, with new presence keys
-/// (P§12.5). It went through the relay too; a grantee reached at its mailbox (M§14.1) needs it deposited there.
+/// (P§12.5). It went through the relay too; a grantee reached at its mailbox (M§14.1) needs it deposited there, and the
+/// host says so once it is ([`Phone::grant_delivered`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IssuedGrant {
@@ -195,6 +196,7 @@ enum Cmd {
     Grant { request: GrantRequest, reply: oneshot::Sender<Result<Option<String>>> },
     HoldGrant { grant: String, reply: oneshot::Sender<Result<bool>> },
     RevokeDevice { device: String, reason: String, reply: oneshot::Sender<Result<dsip_core::envelope::Envelope>> },
+    GrantDelivered(String),
     AdoptKeyAgreement { key: Box<KeyAgreement>, reply: oneshot::Sender<Result<Adopted>> },
     HoldKeyAgreement(serde_json::Value),
     HoldKeyRecords(Vec<String>),
@@ -420,6 +422,14 @@ impl Phone {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// The host delivered `grant` ([`IssuedGrant::grant`]), at the grantee's mailbox for one: the next grant to that
+    /// identity follows it, also when the relay was away and never took it.
+    ///
+    /// Spec: §19.4, P§12.5 (2.0, spec-gap 236).
+    pub fn grant_delivered(&self, grant: &str) {
+        self.line.send(Cmd::GrantDelivered(grant.into()));
     }
 
     /// Take a key agreement key another device of our identity made and passed on: it becomes the current one when its
@@ -809,7 +819,8 @@ impl PhoneBuilder {
         let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
         let (key_agreement_tx, key_agreement) = watch::channel(agent.key_agreement().cloned());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx, key_agreement_tx), (self.media, self.turn)).run());
+        let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx };
+        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn)).run());
         Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }

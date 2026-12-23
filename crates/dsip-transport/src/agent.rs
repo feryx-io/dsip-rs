@@ -826,7 +826,7 @@ impl Agent {
 
     /// The grants that follow a change of the presence keys have gone out: the state is kept as changed.
     fn change_sent(&mut self) {
-        if self.change_unsent.is_none() || self.core.presence_change_waits() || self.redial.is_some() || !self.held.is_empty() {
+        if !self.core.unsent_grants().is_empty() || self.change_unsent.is_none() || self.core.presence_change_waits() || self.redial.is_some() || !self.held.is_empty() {
             return;
         }
         self.change_unsent = None;
@@ -1301,7 +1301,10 @@ impl Agent {
     async fn send_home(&mut self, env: &dsip_core::envelope::Envelope) -> Result<()> {
         if self.redial.is_none() {
             match self.conn.send(env).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.sent(env);
+                    return Ok(());
+                }
                 // §13.2: a connection the relay replaced is not reconnected
                 Err(e) if self.replaced => return Err(e),
                 Err(e) => {
@@ -1318,6 +1321,31 @@ impl Agent {
         Ok(())
     }
 
+    /// `env` has gone out: when it is a grant that carries the keys of a new key agreement key, that is kept (P§12.5).
+    fn sent(&mut self, env: &dsip_core::envelope::Envelope) {
+        if self.change_unsent.is_none() {
+            return;
+        }
+        let id = payload_of(env).filter(|p| p["type"] == "grant").and_then(|p| p["id"].as_str().map(String::from));
+        if let Some(id) = id {
+            self.grant_delivered(&id);
+        }
+    }
+
+    /// The grant `id` ([`AgentEvent::GrantIssued`]) reached its grantee, or the grantee's mailbox, by the host's hand:
+    /// the next grant to that grantee follows it, also when our relay was away and never took it.
+    ///
+    /// Spec: §19.4, P§12.5 (2.0, spec-gap 236).
+    pub fn grant_delivered(&mut self, id: &str) {
+        let before = self.core.unsent_grants().len();
+        self.core.grant_sent(id);
+        if self.core.unsent_grants().len() != before {
+            if let Err(e) = self.save_contacts() {
+                tracing::warn!("the first-contact state could not be written: {e}");
+            }
+        }
+    }
+
     /// The connection to our relay is lost: redial it, unless that is under way.
     fn lost(&mut self) {
         self.hello_sent.remove(&self.cfg.relay_url); // the redial's own hello binds anew
@@ -1330,11 +1358,9 @@ impl Agent {
     /// new connection is lost in turn, the rest stays held.
     async fn send_held(&mut self) {
         let now = now_s();
-        let mut grant_lost = false;
         while let Some(env) = self.held.pop_front() {
             let p = payload_of(&env).unwrap_or_default();
             if p["expires_at"].as_i64().is_some_and(|at| at <= now) {
-                grant_lost |= p["type"] == "grant";
                 continue;
             }
             if let Err(e) = self.conn.send(&env).await {
@@ -1343,10 +1369,11 @@ impl Agent {
                 self.lost();
                 return;
             }
+            self.sent(&env);
         }
         // P§12.5 (2.0, spec-gap 236): the grants that carry the keys of a new key agreement key waited too long: they
         // are made again, with the next epoch
-        if grant_lost && self.change_unsent.is_some() {
+        if self.change_unsent.is_some() && !self.core.unsent_grants().is_empty() {
             match self.core.repeat_presence_change(now) {
                 Ok(out) => {
                     if let Err(e) = Box::pin(self.dispatch(out)).await {
