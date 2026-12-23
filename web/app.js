@@ -1857,7 +1857,7 @@ async function startEngine() {
     mediaRequest: onMediaRequest,
     resolve: (did) => { resolveDid(did); },   // not awaited: the held frame waits, nothing else does
     rejected: (code, detail) => log(`✗ inbound rejected: ${code} ${detail || ''}`, '§10.2'),
-    changed: () => { persist(); renderContacts(); renderCall(); renderLinks(); messenger?.set_grants(heldGrantFrames()); legsChanged(); },
+    changed: () => { persist(); renderContacts(); renderCall(); renderLinks(); giveHeldGrants(); legsChanged(); },
   };
   engine.startTimers();
   connect();
@@ -1873,6 +1873,16 @@ function heldGrantFrames() {
   const out = {};
   for (const [id, g] of Object.entries(file.grants_held || {})) if (file.grant_frames?.[id]) out[g.identity] = file.grant_frames[id];
   return out;
+}
+
+/** Hand the messaging device the grants the calling engine holds: one from each identity to present (M§14.2), and all of
+ *  them, for it to list at our mailbox those that did not come through it (M§5.7 `grants_held`, spec-gap 241). */
+function giveHeldGrants() {
+  if (!messenger) return;
+  messenger.set_grants(heldGrantFrames());
+  const file = JSON.parse(engine.contactsFile());
+  messenger.note_grants(Object.entries(file.grants_held || {}).filter(([id]) => file.grant_frames?.[id])
+    .map(([id, g]) => /** @type {[string, string]} */ ([g.identity, file.grant_frames[id]])));
 }
 
 /** Start (or restart) the messaging device: a `Messenger` on this identity's mailbox (M§4.2), bound with our hello
@@ -1906,7 +1916,7 @@ async function startMessagingNow() {
     if (settings.gap_timeout_s) m.set_gap_timeout(settings.gap_timeout_s);   // M§6.5: RECOMMENDED 300 s
     messenger = m;
   } catch (e) { log(`messaging not started: ${e.message || e}`, 'M§4'); renderMessages(); return; }
-  messenger.set_grants(heldGrantFrames());
+  giveHeldGrants();
   clearInterval(messagingTick);
   messagingTick = setInterval(() => { if (messenger === m && mailboxInfo) driveMailbox(m.tick(now())).catch(() => {}); }, 5000);
   for (const d of Object.values(documents)) messenger.add_document(d);
@@ -2226,7 +2236,7 @@ function depositFirstContact(mb, cls, recipient, envelope) {
 async function messagePeer(did) {
   if (!messenger) return notify('messaging needs a mailbox in Settings → Network');
   show('messages');
-  messenger.set_grants(heldGrantFrames());   // grants held since the messenger started (§19.4)
+  giveHeldGrants();   // grants held since the messenger started (§19.4)
   const existing = messenger.conversations(now()).find((c) => c.kind === 'direct' && c.peer === did);
   if (existing) { activeConv = existing.group; renderMessages(); return; }
   if (!mailboxInfo) return notify('the mailbox is not bound yet');
@@ -2262,7 +2272,7 @@ async function ownForNewGroup() {
  *  we hold (M§14.2), our own other devices' too, the group created at our mailbox and every add in one commit. */
 async function createGroup(dids) {
   if (!messenger || !mailboxInfo) return notify('messaging is not connected');
-  messenger.set_grants(heldGrantFrames());
+  giveHeldGrants();
   try {
     /** @type {Record<string, any>} */
     const targets = {};
@@ -2285,7 +2295,7 @@ async function createGroup(dids) {
 /** Add the identity `did` to the group conversation `gid` (M§7.3): its KeyPackages fetched with our grant, one commit. */
 async function addMember(gid, did) {
   if (!messenger || !mailboxInfo) return;
-  messenger.set_grants(heldGrantFrames());
+  giveHeldGrants();
   try {
     const mb = await peerMailbox(did);
     if (!mb) throw new Error(`no mailbox found for ${nameOf(did) || short(did)}`);

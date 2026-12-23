@@ -1060,9 +1060,9 @@ impl Service {
             .collect()
     }
 
-    /// Record the payload behind whatever cursor `owner`'s machine just assigned. `solicited` says of a `grant` that it
-    /// answers an introduction the owner sent ([`Mailbox::solicited`], asked before the machine consumed the entry).
-    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item, solicited: bool) {
+    /// Record the payload behind whatever cursor `owner`'s machine just assigned. `answers` says of a `grant` that it answers
+    /// an introduction the owner sent ([`Mailbox::answers_introduction`], asked before the machine consumed the entry).
+    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item, answers: bool) {
         for e in emissions {
             if let Some(c) = e.get("accepted").and_then(|a| a.get("cursor")).and_then(Value::as_str) {
                 if e["accepted"]["duplicate"] != json!(true) {
@@ -1082,8 +1082,11 @@ impl Service {
                     let Service { wakes, key, .. } = self;
                     if let Some(w) = wakes.as_mut() {
                         // W§5.1: `message`, coalesced, never for `ephemeral`; "Whose call" (2.0, spec-gap 242): a
-                        // device that asks so sleeps through an introduction and an unsolicited grant
-                        w.store(now_s(), owner, &class, solicited, key);
+                        // device that asks so sleeps through an introduction, and a grant "that answers no
+                        // introduction its owner sent".
+                        // Impl: a grant that follows a held grant (M§5.7, spec-gap 241) answers no introduction, so it
+                        // wakes no such device either, though it is solicited at the mailbox (M§14.1)
+                        w.store(now_s(), owner, &class, answers, key);
                     }
                 }
                 return;
@@ -1212,10 +1215,21 @@ fn grant_payload(compact: &str, ctx: &Context) -> Option<Value> {
     crate::verify::grant_credential(compact, ctx)
 }
 
+/// What a first-contact deposit carries, verified.
+struct Carried {
+    /// The identity its signer acts for.
+    sender: String,
+    /// The identity it is for.
+    to: String,
+    /// The envelope's own `expires_at`.
+    expires_at: i64,
+    /// Of a grant: its own `id`, and the introduction or the grant its `session` names (§19.4).
+    grant: Option<(String, String)>,
+}
+
 /// Verify the signed envelope a first-contact deposit carries, fresh at deposit time (§19.4 pipeline: signature,
 /// delegation binding, introduction validity, expiry, ULID), and the profile's introduction rules (M§14.1).
-/// Returns `(sender identity, recipient, expires_at)`.
-fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::result::Result<(String, String, i64, Option<String>), String> {
+fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::result::Result<Carried, String> {
     let mut parts = compact.split('.');
     let mut next = || parts.next().unwrap_or("").to_string();
     let env = Envelope { protected: next(), payload: next(), signature: next() };
@@ -1230,9 +1244,17 @@ fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::resu
             return Err(v["code"].as_str().unwrap_or("introduction").to_string());
         }
     }
-    // a grant names the introduction it answers in `session` (§19.4): what makes it solicited (spec-gap 81)
-    let answers = (kind == "grant").then(|| p["session"].as_str().map(String::from)).flatten();
-    Ok((ver.identity.clone(), p["to"].as_str().unwrap_or("").to_string(), p["expires_at"].as_i64().unwrap_or(0), answers))
+    // a grant names the introduction it answers, or the grant it follows, in `session` (§19.4): what makes it solicited
+    // (spec-gaps 81, 241)
+    let grant = p["session"].as_str().filter(|_| kind == "grant").map(|session| (s_of(&p["id"]), session.to_string()));
+    // §7.4: a grant a calling engine issues names its device in `from`; whose it is, is the identity the delegation in
+    // its header binds that device to, as wherever a grant is checked (`dsip_core::grant`). The lists of M§5.7 name
+    // identities, and the budgets of §19.4 are per sender identity
+    let sender = match (kind, dsip_core::grant::credential(&env, ctx)) {
+        ("grant", Some(g)) => s_of(&g["from"]),
+        _ => ver.identity.clone(),
+    };
+    Ok(Carried { sender, to: s_of(&p["to"]), expires_at: p["expires_at"].as_i64().unwrap_or(0), grant })
 }
 
 /// How a mailbox service behaves. The defaults are the binary's.
@@ -2253,7 +2275,7 @@ fn dispatch(
             if here && matches!(class, "introduction" | "grant") {
                 // First contact (M§14.1, spec-gap 54): a signed introduction or grant for an identity, under §19.4's rules.
                 let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
-                let (sender, to, expires_at, answers) = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
+                let Carried { sender, to, expires_at, grant } = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
                     Ok(v) => v,
                     Err(why) => {
                         tracing::info!("{class} refused: {why}");
@@ -2266,7 +2288,9 @@ fn dispatch(
                 item.expires_at = Some(expires_at);
                 let mut event = json!({"first_contact": {"id": id, "from": device, "sender_identity": sender, "recipient": to,
                     "kind": class, "expires_at": expires_at}});
-                if let Some(session) = answers {
+                if let Some((grant, session)) = grant {
+                    // M§5.7 (2.0, spec-gap 241): the grant's own id, not the deposit's, is what the next grant names
+                    event["first_contact"]["grant"] = json!(grant);
                     event["first_contact"]["session"] = json!(session);
                 }
                 // §19.4: the sender's budget is the service's, whoever the recipient is (an introduction for an identity
@@ -2275,8 +2299,12 @@ fn dispatch(
                 //
                 // M§14.1 (spec-gaps 81, 239): a grant that answers an introduction the recipient listed, from the
                 // identity it was sent to when the entry names one, is the reply the owner asked for: it is not
-                // counted and not limited, here or at the owner's machine, which consumes the entry.
-                let solicited = st.owned.get(&to).is_some_and(|o| o.mailbox.solicited(&event["first_contact"]));
+                // counted and not limited, here or at the owner's machine, which consumes the entry. So is a grant that
+                // follows one the recipient holds, from the identity that issued it (2.0, spec-gap 241): its own id
+                // takes the entry's place, in the owner's state, which is saved in one transaction with the item.
+                let (solicited, answers) = st.owned.get(&to).map_or((false, false), |o| {
+                    (o.mailbox.solicited(&event["first_contact"]), o.mailbox.answers_introduction(&event["first_contact"]))
+                });
                 let gate = if solicited { vec![] } else { st.drop_box.step(&event) };
                 let emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
@@ -2291,7 +2319,7 @@ fn dispatch(
                         _ => {}
                     }
                 }
-                st.absorb(&to, &emissions, item, solicited);
+                st.absorb(&to, &emissions, item, answers);
                 return st.mailbox_out(&to, emissions, now);
             }
             let recipient = s_of(&p["recipient"]);
@@ -2439,7 +2467,7 @@ fn dispatch(
                 return refused;
             }
             let mut e = json!({"id": id, "device": device});
-            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions"] {
+            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held"] {
                 if let Some(v) = p.get(k) {
                     e[k] = v.clone();
                 }

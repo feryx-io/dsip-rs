@@ -84,6 +84,17 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   calls work as before, and a callee registered `granted` sleeps through them, so no app registers `granted` in that
   time. The setting is removed (`Presented`, the default) once those releases are out of use, and `granted` is offered
   from then on.
+  What a contact sends after its first grant (a renewal, a changed share or card) is not counted as first contact at the
+  mailbox once the app's messenger has listed the grant it follows (M§5.7 `grants_held`, spec-gap 241). The messenger
+  knows the grants that came through the mailbox; the phone holds the ones that came over the relay. The app wires:
+  - `Phone::held_grants` to the messenger's engine: `mx.engine_mut().note_grants(&held)` when both have started, and at
+    every `changed()` of it. The whole list each time: what was said before costs nothing. This is also what lists the
+    grants an updated app already holds;
+  - the messenger's clock, `Messenger::tick` once a second, and its `sync` after connecting, as before: the lists go out
+    on them, each in a `mailbox-config` of its own. Nothing is to be sent or retried by the app;
+  - `set_grants` as before, for the one grant of each identity that is presented to its mailbox (M§14.2);
+  - a `drop` event that names the list of held grants comes from a mailbox not updated yet: log it, show nothing. The
+    messenger sends the list again a day later. Mailboxes are updated before the app that lists.
 - **A2. The running client (`dsip-app` crate).** The app as a long-lived thing, as Anvil's `anvil-app` is: it owns
   the identity, a `dsip-phone` and a `dsip-messenger`, keeps the state a screen shows (identity, devices, contacts and
   their grants, conversations, calls, presence, settings), and publishes every change on one stream. Commands go in;

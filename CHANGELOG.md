@@ -9,6 +9,33 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
+  DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
+  that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
+  whatever the first-contact limits have taken, the service-wide budget among them, and its own id takes the entry's
+  place, so the one after it is too. From another identity it is counted and limited as before, and the entry stays.
+  - `dsip-messaging` (`Mailbox`): `mailbox-config` `grants_held: [{id, from}]`, durable and added to. At most
+    `GRANTS_HELD_KEPT` (512; the spec asks for no fewer than 256) an owner, the one listed longest ago making room, and
+    an id has one entry however often it is listed (Impl). `solicited` is true of such a grant too;
+    `answers_introduction` is what it was before. A `first_contact` event may carry `grant`, the grant's own id beside
+    the deposit's.
+  - `dsip-mailbox`: the entry's replacement is saved in one transaction with the item. A state of an earlier release
+    loads. A device registered `callers: granted` is not woken for such a grant: it answers no introduction (W§5.1;
+    Impl).
+  - `dsip-mailbox`: the sender of a `grant` deposit is the identity its signer acts for, also when the grant names the
+    device in `from`, as every grant a calling engine issues does. Before, the device was compared with `introductions`,
+    so such an answer was not the one asked for (since spec-gap 239), and the limits counted it by device.
+  - `dsip-messaging-device`: the messenger lists the grants that did not come through its mailbox, once it has caught up
+    and on its ticks: at most 256 a message, each once, and all of them again at another mailbox, or at one that answers
+    `mailbox.cursor-invalid` or released the identity. A device upgraded with grants held lists them. New:
+    `Messenger::note_grants`, every grant the calling engine holds; `set_grants` notes those it is given.
+    `Messenger::release` takes `&mut self`.
+  - The list goes in a `mailbox-config` of its own. A mailbox from before this refuses it (`schema-invalid`) and nothing
+    else: the messenger says so as a `drop`, and sends the next list a day later (Impl).
+  - `dsip-endpoint`: `Core::held_grants`. `dsip-transport`: `Agent::held_grants`. `dsip-phone`: `Phone::held_grants`, the
+    signed grants held, now and as they change. `dsip-wasm`: `Messenger.note_grants`; the browser client calls it.
+  - **Order of deployment: mailboxes before clients.** A client that is first loses nothing but the lists.
+  - `spec/` moves to the DSIP commit with the spec-gap 241 vectors (3,168).
 - **Which credential bundles a hints node keeps** (DHT Hints Profile §4, DSIP spec-gap 244). The bundle that the held,
   unexpired hint of a subject names is kept, whatever else arrives. One that no held hint names is kept 300 s from when
   it was put or stopped being named; there are at most four of those a subject, and a fifth takes the place of the one

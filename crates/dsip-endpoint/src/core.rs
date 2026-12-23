@@ -1253,6 +1253,16 @@ impl Core {
         Some(json!({"type": "dsip-grant", "grant": {"protected": grant.protected, "payload": grant.payload, "signature": grant.signature}}))
     }
 
+    /// The live grants held at `now`, `(the identity that issued it, the signed grant)` each, the grant as a compact
+    /// serialization, the oldest first: what the host's messaging device lists at its mailbox (M§5.7 `grants_held`,
+    /// spec-gap 241; `Messenger::note_grants`). One kept without its signed form is left out.
+    ///
+    /// Spec: §19.4 ("the grantee also holds the signed grant").
+    pub fn held_grants(&self, now: i64) -> Vec<(String, String)> {
+        let held = self.ep.contacts.grants_held.iter().filter(|(_, g)| g.valid_until > now);
+        held.filter_map(|(id, g)| Some((g.identity.clone(), self.grant_frames.get(id)?.clone()))).collect()
+    }
+
     /// What an invite sent under the held grant `named` presents: that grant, then the others held from the same
     /// identity that permit an invite (`dsip.invite` in scope, `valid_until` after `now`), the latest first.
     ///
