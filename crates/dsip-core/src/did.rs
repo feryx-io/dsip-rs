@@ -204,6 +204,30 @@ pub fn jwk_ka(ka_public: &[u8]) -> Value {
     serde_json::json!({"kty": "AKP", "alg": "X-Wing", "pub": b64::encode(ka_public)})
 }
 
+/// Make `ka_public` the X-Wing key agreement key of the DID document `doc` of `did`: the only one it names, in place of
+/// any it named before. Everything else in the document stays.
+///
+/// Spec: §7.2, §7.3 "After a device is revoked" (2.0, spec-gap 236), §8.1 (a document's key is authoritative).
+pub fn set_key_agreement(doc: &mut Value, did: &str, ka_public: &[u8]) {
+    let method = serde_json::json!({"id": format!("{did}#key-agreement-1"), "type": "JsonWebKey", "controller": did, "publicKeyJwk": jwk_ka(ka_public)});
+    let mut methods: Vec<Value> = doc["keyAgreement"].as_array().cloned().unwrap_or_default();
+    methods.retain(|m| m["publicKeyJwk"]["alg"] != "X-Wing");
+    methods.insert(0, method);
+    doc["keyAgreement"] = methods.into();
+}
+
+/// Publish `revocation`, a `delegation-revocation`, in the DID document `doc`, unless it is there.
+///
+/// Spec: §7.4 "Revocation" (`dsipDelegationRevocations`).
+pub fn add_revocation(doc: &mut Value, revocation: &crate::envelope::Envelope) {
+    let compact = Value::from(format!("{}.{}.{}", revocation.protected, revocation.payload, revocation.signature));
+    let mut held: Vec<Value> = doc["dsipDelegationRevocations"].as_array().cloned().unwrap_or_default();
+    if !held.contains(&compact) {
+        held.push(compact);
+    }
+    doc["dsipDelegationRevocations"] = held.into();
+}
+
 /// Is this string syntactically a DID (`did:method:method-specific-id`)?
 ///
 /// Mirrors the schema `did` pattern: `^did:[a-z0-9]+:[A-Za-z0-9.%_:-]+$`.

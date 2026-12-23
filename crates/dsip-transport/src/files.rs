@@ -10,9 +10,23 @@ use std::sync::mpsc;
 /// Replace `path` with `bytes` so that a crash leaves either the old file or the new one: write a sibling temporary
 /// file, sync it, rename it over the target, and sync the directory.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace(path, bytes, &mut std::fs::File::create(path.with_extension("tmp"))?)
+}
+
+/// [`write_atomically`], the file readable by its owner alone (Unix; elsewhere the folder's own protection): a secret's.
+pub fn write_atomically_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp); // a left-over one keeps the mode it has
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    replace(path, bytes, &mut o.open(&tmp)?)
+}
+
+fn replace(path: &Path, bytes: &[u8], f: &mut std::fs::File) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }

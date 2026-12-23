@@ -708,6 +708,22 @@ impl Core {
         Ok(out)
     }
 
+    /// Make the last change of the presence keys again, with later epochs: the grants that carried them were not all
+    /// sent ([`Core::set_key_agreement`]).
+    ///
+    /// Spec: P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub fn repeat_presence_change(&mut self, now: i64) -> Result<Vec<CoreEvent>> {
+        let mut out = self.tick(now)?;
+        let em = self.new_presence_secret();
+        out.extend(self.handle(em, now)?);
+        Ok(out)
+    }
+
+    /// The key agreement delegations held of other identities (§7.3).
+    pub fn key_agreements(&self) -> &[Value] {
+        &self.key_agreements
+    }
+
     /// The engine's step for a key agreement secret that is not the one the presence keys were derived from.
     fn new_presence_secret(&mut self) -> Vec<Emission> {
         let em = self.ep.step(&Event::Local(LocalEvent::NewKeyAgreementKey { tags: self.replaced_audience_tags() }));

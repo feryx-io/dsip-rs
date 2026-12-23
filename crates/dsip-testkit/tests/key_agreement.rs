@@ -1,0 +1,155 @@
+//! A device of an identity is revoked: the identity's key agreement key is replaced, its presence keys with it, and the
+//! device that is gone reads nothing of what is sealed afterwards.
+//!
+//! Spec: §7.3 "After a device is revoked", "A sender never goes back"; §7.4; P§12.5 "A new key agreement key" (2.0,
+//! spec-gap 236).
+
+use dsip_core::did::StaticResolver;
+use dsip_session::LocalEvent;
+use dsip_testkit::{Device, Network};
+use dsip_transport::agent::{AgentConfig, AgentEvent};
+use dsip_transport::identity::{Adopted, Identity, KeyAgreement};
+use dsip_transport::{now_s, PresenceSealing};
+use serde_json::Value;
+
+fn payload(e: &dsip_core::envelope::Envelope) -> Value {
+    serde_json::from_slice(&dsip_core::b64::decode(&e.payload).unwrap()).unwrap()
+}
+
+/// Seals `main` and the audience labelled `work`.
+fn sealing(net: &Network) -> AgentConfig {
+    AgentConfig { presence: Some(PresenceSealing { sealed: ["main".to_string()].into(), audiences: ["work".to_string()].into(), t_rotate: None }), ..net.config() }
+}
+
+/// `alice` grants `bob` her audience `work`, delivered.
+async fn share(alice: &mut Device, bob: &mut Device) {
+    let (alice_did, bob_did, id) = (alice.identity(), bob.identity(), bob.agent.new_id());
+    bob.agent.local(LocalEvent::Introduce { id: id.clone(), to: alice_did, purpose: None, contact_token: None }).await.unwrap();
+    alice.expect("the introduction", |e| matches!(e, AgentEvent::Received { payload, .. } if payload["id"] == *id).then_some(())).await;
+    let tag = alice.agent.audience_tag("work");
+    let grant = alice.agent.grant_request(&id, &bob_did, vec!["dsip.subscribe".into()], now_s() + 86_400, Some(tag)).await.unwrap().expect("the grant");
+    assert!(bob.agent.hold_grant(&grant).await.unwrap());
+}
+
+/// The grants `d` issued since they were last asked for, as compact serializations.
+async fn issued(d: &mut Device) -> Vec<String> {
+    d.pump(std::time::Duration::from_millis(300)).await;
+    let mut out = vec![];
+    while d.backlog_has(|e| matches!(e, AgentEvent::GrantIssued { .. })) {
+        out.push(d.expect("a grant", |e| if let AgentEvent::GrantIssued { grant, .. } = e { Some(grant.clone()) } else { None }).await);
+    }
+    out
+}
+
+fn stored(dir: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("contacts.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_revoked_device_reads_nothing_sealed_after_its_revocation_and_the_others_go_on() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let mut lost = net.device_of(&id, "Alice's laptop");
+    lost.key_agreement = id.key_agreement.clone();
+    let mut tablet = net.device_of(&id, "Alice's tablet");
+    tablet.key_agreement = id.key_agreement.clone();
+    let dir = id.dir.clone();
+    let mut alice = net.connect(id, sealing(&net)).await;
+    let mut bob = net.device("Bob").await;
+    share(&mut alice, &mut bob).await;
+    let (alice_did, old_tag) = (alice.identity(), alice.agent.audience_tag("work"));
+    issued(&mut alice).await;
+
+    let revocation = alice.agent.revoke_device(&lost.device.did(), "lost").await.unwrap();
+    assert_eq!(payload(&revocation)["reason"], "lost");
+    let delegation = alice.expect("the change", |e| if let AgentEvent::KeyAgreementChanged { delegation } = e { Some(delegation.clone()) } else { None }).await;
+    let tag = alice.agent.audience_tag("work");
+    assert_eq!(alice.agent.replaced_audience_tags().get(&old_tag), Some(&tag));
+    assert_ne!(tag, old_tag);
+
+    // the grantee is given the new keys, under the audience's new tag
+    let grants = issued(&mut alice).await;
+    assert_eq!(grants.len(), 1);
+    let kid = format!("{tag}.1");
+    bob.agent.hold_grant(&grants[0]).await.unwrap();
+    assert_eq!(bob.agent.presence_key(&alice_did, &kid), alice.agent.presence_key(&alice_did, &kid));
+    assert!(bob.agent.presence_key(&alice_did, &kid).is_some());
+
+    // the revoked device: neither its secrets nor what it can derive open what is sealed to the new key
+    let ka = Identity::load(&dir).unwrap().key_agreement.unwrap();
+    assert_eq!(ka.delegation.frame(), delegation.frame());
+    assert!(!lost.key_agreement_secrets().contains(&ka.secret));
+    assert!((0..4).all(|n| lost.derived_key_agreement_secret(n).unwrap() != ka.secret), "it may hold the identity key: the new key is not derived from it");
+    assert_eq!(ka.withheld.keys().collect::<Vec<_>>(), vec![&lost.device.did()]);
+
+    // what was sealed before still opens on the devices that stay
+    assert_eq!(ka.secrets().collect::<Vec<_>>(), vec![ka.secret, [7; 32]]);
+
+    // the tablet is given the key: it is current there, and its audience has the same tag
+    let given = tablet.adopt_key_agreement(KeyAgreement { retired: vec![], ..ka.clone() }, &StaticResolver::default(), now_s()).unwrap();
+    assert_eq!(given, Adopted::Current);
+    assert_eq!(dsip_transport::agent::audience_tag(&tablet, "work"), tag);
+    // a device that has only its own delegation, not the identity key, takes it as well
+    tablet.controller = None;
+    assert_eq!(tablet.adopt_key_agreement(ka, &StaticResolver::default(), now_s()).unwrap(), Adopted::Same);
+}
+
+#[tokio::test]
+async fn a_change_that_stopped_before_its_grants_went_out_is_made_at_the_next_start() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let lost = net.device_of(&id, "Alice's laptop").device.did();
+    let dir = id.dir.clone();
+    let mut alice = net.connect(id, sealing(&net)).await;
+    let mut bob = net.device("Bob").await;
+    share(&mut alice, &mut bob).await;
+    let alice_did = alice.identity();
+    drop(alice);
+    let before = stored(&dir)["presence_secret"].clone();
+
+    // stopped right after the key was kept: nothing else was done
+    Identity::load(&dir).unwrap().revoke_device(&lost, "compromised", now_s()).unwrap();
+    let mut alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    let grants = issued(&mut alice).await;
+    assert_eq!(grants.len(), 1);
+    // the contact was away meanwhile and is given the grant later, from its mailbox
+    bob.agent.hold_grant(&grants[0]).await.unwrap();
+    let kid = format!("{}.1", alice.agent.audience_tag("work"));
+    assert!(bob.agent.presence_key(&alice_did, &kid).is_some());
+    assert_ne!(stored(&dir)["presence_secret"], before, "done");
+    drop(alice);
+
+    // and once: the next start is quiet
+    let mut alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    assert_eq!(issued(&mut alice).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn two_devices_that_revoke_at_the_same_time_come_to_one_key_that_neither_revoked_device_was_given() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let mut second = net.device_of(&id, "Alice's tablet");
+    second.adopt_key_agreement(id.key_agreement.clone().unwrap(), &StaticResolver::default(), now_s()).unwrap();
+    let (x, y) = (net.device_of(&id, "x").device.did(), net.device_of(&id, "y").device.did());
+    let mut a = net.connect(id, sealing(&net)).await;
+    let mut b = net.connect(second, sealing(&net)).await;
+    a.agent.revoke_device(&x, "lost").await.unwrap();
+    b.agent.revoke_device(&y, "lost").await.unwrap();
+
+    // each gives the other what it has, until nothing changes
+    for _ in 0..4 {
+        let (ka, kb) = (a.agent.key_agreement().unwrap().clone(), b.agent.key_agreement().unwrap().clone());
+        a.agent.adopt_key_agreement(kb).await.unwrap();
+        b.agent.adopt_key_agreement(ka).await.unwrap();
+    }
+    let (ka, kb) = (a.agent.key_agreement().unwrap(), b.agent.key_agreement().unwrap());
+    assert_eq!(ka.secret, kb.secret);
+    assert!(ka.due.is_empty() && kb.due.is_empty());
+    for d in [&x, &y] {
+        assert!(ka.withheld.contains_key(d) && kb.withheld.contains_key(d), "{d}");
+    }
+    assert_eq!(a.agent.audience_tag("work"), b.agent.audience_tag("work"));
+}

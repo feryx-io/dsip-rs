@@ -81,6 +81,16 @@ pub enum Error {
     /// key agreement key, §7.3): what needs it is done on a device that holds it.
     #[error("this device does not hold the identity key")]
     NoIdentityKey,
+    /// A key agreement key the identity has replaced: a delegation MUST NOT name it again (§7.3 "A sender never goes
+    /// back"; 2.0, spec-gap 236).
+    #[error("this key agreement key was replaced and is not named again (§7.3)")]
+    KeyAgreementReplaced,
+    /// A key agreement delegation that is not this identity's, does not verify, or does not name the key given with it.
+    #[error("not this identity's delegation of that key agreement key: {0}")]
+    KeyAgreementDelegation(&'static str),
+    /// This device was asked to revoke itself: the device that stays revokes the one that goes.
+    #[error("a device does not revoke itself")]
+    OwnDevice,
     /// A key file that is not the key's 128 secret bytes as hex.
     #[error("{0}: expected 256 hex characters")]
     BadKey(PathBuf),
