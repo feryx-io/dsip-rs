@@ -1,15 +1,17 @@
 //! Whose grant answers an introduction this device sent: the identity it was sent to. A grant naming the introduction
 //! from another identity names nothing, however it arrives (through the relay, or handed over by the host from a
-//! mailbox), and the request stays pending for the answer.
+//! mailbox), and the request stays pending for the answer. The answer, once held, is presented on every invite sent
+//! under it.
 //!
-//! Spec: §19.4 "Outcomes" (the answer to an introduction is the introduced identity's; DSIP spec-gap 239).
+//! Spec: §19.4 "Outcomes" (the answer to an introduction is the introduced identity's; DSIP spec-gap 239; an `invite`
+//! presents the signed grant in `claims`, DSIP spec-gap 242).
 
 use dsip_core::did::StaticResolver;
-use dsip_core::envelope::sign;
+use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
 use dsip_session::LocalEvent;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const NOW: i64 = 1_790_000_000;
 
@@ -76,4 +78,64 @@ fn a_grant_for_an_introduction_the_host_sent_is_held_as_before() {
     let (held, _) = alice.hold_grant(&grant_naming(&mut bob, &me, &ulid("C")), NOW).unwrap();
     assert!(held);
     assert!(alice.contacts().pending_sent.is_empty());
+}
+
+fn payload(frame: &str) -> Value {
+    let env = Envelope::from_frame(frame).unwrap();
+    serde_json::from_slice(&dsip_core::b64::decode(&env.payload).unwrap()).unwrap()
+}
+
+/// The invite `from` sends to `to`: its frame and its payload.
+fn invite(from: &mut Core, to: &str, session: &str) -> (String, Value) {
+    let ev = from.local(LocalEvent::PlaceCall { session: session.into(), to: to.into() }, NOW).unwrap();
+    let frame = frames(&ev, "invite").remove(0);
+    let p = payload(&frame);
+    (frame, p)
+}
+
+#[test]
+fn an_invite_presents_the_signed_grant_it_is_sent_under() {
+    // §19.4, W§5.1 "Whose call" (2.0, spec-gap 242)
+    let (mut alice, mut bob) = (core(1, "Alice"), core(2, "Bob"));
+    let (me, to) = (alice.keys().identity.clone(), bob.keys().identity.clone());
+    let (_, p) = invite(&mut alice, &to, &ulid("1"));
+    assert!(p.get("grant").is_none() && p.get("claims").is_none(), "nothing held, nothing presented");
+
+    let first = grant_naming(&mut bob, &me, &ulid("C"));
+    assert!(alice.hold_grant(&first, NOW).unwrap().0);
+    let (frame, p) = invite(&mut alice, &to, &ulid("2"));
+    let as_claim = |frame: &str| json!({"type": "dsip-grant", "grant": serde_json::from_str::<Value>(frame).unwrap()});
+    assert_eq!(p["grant"], payload(&first)["id"], "the id stays");
+    assert_eq!(p["claims"], json!([as_claim(&first)]), "the envelope as Bob's device signed it");
+    // the callee takes an invite that carries claims: it rings
+    let ev = bob.inbound(&frame, NOW).unwrap();
+    assert!(ev.iter().any(|e| matches!(e, CoreEvent::Received { message, refused: false, .. } if message.msg_type == "invite")), "{ev:?}");
+    assert!(frames(&ev, "reject").is_empty() && frames(&ev, "error").is_empty(), "{ev:?}");
+
+    // the signed grant outlasts a restart with the contacts
+    let kept = alice.contacts();
+    let mut again = core(1, "Alice");
+    again.load_contacts(&kept);
+    assert_eq!(invite(&mut again, &to, &ulid("3")).1["claims"], json!([as_claim(&first)]));
+    // contacts from before the signed grant was kept: the id alone
+    let mut old = kept.clone();
+    old.grant_frames.clear();
+    let mut before = core(1, "Alice");
+    before.load_contacts(&old);
+    let (_, p) = invite(&mut before, &to, &ulid("4"));
+    assert!(p["grant"].is_string() && p.get("claims").is_none());
+
+    // let in again by a later introduction, Alice holds two and cannot tell which still stands: both are presented
+    let second = grant_naming(&mut bob, &me, &ulid("D"));
+    assert!(alice.hold_grant(&second, NOW).unwrap().0);
+    let (_, p) = invite(&mut alice, &to, &ulid("5"));
+    let claims = p["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    assert!(claims.contains(&as_claim(&first)) && claims.contains(&as_claim(&second)));
+    // and never more than four
+    for tail in ["E", "F", "G"] {
+        let g = grant_naming(&mut bob, &me, &ulid(tail));
+        assert!(alice.hold_grant(&g, NOW).unwrap().0);
+    }
+    assert_eq!(invite(&mut alice, &to, &ulid("6")).1["claims"].as_array().unwrap().len(), 4);
 }

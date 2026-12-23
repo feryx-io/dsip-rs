@@ -340,7 +340,7 @@ impl Service {
             .find_map(|e| e.get("accepted"))
             .filter(|a| a["cursor"].is_string() && a["duplicate"] != json!(true))
             .cloned();
-        self.absorb(owner, &emissions, item);
+        self.absorb(owner, &emissions, item, false);
         let Some(acc) = stored else { return emissions };
         if self.persist() {
             return emissions;
@@ -1060,8 +1060,9 @@ impl Service {
             .collect()
     }
 
-    /// Record the payload behind whatever cursor `owner`'s machine just assigned.
-    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item) {
+    /// Record the payload behind whatever cursor `owner`'s machine just assigned. `solicited` says of a `grant` that it
+    /// answers an introduction the owner sent ([`Mailbox::solicited`], asked before the machine consumed the entry).
+    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item, solicited: bool) {
         for e in emissions {
             if let Some(c) = e.get("accepted").and_then(|a| a.get("cursor")).and_then(Value::as_str) {
                 if e["accepted"]["duplicate"] != json!(true) {
@@ -1080,7 +1081,9 @@ impl Service {
                     }
                     let Service { wakes, key, .. } = self;
                     if let Some(w) = wakes.as_mut() {
-                        w.store(now_s(), owner, &class, key); // W§5.1: `message`, coalesced, never for `ephemeral`
+                        // W§5.1: `message`, coalesced, never for `ephemeral`; "Whose call" (2.0, spec-gap 242): a
+                        // device that asks so sleeps through an introduction and an unsolicited grant
+                        w.store(now_s(), owner, &class, solicited, key);
                     }
                 }
                 return;
@@ -2288,7 +2291,7 @@ fn dispatch(
                         _ => {}
                     }
                 }
-                st.absorb(&to, &emissions, item);
+                st.absorb(&to, &emissions, item, solicited);
                 return st.mailbox_out(&to, emissions, now);
             }
             let recipient = s_of(&p["recipient"]);

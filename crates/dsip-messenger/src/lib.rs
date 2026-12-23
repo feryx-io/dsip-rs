@@ -848,12 +848,15 @@ impl<S: Store> Messenger<S> {
 
     /// Register this device with our mailbox to be woken for messages (W§4.2; the mailbox's owner operation, spec-gap
     /// 176): `registration` is the device's signed `WakeRegistration` naming the mailbox, `kinds` the kinds wanted (none:
-    /// every kind). A mailbox seals no hint, so no seal key goes. Returns its verified answer: `Accepted`, or `Refused` with
-    /// its reason. Spec: W§4.2, W§4.3.
-    pub async fn wake_register(&mut self, host: &mut impl Host<S>, registration: Value, kinds: Option<Vec<String>>)
+    /// every kind), `callers` whom the device is woken for: `None` (or [`dsip_wake::CALLERS_ANY`]) for every item stored,
+    /// [`dsip_wake::CALLERS_GRANTED`] for all but introductions and grants that answer none of ours, which wait for the
+    /// next sync (W§5.1 "Whose call"; 2.0, spec-gap 242). A mailbox from before `callers` refuses a registration that
+    /// has it (`transport.routing-refused`). A mailbox seals no hint, so no seal key goes. Returns its verified answer:
+    /// `Accepted`, or `Refused` with its reason. Spec: W§4.2, W§4.3.
+    pub async fn wake_register(&mut self, host: &mut impl Host<S>, registration: Value, kinds: Option<Vec<String>>, callers: Option<String>)
         -> Result<dsip_transport::wake::Answer> {
         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
-        let msg = dsip_wake::register_message(&self.cfg.device.did(), &self.cfg.mailbox.0, &registration, None, kinds.as_deref(), Self::now() as i64);
+        let msg = dsip_wake::register_message(&self.cfg.device.did(), &self.cfg.mailbox.0, &registration, None, kinds.as_deref(), callers.as_deref(), Self::now() as i64);
         self.wake_request(host, msg).await
     }
 

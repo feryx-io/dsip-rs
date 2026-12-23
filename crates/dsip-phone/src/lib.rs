@@ -209,7 +209,7 @@ enum Cmd {
 
 /// What a device asks of its relay about waking it (W§4.2).
 enum WakeAsk {
-    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>> },
+    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>, callers: Option<String> },
     Remove,
     /// One `hint-schedule` message: its hints (envelope objects), and whether it replaces the schedule held.
     Schedule { hints: Vec<serde_json::Value>, replace: bool, credentials: Option<String> },
@@ -516,14 +516,18 @@ impl Phone {
 
     /// Register this device with our relay to be woken for calls (W§4.2): `registration` is the device's signed
     /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X-Wing public key (1,216 bytes)
-    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind). Returns the relay's answer:
+    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind), `callers` whom the device is
+    /// woken for: `None` (or [`dsip_wake::CALLERS_ANY`]) for every call, [`dsip_wake::CALLERS_GRANTED`] for the callers
+    /// that present a grant from our identity (W§5.1 "Whose call"; 2.0, spec-gap 242). Any other call is still held for
+    /// us and delivered when we bind; a phone that admits callers without a grant registers `None`. A relay from before
+    /// `callers` refuses a registration that has it (`transport.routing-refused`). Returns the relay's answer:
     /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
     /// The relay ends a registration when the delegation this device last said `hello` under ends (W§4.3, §7.4):
     /// a device whose delegation ran out before it was renewed registers again once it is bound.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
-    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>)
-        -> Result<dsip_transport::wake::Answer> {
-        self.wake(WakeAsk::Register { registration, seal_key, kinds }).await
+    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>,
+                               callers: Option<String>) -> Result<dsip_transport::wake::Answer> {
+        self.wake(WakeAsk::Register { registration, seal_key, kinds, callers }).await
     }
 
     /// End this device's registration at our relay (`remove: true`, W§4.2).

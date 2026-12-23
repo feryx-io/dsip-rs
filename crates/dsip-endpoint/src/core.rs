@@ -107,6 +107,9 @@ pub const RESOLVE_MAX_PENDING: usize = 16;
 /// Impl: a host renews each watch with a fresh `subscribe` (a renewal replaces, §9.3), so only recent ids matter.
 const SUBSCRIPTIONS_KEPT: usize = 64;
 
+/// The most `claims` an `invite` carries. Spec: §19.4 (2.0, spec-gap 242)
+const INVITE_CLAIMS_MAX: usize = 4;
+
 /// How many withdrawn grants are remembered ([`ContactFile::grant_revocations`]); past it the earliest withdrawn goes.
 /// Impl (DSIP spec-gap 235): the authority holds each revocation itself; this is for one that lost or never had it.
 pub const WITHDRAWN_KEPT: usize = 1_000;
@@ -1196,6 +1199,33 @@ impl Core {
         Some((inbound.verified.payload, identity))
     }
 
+    /// The signed grant `id` we hold, as an entry of `claims`: `{"type": "dsip-grant", "grant": <the signed grant
+    /// envelope>}`, the bytes as they were signed. `None` when its signed form was not kept.
+    ///
+    /// Spec: §19.4 ("the grantee also holds the signed grant"), §9.3, W§5.1.
+    fn grant_claim(&self, id: &str) -> Option<Value> {
+        let grant = Envelope::from_compact(self.grant_frames.get(id)?)?;
+        Some(json!({"type": "dsip-grant", "grant": {"protected": grant.protected, "payload": grant.payload, "signature": grant.signature}}))
+    }
+
+    /// What an invite sent under the held grant `named` presents: that grant, then the others held from the same
+    /// identity that permit an invite (`dsip.invite` in scope, `valid_until` after `now`), the latest first.
+    ///
+    /// Spec: §19.4, W§5.1 "Whose call" (2.0, spec-gap 242) — a caller presents the grant it holds, at most 4 claims.
+    /// Impl: others are presented too because a grantee is not told of a revocation (§19.4): one let in again by a new
+    /// introduction holds both grants, and the relay of its callee, which holds the revocation of the first, needs the
+    /// second. A grant held without its signed form (contacts from before it was kept) is named by id only.
+    fn invite_claims(&self, named: &str, now: i64) -> Vec<Value> {
+        let held = &self.ep.contacts.grants_held;
+        let Some(from) = held.get(named).map(|g| g.identity.as_str()) else { return vec![] };
+        let others = held
+            .iter()
+            .rev() // a grant's id is a ULID: the latest first
+            .filter(|(id, g)| id.as_str() != named && g.identity == from && g.valid_until > now && g.scope.iter().any(|s| s == "dsip.invite"))
+            .map(|(id, _)| id.as_str());
+        std::iter::once(named).chain(others).filter_map(|id| self.grant_claim(id)).take(INVITE_CLAIMS_MAX).collect()
+    }
+
     /// The grants we hold from `target` that let us watch its presence, as `subscribe` `claims` entries
     /// `{"type": "dsip-grant", "grant": <the signed grant envelope>}`: live (`valid_until` after `now`), with
     /// `dsip.subscribe` in their scope, and whose signed bytes we kept.
@@ -1207,11 +1237,7 @@ impl Core {
             .grants_held
             .iter()
             .filter(|(_, g)| g.identity == target && g.valid_until > now && g.scope.iter().any(|s| s == "dsip.subscribe"))
-            .filter_map(|(id, _)| {
-                let mut parts = self.grant_frames.get(id)?.split('.');
-                let (protected, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
-                Some(json!({"type": "dsip-grant", "grant": {"protected": protected, "payload": payload, "signature": signature}}))
-            })
+            .filter_map(|(id, _)| self.grant_claim(id))
             .collect()
     }
 
@@ -1932,6 +1958,13 @@ impl Core {
                 let video = self.invite_patch.as_ref().and_then(|p| p.video).unwrap_or(self.cfg.video);
                 let offer = self.media_offer(video);
                 self.offers.insert(session.clone(), offer.clone());
+                // §19.4, W§5.1 "Whose call" (2.0, spec-gap 242): beside the id in `grant`, the signed grant the invite is
+                // sent under, so a relay that keeps no record of grants can wake a callee that asks for one. In clear, as
+                // `grant` is: the relay reads it (§10.4 seals neither).
+                let claims = p["grant"].as_str().map(|named| self.invite_claims(named, now)).unwrap_or_default();
+                if !claims.is_empty() {
+                    p["claims"] = claims.into();
+                }
                 p["intent"] = "interactive".into();
                 p["identity"] = json!({"display_name": self.keys.display_name, "claims": std::mem::take(&mut self.pending_claims)});
                 p["media"] = offer["media"].clone();

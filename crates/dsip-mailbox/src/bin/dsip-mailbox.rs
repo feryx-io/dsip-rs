@@ -106,7 +106,9 @@ struct Args {
     admission: bool,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): answer `wake-register`, advertise
     /// `wake` in the mailbox's `hello`, and ask a device's gateway to wake it when an item is stored for its identity
-    /// (`message`, at most one a minute per device). Registrations are kept in `<state>/wake-registrations.json`.
+    /// (`message`, at most one a minute per device). A device that registers `callers: granted` is not woken for an
+    /// introduction, nor for a grant that answers none its owner sent (W§5.1). Registrations are kept in
+    /// `<state>/wake-registrations.json`.
     #[arg(long)]
     wake: bool,
     /// A gateway devices may register through (repeatable, W§4.2); unset: any.

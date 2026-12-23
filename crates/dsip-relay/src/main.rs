@@ -121,7 +121,9 @@ struct Args {
     #[arg(long)]
     status_listen: Option<SocketAddr>,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): answer `wake-register`, advertise
-    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it.
+    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it. A
+    /// device that registers `callers: granted` is woken only for an invite that presents a grant from its identity
+    /// (W§5.1); every other invite is held and delivered to it as before.
     #[arg(long)]
     wake: bool,
     /// A push gateway (its DID) devices may register through (repeatable). None given: any gateway (W§4.2).

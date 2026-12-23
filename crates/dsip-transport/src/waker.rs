@@ -4,8 +4,8 @@
 //!
 //! Spec: W§4.2 (the checks on `wake-register`, one registration per device), W§4.3 (when a registration ends), W§4.5
 //! (hint schedules and the credential bundles their hints name, published with them), W§5.1
-//! (`call`, `call-ended` from a relay; `message` from a mailbox), W§5.2 (the `wake`, one retry for a transport failure,
-//! never for an answered one), W§6 (the caller sealed to the device's `seal_key`).
+//! (`call`, `call-ended` from a relay; `message` from a mailbox; "Whose call": 2.0, spec-gap 242), W§5.2 (the `wake`,
+//! one retry for a transport failure, never for an answered one), W§6 (the caller sealed to the device's `seal_key`).
 //! Impl: registrations are kept in a JSON file beside the service's state, so a restarted waker still wakes devices
 //! that are asleep (they register again only when they next bind).
 
@@ -55,6 +55,22 @@ struct Record {
     /// device's next `hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegation_until: Option<i64>,
+    /// Whom the device is woken for, as it registered (W§4.2; 2.0, spec-gap 242). `None` when it said nothing, and in
+    /// a record kept before the rule: `any`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callers: Option<String>,
+}
+
+/// Who sent an invite a relay holds ([`Wakes::hold`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    /// The device that signed the invite.
+    pub device: &'a str,
+    /// The identity it acts for.
+    pub identity: &'a str,
+    /// Whether the invite presents a grant that admits it ([`dsip_wake::caller_admitted`]): asked only when
+    /// [`Wakes::asks_who_calls`]. Spec: W§5.1 "Whose call" (2.0, spec-gap 242).
+    pub admitted: bool,
 }
 
 /// A wake to send: the device it is for (to act on the answer), the gateway, the signed `wake`, its `deliver_by`.
@@ -146,7 +162,7 @@ impl Wakes {
                 Ok(Ok(held)) => {
                     // W§4.3: not the ones that expired while we were away, nor those whose delegation did (§7.4)
                     for (device, r) in held.into_iter().filter(|(_, r)| r.expires_at > now && r.delegation_until.is_none_or(|t| t > now)) {
-                        w.waker.register(&device, &r.identity, r.expires_at, r.kinds.clone());
+                        w.waker.register(&device, &r.identity, r.expires_at, r.kinds.clone(), r.callers.clone());
                         w.records.insert(device, r);
                     }
                     tracing::info!("wake: {} registrations restored", w.records.len());
@@ -269,7 +285,8 @@ impl Wakes {
             Ok(dsip_wake::Registered::Registration(r)) => {
                 let kinds: Option<Vec<String>> = r["kinds"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect());
                 let expires_at = r["expires_at"].as_i64().unwrap_or(now);
-                self.waker.register(device, identity, expires_at, kinds.clone());
+                let callers = r["callers"].as_str().map(String::from);
+                self.waker.register(device, identity, expires_at, kinds.clone(), callers.clone());
                 let record = Record {
                     identity: identity.to_string(),
                     gateway: r["gateway"].as_str().unwrap_or("").to_string(),
@@ -278,6 +295,7 @@ impl Wakes {
                     expires_at,
                     kinds,
                     delegation_until,
+                    callers,
                 };
                 tracing::info!("wake: {device} registered through {} until {expires_at}", record.gateway);
                 self.records.insert(device.to_string(), record);
@@ -299,16 +317,29 @@ impl Wakes {
         d
     }
 
-    /// A relay holds the invite `session` from `caller`, `(device, the identity it acts for)`, until `expires_at` for
-    /// `devices`. Spec: W§5.1
-    pub fn hold(&mut self, now: i64, session: &str, devices: &[String], expires_at: i64, caller: (&str, &str), key: &KeyPair) {
-        let (caller, identity) = caller;
+    /// Whether holding the invite `session` for `devices` wakes a device or not by who calls: then, and only then, the
+    /// relay verifies the grant the invite presents ([`Caller::admitted`]). Spec: W§5.1 "Whose call" (2.0, spec-gap 242)
+    pub fn asks_who_calls(&self, now: i64, session: &str, devices: &[String]) -> bool {
+        self.waker.asks_who_calls(now, session, devices)
+    }
+
+    /// Whether `device` holds a registration here made for `identity` under a delegation that has not ended at `now`: this
+    /// waker verified it in the device's latest `hello` and ends the registration when it is revoked.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234), W§4.3.
+    pub fn acts_for(&self, device: &str, identity: &str, now: i64) -> bool {
+        self.records.get(device).is_some_and(|r| r.identity == identity && r.expires_at > now && r.delegation_until.is_some_and(|t| t > now))
+    }
+
+    /// A relay holds the invite `session` from `caller` until `expires_at` for `devices`. A device registered `callers:
+    /// granted` is woken only when [`Caller::admitted`]. Spec: W§5.1
+    pub fn hold(&mut self, now: i64, session: &str, devices: &[String], expires_at: i64, caller: Caller, key: &KeyPair) {
         if devices.is_empty() {
             return;
         }
-        let obo = (identity != caller).then(|| identity.to_string());
-        self.callers.insert(session.to_string(), (caller.to_string(), obo, expires_at + dsip_wake::W_CALL_ENDED_S));
-        let emits = self.waker.hold(now, session, devices, expires_at);
+        let obo = (caller.identity != caller.device).then(|| caller.identity.to_string());
+        self.callers.insert(session.to_string(), (caller.device.to_string(), obo, expires_at + dsip_wake::W_CALL_ENDED_S));
+        let emits = self.waker.hold(now, session, devices, expires_at, caller.admitted);
         self.act(emits, key, now);
     }
 
@@ -319,9 +350,10 @@ impl Wakes {
     }
 
     /// A mailbox stored an item of `class` for `identity` (M§5.2): `message` to its registered devices that are not
-    /// bound, coalesced. Spec: W§5.1
-    pub fn store(&mut self, now: i64, identity: &str, class: &str, key: &KeyPair) {
-        let emits = self.waker.store(now, identity, class);
+    /// bound, coalesced. `solicited` says of a `grant` that it answers an introduction the owner sent (M§14.1): a device
+    /// registered `callers: granted` is woken for no other grant, nor for an introduction. Spec: W§5.1
+    pub fn store(&mut self, now: i64, identity: &str, class: &str, solicited: bool, key: &KeyPair) {
+        let emits = self.waker.store(now, identity, class, solicited);
         self.act(emits, key, now);
     }
 
@@ -472,7 +504,7 @@ mod tests {
     fn register(device: &KeyPair, waker: &str, now: i64) -> Value {
         let wake_key = KeyPair::generate();
         let registration = dsip_wake::registration(&wake_key, waker, GATEWAY, "handle-1", now);
-        dsip_wake::register_message(&device.did(), waker, &registration, None, None, now)
+        dsip_wake::register_message(&device.did(), waker, &registration, None, None, None, now)
     }
 
     #[test]
@@ -505,6 +537,38 @@ mod tests {
         w.register(&register(&device, &waker, now), &d, &d, &waker, None, now).unwrap();
         w.settle(now + 86_400, &key);
         assert_eq!(w.registrations(), vec![d]);
+    }
+
+    #[test]
+    fn whom_a_device_is_woken_for_outlasts_a_restart() {
+        // W§4.2 (2.0, spec-gap 242): kept with the registration, and a record from before it reads as `any`
+        let (key, device, now) = (KeyPair::generate(), KeyPair::generate(), 1_800_000_000);
+        let (waker, d) = (key.did(), device.did());
+        let dir = std::env::temp_dir().join(format!("dsip-waker-callers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("wake.json");
+        let asks = |w: &Wakes| w.asks_who_calls(now + 1, "s", std::slice::from_ref(&d));
+        for (callers, granted_only) in [(Some(dsip_wake::CALLERS_GRANTED), true), (Some("contacts"), true), (Some(dsip_wake::CALLERS_ANY), false), (None, false)] {
+            let mut w = wakes(Some(store.clone()), now);
+            let mut p = register(&device, &waker, now);
+            if let Some(c) = callers {
+                p["callers"] = c.into();
+            }
+            w.register(&p, &d, "did:web:alice.example", &waker, None, now).unwrap();
+            assert_eq!(asks(&w), granted_only, "{callers:?}");
+            assert_eq!(asks(&wakes(Some(store.clone()), now)), granted_only, "{callers:?}, restored");
+        }
+        // what a release from before `callers` wrote
+        let mut held: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+        for r in held.as_object_mut().unwrap().values_mut() {
+            r.as_object_mut().unwrap().remove("callers");
+        }
+        std::fs::write(&store, held.to_string()).unwrap();
+        let w = wakes(Some(store), now);
+        assert_eq!(w.registrations(), vec![d.clone()], "it loads");
+        assert!(!asks(&w));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
