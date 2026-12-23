@@ -12,6 +12,7 @@ use dsip_core::hpke::KA_PUB_LEN;
 use dsip_core::envelope::{self, Context, Envelope};
 use serde_json::{json, Value};
 
+use crate::own_key_agreement::{self, KeyAgreement};
 use crate::validate::validate_against;
 
 /// The longest lifetime: one year (§7.3).
@@ -206,6 +207,27 @@ pub fn run_vector(v: &Value) -> Value {
         Some("after-revocation") => {
             let new_key = if must_replace_after(i["reason"].as_str().unwrap_or_default()) { "must" } else { "should" };
             json!({"verdict": "accept", "new_key": new_key})
+        }
+        Some("own-key") => {
+            // M§12.4 (2.0, spec-gap 251): the object has passed its schema; what is held was verified when it was taken
+            let held = i.get("held").and_then(|h| {
+                Some(KeyAgreement { due: serde_json::from_value(h.get("unaccounted").cloned().unwrap_or(json!({}))).ok()?, ..KeyAgreement::from_object(h)? })
+            });
+            let (mut now_held, Some(offered)) = (held, KeyAgreement::from_object(&i["offered"])) else {
+                return json!({"verdict": "error", "detail": "offered is not a key-agreement-key object"});
+            };
+            match own_key_agreement::adopt(&mut now_held, offered, i["identity"].as_str().unwrap_or_default(), &resolver, &ctx.key_records, ctx.now) {
+                Ok(_) => now_held.map_or(Value::Null, |k| {
+                    json!({"verdict": "accept", "current": b64::encode(&k.secret), "issued_at": k.issued_at(),
+                           "older": k.retired.iter().map(|s| b64::encode(s)).collect::<Vec<_>>(), "withheld": k.withheld, "unaccounted": k.due})
+                }),
+                Err(code) => json!({"verdict": "reject", "code": code}),
+            }
+        }
+        Some("own-key-send") => {
+            let withheld = serde_json::from_value(i["withheld"].clone()).unwrap_or_default();
+            let leaves = i["leaves"].as_array().into_iter().flatten().map(|l| (l["device"].as_str().unwrap_or_default(), l["delegated_at"].as_i64()));
+            json!({"verdict": "accept", "send": own_key_agreement::may_send(&withheld, leaves)})
         }
         other => json!({"verdict": "error", "detail": format!("unknown key-agreement check {other:?}")}),
     }

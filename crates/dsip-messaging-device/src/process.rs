@@ -253,12 +253,6 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 // the messenger knows
                 return Ok(Outcome::Object { sender, sender_device, object: obj });
             }
-            if obj["object"] == "key-agreement-key" && kind == "personal" {
-                // core §7.3 "After a device is revoked", M§12.4. Impl (DSIP spec-gap 236): the profile registers no
-                // object that carries the key agreement key, so the checks above know it only as one to ignore, from
-                // this identity's own leaves; the messenger verifies what is in it
-                return Ok(Outcome::Object { sender, sender_device, object: obj });
-            }
             if verdict["effective"]["render"] == "ignore" {
                 return Ok(Outcome::Nothing); // M§8.1: unknown objects and receipt kinds are ignored
             }

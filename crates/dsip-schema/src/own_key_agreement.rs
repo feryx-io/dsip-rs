@@ -2,7 +2,7 @@
 //! it, the secrets it replaced, and the revoked devices it was not given to.
 //!
 //! Spec: §7.3 (key agreement delegation; "A sender never goes back"; "After a device is revoked", 2.0, spec-gap 236),
-//! M§12.4. How a sender chooses among delegations is [`crate::key_agreement`].
+//! M§12.4 (the `key-agreement-key` object, 2.0, spec-gap 251). How a sender chooses among delegations is [`crate::key_agreement`].
 
 use std::collections::BTreeMap;
 
@@ -14,12 +14,12 @@ use dsip_core::{b64, hpke};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::key_agreement::{verify_undated, KeyAgreementDelegation, LIFETIME_CAP_S};
+use crate::key_agreement::{verify_undated, LIFETIME_CAP_S};
 
 /// An X-Wing key agreement key other than the identity's own and the identity's credential naming it.
 ///
 /// Spec: §7.3 (spec-gaps 179, 236).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyAgreement {
     /// The X-Wing seed: the decapsulation key (§10.4).
     #[serde(with = "seed")]
@@ -31,13 +31,15 @@ pub struct KeyAgreement {
     /// and no delegation names them again. Absent in what was stored before a key could be replaced: nothing was.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "seeds")]
     pub retired: Vec<[u8; 32]>,
-    /// The revoked devices that were not given this key, each with its revocation's `revoked_at`: the secret goes over
-    /// no channel one of them can read.
+    /// The revoked devices this key was made to exclude, each with its revocation's `revoked_at`: the secret goes over no
+    /// channel one of them can read ([`may_send`]). An entry stays for as long as the key does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub withheld: BTreeMap<String, i64>,
-    /// The revoked devices this key was made without knowing of, by another device of the identity that revoked
-    /// something else at the same time: one of them may have been given it, so a device that holds the identity key
-    /// replaces it once more ([`replace`]). Empty otherwise.
+    /// The unaccounted devices: revoked by another device of the identity, and not in [`KeyAgreement::withheld`] of this
+    /// key, or with an earlier time there, so one of them may have been given it. They are kept until a current key has
+    /// them. A device that holds the identity key replaces it once more ([`KeyAgreement::is_due`], [`replace`]).
+    ///
+    /// Spec: M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub due: BTreeMap<String, i64>,
 }
@@ -72,8 +74,41 @@ impl KeyAgreement {
 
     /// The `issued_at` of its delegation; 0 when it cannot be read.
     pub fn issued_at(&self) -> i64 {
+        self.named().0
+    }
+
+    /// The `issued_at` and the `key` its delegation states, 0 and empty when it cannot be read: what decides which of two
+    /// is current.
+    fn named(&self) -> (i64, String) {
         let p: Value = b64::decode(&self.delegation.payload).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        p["issued_at"].as_i64().unwrap_or(0)
+        (p["issued_at"].as_i64().unwrap_or(0), p["key"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Whether a device that holds the identity key replaces this one once more ([`replace`]): a device revoked
+    /// elsewhere is unaccounted, and its revocation is not older than a delegation can last.
+    ///
+    /// Spec: M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251).
+    pub fn is_due(&self, now: i64) -> bool {
+        self.due.values().any(|at| unaccounted(*at, now))
+    }
+
+    /// The `key-agreement-key` object that carries this key to the identity's other messaging devices: private, sent to
+    /// the personal group only, and only while [`may_send`] says so.
+    ///
+    /// Spec: M§12.4 (2.0, spec-gap 251).
+    pub fn to_object(&self) -> Value {
+        json!({"object": "key-agreement-key", "key": b64::encode(&self.secret), "delegation": self.delegation, "withheld": self.withheld})
+    }
+
+    /// The key a `key-agreement-key` object carries, nothing in it verified ([`adopt`] does); `None` when a member is
+    /// not what its schema admits.
+    ///
+    /// Spec: M§12.4 (2.0, spec-gap 251) — `withheld` may be absent, which is the same as empty.
+    pub fn from_object(object: &Value) -> Option<KeyAgreement> {
+        let secret = b64::decode(object["key"].as_str()?)?.try_into().ok()?;
+        let delegation = Envelope::from_value(&object["delegation"]).ok()?;
+        let withheld = object.get("withheld").map_or(Some(BTreeMap::new()), |w| serde_json::from_value(w.clone()).ok())?;
+        Some(KeyAgreement { withheld, ..KeyAgreement::new(secret, delegation) })
     }
 
     /// Every secret held: the current one, then the replaced ones, the latest first.
@@ -86,11 +121,6 @@ impl KeyAgreement {
         if secret != self.secret && !self.retired.contains(&secret) {
             self.retired.insert(0, secret);
         }
-    }
-
-    /// Note which of `revoked` (device → `revoked_at`) this key was made without knowing of.
-    fn note_due(&mut self, revoked: BTreeMap<String, i64>) {
-        self.due.extend(revoked.into_iter().filter(|(d, at)| self.withheld.get(d).is_none_or(|t| t < at)));
     }
 }
 
@@ -122,17 +152,17 @@ pub fn issue(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair, 
 }
 
 /// Replace `held` with the key of `secret`, which none of `revoked` (device → `revoked_at`) and of the devices it was
-/// due to be replaced for ([`KeyAgreement::due`]) is given ([`issue`]). The
-/// devices withheld from the key before stay withheld for as long as a delegation their revocation covers can last.
+/// due to be replaced for ([`KeyAgreement::due`]) is given ([`issue`]). The devices the key before excluded stay
+/// excluded.
 ///
-/// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
+/// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236); M§12.4 (2.0, spec-gap 251) — `withheld` names the devices
+/// revoked when the key was made and those the key before it excluded.
 /// Impl (DSIP spec-gap 236): the caller makes `secret` at random and derives it from nothing: a revoked device may hold
 /// the identity key, and would derive it too.
 pub fn replace(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair, kid: &str, secret: [u8; 32], revoked: &[(String, i64)], now: i64) -> Option<KeyAgreement> {
     let mut ka = issue(held, identity, controller, kid, secret, now)?;
-    ka.withheld.retain(|_, at| at.saturating_add(DELEGATION_MAX_LIFETIME_S) > now);
-    ka.withheld.extend(std::mem::take(&mut ka.due));
-    ka.withheld.extend(revoked.iter().cloned());
+    let due = std::mem::take(&mut ka.due);
+    join(&mut ka.withheld, due.into_iter().chain(revoked.iter().cloned()));
     Some(ka)
 }
 
@@ -143,60 +173,88 @@ pub fn presented_records(delegation: &Envelope) -> KeyRecords {
     header.map(|h| h.key_records()).unwrap_or_default()
 }
 
-/// Of two copies of this device's own state, kept by its host and by its messaging device, the later, with every secret
-/// either holds. Neither is verified again: both were when they were taken.
+/// Of two copies of this device's own state, kept by its host and by its messaging device, the one state they make: the
+/// current key by [`adopt`]'s rule, with every secret either holds. Neither is verified again: both were when they were
+/// taken.
 ///
-/// Spec: §7.3 (which one is current; 2.0, spec-gap 236).
-pub fn later(a: Option<KeyAgreement>, b: Option<KeyAgreement>) -> Option<KeyAgreement> {
-    let (Some(a), Some(b)) = (&a, &b) else { return a.or(b) };
-    let key = |k: &KeyAgreement| b64::encode(&k.public());
-    let b_later = b.issued_at() > a.issued_at() || (b.issued_at() == a.issued_at() && key(b) < key(a));
-    let (mut now, other) = if b_later { (b.clone(), a) } else { (a.clone(), b) };
-    if other.secret == now.secret {
-        now.withheld.extend(other.withheld.clone());
-        now.due.extend(other.due.clone());
+/// Spec: §7.3 (which one is current), M§12.4 "Receiving" (2.0, spec-gap 251).
+pub fn later(a: Option<KeyAgreement>, b: Option<KeyAgreement>, now: i64) -> Option<KeyAgreement> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(merge(a, b, now).0),
+        (a, b) => a.or(b),
     }
+}
+
+/// The state of a device that holds `ours` and takes `theirs`, both verified, and what `theirs` was to it.
+///
+/// Spec: M§12.4 "Receiving", "Two devices that revoke at once" (2.0, spec-gap 251) — the greater `issued_at` is current,
+/// ties to the smaller encapsulation key, and the other is kept to open what was sealed to it; a copy of the key held is
+/// that key, with the later delegation and the `withheld` of both.
+fn merge(ours: KeyAgreement, theirs: KeyAgreement, now: i64) -> (KeyAgreement, Adopted) {
+    let ((our_time, our_key), (their_time, their_key)) = (ours.named(), theirs.named());
+    let same = our_key == their_key;
+    let newer = (our_time, &their_key) < (their_time, &our_key);
+    let (mut ka, other) = if newer { (theirs, ours) } else { (ours, theirs) };
     // the latest first, as they were retired
-    for s in other.retired.iter().rev().copied().chain((!now.retired.contains(&other.secret)).then_some(other.secret)) {
-        now.retire(s);
+    for s in other.retired.iter().rev().chain([&other.secret]) {
+        ka.retire(*s);
     }
-    Some(now)
+    join(&mut ka.due, other.due);
+    join(if same { &mut ka.withheld } else { &mut ka.due }, other.withheld);
+    let KeyAgreement { withheld, due, .. } = &mut ka;
+    due.retain(|device, at| unaccounted(*at, now) && withheld.get(device).is_none_or(|t| *t < *at));
+    (ka, if same { Adopted::Same } else if newer { Adopted::Current } else { Adopted::Older })
 }
 
 /// Hold `new`, a key another device of `identity` made and passed on, in `held`: the one whose delegation is the later
 /// (ties to the smaller key) is current, and the other is kept to open what was sealed to it. An error, and nothing
-/// held, when its delegation does not verify, is not `identity`'s, or names another key than its secret's. `carried`
-/// are the identity's key records, for a verifier that holds none (§7.2).
+/// changed, when its delegation does not verify, expiry aside, is not `identity`'s, or names another key than its
+/// secret's. `carried` are the identity's key records, for a verifier that holds none (§7.2).
 ///
-/// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
+/// Spec: M§12.4 "Receiving" (2.0, spec-gap 251) — the delegation held was verified when it was taken and is not verified
+/// again: an identity that has changed its signing key since does not go back to an older key.
 pub fn adopt(held: &mut Option<KeyAgreement>, new: KeyAgreement, identity: &str, resolver: &dyn Resolver, carried: &KeyRecords, now: i64) -> Result<Adopted, &'static str> {
-    let ctx = Context::new(now, resolver);
-    let verify = |d: &Envelope| -> Result<KeyAgreementDelegation, &'static str> {
-        verify_undated(&serde_json::to_value(d).unwrap_or_default(), &ctx, carried, None, Some(identity))
-    };
-    let theirs = verify(&new.delegation)?;
+    let credential = serde_json::to_value(&new.delegation).unwrap_or_default();
+    let theirs = verify_undated(&credential, &Context::new(now, resolver), carried, None, Some(identity))?;
     if theirs.public != new.public() {
         return Err("key-mismatch");
     }
-    let Some(ours) = held.as_mut() else {
-        *held = Some(KeyAgreement { retired: vec![], due: BTreeMap::new(), ..new });
-        return Ok(Adopted::Current);
+    let (ka, adopted) = match held.take() {
+        Some(ours) => merge(ours, new, now),
+        None => (new, Adopted::Current),
     };
-    if ours.secret == new.secret {
-        ours.withheld.extend(new.withheld);
-        return Ok(Adopted::Same);
-    }
-    if ours.retired.contains(&new.secret) || verify(&ours.delegation).is_ok_and(|o| !theirs.supersedes(&o)) {
-        ours.retire(new.secret);
-        ours.note_due(new.withheld);
-        return Ok(Adopted::Older);
-    }
-    let mut ka = KeyAgreement { retired: std::mem::take(&mut ours.retired), due: BTreeMap::new(), ..new };
-    ka.retire(ours.secret);
-    ka.note_due(std::mem::take(&mut ours.withheld));
-    ka.note_due(std::mem::take(&mut ours.due));
     *held = Some(ka);
-    Ok(Adopted::Current)
+    Ok(adopted)
+}
+
+/// Whether the key withheld from `withheld` (device → `revoked_at`) may be sent to a group with `leaves`, each its
+/// device and when the delegation in its credential was issued (`None` when it cannot be read): no leaf is
+/// [`excluded`].
+///
+/// Spec: M§12.4 "Sending" (2.0, spec-gap 251).
+pub fn may_send<'a>(withheld: &BTreeMap<String, i64>, leaves: impl IntoIterator<Item = (&'a str, Option<i64>)>) -> bool {
+    !leaves.into_iter().any(|(device, delegated_at)| excluded(withheld, device, delegated_at))
+}
+
+/// Whether a leaf of `device`, delegated at `delegated_at`, is one the key was made to exclude. However long ago the
+/// revocation was: a leaf whose delegation has expired still reads the group. A device delegated anew is not excluded.
+///
+/// Spec: M§12.4 "Sending" (2.0, spec-gap 251).
+pub fn excluded(withheld: &BTreeMap<String, i64>, device: &str, delegated_at: Option<i64>) -> bool {
+    withheld.get(device).is_some_and(|revoked_at| delegated_at.is_none_or(|at| at <= *revoked_at))
+}
+
+/// Put the entries of `from` (device → `revoked_at`) in `into`, the later time for a device in both.
+fn join(into: &mut BTreeMap<String, i64>, from: impl IntoIterator<Item = (String, i64)>) {
+    for (device, at) in from {
+        into.entry(device).and_modify(|t| *t = at.max(*t)).or_insert(at);
+    }
+}
+
+/// Whether a revocation at `revoked_at` can still be unaccounted: it covers no delegation that is live after
+/// D-Delegation (§7.4). Spec: M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251).
+fn unaccounted(revoked_at: i64, now: i64) -> bool {
+    now < revoked_at.saturating_add(DELEGATION_MAX_LIFETIME_S)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -317,9 +375,87 @@ mod tests {
         let at_b = at_b.unwrap();
         assert!(at_b.due.is_empty());
         // a copy kept from before is the earlier, whichever way round, and what it held is kept
-        for k in [later(Some(at_b.clone()), Some(shared.clone())), later(Some(shared), Some(at_b.clone()))] {
+        for k in [later(Some(at_b.clone()), Some(shared.clone()), NOW), later(Some(shared), Some(at_b.clone()), NOW)] {
             assert_eq!(k.unwrap().secrets().collect::<BTreeSet<_>>(), at_b.secrets().collect());
         }
+    }
+
+    fn at(entries: &[(&str, i64)]) -> BTreeMap<String, i64> {
+        entries.iter().map(|(d, t)| (d.to_string(), *t)).collect()
+    }
+
+    /// Spec-gap 251: whichever copy comes last, a device in both keeps the later time and the key its later delegation.
+    #[test]
+    fn two_copies_of_one_key_are_joined() {
+        let id = KeyPair::from_seed([1; 32]);
+        let first = KeyAgreement { withheld: at(&[("x", NOW), ("y", NOW - 50)]), ..made(None, 2, &[], NOW - 100) };
+        let named_again = issue(Some(&first), &id.did(), &id, &id.kid(), [2; 32], NOW).unwrap();
+        let second = KeyAgreement { withheld: at(&[("x", NOW - 50), ("y", NOW)]), ..named_again };
+        for (mine, theirs) in [(&first, &second), (&second, &first)] {
+            let mut held = Some(mine.clone());
+            assert_eq!(take(&mut held, theirs), Ok(Adopted::Same));
+            for k in [held, later(Some(mine.clone()), Some(theirs.clone()), NOW)] {
+                let k = k.unwrap();
+                assert_eq!((&k.withheld, k.issued_at(), k.retired.len()), (&at(&[("x", NOW), ("y", NOW)]), second.issued_at(), 0));
+                assert!(k.due.is_empty());
+            }
+        }
+    }
+
+    /// Spec-gap 251: an unaccounted device outlasts a key that does not account for it either, with the latest time it
+    /// was revoked at, until a current key has it or a delegation its revocation covers can no longer be live.
+    #[test]
+    fn an_unaccounted_device_is_kept_until_a_key_accounts_for_it() {
+        let shared = made(None, 2, &[], NOW - 1000);
+        let mut held = Some(made(Some(&shared), 3, &[("x".into(), NOW)], NOW - 20));
+        let b = made(Some(&shared), 4, &[("y".into(), NOW)], NOW - 10);
+        let c = made(Some(&b), 5, &[], NOW);
+        assert_eq!(take(&mut held, &b), Ok(Adopted::Current));
+        assert_eq!(take(&mut held, &c), Ok(Adopted::Current));
+        // an older key that excludes an earlier revocation of the same device does not take the time back
+        assert_eq!(take(&mut held, &made(Some(&shared), 6, &[("x".into(), NOW - 500)], NOW - 500)), Ok(Adopted::Older));
+        let held = held.unwrap();
+        assert_eq!(held.due, at(&[("x", NOW)]));
+        assert!(held.is_due(NOW + DELEGATION_MAX_LIFETIME_S - 1) && !held.is_due(NOW + DELEGATION_MAX_LIFETIME_S));
+        // a copy of this device's state from before the third key knows no more and loses nothing
+        assert_eq!(later(Some(held.clone()), Some(b), NOW).unwrap().due, held.due);
+        let last = made(Some(&held), 7, &[], NOW + 1);
+        assert_eq!((last.withheld, last.due.len()), (at(&[("x", NOW), ("y", NOW)]), 0));
+    }
+
+    /// Spec-gap 251: the limit of D-Delegation is for what is unaccounted, not for what is excluded.
+    #[test]
+    fn an_old_revocation_still_keeps_the_key_from_a_group_with_a_lapsed_leaf() {
+        let first = made(None, 2, &[("x".into(), NOW)], NOW);
+        let much_later = NOW + 2 * DELEGATION_MAX_LIFETIME_S;
+        let ka = made(Some(&first), 3, &[("y".into(), much_later)], much_later);
+        assert_eq!(ka.withheld, at(&[("x", NOW), ("y", much_later)]));
+        assert!(!may_send(&ka.withheld, [("z", Some(NOW)), ("x", Some(NOW))]), "covered");
+        assert!(!may_send(&ka.withheld, [("x", None)]), "a delegation that cannot be read");
+        assert!(may_send(&ka.withheld, [("z", Some(NOW)), ("x", Some(NOW + 1))]), "enrolled again");
+    }
+
+    /// Spec-gap 251: an identity that signs with another key since does not go back to an older key agreement key.
+    #[test]
+    fn the_delegation_held_is_not_verified_again() {
+        let id = KeyPair::from_seed([1; 32]);
+        let held_one = made(None, 2, &[], NOW);
+        let mut held = Some(KeyAgreement { delegation: Envelope { signature: "AA".into(), ..held_one.delegation.clone() }, ..held_one });
+        let older = issue(None, &id.did(), &id, &id.kid(), [3; 32], NOW - 100).unwrap();
+        assert_eq!(take(&mut held, &older), Ok(Adopted::Older));
+        assert_eq!(held.unwrap().secrets().collect::<Vec<_>>(), vec![[2; 32], [3; 32]]);
+    }
+
+    #[test]
+    fn the_object_carries_the_key_and_what_it_excludes_and_nothing_else() {
+        let ka = KeyAgreement { due: at(&[("y", NOW)]), ..made(Some(&made(None, 2, &[], NOW)), 3, &[("x".into(), NOW)], NOW) };
+        let mut object = ka.to_object();
+        let got = KeyAgreement::from_object(&object).unwrap();
+        assert_eq!(got, KeyAgreement { retired: vec![], due: BTreeMap::new(), ..ka });
+        object.as_object_mut().unwrap().remove("withheld");
+        assert!(KeyAgreement::from_object(&object).unwrap().withheld.is_empty());
+        object["key"] = json!("AAEC");
+        assert!(KeyAgreement::from_object(&object).is_none());
     }
 
     #[test]

@@ -1631,8 +1631,8 @@ async fn main() -> Result<()> {
             }
             _ = ticker.tick() => {
                 client.mx.tick(&mut client.c).await;
-                // §7.3 (2.0, spec-gap 236): two devices revoked at the same time, and neither key accounts for both
-                if client.mx.engine().key_agreement().is_some_and(|k| !k.due.is_empty()) {
+                // M§12.4 (2.0, spec-gap 251): two devices revoked at the same time, and neither key accounts for both
+                if client.mx.engine().key_agreement().is_some_and(|k| k.is_due(now_s())) {
                     if let Err(e) = client.replace_key_agreement(&[], None).await {
                         println!("ERR {e}");
                     }

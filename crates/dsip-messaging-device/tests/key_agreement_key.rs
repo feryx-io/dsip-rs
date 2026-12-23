@@ -1,8 +1,8 @@
 //! The identity's key agreement key after a device is revoked: made by the device that revoked, given to the others in
 //! the personal group once the revoked device has no leaf there, on real MLS with a mailbox that hands every deposit on.
 //!
-//! Spec: core §7.3 "After a device is revoked", M§12.4 (2.0, spec-gap 236) — over no channel the revoked device can
-//! read; the remaining devices keep the keys it replaced.
+//! Spec: core §7.3 "After a device is revoked" (2.0, spec-gap 236), M§12.4 "The `key-agreement-key` object" (2.0,
+//! spec-gap 251) — over no channel the revoked device can read; the remaining devices keep the keys it replaced.
 
 use serde_json::{json, Value};
 
@@ -241,7 +241,8 @@ fn two_devices_that_made_a_key_at_once_are_told_to_replace_it_once_more() {
     let out = w.devs[0].m.remove_device(&lost, NOW as f64).unwrap();
     w.run(0, out);
     // each revoked another device at the same moment
-    let (a, b) = (made(&w.first, 8, "did:dsip:x"), made(&w.first, 9, "did:dsip:y"));
+    let (x, y) = (key("x").did(), key("y").did());
+    let (a, b) = (made(&w.first, 8, &x), made(&w.first, 9, &y));
     let out_b = events(w.devs[1].m.set_key_agreement(b, NOW as f64));
     let out_a = events(w.devs[0].m.set_key_agreement(a, NOW as f64));
     let mut told = w.run(0, out_a);
@@ -260,5 +261,20 @@ fn two_devices_that_made_a_key_at_once_are_told_to_replace_it_once_more() {
     assert_eq!(ui(&told[1], "key_agreement_key")[0]["due"], false);
     assert_eq!(w.secret(1), [10; 32]);
     let ka = w.devs[1].m.key_agreement().unwrap();
-    assert!(["did:dsip:x", "did:dsip:y"].iter().all(|d| ka.withheld.contains_key(*d)));
+    assert!([x, y].iter().all(|d| ka.withheld.contains_key(d)));
+}
+
+/// Spec-gap 251: the host's state and the device's are two copies of one: neither drops what the other excludes.
+#[test]
+fn a_host_s_copy_of_the_state_is_joined_with_the_device_s() {
+    let mut w = world();
+    let (x, y) = (key("x").did(), key("y").did());
+    let one = made(&w.first, 8, &x);
+    let mut host = one.clone();
+    host.withheld = [(x.clone(), NOW - 50), (y.clone(), NOW)].into();
+    events(w.devs[0].m.set_key_agreement(one, NOW as f64));
+    events(w.devs[0].m.set_key_agreement(host, NOW as f64));
+    let held = w.devs[0].m.key_agreement().unwrap();
+    assert_eq!(held.withheld, [(x, NOW), (y, NOW)].into());
+    assert!(held.due.is_empty());
 }

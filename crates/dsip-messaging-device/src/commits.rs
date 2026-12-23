@@ -151,6 +151,17 @@ pub fn device_leaves(group: &MlsGroup, device: &str) -> Vec<LeafNodeIndex> {
         .collect()
 }
 
+/// Every leaf of `group`: the device its credential names, and when the delegation it carries was issued (`None` when it
+/// carries no single one), whether or not that delegation is still live.
+pub fn delegated_leaves(group: &MlsGroup) -> Vec<(String, Option<i64>)> {
+    group.members()
+        .filter_map(|m| {
+            let b = BasicCredential::try_from(m.credential.clone()).ok()?;
+            Some((String::from_utf8_lossy(b.identity()).into_owned(), dsip_mls::leaf_delegated_at(group, m.index)))
+        })
+        .collect()
+}
+
 /// Whether an Add of `identity`, or of its `device` when one is named, is still needed in `group` after a lost conflict
 /// (M§6.5 "if still needed"): while no leaf authenticates as the identity, or while no leaf's credential names the
 /// device. A lapsed leaf of the device counts as there: an Add beside it would repeat the device's signature key, which
