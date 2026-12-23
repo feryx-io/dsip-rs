@@ -20,7 +20,7 @@ use dsip_messaging_device::messenger::{Error, Messenger as Inner};
 use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorded, Conversation, FetchDecision, Hub,
                             Introduction, RecordingAccepted, SealedBlob, SuccessorGrants, TreeFetch, TreeUpload};
 
-use crate::types::{ByIdentity, Events, Grants, Json, Outages, RelayHello};
+use crate::types::{ByIdentity, Events, Grants, HeldGrantFrames, Json, Outages, RelayHello};
 use crate::js;
 
 // Errors stay the strings this binding has always thrown; only values became objects (dsip-rs B3c).
@@ -112,6 +112,14 @@ impl Messenger {
     /// presented to the peer's mailbox (M§14.2), beside grants that arrive through this mailbox.
     pub fn set_grants(&mut self, grants: Ts<Grants>) {
         self.0.set_grants(&lenient(&grants).0)
+    }
+
+    /// Every grant the calling engine holds, `[identity, compact]` each, the oldest first (`grant_frames` of its contact
+    /// file). The device lists them at its mailbox, on its next `tick`, each once, so that the grants that follow them are
+    /// not counted there as first contact (M§5.7 `grants_held`, 2.0, spec-gap 241; M§14.1). Say them at start and whenever
+    /// they change; one said before costs nothing.
+    pub fn note_grants(&mut self, grants: Ts<HeldGrantFrames>) {
+        self.0.note_grants(&lenient(&grants).0)
     }
 
     /// M§10.5: disclose read watermarks to the conversation (`true`) or keep them in the personal group (`false`,

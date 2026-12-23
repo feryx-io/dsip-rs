@@ -33,6 +33,10 @@ struct Track {
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
+/// Where the phone says what changed: the presence watched, the shares that ended, its delegation, the grants it holds.
+type Said = (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>,
+             watch::Sender<dsip_core::envelope::Envelope>, watch::Sender<Vec<(String, String)>>);
+
 pub(crate) struct Runner {
     agent: Agent,
     cmds: mpsc::UnboundedReceiver<Cmd>,
@@ -41,6 +45,9 @@ pub(crate) struct Runner {
     issued: mpsc::UnboundedSender<IssuedGrant>,
     /// The delegation this device presents, for [`crate::Phone::delegation`].
     delegation: watch::Sender<dsip_core::envelope::Envelope>,
+    /// The grants held, for [`crate::Phone::held_grants`], and the ids of those last said.
+    held: watch::Sender<Vec<(String, String)>>,
+    held_ids: Vec<String>,
     calls: HashMap<String, Track>,
     presence: Presence,
     /// Requests to our relay waiting on its answer, by id (W§4.2).
@@ -76,8 +83,7 @@ struct Batch {
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      (presence, ended, delegation): (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>,
-                                                      watch::Sender<dsip_core::envelope::Envelope>),
+                      (presence, ended, delegation, held): Said,
                       (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -90,6 +96,8 @@ impl Runner {
             incoming,
             issued,
             delegation,
+            held,
+            held_ids: vec![],
             calls: HashMap::new(),
             presence: Presence::new(presence, ended),
             requests: HashMap::new(),
@@ -125,6 +133,7 @@ impl Runner {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
+            self.say_held_grants();
             if self.presence.active() {
                 self.presence.tick(&mut self.agent).await;
                 if self.ticker.is_none() {
@@ -164,6 +173,15 @@ impl Runner {
                     }
                 }
             }
+        }
+    }
+
+    /// Say which grants are held now, when that changed.
+    fn say_held_grants(&mut self) {
+        let held = &self.agent.endpoint().contacts.grants_held;
+        if !held.keys().eq(self.held_ids.iter()) {
+            self.held_ids = held.keys().cloned().collect();
+            self.held.send_replace(self.agent.held_grants());
         }
     }
 

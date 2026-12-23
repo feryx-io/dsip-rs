@@ -467,6 +467,11 @@ pub struct Outages(pub BTreeMap<String, dsip_messaging_device::Outage>);
 #[tsify(hashmap_as_object)]
 pub struct Grants(pub BTreeMap<String, String>);
 
+/// Grants held from others, `[identity, compact envelope]` each (§19.4).
+#[derive(Deserialize, Tsify, Default)]
+#[serde(transparent)]
+pub struct HeldGrantFrames(pub Vec<(String, String)>);
+
 /// JSON values by identity or id: `key-packages` answers, introductions.
 #[derive(Serialize, Deserialize, Tsify, Default)]
 #[serde(transparent)]

@@ -248,6 +248,8 @@ pub struct Phone {
     presence: watch::Receiver<std::collections::BTreeMap<String, Presence>>,
     /// The delegation this device presents: it changes when the phone renews it (§7.4 "Lifetime").
     delegation: watch::Receiver<dsip_core::envelope::Envelope>,
+    /// The grants held ([`Phone::held_grants`]).
+    held: watch::Receiver<Vec<(String, String)>>,
     identity: String,
     device: String,
     relay_did: String,
@@ -403,6 +405,15 @@ impl Phone {
         answer.await.map_err(|_| Error::Closed)?
     }
 
+    /// The live grants this device holds, `(the identity that issued it, the signed grant)` each, the oldest first,
+    /// whichever way they came, as they are now and as they change. An app that also runs a messenger hands them to it
+    /// (its engine's `Messenger::note_grants`) at start and at every change: the messenger lists them at the
+    /// mailbox, beside those it received there, so that what those contacts send next (a renewal, a changed share or
+    /// card) is not counted there as first contact. Spec: §19.4, M§5.7 (2.0, spec-gap 241), M§14.1.
+    pub fn held_grants(&self) -> watch::Receiver<Vec<(String, String)>> {
+        self.held.clone()
+    }
+
     /// Withdraw every live grant issued to `identity`: each, with its rotation chain, is revoked at our relay, which
     /// ends what they admitted (P§7), and the presence keys they carried rotate (P§12.5). Returns how many were
     /// withdrawn.
@@ -492,7 +503,9 @@ impl Phone {
         answer.await.map_err(|_| Error::Closed)?
     }
 
-    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed.
+    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed. A host
+    /// that runs a messenger gives it to its `deposit_grant`, which keeps one the grantee's mailbox cannot store and
+    /// deposits it again (M§9.3).
     pub async fn issued_grant(&self) -> Option<IssuedGrant> {
         self.issued.lock().await.recv().await
     }
@@ -801,9 +814,10 @@ impl PhoneBuilder {
         let (ended_tx, ended) = mpsc::unbounded_channel();
         let (presence_tx, presence) = watch::channel(Default::default());
         let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
+        let (held_tx, held) = watch::channel(agent.held_grants());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx), (self.media, self.turn)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, identity, device,
+        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, (presence_tx, ended_tx, delegation_tx, held_tx), (self.media, self.turn)).run());
+        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, held, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }

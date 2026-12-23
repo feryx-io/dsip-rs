@@ -308,8 +308,11 @@ async fn a_device_registered_for_granted_callers_sleeps_through_first_contact_it
     assert_eq!(a["type"], "wake-accepted", "{a}");
     // Bob introduced himself to Carol: his device listed it (M§5.7)
     let intro = wire::new_id(now_s());
+    // and he holds a grant of Alice's, listed too (spec-gap 241)
+    let held = wire::new_id(now_s());
     let listed = wire::message(&bob.device, "mailbox-config", &hub, now_s(), wire::TTL_S,
-        json!({"subject": bob.identity.did(), "introductions": [{"id": intro, "to": carol.identity.did()}]}));
+        json!({"subject": bob.identity.did(), "introductions": [{"id": intro, "to": carol.identity.did()}],
+               "grants_held": [{"id": held, "from": alice.identity.did()}]}));
     let id = wire::payload_of(&listed).unwrap()["id"].as_str().unwrap().to_string();
     bob_conn.send(&listed).await.unwrap();
     assert_eq!(answer(&mut bob_conn, &id).await["type"], "accepted");
@@ -321,6 +324,8 @@ async fn a_device_registered_for_granted_callers_sleeps_through_first_contact_it
     introduce(&mut conn, &alice, &bob.identity, &hub).await;
     grant(&mut conn, &alice, &bob.identity, &wire::new_id(now_s()), &hub).await;
     grant(&mut conn, &alice, &bob.identity, &intro, &hub).await;
+    // nor one that follows the grant he holds: it is solicited (M§14.1) and still answers no introduction (W§5.1)
+    grant(&mut conn, &alice, &bob.identity, &held, &hub).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(w.recorder.pushes().is_empty(), "{:?}", w.recorder.pushes());
 
@@ -351,7 +356,7 @@ async fn a_device_registered_for_granted_callers_sleeps_through_first_contact_it
     bob_conn.send(&sync).await.unwrap();
     let got = answer(&mut bob_conn, &id).await;
     let classes: Vec<&str> = got["items"].as_array().expect("items").iter().filter_map(|i| i["class"].as_str()).collect();
-    assert_eq!(classes, vec!["introduction", "grant", "grant", "introduction", "grant"], "{got}");
+    assert_eq!(classes, vec!["introduction", "grant", "grant", "grant", "introduction", "grant"], "{got}");
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 

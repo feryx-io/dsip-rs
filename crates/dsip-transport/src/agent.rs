@@ -708,6 +708,12 @@ impl Agent {
         Ok(held)
     }
 
+    /// The live grants held, `(the identity that issued it, the signed grant)` each, the oldest first, for the messaging
+    /// device to list at its mailbox ([`Core::held_grants`]). Spec: §19.4, M§5.7 (2.0, spec-gap 241).
+    pub fn held_grants(&self) -> Vec<(String, String)> {
+        self.core.held_grants(now_s())
+    }
+
     /// Hold key records (§7.2) as a hint's credential bundle carries them (DHT Hints Profile §5): how many were
     /// records. Hold them before the bundle's key agreement delegation, which they verify. Spec: §7.2, §7.3.
     pub fn hold_key_records(&mut self, records: &[String]) -> usize {
