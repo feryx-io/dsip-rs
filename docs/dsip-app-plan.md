@@ -93,6 +93,11 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
     grants an updated app already holds;
   - the messenger's clock, `Messenger::tick` once a second, and its `sync` after connecting, as before: the lists go out
     on them, each in a `mailbox-config` of its own. Nothing is to be sent or retried by the app;
+  - `mx.engine_mut().dealt_with(&identities)` with the identities of the user's contacts, those granted, introduced to or
+    answered in a call, at start and whenever one is added. A grant that came through the mailbox unasked is listed only
+    once its issuer is one of them (M§5.7, spec-gap 240): never say a stranger who only sent something. What the user does
+    through the messenger it knows. After an update from v2026.12.20 this is what has the contacts' grants listed: the
+    older state does not say how a grant came;
   - `set_grants` as before, for the one grant of each identity that is presented to its mailbox (M§14.2);
   - what the phone issues (`Phone::issued_grant`, a renewal, a changed card): `mx.deposit_grant(&host, &to, &grant)`. `false`
     is not a failure: the grantee's mailbox was full or away, and the messenger deposits it again on its clock until the
