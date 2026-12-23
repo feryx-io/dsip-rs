@@ -393,7 +393,7 @@ fn print_emission(e: &Emission) {
             println!("  ⊘  grant-revocation to our relay: {}        P§7, P§12.5", ids.join(", "))
         }
         Emission::Drop(r) => println!("  ·  dropped: {r}"),
-        Emission::Send(_) | Emission::Deliver { .. } | Emission::Forward { .. } | Emission::Queue { .. } | Emission::Dequeue { .. } => {}
+        Emission::Send(_) | Emission::Deliver { .. } | Emission::Forward { .. } | Emission::Queue { .. } | Emission::Dequeue { .. } | Emission::Unbound { .. } => {}
     }
 }
 

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::b64;
-use crate::delegation::{check_binding, Candidates};
+use crate::delegation::{binding_until, Candidates};
 use crate::did::{resolve_kid, split_did_url, KeyRecords, Resolver, StaticResolver};
 use crate::keys::{self, KeyPair};
 use crate::ulid::Ulid;
@@ -316,6 +316,13 @@ pub struct Verified {
     pub signer_did: String,
     /// The DID the signer acts for (`from`, or `on_behalf_of` on `hello`). Set by [`verify`].
     pub identity: String,
+    /// When the link from the signer to [`Verified::identity`] ends: the `expires_at` of the delegation that made it
+    /// (of the earlier, when a `hello` needed one for `from` and one for `on_behalf_of`). `None` when no delegation
+    /// was needed: the signer acts for itself. Set by [`verify`].
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — a receiver that
+    /// goes on acting on the link (a binding, a record of whose device a peer is) keeps this with it.
+    pub link_until: Option<i64>,
 }
 
 impl Verified {
@@ -368,7 +375,7 @@ pub fn verify_raw_with(env: &Envelope, ctx: &Context, carried: &KeyRecords, core
         return Err(Verdict::reject(RejectCode::SignatureInvalid));
     }
     let payload = parse_payload(&pay, core_shape)?;
-    Ok(Verified { header, payload, payload_bytes: pay, signer_did: signer_did.clone(), identity: signer_did })
+    Ok(Verified { header, payload, payload_bytes: pay, signer_did: signer_did.clone(), identity: signer_did, link_until: None })
 }
 
 /// Stages 1–11 of the pipeline (see `impl/vectors/README.md`).
@@ -407,17 +414,16 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         carried: &carried,
         now: beside.binding_now.unwrap_or(ctx.now),
     };
-    let b = check_binding(&from, &ver.signer_did, &candidates, ctx);
-    if !b.ok() {
-        return Err(with_hello_reason(b));
-    }
+    // §7.4 (2.0, spec-gap 234): the link lasts as long as the delegation that made it
+    let mut link_until = binding_until(&from, &ver.signer_did, &candidates, ctx).map_err(with_hello_reason)?;
     let mut identity = from.clone();
     if hello {
         if let Some(obo) = p.get("on_behalf_of").and_then(Value::as_str) {
-            let b = check_binding(obo, &from, &candidates, ctx);
-            if !b.ok() {
-                return Err(with_hello_reason(b));
-            }
+            let end = binding_until(obo, &from, &candidates, ctx).map_err(with_hello_reason)?;
+            link_until = match (link_until, end) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             identity = obo.to_string();
         }
     }
@@ -495,6 +501,7 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         return Err(Verdict::reject(RejectCode::UlidIssuedAtMismatch));
     }
     ver.identity = identity;
+    ver.link_until = link_until;
     Ok(ver)
 }
 

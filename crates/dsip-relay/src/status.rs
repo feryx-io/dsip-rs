@@ -270,6 +270,8 @@ fn admin(st: &State, command: &str, now: i64) -> Value {
                 "identities_bound": st.identities.values().filter(|d| !d.is_empty()).count(),
                 "bindings": rows.iter().map(|(device, (identity, peer, since))| json!({"identity": identity, "device": device,
                     "peer": peer, "bound_s": now - since,
+                    // §7.4 (2.0, spec-gap 234): when the binding ends with its delegation; null for one with no end
+                    "until": st.tracker.binding_until(device),
                     "queued": st.tracker.inbox.get(*device).map_or(0, Vec::len)})).collect::<Vec<_>>(),
             })
         }

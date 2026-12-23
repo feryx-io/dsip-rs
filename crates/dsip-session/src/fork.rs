@@ -9,6 +9,10 @@
 //! This is the data model `dsip-relay` uses; it has no I/O so the vector
 //! suite can drive it directly.
 //!
+//! §7.4, §13.2 (2.0, spec-gap 234): a binding lasts as long as the delegation its `hello` presented — it ends at that
+//! delegation's `expires_at` ([`RelayAction::Bind`]'s `until`) and when the relay holds a revocation that covers it
+//! ([`RelayAction::Revoked`]), with [`Emission::Unbound`].
+//!
 //! §13.3 (v0.16, spec-gap 131): what the relay stops holding, so its memory follows live traffic rather than every call
 //! and device it has ever seen — see [`Relay::forget`].
 
@@ -17,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::event::{DequeueReason, DropReason, Emission};
+use crate::event::{DequeueReason, DropReason, Emission, UnboundReason};
 use crate::message::Message;
 
 /// §12.7 rule 6 preference order. Other tokens rank after these, first-seen first.
@@ -111,12 +115,17 @@ pub enum RelayAction {
         /// Leg device.
         leg: String,
     },
-    /// A device bound via `hello` (§13.2); flushes queued introductions for the identity.
+    /// A device bound via `hello` (§13.2); flushes queued introductions for the identity. A `hello` from a device
+    /// already bound replaces the binding, and its end.
     Bind {
         /// Device DID.
         device: String,
         /// Identity DID.
         identity: String,
+        /// The `expires_at` of the delegation the `hello` presented: the binding ends when the clock reaches it
+        /// (§7.4, §13.2; 2.0, spec-gap 234). `None`: the binding has no end of its own (a DID bound as itself).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
     },
     /// A device unbound.
     Unbind {
@@ -124,6 +133,12 @@ pub enum RelayAction {
         device: String,
         /// Identity DID.
         identity: String,
+    },
+    /// The relay holds a revocation that covers the delegation of a bound device: its binding ends at once (§7.4;
+    /// 2.0, spec-gap 234). Nothing happens for a device that is not bound.
+    Revoked {
+        /// Device DID.
+        device: String,
     },
 }
 
@@ -147,6 +162,8 @@ pub struct Relay {
     invites: BTreeMap<String, Message>,
     /// identity or device with nothing bound → when its last binding ended (spec-gap 131).
     last_bound: BTreeMap<String, i64>,
+    /// bound device → the `expires_at` of the delegation it bound with (§7.4, spec-gap 234).
+    until: BTreeMap<String, i64>,
 }
 
 /// A queued envelope.
@@ -195,6 +212,7 @@ impl Relay {
             retention,
             invites: BTreeMap::new(),
             last_bound: BTreeMap::new(),
+            until: BTreeMap::new(),
         }
     }
 
@@ -414,6 +432,7 @@ impl Relay {
         match ev {
             RelayEvent::Advance { advance } => {
                 self.now += advance;
+                self.end_expired_bindings();
                 self.expire_queues();
                 self.expire_silent_legs();
                 self.forget();
@@ -443,9 +462,14 @@ impl Relay {
                 }
                 self.attempts.insert(session.clone(), att);
             }
-            RelayAction::Bind { device, identity } => {
+            RelayAction::Bind { device, identity, until } => {
                 self.bindings.entry(identity.clone()).or_default().insert(device.clone());
                 self.devices.insert(device.clone(), identity.clone());
+                // §13.2: a `hello` replaces the prior binding, and with it the end the prior delegation gave it
+                match until {
+                    Some(t) => self.until.insert(device.clone(), *t),
+                    None => self.until.remove(device),
+                };
                 self.last_bound.remove(identity);
                 self.last_bound.remove(device);
                 // §13.3: flush the identity's and the device's queues together, in the order the envelopes
@@ -473,15 +497,8 @@ impl Relay {
                     }
                 }
             }
-            RelayAction::Unbind { device, identity } => {
-                if let Some(set) = self.bindings.get_mut(identity) {
-                    set.remove(device);
-                }
-                self.last_bound.insert(device.clone(), self.now);
-                if self.bindings.get(identity).is_none_or(|b| b.is_empty()) {
-                    self.last_bound.insert(identity.clone(), self.now);
-                }
-            }
+            RelayAction::Unbind { device, identity } => self.unbind(device, identity),
+            RelayAction::Revoked { device } => self.end_binding(device, UnboundReason::DelegationRevoked),
             RelayAction::LegExpired { session, leg } => {
                 if let Some(att) = self.attempts.get_mut(session) {
                     if att.legs.get(leg) == Some(&LegState::Delivered) {
@@ -492,6 +509,52 @@ impl Relay {
                 }
             }
         }
+    }
+
+    fn unbind(&mut self, device: &str, identity: &str) {
+        if let Some(set) = self.bindings.get_mut(identity) {
+            set.remove(device);
+        }
+        self.until.remove(device); // the end goes with the binding
+        self.last_bound.insert(device.to_string(), self.now);
+        if self.bindings.get(identity).is_none_or(|b| b.is_empty()) {
+            self.last_bound.insert(identity.to_string(), self.now);
+        }
+    }
+
+    /// Spec: §7.4, §13.2 (2.0, spec-gap 234) — a binding ends with the delegation behind it: exactly what an unbind
+    /// does, then [`Emission::Unbound`]. Nothing happens for a device that is not bound.
+    fn end_binding(&mut self, device: &str, why: UnboundReason) {
+        let Some(identity) = self.devices.get(device).cloned() else { return };
+        if !self.bindings.get(&identity).is_some_and(|b| b.contains(device)) {
+            return;
+        }
+        self.unbind(device, &identity);
+        self.out.push(Emission::Unbound { device: device.to_string(), identity, why });
+    }
+
+    /// Spec: §7.4 (2.0, spec-gap 234) — the bindings whose delegation's `expires_at` the clock has reached end, in
+    /// DID order, before anything else an advance does.
+    fn end_expired_bindings(&mut self) {
+        let ended: Vec<String> = self.until.iter().filter(|(_, t)| **t <= self.now).map(|(d, _)| d.clone()).collect();
+        for device in ended {
+            self.end_binding(&device, UnboundReason::DelegationExpired);
+            self.until.remove(&device);
+        }
+    }
+
+    /// When the next binding ends with its delegation, if any does (for a real scheduler).
+    ///
+    /// Spec: §7.4 (2.0, spec-gap 234).
+    pub fn next_binding_end(&self) -> Option<i64> {
+        self.until.values().copied().min()
+    }
+
+    /// When `device`'s binding ends with its delegation; `None` when it is not bound, or its binding has no end.
+    ///
+    /// Spec: §7.4 (2.0, spec-gap 234).
+    pub fn binding_until(&self, device: &str) -> Option<i64> {
+        self.until.get(device).copied()
     }
 
     fn recv(&mut self, m: &Message) {

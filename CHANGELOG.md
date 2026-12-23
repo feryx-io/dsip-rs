@@ -9,6 +9,57 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What a delegation made lasts as long as the delegation** (§7.4, §13.2, M§4.3, W§4.3, DSIP spec-gap 234). A
+  verifier that goes on acting on a device's link to its identity keeps, with the link, the `expires_at` of the
+  delegation it verified, and the link ends at that instant and at a revocation that covers the delegation. Before,
+  a relay's and a mailbox's binding, an endpoint's record of whose device a peer is and a wake registration lasted
+  until the connection closed, the endpoint forgot the peer or the registration expired.
+  - `dsip-core`: `delegation::binding_until` and `binding_until_for` are `check_binding` returning when the link
+    ends (`None` for a signer that is the subject itself). `envelope::Verified` has `link_until`, the earlier end
+    of the links stage 7 verified (`kid` to `from`, `from` to `on_behalf_of`). Impl: of several presented
+    delegations that verify, the link lasts as long as the one that ends last.
+  - `dsip-session` (`Relay`): `RelayAction::Bind` takes `until`; a binding ends at it, first in an `advance` and
+    in DID order, with `Emission::Unbound {device, identity, why}` (`{"unbound": …}`, `why` `delegation-expired`
+    or `delegation-revoked`); `RelayAction::Revoked {device}` ends a binding at once. A `bind` of a bound device
+    replaces its end. `Relay::binding_until` and `Relay::next_binding_end` say when.
+  - `dsip-session` (`Endpoint`): `LocalEvent::Delegation {device, identity, until}` and `LocalEvent::Revocation
+    {device}`; `Endpoint::learn_link`, `end_link` and `link_until`; `context.delegation_until`. A device whose
+    link has ended is a device that acts for no identity until a delegation is shown again: messages from it are
+    judged as from the device's own DID. A session already established keeps its parties.
+  - `dsip-messaging` (`Mailbox`): `context.delegation_until` and the step `{delegation: {device, until}}`, durable.
+    From a device's end on, its owner operations (`sync`, `mailbox-config`, archive operations, `key-packages`,
+    forwards) are answered `error policy.blocked` before anything else, and `advance` closes its live binding
+    (`close {device, reason: "delegation-expired"}`). `Mailbox::delegation_until`.
+  - `dsip-relay`: the binding made by a `hello` lasts until `Verified::link_until`; at that instant, and at a
+    revocation, the relay ends the binding and closes the device's connection. A `hello` on a bound connection is
+    verified like the first, replaces the binding's end and is answered with the relay's `hello` (`in_reply_to`
+    its id); one that does not verify, or that names another device or identity, is answered `error
+    transport.hello-rejected` with `in_reply_to` and changes nothing (Impl). Before, a `hello` on a bound
+    connection was ignored. `RelayServer::binding_until`; the `bindings` admin command shows `until`.
+  - `dsip-mailbox`: the same for the mailbox's binding: every connection of the device is closed at the end of
+    the delegation its latest `hello` presented, a `hello` on a bound connection renews it and is answered with
+    the mailbox's `hello`, and the end is given to the owner's `Mailbox`. Before, a `hello` on a bound connection
+    was dropped unanswered.
+  - `dsip-transport`: `Connection::hello_again` and `Connection::hello_answer`. `Agent` says `hello` again at its
+    relay, and at each other relay it is bound at, when its delegation changes (a renewal, `adopt_delegation`),
+    and verifies the answer; a refusal or an answer that does not verify ends that connection, and the relay
+    connection is dialled again. `Wakes::register` takes the end of the delegation the device is bound under,
+    `Wakes::delegation` moves it at a later `hello`, and `Wakes::settle` ends the registrations of devices whose
+    delegation has ended; a stored registration whose delegation ended is not restored. A registration stored
+    before this has no such end until its device's next `hello`.
+  - `dsip-messenger`: after `set_delegation` on a bound messenger the next `tick` says `hello` again to the
+    mailbox; an answer that does not verify, or a refusal, ends the connection and the messenger redials.
+  - `dsip-endpoint`: `Core` keeps a peer device's link only with the delegation it came from, until that
+    delegation's `expires_at`; a revocation it holds ends the links it covers. `ContactFile` has
+    `peer_delegations`, and a contact file restores links from those alone, each verified again: `identities` is
+    still written and no longer read. A link from a file written before this returns with the peer's next
+    message, which presents its delegation.
+  - `dsip-wasm`, browser client: the `Emission` type has `unbound`. After a renewal the client says `hello` again
+    on its relay and mailbox connections (`Relay.helloAgain` in `web/host/relay.js`) and verifies the answers.
+  - A client from before this that stays connected past the end of the delegation it bound with is disconnected
+    then and binds again with the delegation it holds. A service from before this ignores a `hello` on a bound
+    connection, and the binding stays as it was.
+  - `spec/` moves to the DSIP commit with the spec-gap 234 vectors (3,071).
 - **A `did:dsip` has one spelling** (§7.2, §10.2, DSIP spec-gap 246): `did:dsip:`, 52 characters of `a`–`z` and
   `2`–`7`, then any number of `:`-separated extensions, each one or more of `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `%`,
   `_`, `-`. `dsip-core`: `did::did_dsip_spelling_holds` is that test, of the string as written (other methods are

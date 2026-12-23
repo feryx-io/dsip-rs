@@ -4,6 +4,7 @@
 // leaf in the personal group (an Update, M§6.2 "Renewal"), and in the hello of its next binding. Run by test/run.sh.
 // The clock is not moved: the device's delegation is issued again as of sixteen days ago (`backdateDelegation`), as
 // a device that has held it that long has it.
+import { readFile } from 'node:fs/promises';
 import { launch, person, ready, until, checker, dump, sleep, logOf } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
@@ -43,6 +44,15 @@ try {
   check('the device renews its own delegation, for 30 days from now', out.renewed === true && out.delegation !== old
     && Math.abs(out.status.issued_at - (now - 60)) < 30 && out.status.expires_at - out.status.issued_at === D_DELEGATION && !out.status.due, JSON.stringify(out.status));
   check('and says so', /delegation renewed for 30 days/.test(await logOf(alice)));
+  // §7.4, §13.2 (2.0, spec-gap 234): a binding lasts as long as the delegation its hello presented, so the device
+  // says hello again on the connections it has, and stays bound on them
+  const said = await logOf(alice);
+  check('it says hello again to its relay and its mailbox with the renewed delegation', /hello\s+again to the relay/.test(said) && /hello\s+again to the mailbox/.test(said));
+  let relayLog = '';
+  for (let i = 0; i < 20 && !relayLog.includes('said hello again'); i++) { await sleep(250); relayLog = await readFile(`${process.env.FIXTURE}/relay.log`, 'utf8').catch(() => ''); }
+  check('the relay takes it on the connection it has', relayLog.includes('said hello again'));
+  await sleep(500);
+  check('and the device stays bound', await page.evaluate(() => !!window.dsip.relay() && !!window.dsip.mailbox()));
   const renewedSig = JSON.parse(out.delegation).signature;
 
   // its hint's credential bundle at the node holds the renewed delegation

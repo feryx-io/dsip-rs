@@ -171,6 +171,9 @@ struct Service {
     /// reconnection whose predecessor has not closed yet): answered on itself, and promoted to the binding when the
     /// first one closes.
     standby: HashMap<String, mpsc::UnboundedSender<String>>,
+    /// Each connected device → the `expires_at` of the delegation its latest `hello` presented (§7.4, M§4.3; 2.0,
+    /// spec-gap 234): its connections are closed when the clock reaches it. A DID bound as itself has no entry.
+    hello_until: HashMap<String, i64>,
     /// Connections to other identities' mailboxes, by the member identity they were resolved for.
     peers: HashMap<String, mpsc::UnboundedSender<PeerMsg>>,
     /// `delegation-revocation` records from the owner identities (spec-gap 57).
@@ -522,10 +525,12 @@ impl Service {
             let behind = now - self.owned[&owner].mailbox.now();
             if behind > 0 {
                 let emissions = self.owned.get_mut(&owner).expect("owner").mailbox.step(&json!({"advance": behind}));
+                self.close_bindings(&emissions);
                 let outs = self.mailbox_out(&owner, emissions, now);
                 self.send_local(outs);
             }
         }
+        self.end_expired_bindings(now);
         let behind = now - self.drop_box.now();
         if behind > 0 {
             self.drop_box.step(&json!({"advance": behind}));
@@ -543,6 +548,78 @@ impl Service {
         if let Some(w) = wakes.as_mut() {
             w.settle(now, key); // W§4.3: registrations at their expires_at
         }
+    }
+
+    /// Close the bindings a mailbox machine said to close (`close {device, reason}`): a revoked device's (M§12.4,
+    /// spec-gap 57), or one whose delegation ran out while it was bound live (M§4.3, §7.4; 2.0, spec-gap 234).
+    fn close_bindings(&mut self, emissions: &[Value]) {
+        for c in emissions.iter().filter_map(|x| x.get("close")) {
+            let d = c["device"].as_str().unwrap_or("");
+            if let Some(tx) = self.bound.remove(d) {
+                let _ = tx.send(CLOSE_SENTINEL.to_string());
+                match c["reason"].as_str() {
+                    Some("delegation-revoked") => tracing::info!("closed the binding of revoked device {d}"),
+                    reason => tracing::info!("closed the binding of {d}: {}", reason.unwrap_or("")),
+                }
+                if let Some(w) = self.wakes.as_mut() {
+                    w.bound(d, false); // W§5.1: a device that is not bound can be woken
+                }
+            }
+        }
+    }
+
+    /// Close every connection of a device whose delegation, the one its latest `hello` presented, has ended by
+    /// `now`: the binding itself and a second connection beside it, live or not, of an owner's device or of any
+    /// other. The device binds again with a `hello` that presents a delegation that verifies.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234 — "a service ends the
+    /// binding as it does for a revocation"), M§4.3. The machine closes a live binding and refuses the device's
+    /// owner operations ([`Mailbox`]); a connection that never synced live is a binding too (§13.2), and ends here.
+    fn end_expired_bindings(&mut self, now: i64) {
+        let ended: Vec<String> = self.hello_until.iter().filter(|(_, until)| **until <= now).map(|(d, _)| d.clone()).collect();
+        for d in ended {
+            self.hello_until.remove(&d);
+            let mut closed = 0;
+            for tx in [self.bound.remove(&d), self.standby.remove(&d)].into_iter().flatten() {
+                let _ = tx.send(CLOSE_SENTINEL.to_string());
+                closed += 1;
+            }
+            if closed > 0 {
+                tracing::info!("closed the binding of {d}: delegation-expired");
+                if let Some(w) = self.wakes.as_mut() {
+                    w.bound(&d, false); // W§5.1
+                }
+            }
+        }
+    }
+
+    /// The delegation `device` bound with, for `identity`, lasts until the end its latest `hello` gave: said to the
+    /// identity's mailbox machine when the identity is served, which then closes the device's live binding and
+    /// refuses its owner operations from that instant (M§4.3, §7.4; 2.0, spec-gap 234).
+    fn link(&mut self, identity: &str, device: &str) {
+        let Some(until) = self.hello_until.get(device).copied() else { return };
+        if let Some(o) = self.owned.get_mut(identity) {
+            if o.mailbox.delegation_until(device) != Some(until) {
+                o.mailbox.step(&json!({"delegation": {"device": device, "until": until}}));
+            }
+        }
+    }
+
+    /// The capabilities this service's `hello` advertises (M§4.3, W§4.4).
+    fn hello_capabilities(&self) -> Value {
+        let hub = true;
+        let mut caps = wire::mailbox_capabilities(hub, &self.blob_endpoint, self.max_blob_bytes);
+        // M§4.3 (spec-gap 185): how an identity not served comes to be
+        caps["mailbox"]["enrolment"] = json!(self.enrolment_mode());
+        if self.wakes.is_some() {
+            // W§4.4: the profile and the kinds this mailbox sends
+            caps["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": WAKE_KINDS});
+            if !self.hints_nodes.is_empty() {
+                // W§4.4, W§4.5: it keeps hint schedules, having nodes to publish them on
+                caps["wake"]["hint_schedule"] = json!(true);
+            }
+        }
+        caps
     }
 
     /// Whether this service serves `identity`: configured, or enrolled (spec-gap 115).
@@ -624,6 +701,8 @@ impl Service {
             devices.push(device.to_string());
             o.mailbox.register_devices(&devices);
         }
+        // M§4.3 (2.0, spec-gap 234): with how long the delegation it bound with lasts
+        self.link(identity, device);
     }
 
     /// End an identity's enrolment (M§4.1, spec-gap 130): delete everything held for it — its mailbox machine and
@@ -1008,8 +1087,10 @@ impl Service {
             return refused.into_iter().map(|o| match o { Out::Device(_, e) | Out::Identity(_, e) => e.frame() }).collect();
         }
         let did = self.key.did();
+        // §7.4, W§4.3: the registration lasts as long as the delegation the device said hello under
+        let until = self.hello_until.get(device).copied();
         let Some(w) = self.wakes.as_mut() else { return vec![] };
-        let env = match w.register(p, device, identity, &did, now) {
+        let env = match w.register(p, device, identity, &did, until, now) {
             Ok(()) => envelope::sign(&dsip_wake::accepted_message(&did, device, &id, None, now), &self.key, &self.key.kid()),
             Err(reason) => wire::error(&self.key, device, now, Some(&id), reason, None),
         };
@@ -1370,6 +1451,7 @@ impl MailboxServer {
             bound: HashMap::new(),
             standby: HashMap::new(),
             peers: HashMap::new(),
+            hello_until: HashMap::new(),
             revocations: vec![],
             blob_dir: cfg.state.join("blobs"),
             blob_endpoint: cfg.blob_endpoint,
@@ -1724,7 +1806,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         _ => return Err(Error::NoHello),
     };
     fetch_documents(&service, &first).await;
-    let (device, identity, hello_env) = {
+    let (device, identity, hello_env, until) = {
         let mut st = service.lock().await;
         let resolver = st.resolver();
         // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
@@ -1764,21 +1846,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         }
         let (device, identity) = (inb.device().to_string(), inb.identity().to_string());
         let id = inb.payload()["id"].as_str().unwrap_or("").to_string();
-        let hub = true;
-        let mut caps = wire::mailbox_capabilities(hub, &st.blob_endpoint, st.max_blob_bytes);
-        // M§4.3 (spec-gap 185): how an identity not served comes to be
-        caps["mailbox"]["enrolment"] = json!(st.enrolment_mode());
-        if st.wakes.is_some() {
-            // W§4.4: the profile and the kinds this mailbox sends
-            caps["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": WAKE_KINDS});
-            if !st.hints_nodes.is_empty() {
-                // W§4.4, W§4.5: it keeps hint schedules, having nodes to publish them on
-                caps["wake"]["hint_schedule"] = json!(true);
-            }
-        }
-        let env = wire::service_hello(&st.key, &id, now_s(), caps);
+        let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities());
         st.seen.insert(&id, now_s(), now_s());
-        (device, identity, env)
+        (device, identity, env, inb.verified.link_until)
     };
     ws.send(WsMessage::Text(hello_env.frame().into())).await?;
     tracing::info!("bound {device} (for {identity})");
@@ -1793,11 +1863,21 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         // and an enrolment can be released as idle before its retention has run (M§4.1). Before the binding is
         // recorded, so an enrolment that did run out closes only the bindings it had.
         st.catch_up(now_s());
+        // §7.4, M§4.3 (2.0, spec-gap 234): the binding lasts as long as the delegation this hello presented; a later
+        // hello of the device replaces the end with its own
+        match until {
+            Some(until) => st.hello_until.insert(device.clone(), until),
+            None => st.hello_until.remove(&device),
+        };
+        if let Some(w) = st.wakes.as_mut() {
+            w.delegation(&device, until); // W§4.3: a registration follows the delegation presented now
+        }
         // A device may hold a second, short-lived connection beside its binding (a KeyPackage fetch at its own mailbox):
         // that connection gets its replies on itself and changes nothing about the binding, its live push included.
         let second = st.bound.get(&device).is_some_and(|t| !t.is_closed());
         if second {
             st.standby.insert(device.clone(), tx.clone());
+            st.link(&identity, &device);
         } else {
             // Every binding can be pushed to (its replies, and an enrolment later on this connection); only a served
             // identity's device is registered (M§4.4).
@@ -1883,6 +1963,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
             w.bound(&device, false);
         }
     }
+    if !st.bound.contains_key(&device) && !st.standby.contains_key(&device) {
+        st.hello_until.remove(&device); // no connection of the device is left to close
+    }
     result
 }
 
@@ -1944,7 +2027,9 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
                 // a refusal that follows the signer's binding (stage 7b) names what it answers
                 // Impl (DSIP spec-gap 227): so does one for size, which the message check makes of a frame whose
                 // signature verified; a hub can only drop a fan-out it was told was refused (M§6.5 rule 5)
-                let answers = matches!(r.code.as_str(), "misdirected" | "object-too-large" | "deposit-too-large").then(|| claimed_id(&frame)).flatten();
+                // and so does the refusal of a hello said again (§13.2): the binding it would have replaced stays
+                let again = claimed_type(&frame).as_deref() == Some("hello");
+                let answers = (again || matches!(r.code.as_str(), "misdirected" | "object-too-large" | "deposit-too-large")).then(|| claimed_id(&frame)).flatten();
                 let env = wire::error(&st.key, sender, now, answers.as_deref(), r.token(), Some(&r.code));
                 return vec![env.frame()];
             }
@@ -2353,14 +2438,37 @@ fn dispatch(
                     }
                 }
             }
-            for c in emissions.iter().filter_map(|x| x.get("close")) {
-                let d = c["device"].as_str().unwrap_or("");
-                if let Some(tx) = st.bound.remove(d) {
-                    let _ = tx.send(CLOSE_SENTINEL.to_string());
-                    tracing::info!("closed the binding of revoked device {d}");
-                }
-            }
+            st.close_bindings(&emissions);
             st.mailbox_out(&identity, emissions, now)
+        }
+        "hello" => {
+            // §13.2: a hello on an established connection replaces the prior binding. §7.4, M§4.3 (2.0, spec-gap
+            // 234): this is how a device renews, and its access then lasts as long as the delegation this hello
+            // presented. Judged as the first hello was: the server's form answers nothing here, and it is for a URI
+            // this mailbox serves.
+            // Impl (DSIP spec-gap 234): the connection stays the same device's for the same identity; a hello that
+            // verifies for another is refused `transport.hello-rejected` and the binding stays as it was.
+            let refused = |st: &Service, why: &str| vec![Out::Device(hello_device.to_string(), wire::error(&st.key, hello_device, now, Some(&id), "transport.hello-rejected", Some(why)))];
+            if p.get("in_reply_to").is_some() || !st.hello_served.admits(&p) {
+                return refused(st, "hello-uri-not-served");
+            }
+            if device != hello_device || inb.identity() != bound_identity {
+                return refused(st, "this connection is bound for another device or identity");
+            }
+            match inb.verified.link_until {
+                Some(until) => st.hello_until.insert(device.clone(), until),
+                None => st.hello_until.remove(&device),
+            };
+            if let Some(w) = st.wakes.as_mut() {
+                w.delegation(&device, inb.verified.link_until); // §7.4, W§4.3
+            }
+            if st.serves(bound_identity) {
+                st.enrolment.hello(bound_identity);
+                st.register(bound_identity, &device);
+            }
+            tracing::info!("{device} said hello again (for {bound_identity})");
+            let env = wire::service_hello(&st.key, &id, now, st.hello_capabilities());
+            vec![Out::Device(device, env)]
         }
         other => {
             tracing::info!("no handler for {other}");

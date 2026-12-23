@@ -868,7 +868,7 @@ impl Waker {
         );
     }
 
-    /// End `device`'s registration with `cause` (`removed`, `revoked`, `forgotten`; W§4.3).
+    /// End `device`'s registration with `cause` (`removed`, `revoked`, `delegation-expired`, `forgotten`; W§4.3).
     pub fn end_registration(&mut self, device: &str, cause: &'static str) -> Vec<Emit> {
         self.end(device, cause)
     }

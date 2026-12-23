@@ -1280,6 +1280,11 @@ async function renewDelegation() {
   try { messenger?.set_delegation(identity.delegation); } catch (e) { log(`messaging did not take the renewed delegation: ${e.message || e}`, 'M§6.2'); }
   log(`delegation renewed for 30 days${st.over_bound ? ' (the one before lasted longer than §7.4 allows)' : ''}: presented from now on, its hint and leaves follow`, '§7.4');
   if (relay?.bound) publishReachability().catch(() => {});   // the bundle the hint names holds the delegation (profile §2.1)
+  // §7.4, §13.2 (2.0, spec-gap 234): a binding lasts as long as the delegation its hello presented, so the relay and
+  // the mailbox are told of the renewal on the connections they have: hello again, which replaces each binding.
+  // A connection to another relay is left as it is: it is closed once nothing uses it, and bound anew when needed.
+  if (relay?.helloAgain()) log('→ hello        again to the relay, with the renewed delegation', '§7.4 · §13.2');
+  if (mailboxConn?.helloAgain()) log('→ hello        again to the mailbox, with the renewed delegation', '§7.4 · M§4.3');
   return true;
 }
 

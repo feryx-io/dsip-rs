@@ -98,3 +98,36 @@ async fn a_delegation_issued_for_a_year_is_renewed_by_its_holder_and_refused_fro
     let laptop = net.connect(second, net.config()).await;
     assert_eq!(laptop.agent.delegation().frame(), given.frame());
 }
+
+#[tokio::test]
+async fn a_renewal_is_said_to_the_relay_on_the_connection_it_has() {
+    // §7.4 (2.0, spec-gap 234): a binding lasts as long as the delegation its hello presented, and a device renews
+    // by sending hello again with its new delegation; §13.2: that hello replaces the prior binding
+    let net = Network::new();
+    let now = now_s();
+    // half a minute short of half its lifetime: not renewed before the hello
+    let id = reissued(net.identity("Alice"), now - 15 * 86_400 + 30, DELEGATION_MAX_LIFETIME_S);
+    let mut alice = net.connect(id, net.config()).await;
+    let device = alice.device();
+    let (_, expires) = times(alice.agent.delegation()).unwrap();
+    assert_eq!(net.relay().binding_until(&device).await, Some(expires), "bound until its delegation ends");
+
+    // half a lifetime on the device renews; the relay hears of it on the same connection
+    let renewed = alice.agent.renew_delegation(now + 60).unwrap().expect("due");
+    let (_, later) = times(&renewed).unwrap();
+    assert!(later > expires);
+    alice.pump(std::time::Duration::from_millis(500)).await;
+    assert_eq!(net.relay().binding_until(&device).await, Some(later), "the binding lasts as long as the renewal");
+    assert!(!alice.backlog_has(|e| matches!(e, AgentEvent::Reconnected { .. })), "said on the connection it had");
+
+    // and the connection is as it was: a call goes through it
+    let mut bob = net.device("Bob").await;
+    let session = alice.call(&bob.identity()).await;
+    let got = bob
+        .expect("the invite", |e| match e {
+            AgentEvent::Received { message, .. } if message.msg_type == "invite" => Some(message.session_id().to_string()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, session);
+}

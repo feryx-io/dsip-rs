@@ -226,6 +226,11 @@ pub struct Agent {
     held: std::collections::VecDeque<dsip_core::envelope::Envelope>,
     /// Connections to other relays, by URL: this device bound there for the calls placed through them (§8.1).
     peers: std::collections::HashMap<String, Connection>,
+    /// The delegation was renewed and the connections bound under the one before have not been told
+    /// ([`Agent::hello_again`]).
+    hello_due: bool,
+    /// The `hello`s sent again on established connections and not answered yet: relay URL → the `hello`'s id.
+    hello_sent: std::collections::HashMap<String, String>,
     /// The sessions placed through another relay: its URL, when the route was made, and whether the session has been
     /// seen in the endpoint (an ended session is forgotten there).
     routes: std::collections::HashMap<String, (String, i64, bool)>,
@@ -294,7 +299,7 @@ impl Agent {
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
         Ok(Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
-                   wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), routes: Default::default(),
+                   wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), hello_due: false, hello_sent: Default::default(), routes: Default::default(),
                    kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None })
     }
 
@@ -318,7 +323,8 @@ impl Agent {
     /// D-Delegation), with the identity key this device holds: issued, written to the identity directory
     /// ([`Identity::renew_delegation`]), and presented from now on in every header and in the next `hello` to our
     /// relay and to any other. Returns the new delegation, `None` when none was due. A connection already bound
-    /// stays bound: what is sent on it carries the new delegation in its header.
+    /// stays bound: what is sent on it carries the new delegation in its header, and [`Agent::next`] says `hello`
+    /// again on it, so that the binding lasts as long as the new delegation (§7.4, §13.2; 2.0, spec-gap 234).
     ///
     /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that holds its identity's controller key renews its own,
     /// at half its lifetime (RECOMMENDED).
@@ -343,9 +349,77 @@ impl Agent {
     fn present_delegation(&mut self, delegation: dsip_core::envelope::Envelope) {
         self.core.set_delegation(delegation);
         self.delegation_warned_at = None;
+        self.hello_due = true;
         if let Some(old) = self.redial.take() {
             old.abort();
             self.redial = Some(self.redial());
+        }
+    }
+
+    /// Say `hello` again on every established connection, presenting the delegation held now: the relay replaces
+    /// the binding, which then lasts as long as this delegation and not only as long as the one it was made under.
+    /// A relay that does not answer (one from before the rule ignores a second `hello`) leaves the binding as it
+    /// was; one that answers is verified like the first `hello` ([`Agent::hello_answer`]). While our relay is being
+    /// redialled nothing is sent there: the redial's own `hello` presents the delegation.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — a device renews by
+    /// sending `hello` again with its new delegation, and SHOULD do so before the old one ends; §13.2 (a `hello` on
+    /// an established connection replaces the prior binding).
+    async fn hello_again(&mut self) {
+        self.hello_due = false;
+        let now = now_s();
+        let mut said = vec![];
+        if self.redial.is_none() {
+            let id = self.core.new_id(now);
+            let env = dsip_endpoint::hello::client_hello(self.core.keys(), &self.supported, &id, &self.cfg.relay_url, now);
+            match self.conn.send(&env).await {
+                Ok(()) => said.push((self.cfg.relay_url.clone(), id)),
+                Err(e) => {
+                    tracing::warn!("connection error: {e}");
+                    self.lost();
+                }
+            }
+        }
+        let urls: Vec<String> = self.peers.keys().cloned().collect();
+        for url in urls {
+            let id = self.core.new_id(now);
+            let env = dsip_endpoint::hello::client_hello(self.core.keys(), &self.supported, &id, &url, now);
+            if let Some(conn) = self.peers.get_mut(&url) {
+                if conn.send(&env).await.is_ok() {
+                    said.push((url, id));
+                }
+            }
+        }
+        self.hello_sent.extend(said);
+    }
+
+    /// Whether `frame`, from the relay at `url`, answers the `hello` this agent said again there: `Some(true)` for
+    /// the relay's `hello`, verified against the one sent (§20.5); `Some(false)` when it is no valid answer, or the
+    /// relay's refusal, and the connection is not to be relied on; `None` for any other frame.
+    ///
+    /// Spec: §13.2, §20.5 — the relay's `hello` echoes the client's id in `in_reply_to`, and the client verifies it.
+    fn hello_answer(&mut self, url: &str, frame: &str) -> Option<bool> {
+        let sent = self.hello_sent.get(url)?.clone();
+        let p = payload_of(&dsip_core::envelope::Envelope::from_frame(frame).ok()?)?;
+        if p["in_reply_to"].as_str() != Some(sent.as_str()) || !matches!(p["type"].as_str(), Some("hello" | "error")) {
+            return None;
+        }
+        self.hello_sent.remove(url);
+        if p["type"] == "error" {
+            tracing::warn!("the relay at {url} refused the hello said again: {} {}", p["reason"].as_str().unwrap_or(""), p["detail"].as_str().unwrap_or(""));
+            return Some(false);
+        }
+        let mut seen = SeenIds::default();
+        match dsip_endpoint::hello::verify_relay_hello(frame, &sent, now_s(), &self.resolver, &mut seen, &self.supported) {
+            Ok(relay) if url != self.cfg.relay_url || relay.did == self.conn.relay.did => {
+                tracing::info!("bound again at {url} under the renewed delegation (§7.4)");
+                Some(true)
+            }
+            Ok(_) => Some(false),
+            Err(v) => {
+                tracing::warn!("the relay at {url} answered the hello said again with one that does not verify: {:?}", v.code);
+                Some(false)
+            }
         }
     }
 
@@ -918,6 +992,9 @@ impl Agent {
         loop {
             // §7.4 "Lifetime": a delegation due for renewal is renewed before the next thing is signed with it
             self.check_delegation(now_s());
+            if self.hello_due {
+                self.hello_again().await;
+            }
             if !self.routes.is_empty() || !self.peers.is_empty() {
                 self.prune_routes().await;
             }
@@ -946,13 +1023,21 @@ impl Agent {
                     }
                 }
                 frame = self.conn.recv(), if self.redial.is_none() => match frame {
-                    Ok(Some(text)) => match self.reply_to_request(&text) {
-                        Some(reply) => self.events.push(reply),
-                        None => {
-                            let out = self.core.inbound(&text, now_s())?;
-                            self.dispatch(out).await?;
+                    Ok(Some(text)) => {
+                        let home = self.cfg.relay_url.clone();
+                        match self.hello_answer(&home, &text) {
+                            Some(true) => {}
+                            // §20.5: an answer that does not verify, or a refusal: the binding is made anew
+                            Some(false) => self.lost(),
+                            None => match self.reply_to_request(&text) {
+                                Some(reply) => self.events.push(reply),
+                                None => {
+                                    let out = self.core.inbound(&text, now_s())?;
+                                    self.dispatch(out).await?;
+                                }
+                            },
                         }
-                    },
+                    }
                     // §13.2: a connection the relay replaced is not reconnected; that would replace the other one
                     Ok(None) | Err(_) if self.replaced => {
                         self.replaced_closed = true;
@@ -965,10 +1050,17 @@ impl Agent {
                     }
                 },
                 (url, frame) = Self::peer_recv(&mut self.peers), if !self.peers.is_empty() => match frame {
-                    Ok(Some(text)) => {
-                        let out = self.core.inbound(&text, now_s())?;
-                        self.dispatch(out).await?;
-                    }
+                    Ok(Some(text)) => match self.hello_answer(&url, &text) {
+                        Some(true) => {}
+                        Some(false) => {
+                            self.peers.remove(&url);
+                            self.routes.retain(|_, (u, _, _)| *u != url);
+                        }
+                        None => {
+                            let out = self.core.inbound(&text, now_s())?;
+                            self.dispatch(out).await?;
+                        }
+                    },
                     // a connection to another relay is not redialled: its calls go on, or end, by their timers
                     Ok(None) | Err(_) => {
                         tracing::info!("their relay {url} closed our connection");
@@ -1027,6 +1119,7 @@ impl Agent {
 
     /// The connection to our relay is lost: redial it, unless that is under way.
     fn lost(&mut self) {
+        self.hello_sent.remove(&self.cfg.relay_url); // the redial's own hello binds anew
         if self.redial.is_none() {
             self.redial = Some(self.redial());
         }

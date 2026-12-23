@@ -433,12 +433,41 @@ pub fn check_binding(subject: &str, device: &str, candidates: &Candidates, ctx: 
 ///
 /// Spec: §7.4; M§14.2 — the adder a `welcome-origin` names is bound by a delegation for `dsip.messaging`.
 pub fn check_binding_for(subject: &str, device: &str, capability: &str, candidates: &Candidates, ctx: &Context) -> Verdict {
+    match binding_until_for(subject, device, capability, candidates, ctx) {
+        Ok(_) => Verdict::accept(),
+        Err(v) => v,
+    }
+}
+
+/// [`check_binding`], and how long the link it found lasts: the `expires_at` of the delegation that binds `device`
+/// to `subject`, or `None` when the two are equal (a DID acts for itself with no delegation, and that has no end).
+///
+/// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — a verifier that acts on
+/// the link after the envelope that showed it keeps, with the link, the `expires_at` of the delegation it verified.
+/// Impl (DSIP spec-gap 234): when several candidates pass (a device presents its renewal beside the delegation it
+/// replaces, or the receiver holds one and the header carries another), the link lasts as long as the one that ends
+/// last: each of them was verified, and each alone would make the link.
+pub fn binding_until(subject: &str, device: &str, candidates: &Candidates, ctx: &Context) -> Result<Option<i64>, Verdict> {
+    binding_until_for(subject, device, SIGNALING_CAPABILITY, candidates, ctx)
+}
+
+/// [`binding_until`] by a delegation that carries `capability` in place of `dsip.signaling`.
+///
+/// Spec: §7.4 (2.0, spec-gap 234).
+pub fn binding_until_for(subject: &str, device: &str, capability: &str, candidates: &Candidates, ctx: &Context) -> Result<Option<i64>, Verdict> {
     if subject == device {
-        return Verdict::accept();
+        return Ok(None);
     }
     let names_pair = |payload: &str| names_of_payload(payload).is_some_and(|(s, d)| s == subject && d == device);
     let mut furthest: Option<Verdict> = None;
-    let mut consider = |v: Verdict| {
+    let mut until: Option<i64> = None;
+    let mut consider = |v: Verdict, d: Option<&Envelope>| {
+        if v.ok() {
+            // a delegation that passed has an integer `expires_at` (the validity check read it)
+            let end = d.and_then(times).map_or(candidates.now, |(_, expires_at)| expires_at);
+            until = until.max(Some(end));
+            return;
+        }
         let rank = |v: &Verdict| FAILURE_ORDER.iter().position(|c| Some(*c) == v.code).unwrap_or(0);
         if furthest.as_ref().is_none_or(|f| rank(&v) > rank(f)) {
             furthest = Some(v);
@@ -446,30 +475,24 @@ pub fn check_binding_for(subject: &str, device: &str, capability: &str, candidat
     };
     let check = |d: &Envelope| verify_delegation_at(d, subject, device, capability, ctx, candidates.carried, candidates.now);
     for d in candidates.held.iter().chain(candidates.beside) {
-        if !names_pair(&d.payload) {
-            continue;
+        if names_pair(&d.payload) {
+            consider(check(d), Some(d));
         }
-        let v = check(d);
-        if v.ok() {
-            return v;
-        }
-        consider(v);
     }
     for raw in candidates.header {
         // an object whose payload names the pair is a candidate even when it is not envelope-shaped: it then fails
         if !raw.is_object() || !raw.get("payload").and_then(Value::as_str).is_some_and(names_pair) {
             continue;
         }
-        let v = match Envelope::from_value(raw) {
-            Ok(d) => check(&d),
-            Err(_) => Verdict::reject(RejectCode::DelegationInvalid),
-        };
-        if v.ok() {
-            return v;
+        match Envelope::from_value(raw) {
+            Ok(d) => consider(check(&d), Some(&d)),
+            Err(_) => consider(Verdict::reject(RejectCode::DelegationInvalid), None),
         }
-        consider(v);
     }
-    furthest.unwrap_or_else(|| Verdict::reject(RejectCode::SignerMismatch))
+    match until {
+        Some(end) => Ok(Some(end)),
+        None => Err(furthest.unwrap_or_else(|| Verdict::reject(RejectCode::SignerMismatch))),
+    }
 }
 
 #[cfg(test)]

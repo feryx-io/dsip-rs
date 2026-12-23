@@ -518,6 +518,8 @@ impl Phone {
     /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X-Wing public key (1,216 bytes)
     /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind). Returns the relay's answer:
     /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
+    /// The relay ends a registration when the delegation this device last said `hello` under ends (W§4.3, §7.4):
+    /// a device whose delegation ran out before it was renewed registers again once it is bound.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
     pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>)
         -> Result<dsip_transport::wake::Answer> {

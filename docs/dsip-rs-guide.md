@@ -58,6 +58,14 @@ and needs a new delegation from a device that holds the key (`Identity::delegate
 `Identity::adopt_delegation` or `Agent::adopt_delegation` on the device). The services take
 `delegation_lifetime = "optional"` while clients that issued longer delegations are in use.
 
+What a delegation made lasts as long as the delegation (§7.4). A relay's or a mailbox's binding ends at the
+`expires_at` of the delegation its `hello` presented: the service closes the connection then, as it does for a
+revocation, and a wake registration of the device ends with it (W§4.3). A device renews by saying `hello` again on the
+connection it has: `Agent` does so at its relay and at the other relays it is bound at when its delegation changes,
+and `Messenger` at its mailbox after `set_delegation`. An endpoint's record of whose device a peer is ends the same
+way (`Endpoint::link_until`), and a contact file restores it only from the delegation it came from
+(`ContactFile::peer_delegations`).
+
 Which kind of DID you need:
 - **Calls** need only the DID. A `did:key` resolves from itself.
 - **Messaging** needs a `did:web` (or any DID with a document): the document names the identity's mailbox

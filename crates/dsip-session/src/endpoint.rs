@@ -167,6 +167,9 @@ pub struct EndpointConfig {
     pub identity: String,
     /// Known device→identity mapping (who may send in a session, §12.2; glare detection, §12.6).
     pub identities: HashMap<String, String>,
+    /// Device → the `expires_at` of the delegation its entry in `identities` came from (§7.4; 2.0, spec-gap 234):
+    /// once the clock is at or past it the device acts for no identity. A device not listed has no end.
+    pub link_until: HashMap<String, i64>,
     /// The relay this endpoint's invites go through, if any (§12.2). A host that places a call through another relay
     /// says so with [`Endpoint::set_session_relay`].
     pub relay: Option<String>,
@@ -209,6 +212,11 @@ impl EndpointConfig {
                 .get("identities")
                 .and_then(Value::as_object)
                 .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                .unwrap_or_default(),
+            link_until: ctx
+                .get("delegation_until")
+                .and_then(Value::as_object)
+                .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_i64()?))).collect())
                 .unwrap_or_default(),
             relay: ctx.get("relay").and_then(Value::as_str).map(String::from),
             start: ctx.get("start").and_then(Value::as_i64).unwrap_or(0),
@@ -408,10 +416,38 @@ impl Endpoint {
         self.sessions.get(id)
     }
 
-    /// Record that `device` acts for `identity` (learned from a verified delegation). Spec: §7.4, §12.6.
+    /// Record that `device` acts for `identity`, with no end: for a link that rests on no delegation of a peer (this
+    /// endpoint's own device). A link learned from a peer's delegation is [`Endpoint::learn_link`]'s.
+    /// Spec: §7.4, §12.6.
     pub fn learn_identity(&mut self, device: &str, identity: &str) {
         self.cfg.identities.insert(device.into(), identity.into());
+        self.cfg.link_until.remove(device);
     }
+
+    /// Record that `device` acts for `identity` until `until`, the `expires_at` of the delegation that verified: the
+    /// link is made, or renewed. From `until` on the device acts for no identity, until a later call.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234); §12.6.
+    pub fn learn_link(&mut self, device: &str, identity: &str, until: i64) {
+        self.cfg.identities.insert(device.into(), identity.into());
+        self.cfg.link_until.insert(device.into(), until);
+    }
+
+    /// A revocation that covers `device`'s delegation is held: its link ends now, until a later
+    /// [`Endpoint::learn_link`]. The device is still known as a device, and a session that exists is not touched.
+    ///
+    /// Spec: §7.4 (2.0, spec-gap 234).
+    pub fn end_link(&mut self, device: &str) {
+        self.cfg.link_until.insert(device.into(), self.now);
+    }
+
+    /// When `device`'s link to its identity ends; `None` for a device with no link, or with one that has no end.
+    ///
+    /// Spec: §7.4 (2.0, spec-gap 234).
+    pub fn link_until(&self, device: &str) -> Option<i64> {
+        self.cfg.link_until.get(device).copied()
+    }
+
 
     /// The relay this endpoint's invites go through from now on, or none (§12.2): the sessions placed afterwards take
     /// its `transport.*` errors.
@@ -470,7 +506,13 @@ impl Endpoint {
 
     // ------------------------------------------------------------ helpers
 
+    /// Spec: §7.4 (2.0, spec-gap 234) — the link from a device to its identity lasts as long as the delegation it
+    /// came from; once the clock is at or past that `expires_at` the device acts for no identity, for every rule
+    /// that asks whom a device acts for (parties, grants, policy lists).
     fn identity_of<'a>(&'a self, did: &'a str) -> &'a str {
+        if self.cfg.link_until.get(did).is_some_and(|until| *until <= self.now) {
+            return did;
+        }
         self.cfg.identities.get(did).map(String::as_str).unwrap_or(did)
     }
 
@@ -882,6 +924,15 @@ impl Endpoint {
                 self.send_simple("reject", &identity, introduction, Some(reason.as_deref().unwrap_or("user.declined")));
                 return;
             }
+            LocalEvent::Delegation { device, identity, until } => {
+                // §7.4 (2.0, spec-gap 234): a delegation of the device verified; nothing is emitted, no session touched
+                self.learn_link(device, identity, *until);
+                return;
+            }
+            LocalEvent::Revocation { device } => {
+                self.end_link(device);
+                return;
+            }
             LocalEvent::Revoke { grant } => {
                 let Some(g) = self.contacts.grants_issued.remove(grant) else {
                     self.emit(Emission::Refused(Refusal::UnknownGrant));
@@ -917,6 +968,8 @@ impl Endpoint {
             | LocalEvent::RenewGrant { .. }
             | LocalEvent::RejectIntroduction { .. }
             | LocalEvent::Revoke { .. }
+            | LocalEvent::Delegation { .. }
+            | LocalEvent::Revocation { .. }
             // handled before the session lookup, which returned for each of them
             | LocalEvent::IssueToken { .. } => self.emit(Emission::Refused(Refusal::InvalidState)),
             LocalEvent::Cancel { .. } => {

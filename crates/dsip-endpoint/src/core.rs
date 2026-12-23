@@ -124,9 +124,17 @@ pub struct ContactFile {
     /// revocation", spec-gap 216).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub grants_revoked: std::collections::BTreeMap<String, dsip_session::endpoint::RevokedGrant>,
-    /// Learned device → identity mapping.
+    /// Learned device → identity mapping, as a record of what was known. A link is restored from
+    /// [`ContactFile::peer_delegations`] only: an entry here with no delegation behind it is not loaded.
     #[serde(default)]
     pub identities: std::collections::BTreeMap<String, String>,
+    /// The delegations of other devices this endpoint verified and has not seen run out, as compact serializations:
+    /// what each entry of `identities` came from.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — an endpoint does not
+    /// keep a link across a restart without the delegation it came from. Each is verified again when it is loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_delegations: Vec<String>,
     /// Pending introductions received, id → `[identity, device]` (§19.4 requests surface); a grant after a restart
     /// needs them.
     #[serde(default)]
@@ -632,17 +640,91 @@ impl Core {
     }
 
     /// Hold a `delegation-revocation` record: every later verification applies it (§7.4, v0.8: a verifier finds
-    /// revocations "in any store they hold, however obtained").
+    /// revocations "in any store they hold, however obtained"). A link this endpoint learned from a delegation the
+    /// record covers ends now (§7.4; 2.0, spec-gap 234): the device acts for no identity until it presents a
+    /// delegation that verifies. A session that exists is not touched.
     pub fn hold_revocation(&mut self, rev: Envelope) {
         if !self.revocations.contains(&rev) {
-            self.revocations.push(rev);
+            self.revocations.push(rev.clone());
+        }
+        let covered: Vec<bool> = {
+            let ctx = Context::new(self.ep.now, &self.resolver);
+            let none = dsip_core::did::KeyRecords::new();
+            self.peer_delegations
+                .iter()
+                .map(|d| match (dsip_core::delegation::names(d), dsip_core::delegation::times(d)) {
+                    (Some((subject, device)), Some((issued_at, _))) => dsip_core::delegation::revokes(&rev, &subject, &device, issued_at, &ctx, &none),
+                    _ => false,
+                })
+                .collect()
+        };
+        let mut ended = BTreeSet::new();
+        let mut kept = vec![];
+        for (d, covered) in std::mem::take(&mut self.peer_delegations).into_iter().zip(covered) {
+            match (covered, dsip_core::delegation::names(&d)) {
+                (true, Some(pair)) => {
+                    ended.insert(pair);
+                }
+                _ => kept.push(d),
+            }
+        }
+        self.peer_delegations = kept;
+        for (subject, device) in ended {
+            // a delegation issued after `revoked_at` re-enrolls the device (§7.4): the link then lasts as long as it
+            let later = self
+                .peer_delegations
+                .iter()
+                .filter(|d| dsip_core::delegation::names(d).is_some_and(|(s, dev)| s == subject && dev == device))
+                .filter_map(|d| dsip_core::delegation::times(d).map(|(_, expires_at)| expires_at))
+                .max();
+            match later {
+                Some(until) => self.ep.learn_link(&device, &subject, until),
+                None => self.ep.end_link(&device),
+            }
+        }
+    }
+
+    /// Verify `d`, a delegation of another device, with the documents, key records and revocations held, and record
+    /// the link from its device to its subject for as long as the delegation lasts; hold the delegation with the
+    /// link. Returns the subject when the link was made or renewed.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — the endpoint's
+    /// record of whose device a peer is keeps the `expires_at` of the delegation it verified, and ends then.
+    /// Impl (DSIP spec-gap 234): of several delegations that verify for one device and one identity, the link lasts
+    /// as long as the one that ends last ([`dsip_core::delegation::binding_until`]).
+    fn learn_link(&mut self, d: &Envelope, now: i64) -> Option<String> {
+        let (subject, device) = dsip_core::delegation::names(d)?;
+        let mut ctx = Context::new(now, &self.resolver);
+        ctx.revocations = self.revocations.clone();
+        if !dsip_core::delegation::verify_delegation(d, &subject, &device, &ctx).ok() {
+            return None;
+        }
+        let (_, expires_at) = dsip_core::delegation::times(d)?;
+        let until = match self.ep.link_until(&device) {
+            Some(held) if self.ep.identities().get(&device) == Some(&subject) => held.max(expires_at),
+            _ => expires_at,
+        };
+        self.ep.learn_link(&device, &subject, until);
+        if !self.peer_delegations.contains(d) {
+            // the delegations that ran out go as the new one comes
+            self.peer_delegations.retain(|x| dsip_core::delegation::times(x).is_some_and(|(_, e)| e > now));
+            self.peer_delegations.push(d.clone());
+        }
+        Some(subject)
+    }
+
+    /// Hold the key records a delegation's own header presents (§7.2).
+    fn learn_records_of(&mut self, d: &Envelope) {
+        if let Some(h) = dsip_core::b64::decode(&d.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok()) {
+            self.resolver.insert_records(&h.key_records());
         }
     }
 
     /// Whether `device` presented a delegation, verified now, that grants `capability` (e.g. `dsip.record`,
     /// Recording Profile C§6: the recording party checks its recorder before sending media).
     pub fn peer_has_capability(&self, device: &str, capability: &str, now: i64) -> bool {
-        let ctx = Context::new(now, &self.resolver);
+        let mut ctx = Context::new(now, &self.resolver);
+        ctx.revocations = self.revocations.clone();
         self.peer_delegations.iter().any(|d| {
             dsip_core::delegation::names(d).is_some_and(|(subject, dev)| {
                 dev == device && dsip_core::delegation::verify_delegation_for(d, &subject, &dev, capability, &ctx).ok()
@@ -682,9 +764,6 @@ impl Core {
         self.ep.contacts.grants_issued = file.grants_issued.clone();
         self.ep.contacts.grants_held = file.grants_held.clone();
         self.ep.contacts.grants_revoked = file.grants_revoked.clone();
-        for (d, i) in &file.identities {
-            self.ep.learn_identity(d, i);
-        }
         self.ep.contacts.requests = file.requests.clone();
         self.ep.contacts.pending_sent = file.pending_sent.clone();
         self.ep.contacts.tokens = file.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -757,6 +836,14 @@ impl Core {
                 self.resolver.insert_record(&raw);
             }
         }
+        // §7.4 (2.0, spec-gap 234): a link is kept across a restart only with the delegation it came from, verified
+        // again here (after the key records, which a delegation's signer may need). `file.identities` alone restores
+        // nothing: the device's next envelope presents its delegation, and the link is learned from that.
+        let now = self.ep.now;
+        for d in file.peer_delegations.iter().filter_map(|c| Envelope::from_compact(c)) {
+            self.learn_records_of(&d);
+            self.learn_link(&d, now);
+        }
     }
 
     /// Export first-contact state.
@@ -768,6 +855,13 @@ impl Core {
             // §19.4 (spec-gap 216): kept until the revoked grant's valid_until
             grants_revoked: self.ep.contacts.grants_revoked.iter().filter(|(_, g)| g.valid_until > self.ep.now).map(|(k, g)| (k.clone(), g.clone())).collect(),
             identities: self.ep.identities().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            // §7.4 (2.0, spec-gap 234): the delegations the links came from, while they last
+            peer_delegations: self
+                .peer_delegations
+                .iter()
+                .filter(|d| dsip_core::delegation::times(d).is_some_and(|(_, expires_at)| expires_at > self.ep.now))
+                .map(|d| format!("{}.{}.{}", d.protected, d.payload, d.signature))
+                .collect(),
             requests: self.ep.contacts.requests.clone(),
             pending_sent: self.ep.contacts.pending_sent.clone(),
             tokens: self.ep.contacts.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -1332,17 +1426,11 @@ impl Core {
         let mut identity = inbound.verified.identity.clone();
         // §7.2: hold the key records the verified envelope presented
         self.learn_records(&inbound.verified.header);
+        // §7.4 (2.0, spec-gap 234): with how long each lasts; one a held revocation covers links nothing
         for d in &inbound.verified.header.delegation_envelopes() {
-            if let Some((subject, device)) = dsip_core::delegation::names(d) {
-                if device == signer {
-                    let ctx = Context::new(now, &self.resolver);
-                    if dsip_core::delegation::verify_delegation(d, &subject, &device, &ctx).ok() {
-                        identity = subject;
-                        self.ep.learn_identity(&device, &identity);
-                        if !self.peer_delegations.contains(d) {
-                            self.peer_delegations.push(d.clone());
-                        }
-                    }
+            if dsip_core::delegation::names(d).is_some_and(|(_, device)| device == signer) {
+                if let Some(subject) = self.learn_link(d, now) {
+                    identity = subject;
                 }
             }
         }

@@ -50,6 +50,11 @@ struct Record {
     expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kinds: Option<Vec<String>>,
+    /// When the delegation the device last presented in a `hello` ends, and the registration with it (§7.4, W§4.3;
+    /// 2.0, spec-gap 234). `None` for a device that acts for itself, and in a record kept before the rule, until the
+    /// device's next `hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation_until: Option<i64>,
 }
 
 /// A wake to send: the device it is for (to act on the answer), the gateway, the signed `wake`, its `deliver_by`.
@@ -139,7 +144,8 @@ impl Wakes {
         if let Some(path) = &w.store {
             match std::fs::read(path).map(|b| serde_json::from_slice::<HashMap<String, Record>>(&b)) {
                 Ok(Ok(held)) => {
-                    for (device, r) in held.into_iter().filter(|(_, r)| r.expires_at > now) {
+                    // W§4.3: not the ones that expired while we were away, nor those whose delegation did (§7.4)
+                    for (device, r) in held.into_iter().filter(|(_, r)| r.expires_at > now && r.delegation_until.is_none_or(|t| t > now)) {
                         w.waker.register(&device, &r.identity, r.expires_at, r.kinds.clone());
                         w.records.insert(device, r);
                     }
@@ -247,8 +253,12 @@ impl Wakes {
 
     /// A verified `wake-register` from bound `device` of `identity` to `waker` (this service's DID): the W§4.2
     /// checks, then the registration is kept or ended. `Err` is the refusal's reason token
-    /// (`transport.routing-refused` for a schema failure, which has none).
-    pub fn register(&mut self, payload: &Value, device: &str, identity: &str, waker: &str, now: i64) -> Result<(), &'static str> {
+    /// (`transport.routing-refused` for a schema failure, which has none). `delegation_until` is when the delegation
+    /// the device bound with ends (`None` for a device that acts for itself): the registration ends then too, unless
+    /// a later `hello` of the device moves it ([`Wakes::delegation`]).
+    ///
+    /// Spec: W§4.2; W§4.3 and §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234).
+    pub fn register(&mut self, payload: &Value, device: &str, identity: &str, waker: &str, delegation_until: Option<i64>, now: i64) -> Result<(), &'static str> {
         match dsip_wake::check_register(payload, device, waker, now, self.gateways.as_deref()) {
             Ok(dsip_wake::Registered::Removed) => {
                 self.waker.end_registration(device, "removed");
@@ -269,6 +279,7 @@ impl Wakes {
                     seal_key: r["seal_key"].as_str().map(String::from),
                     expires_at,
                     kinds,
+                    delegation_until,
                 };
                 tracing::info!("wake: {device} registered through {} until {expires_at}", record.gateway);
                 self.records.insert(device.to_string(), record);
@@ -316,8 +327,31 @@ impl Wakes {
         self.act(emits, key, now);
     }
 
-    /// Settle expiries at `now`. Spec: W§4.3, W§5.1
+    /// `device` said `hello` under a delegation that ends at `until` (`None`: it acts for itself): the registration it
+    /// holds, if any, now lasts as long as that delegation, and no longer than its own `expires_at`.
+    ///
+    /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234: a device renews by
+    /// sending `hello` again with its new delegation); W§4.3.
+    pub fn delegation(&mut self, device: &str, until: Option<i64>) {
+        if let Some(r) = self.records.get_mut(device).filter(|r| r.delegation_until != until) {
+            r.delegation_until = until;
+            self.persist();
+        }
+    }
+
+    /// Settle expiries at `now`: held invites and registrations at their `expires_at`, and the registrations of
+    /// devices whose delegation has ended (its `expires_at` is the first instant it no longer holds, §12.9).
+    /// Impl: a scheduled hint is left to its own rule: W§4.5 drops a schedule on a revocation and when the device
+    /// is forgotten, and each hint is published only with a bundle whose delegation covers it.
+    ///
+    /// Spec: W§4.3 (a registration ends when the device's delegation expires; §7.4, 2.0, spec-gap 234), W§5.1
     pub fn settle(&mut self, now: i64, key: &KeyPair) {
+        let mut ended: Vec<String> = self.records.iter().filter(|(_, r)| r.delegation_until.is_some_and(|t| t <= now)).map(|(d, _)| d.clone()).collect();
+        ended.sort();
+        for d in ended {
+            let emits = self.waker.end_registration(&d, "delegation-expired");
+            self.act(emits, key, now);
+        }
         let emits = self.waker.settle(now);
         self.callers.retain(|_, (_, _, until)| *until > now);
         self.act(emits, key, now);
@@ -422,4 +456,71 @@ pub async fn send(client: &WakeClient, out: &Outgoing) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const GATEWAY: &str = "did:web:push.example";
+
+    fn wakes(store: Option<PathBuf>, now: i64) -> Wakes {
+        let client = WakeClient::new(Arc::new(dsip_core::did::StaticResolver::default()));
+        Wakes::new(WakeConfig { client, gateways: None, store }, now).0
+    }
+
+    /// `device`'s `wake-register` to `waker`.
+    fn register(device: &KeyPair, waker: &str, now: i64) -> Value {
+        let wake_key = KeyPair::generate();
+        let registration = dsip_wake::registration(&wake_key, waker, GATEWAY, "handle-1", now);
+        dsip_wake::register_message(&device.did(), waker, &registration, None, None, now)
+    }
+
+    #[test]
+    fn a_registration_ends_with_the_delegation_its_device_bound_under() {
+        // W§4.3: a waker forgets a registration when the device's delegation expires (§7.4; 2.0, spec-gap 234)
+        let (key, device, now) = (KeyPair::generate(), KeyPair::generate(), 1_800_000_000);
+        let (waker, d) = (key.did(), device.did());
+        let mut w = wakes(None, now);
+        w.register(&register(&device, &waker, now), &d, "did:web:alice.example", &waker, Some(now + 100), now).unwrap();
+        w.settle(now + 99, &key);
+        assert_eq!(w.registrations(), vec![d.clone()], "held while the delegation lasts");
+        w.settle(now + 100, &key);
+        assert!(w.registrations().is_empty(), "ended at the delegation's expires_at");
+        assert_eq!(w.identity_of(&d), None);
+    }
+
+    #[test]
+    fn a_hello_with_a_renewed_delegation_moves_the_registrations_end() {
+        // §7.4: a device renews by sending hello again with its new delegation; the registration is its own still
+        let (key, device, now) = (KeyPair::generate(), KeyPair::generate(), 1_800_000_000);
+        let (waker, d) = (key.did(), device.did());
+        let mut w = wakes(None, now);
+        w.register(&register(&device, &waker, now), &d, "did:web:alice.example", &waker, Some(now + 100), now).unwrap();
+        w.delegation(&d, Some(now + 5_000));
+        w.settle(now + 100, &key);
+        assert_eq!(w.registrations(), vec![d.clone()]);
+        w.settle(now + 5_000, &key);
+        assert!(w.registrations().is_empty());
+        // a device that acts for itself has no delegation to end
+        w.register(&register(&device, &waker, now), &d, &d, &waker, None, now).unwrap();
+        w.settle(now + 86_400, &key);
+        assert_eq!(w.registrations(), vec![d]);
+    }
+
+    #[test]
+    fn a_registration_whose_delegation_ended_is_not_restored() {
+        let (key, device, now) = (KeyPair::generate(), KeyPair::generate(), 1_800_000_000);
+        let (waker, d) = (key.did(), device.did());
+        let dir = std::env::temp_dir().join(format!("dsip-waker-delegation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("wake.json");
+        let mut w = wakes(Some(store.clone()), now);
+        w.register(&register(&device, &waker, now), &d, "did:web:alice.example", &waker, Some(now + 100), now).unwrap();
+        assert_eq!(wakes(Some(store.clone()), now + 50).registrations(), vec![d], "restored while the delegation lasts");
+        assert!(wakes(Some(store), now + 100).registrations().is_empty(), "not once it has ended");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

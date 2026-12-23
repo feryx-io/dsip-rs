@@ -273,6 +273,10 @@ pub struct Messenger<S: Store> {
     reconnect_at: Option<i64>,
     /// The current backoff ceiling, seconds (§13.2: initial 1, factor 2, max 60).
     reconnect_ceiling: i64,
+    /// The delegation was renewed while bound, and the mailbox has not been told ([`Messenger::tick`]).
+    hello_due: bool,
+    /// The id of the `hello` said again on the connection and not answered yet.
+    hello_sent: Option<String>,
     seen: SeenIds,
     /// Answers awaited by request id, taken off the connection before the engine sees them.
     replies: HashMap<String, Option<(Value, String)>>,
@@ -418,7 +422,7 @@ impl<S: Store> Messenger<S> {
     pub fn new(engine: Engine<S>, cfg: Config, pending_blobs: Vec<Value>) -> Result<Messenger<S>> {
         let tls = dsip_transport::tls::client_config(cfg.ca.as_deref())?;
         let http = http_client(cfg.ca.as_deref())?;
-        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1,
+        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None,
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
@@ -702,6 +706,9 @@ impl<S: Store> Messenger<S> {
         // M§4.3: where this identity's blobs go, a ratchet tree among them (M§6.4)
         self.m.set_blob_endpoint(conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from));
         self.conn = Some(conn);
+        // this binding was made under the delegation held now
+        self.hello_due = false;
+        self.hello_sent = None;
         self.held_offline = false;
         self.reconnect_at = None;
         self.reconnect_ceiling = 1;
@@ -924,6 +931,17 @@ impl<S: Store> Messenger<S> {
     /// One frame from the mailbox: an answer a request waits for, or the engine's to process.
     pub async fn on_frame(&mut self, host: &mut impl Host<S>, frame: &str) {
         let p = Envelope::from_frame(frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        if self.hello_sent.is_some() && p["in_reply_to"].as_str() == self.hello_sent.as_deref() && matches!(p["type"].as_str(), Some("hello" | "error")) {
+            // §13.2, §20.5: the mailbox's answer to the hello said again is verified like its first; one that does
+            // not verify, or a refusal, and the binding is made anew
+            let sent = self.hello_sent.take().unwrap_or_default();
+            let r = resolver(&self.cfg.resolver_files);
+            if !self.conn.as_ref().is_some_and(|c| c.hello_answer(frame, &sent, &r, &Supported::all_known())) {
+                host.output(&self.m, Output::Disconnected).await;
+                self.lost_connection();
+            }
+            return;
+        }
         if let Some(slot) = p["in_reply_to"].as_str().and_then(|id| self.replies.get_mut(id)) {
             if slot.is_none() && p["type"] != "items" {
                 *slot = Some((p, frame.to_string()));
@@ -946,16 +964,43 @@ impl<S: Store> Messenger<S> {
     /// delegation before ([`Engine::set_delegation`], [`Engine::leaves_to_renew`]). The host keeps the delegation with
     /// the identity it opens the engine from.
     ///
-    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§6.2 "Renewal".
+    /// While bound, the next [`Messenger::tick`] says `hello` again on the connection with the renewal, so that the
+    /// device's access lasts as long as the new delegation and not only as long as the one it bound with.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) and "What a delegation made lasts as long as the delegation" (2.0,
+    /// spec-gap 234: a device renews by sending `hello` again with its new delegation); M§4.3; M§6.2 "Renewal".
     pub fn set_delegation(&mut self, delegation: Envelope) -> Result<()> {
         self.m.set_delegation(&delegation.frame())?;
         self.cfg.delegation = delegation;
+        self.hello_due = self.conn.is_some();
         Ok(())
+    }
+
+    /// Say `hello` again to the mailbox with the delegation held now (§7.4, §13.2; 2.0, spec-gap 234). A mailbox
+    /// from before the rule does not answer, and the binding stays as it was.
+    async fn hello_again(&mut self) {
+        self.hello_due = false;
+        let params = ConnectParams {
+            url: self.cfg.mailbox.1.clone(),
+            tls: self.tls.clone(),
+            device: &self.cfg.device,
+            on_behalf_of: Some(self.cfg.identity.clone()),
+            delegations: vec![self.cfg.delegation.clone()],
+            supported: Supported::all_known(),
+        };
+        let Some(conn) = self.conn.as_mut() else { return };
+        match conn.hello_again(&params).await {
+            Ok(id) => self.hello_sent = Some(id),
+            Err(_) => self.lost_connection(),
+        }
     }
 
     /// The engine's clock (M§9.4 retries and outages, M§10.3, M§11.2, M§6.5 gaps), and blob fetches that are due again
     /// (spec-gap 106); the engine's clock waits while there is no connection. Call once a second.
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
+        if self.hello_due {
+            self.hello_again().await;
+        }
         if self.conn.is_some() {
             self.refresh_docs();
             self.retry_trees();
