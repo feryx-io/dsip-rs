@@ -160,7 +160,7 @@ fn rate_limited(retry_after_s: u64) -> Response {
 
 /// The answer for a record that verified and is held nowhere, this node's store being full.
 ///
-/// Spec: DHT Reachability Hints Profile §4 "A full store" (2.0, spec-gap 245), §10. Impl: `503` with `Retry-After`: it
+/// Spec: DHT Reachability Hints Profile §4 "A full store" (2.0, spec-gap 245), §10 — `503` "SHOULD carry `Retry-After`": it
 /// is no verdict on the record (`400`), nothing was stored (`202`), and it is not the client's doing (`429`).
 fn no_room() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "300")], "store-full").into_response()
