@@ -218,6 +218,9 @@ enum Command {
     PutRaw(String, String, oneshot::Sender<Result<PublishOutcome>>),
     Addrs(oneshot::Sender<Vec<Multiaddr>>),
     Stats(oneshot::Sender<Stats>),
+    /// The value this node returns to a peer that asks it for a key.
+    #[cfg(test)]
+    Served(Vec<u8>, oneshot::Sender<Option<Vec<u8>>>),
     Shutdown,
 }
 
@@ -274,6 +277,14 @@ impl Handle {
         rx.await.map_err(|_| Error::Stopped)
     }
 
+    /// The value the node returns to a peer that asks it for `key`, if any.
+    #[cfg(test)]
+    pub(crate) async fn served(&self, key: Vec<u8>) -> Option<Vec<u8>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Command::Served(key, tx)).await.ok()?;
+        rx.await.ok()?
+    }
+
     /// Stop the node.
     pub async fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown).await;
@@ -322,19 +333,41 @@ pub(crate) fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// The time a node judges records by: the system's, and in this crate's tests that many seconds ahead of it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    pub(crate) ahead: std::sync::Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl Clock {
+    pub(crate) fn now(&self) -> i64 {
+        #[cfg(test)]
+        return now_s() + self.ahead.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        now_s()
+    }
+}
+
 fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
     addr.iter().find_map(|p| if let libp2p::multiaddr::Protocol::P2p(id) = p { Some(id) } else { None })
 }
 
 /// Start a node; returns its handle and the PeerId.
 pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
+    start_at(cfg, Clock::default()).await
+}
+
+/// [`start`], by `clock`.
+pub(crate) async fn start_at(cfg: NodeConfig, clock: Clock) -> Result<(Handle, PeerId)> {
     let peer_id = cfg.keypair.public().to_peer_id();
     let resolver = cfg.resolver.clone();
     let lifetime = cfg.delegation_lifetime.clone();
     let mut store = Some(
         DiskStore::open(cfg.records_db.as_deref(), peer_id, cfg.resolver.clone(), cfg.max_records, cfg.store_cache_bytes)
             ?
-            .with_delegation_lifetime(lifetime.clone()),
+            .with_delegation_lifetime(lifetime.clone())
+            .with_clock(clock.clone()),
     );
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(cfg.keypair.clone())
         .with_tokio()
@@ -376,7 +409,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
     // records kept before a restart, verified again before they are served or re-announced
     let mut restored_held: HashMap<Vec<u8>, (String, i64)> = HashMap::new();
     if let Some(f) = records_file.as_ref().filter(|f| f.exists()) {
-        let ctx = context(now_s(), &cfg.resolver, &cfg.delegation_lifetime);
+        let ctx = context(clock.now(), &cfg.resolver, &cfg.delegation_lifetime);
         let (mut kept, mut dropped) = (0usize, 0usize);
         for line in std::fs::read_to_string(f).unwrap_or_default().lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { dropped += 1; continue };
@@ -406,7 +439,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
     }
     {
         let st = swarm.behaviour_mut().kad.store_mut();
-        let ctx = context(now_s(), &cfg.resolver, &cfg.delegation_lifetime);
+        let ctx = context(clock.now(), &cfg.resolver, &cfg.delegation_lifetime);
         for key in st.held_keys() {
             let frame = st.raw(&key).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
             match st.evaluate(&frame, &ctx, None).hint {
@@ -504,7 +537,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                 continue;
                             }
                         }
-                        let ctx = context(now_s(), &resolver, &lifetime);
+                        let ctx = context(clock.now(), &resolver, &lifetime);
                         // DHT Hints Profile §3: a bundle is the value that hashes to its key, checked as §2.1 requires
                         if bundle_key(&record.value) == record.key.as_ref() {
                             match check_bundle_alone(&record.value, &ctx) {
@@ -565,7 +598,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                     g.frames.push(String::from_utf8_lossy(&pr.record.value).into_owned());
                                 } else if bundle_queries.contains_key(&id) {
                                     // a bundle: bytes that hash to the key asked for and pass §2.1's check, or nothing
-                                    let ctx = context(now_s(), &resolver, &lifetime);
+                                    let ctx = context(clock.now(), &resolver, &lifetime);
                                     let good = bundle_key(&pr.record.value) == pr.record.key.as_ref() && check_bundle_alone(&pr.record.value, &ctx).is_ok();
                                     if !good {
                                         continue;
@@ -579,7 +612,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                             });
                                             if done == Some(true) {
                                                 if let Some(g) = gets.remove(&get) {
-                                                    finish_get(g, &resolver, &lifetime);
+                                                    finish_get(g, &resolver, &lifetime, clock.now());
                                                 }
                                             }
                                         }
@@ -629,7 +662,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                         names.dedup();
                                         let mut ask = vec![];
                                         for name in names {
-                                            match swarm.behaviour_mut().kad.store_mut().bundle(&name, now_s()) {
+                                            match swarm.behaviour_mut().kad.store_mut().bundle(&name, clock.now()) {
                                                 Some(b) => g.bundles.push(b),
                                                 None => ask.extend(bundle_key_of_name(&name)),
                                             }
@@ -641,7 +674,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                         }
                                         if g.waiting == 0 {
                                             if let Some(g) = gets.remove(&id) {
-                                                finish_get(g, &resolver, &lifetime);
+                                                finish_get(g, &resolver, &lifetime, clock.now());
                                             }
                                         }
                                     } else {
@@ -654,7 +687,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                                 });
                                                 if done == Some(true) {
                                                     if let Some(g) = gets.remove(&get) {
-                                                        finish_get(g, &resolver, &lifetime);
+                                                        finish_get(g, &resolver, &lifetime, clock.now());
                                                     }
                                                 }
                                             }
@@ -693,7 +726,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                             .and_then(|p| p.get("subject").and_then(|s| s.as_str()).map(key_for));
                         let existing = probe.as_ref().and_then(|k| swarm.behaviour_mut().kad.store_mut().get(&RecordKey::new(k))
                             .and_then(|r| Envelope::from_frame(&String::from_utf8_lossy(&r.value)).ok()));
-                        let ctx = context(now_s(), &resolver, &lifetime);
+                        let ctx = context(clock.now(), &resolver, &lifetime);
                         let ev = swarm.behaviour_mut().kad.store_mut().evaluate(&frame, &ctx, existing.as_ref());
                         let Some(h) = ev.hint.as_ref() else {
                             let _ = reply.send(Err(if ev.verdict.code == Some(dsip_core::RejectCode::CredentialsMissing) {
@@ -710,7 +743,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         let key = key_for(&h.subject);
                         let record = Record { key: RecordKey::new(&key), value: frame.clone().into_bytes(), publisher: None, expires: None };
                         let stored = swarm.behaviour_mut().kad.store_mut().put(record.clone());
-                        if stored.is_err() && h.credentials.as_deref().is_some_and(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, now_s()).is_none()) {
+                        if stored.is_err() && h.credentials.as_deref().is_some_and(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, clock.now()).is_none()) {
                             // its bundle's time ended since the hint was verified a moment ago
                             let _ = reply.send(Err(Error::CredentialsMissing));
                             continue;
@@ -718,7 +751,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         swarm.behaviour_mut().kad.store_mut().set_held(&key, true);
                         held.insert(key.clone(), (frame.clone(), h.expires_at));
                         // DHT Hints Profile §3: the bundle is put before the hint that names it, and again with it
-                        if let Some(bundle) = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, now_s())) {
+                        if let Some(bundle) = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, clock.now())) {
                             let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
                             let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
                         }
@@ -731,7 +764,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         }
                     }
                     Some(Command::PublishBundle(bundle, reply)) => {
-                        let ctx = context(now_s(), &resolver, &lifetime);
+                        let ctx = context(clock.now(), &resolver, &lifetime);
                         if let Err(v) = check_bundle_alone(&bundle, &ctx) {
                             let _ = reply.send(Err(Error::Unverifiable(v.to_expect().to_string())));
                             continue;
@@ -770,10 +803,14 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         s.refused_connections = swarm.behaviour().gate.refused;
                         let _ = reply.send(s);
                     }
+                    #[cfg(test)]
+                    Some(Command::Served(key, reply)) => {
+                        let _ = reply.send(swarm.behaviour_mut().kad.store_mut().get(&RecordKey::new(&key)).map(|r| r.value.clone()));
+                    }
                     Some(Command::Shutdown) | None => break,
                 },
                 _ = republish.tick() => {
-                    let now = now_s();
+                    let now = clock.now();
                     // a hint published here that a newer one has replaced since (another device of the identity, through
                     // another node; §8.3) is this node's to publish no longer: putting it again would store it here in
                     // the newer one's place. The paced pass re-announces the newer one.
@@ -811,7 +848,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     credit -= share as f64;
                     let batch = swarm.behaviour_mut().kad.store_mut().batch_after(cursor.as_deref(), share);
                     cursor = if batch.len() < share { None } else { batch.last().map(|(k, _)| k.clone()) };
-                    let now = now_s();
+                    let now = clock.now();
                     let ctx = context(now, &resolver, &lifetime);
                     for (key, value) in batch {
                         if held.contains_key(&key) {
@@ -847,7 +884,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     } else if let Some(f) = &peers_file {
                         save_peers(f, &mut swarm);
                     }
-                    let now = now_s();
+                    let now = clock.now();
                     let lapsed: Vec<Vec<u8>> = held.iter().filter(|(_, (_, exp))| *exp <= now).map(|(k, _)| k.clone()).collect();
                     for k in lapsed {
                         held.remove(&k);
@@ -1035,8 +1072,8 @@ fn context<'r>(now: i64, resolver: &'r StaticResolver, lifetime: &LifetimePolicy
     ctx
 }
 
-fn finish_get(g: PendingGet, resolver: &StaticResolver, lifetime: &LifetimePolicy) {
-    let ctx = context(now_s(), resolver, lifetime);
+fn finish_get(g: PendingGet, resolver: &StaticResolver, lifetime: &LifetimePolicy, now: i64) {
+    let ctx = context(now, resolver, lifetime);
     let returned = g.frames.len();
     // each record with the bundle it names, and the revocations of every bundle fetched (Hints Profile §4 step 2;
     // 2.0, spec-gap 232)

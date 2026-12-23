@@ -251,6 +251,8 @@ pub struct DiskStore {
     providers: MemoryStore,
     /// Whether [`RecordStore::put`] takes a hint the rules refuse ([`DiskStore::set_unchecked`]).
     unchecked: bool,
+    /// What [`RecordStore`]'s operations take as now.
+    clock: crate::node::Clock,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> String {
@@ -262,6 +264,12 @@ impl DiskStore {
     /// store opened without this refuses a bundle whose delegation lasts longer than D-Delegation.
     pub fn with_delegation_lifetime(mut self, lifetime: dsip_core::delegation::LifetimePolicy) -> DiskStore {
         self.lifetime = lifetime;
+        self
+    }
+
+    /// The same store going by `clock`.
+    pub(crate) fn with_clock(mut self, clock: crate::node::Clock) -> DiskStore {
+        self.clock = clock;
         self
     }
 
@@ -292,7 +300,7 @@ impl DiskStore {
             at: path.map(|p| p.display().to_string()).unwrap_or_else(|| "(memory)".into()),
             detail,
         })?;
-        Ok(DiskStore { db, resolver, lifetime: Default::default(), max_records, count, providers: MemoryStore::new(local), unchecked: false })
+        Ok(DiskStore { db, resolver, lifetime: Default::default(), max_records, count, providers: MemoryStore::new(local), unchecked: false, clock: Default::default() })
     }
 
     /// Test-only, for [`crate::node::Handle::put_raw`]: whether a value is stored that is no hint this store would take
@@ -710,15 +718,15 @@ impl RecordStore for DiskStore {
     /// Spec: DHT Hints Profile §4 — verified on the way out; one that no longer verifies is not returned. §3 — a
     /// bundle is returned when it hashes to its key and passes §2.1's check, while it is held.
     fn get(&self, k: &RecordKey) -> Option<Cow<'_, Record>> {
-        self.get_at(k, crate::node::now_s())
+        self.get_at(k, self.clock.now())
     }
 
     fn put(&mut self, r: Record) -> Result<()> {
-        self.put_at(r, crate::node::now_s())
+        self.put_at(r, self.clock.now())
     }
 
     fn remove(&mut self, k: &RecordKey) {
-        self.remove_at(k, crate::node::now_s())
+        self.remove_at(k, self.clock.now())
     }
 
     fn records(&self) -> Self::RecordsIter<'_> {
