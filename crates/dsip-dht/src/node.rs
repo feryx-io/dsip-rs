@@ -16,7 +16,8 @@
 //! and gives it ([`Handle::publish_bundle`]).
 //!
 //! Impl: records are re-announced every [`NodeConfig::republish_interval`]
-//! while unexpired so replication survives churn; re-*signing* before
+//! while unexpired so replication survives churn: a hint, with the bundle it names just before it, and no other bundle
+//! (a node keeps one that no hint names for 300 s, DHT Hints Profile §4, 2.0, spec-gap 244); re-*signing* before
 //! `expires_at` is the publisher's job (it holds the key), see the agent.
 //! Housekeeping — redialing known peers when the routing table is empty,
 //! ending bans, dropping expired records, saving peers and records — runs on
@@ -628,7 +629,7 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                                         names.dedup();
                                         let mut ask = vec![];
                                         for name in names {
-                                            match swarm.behaviour_mut().kad.store_mut().bundle(&name) {
+                                            match swarm.behaviour_mut().kad.store_mut().bundle(&name, now_s()) {
                                                 Some(b) => g.bundles.push(b),
                                                 None => ask.extend(bundle_key_of_name(&name)),
                                             }
@@ -708,12 +709,16 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                         }
                         let key = key_for(&h.subject);
                         let record = Record { key: RecordKey::new(&key), value: frame.clone().into_bytes(), publisher: None, expires: None };
-                        let _ = swarm.behaviour_mut().kad.store_mut().put(record.clone());
+                        let stored = swarm.behaviour_mut().kad.store_mut().put(record.clone());
+                        if stored.is_err() && h.credentials.as_deref().is_some_and(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, now_s()).is_none()) {
+                            // its bundle's time ended since the hint was verified a moment ago
+                            let _ = reply.send(Err(Error::CredentialsMissing));
+                            continue;
+                        }
                         swarm.behaviour_mut().kad.store_mut().set_held(&key, true);
                         held.insert(key.clone(), (frame.clone(), h.expires_at));
                         // DHT Hints Profile §3: the bundle is put before the hint that names it, and again with it
-                        if let Some(bundle) = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name)) {
-                            // a hint stored wants its bundle kept: storing the bundle again notes it
+                        if let Some(bundle) = h.credentials.as_deref().and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(name, now_s())) {
                             let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
                             let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
                         }
@@ -742,8 +747,10 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                     Some(Command::PutRaw(did, frame, reply)) => {
                         let key = key_for(&did);
                         let record = Record { key: RecordKey::new(&key), value: frame.into_bytes(), publisher: None, expires: None };
-                        let _ = swarm.behaviour_mut().kad.store_mut().put(record.clone());
-                        match swarm.behaviour_mut().kad.put_record(record, Quorum::All) {
+                        swarm.behaviour_mut().kad.store_mut().set_unchecked(true);
+                        let put = swarm.behaviour_mut().kad.put_record(record, Quorum::All); // which stores it here first
+                        swarm.behaviour_mut().kad.store_mut().set_unchecked(false);
+                        match put {
                             Ok(qid) => { puts.insert(qid, PendingPut { key: hex(&key), verdict: serde_json::json!({"raw": true}), reply }); }
                             Err(e) => { let _ = reply.send(Ok(PublishOutcome { key: hex(&key), acknowledged: 0, verdict: serde_json::json!({"raw": true, "stored_locally_only": e.to_string()}) })); }
                         }
@@ -767,10 +774,20 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                 },
                 _ = republish.tick() => {
                     let now = now_s();
+                    // a hint published here that a newer one has replaced since (another device of the identity, through
+                    // another node; §8.3) is this node's to publish no longer: putting it again would store it here in
+                    // the newer one's place. The paced pass re-announces the newer one.
+                    let replaced: Vec<Vec<u8>> = held.iter()
+                        .filter(|(key, (frame, _))| swarm.behaviour_mut().kad.store_mut().raw(key).as_deref() != Some(frame.as_bytes()))
+                        .map(|(key, _)| key.clone()).collect();
+                    for key in replaced {
+                        held.remove(&key);
+                        swarm.behaviour_mut().kad.store_mut().set_held(&key, false);
+                    }
                     for (key, (frame, exp)) in &held {
                         if *exp > now {
                             // DHT Hints Profile §3: a publisher puts the bundle again as it does its hints
-                            if let Some(bundle) = names_bundle(frame).and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(&name)) {
+                            if let Some(bundle) = names_bundle(frame).and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(&name, now)) {
                                 let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
                                 let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
                             }
@@ -805,8 +822,17 @@ pub async fn start(cfg: NodeConfig) -> Result<(Handle, PeerId)> {
                             stats.pruned += 1;
                             continue;
                         }
-                        if swarm.behaviour_mut().kad.store_mut().is_idle_bundle(&key, &value, now) {
-                            continue; // kept while wanted; it travels with a hint that names it
+                        if bundle_key(&value) == key {
+                            continue; // it is put with the hint that names it, and one no hint names is not re-announced
+                        }
+                        // DHT Hints Profile §3, §4 (2.0, spec-gap 244): the bundle just before the hint that names it, so
+                        // that a peer which has dropped it, or never had it, holds it when the hint comes
+                        let bundle = std::str::from_utf8(&value).ok().and_then(names_bundle)
+                            .and_then(|name| swarm.behaviour_mut().kad.store_mut().bundle(&name, now));
+                        if let Some(bundle) = bundle {
+                            let b = Record { key: RecordKey::new(&bundle_key(&bundle)), value: bundle, publisher: None, expires: None };
+                            let _ = swarm.behaviour_mut().kad.put_record(b, Quorum::All);
+                            stats.replicated += 1;
                         }
                         let record = Record { key: RecordKey::new(&key), value, publisher: None, expires: None };
                         let _ = swarm.behaviour_mut().kad.put_record(record, Quorum::All);
@@ -1041,5 +1067,171 @@ mod tests {
     fn loopback_only_peer_keeps_its_addresses() {
         let addrs = vec![ma("/ip4/127.0.0.1/tcp/4001")];
         assert_eq!(routable(addrs.clone()), addrs);
+    }
+
+    use crate::record::{bundle_bytes_with, bundle_name, hint_payload_with_id, sign_hint, Endpoint};
+    use dsip_core::keys::KeyPair;
+
+    /// A device of `identity` with its credential bundle.
+    fn device(identity: &KeyPair) -> (KeyPair, Vec<u8>) {
+        let (device, now) = (KeyPair::generate(), now_s());
+        let d = dsip_core::delegation::issue(identity, &identity.kid(), &identity.did(), &device.did(), &["dsip.signaling"], None, now - 7200, now + 86_400);
+        let bundle = bundle_bytes_with(&identity.did(), &[identity.record_b64(), device.record_b64()], Some(&d), None, &[]);
+        (device, bundle)
+    }
+
+    fn hint(identity: &KeyPair, (device, bundle): &(KeyPair, Vec<u8>), at: i64, ttl: i64) -> String {
+        let id = dsip_core::ulid::Ulid::generate_at(at as u64 * 1000);
+        let relay = [Endpoint::signaling("wss://relay.example/dsip")];
+        sign_hint(&hint_payload_with_id(&identity.did(), &identity.did(), &relay, at, ttl, Some(&bundle_name(bundle)), id.as_str()), device).frame()
+    }
+
+    fn rec(key: &[u8], value: &[u8]) -> Record {
+        Record { key: RecordKey::new(&key), value: value.to_vec(), publisher: None, expires: None }
+    }
+
+    fn open(path: &std::path::Path) -> DiskStore {
+        DiskStore::open(Some(path), PeerId::random(), StaticResolver::default(), 1000, 4 << 20).unwrap()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dsip-node-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A node on `db`, whose paced pass comes round every `republish_s`.
+    async fn node(db: &std::path::Path, bootstrap: Vec<Multiaddr>, republish_s: u64) -> Handle {
+        let cfg = NodeConfig {
+            records_db: Some(db.into()),
+            bootstrap,
+            republish_interval: Duration::from_secs(republish_s),
+            query_timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        start(cfg).await.unwrap().0
+    }
+
+    /// Stop a node and open its store: once the node's task has let go of it.
+    async fn stopped(h: Handle, db: &std::path::Path) -> DiskStore {
+        h.shutdown().await;
+        for _ in 0..100 {
+            if let Ok(s) = DiskStore::open(Some(db), PeerId::random(), StaticResolver::default(), 1000, 4 << 20) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the node did not let go of {}", db.display());
+    }
+
+    #[tokio::test]
+    async fn a_node_keeps_the_named_bundle_and_drops_the_others_by_their_time_across_a_restart() {
+        // DHT Hints Profile §4 (2.0, spec-gap 244)
+        let dir = scratch("keeps");
+        let db = dir.join("records.redb");
+        let (alice, now) = (KeyPair::generate(), now_s());
+        let devices: Vec<_> = (0..6).map(|_| device(&alice)).collect();
+        // the pass comes round once an hour here: nothing below waits for it
+        let h = node(&db, vec![], 3600).await;
+        h.publish_bundle(devices[0].1.clone()).await.unwrap();
+        h.publish(hint(&alice, &devices[0], now, 1800)).await.unwrap();
+        for d in &devices[1..] {
+            h.publish_bundle(d.1.clone()).await.unwrap();
+        }
+        assert_eq!(h.stats().await.unwrap().stored, 6, "the hint, its bundle, and four of the five others");
+        assert!(matches!(h.publish(hint(&alice, &devices[1], now + 1, 1800)).await, Err(Error::CredentialsMissing)), "the first of them went");
+        let got = h.get(alice.did()).await.unwrap();
+        assert_eq!(got.winner.and_then(|w| w.credentials), Some(bundle_name(&devices[0].1)), "the named one is served whatever came after");
+
+        // restarted, with what was put 299 s before now in the store, and what was put 300 s before
+        let mut s = stopped(h, &db).await;
+        let (bob, carol) = (KeyPair::generate(), KeyPair::generate());
+        let (b, c) = (device(&bob), device(&carol));
+        let now = now_s();
+        s.put_at(rec(&bundle_key(&b.1), &b.1), now - 295).unwrap();
+        s.put_at(rec(&bundle_key(&c.1), &c.1), now - 300).unwrap();
+        s.flush();
+        drop(s);
+        let h = node(&db, vec![], 3600).await;
+        assert!(h.get(alice.did()).await.unwrap().winner.is_some(), "still served");
+        assert!(matches!(h.publish(hint(&carol, &c, now, 1800)).await, Err(Error::CredentialsMissing)), "its time ended: not used");
+        assert_eq!(h.stats().await.unwrap().stored, 8, "though it is on disk until the pass");
+        h.publish(hint(&bob, &b, now, 2)).await.expect("within its time: the hint names it");
+        assert!(h.get(bob.did()).await.unwrap().winner.is_some());
+        // the hint expires: the bundle is provisional from then, though it was put 300 s ago by now
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(h.get(bob.did()).await.unwrap().winner.is_none());
+        h.publish(hint(&bob, &b, now_s(), 1800)).await.expect("the next hint finds its bundle");
+        // carol's publisher does what one does at 424
+        h.publish_bundle(c.1.clone()).await.unwrap();
+        h.publish(hint(&carol, &c, now_s(), 1800)).await.unwrap();
+        h.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_paced_pass_deletes_what_is_past_its_time() {
+        let dir = scratch("pass");
+        let db = dir.join("records.redb");
+        let (alice, bob, carol, now) = (KeyPair::generate(), KeyPair::generate(), KeyPair::generate(), now_s());
+        let (a, b, late) = (device(&alice), device(&bob), device(&carol));
+        {
+            let mut s = open(&db);
+            for d in [&a.1, &late.1] {
+                s.put_at(rec(&bundle_key(d), d), now - 3000).unwrap();
+            }
+            s.put_at(rec(&key_for(&alice.did()), hint(&alice, &a, now - 3000, 3600).as_bytes()), now - 3000).unwrap();
+            s.put_at(rec(&bundle_key(&b.1), &b.1), now).unwrap();
+            s.flush();
+            assert_eq!(s.len(), 4);
+        }
+        let h = node(&db, vec![], 2).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let stats = h.stats().await.unwrap();
+        let s = stopped(h, &db).await;
+        let held = |s: &DiskStore, d: &(KeyPair, Vec<u8>)| s.raw(&bundle_key(&d.1)).is_some();
+        assert_eq!((held(&s, &a), held(&s, &b), held(&s, &late)), (true, true, false), "{stats:?}");
+        assert_eq!((stats.stored, stats.pruned), (3, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_hint_reaches_a_peer_that_lacks_its_bundle_and_a_replaced_hint_is_not_put_again() {
+        // §4 step 1: the bundle is obtained from the overlay. Two devices of one identity publish in turn, each
+        // through its own node
+        let dir = scratch("turns");
+        let (da, db) = (dir.join("a.redb"), dir.join("b.redb"));
+        let (alice, now) = (KeyPair::generate(), now_s());
+        let (one, two) = (device(&alice), device(&alice));
+        {
+            // b held the first device's bundle, and its time is over
+            let mut s = open(&db);
+            s.put_at(rec(&bundle_key(&one.1), &one.1), now - 400).unwrap();
+            s.flush();
+        }
+        let a = node(&da, vec![], 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = node(&db, a.addrs().await.unwrap(), 2).await;
+        for _ in 0..50 {
+            if a.stats().await.unwrap().routing_peers > 0 && b.stats().await.unwrap().routing_peers > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        a.publish_bundle(one.1.clone()).await.unwrap();
+        a.publish(hint(&alice, &one, now, 1800)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        b.publish_bundle(two.1.clone()).await.unwrap();
+        b.publish(hint(&alice, &two, now + 1, 1800)).await.unwrap();
+        // both nodes re-announce several times over
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for (h, path) in [(a, &da), (b, &db)] {
+            let s = stopped(h, path).await;
+            let held = s.get_at(&RecordKey::new(&key_for(&alice.did())), now_s()).expect("a hint that verifies").value.clone();
+            assert_eq!(names_bundle(&String::from_utf8_lossy(&held)), Some(bundle_name(&two.1)), "the newer hint is held in {}", path.display());
+            assert_eq!(s.bundles_of(&alice.did(), now_s()).len(), 2, "its bundle, and the other device's within its 300 s");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

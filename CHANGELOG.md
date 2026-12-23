@@ -9,6 +9,29 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **Which credential bundles a hints node keeps** (DHT Hints Profile §4, DSIP spec-gap 244). The bundle that the held,
+  unexpired hint of a subject names is kept, whatever else arrives. One that no held hint names is kept 300 s from when
+  it was put or stopped being named; there are at most four of those a subject, and a fifth takes the place of the one
+  unnamed longest. Before, a node kept a bundle at least an hour after it was last stored and four a subject in all, and
+  a fifth could take the place of the named one. Putting a bundle again no longer extends its time.
+  - What is due is judged by time: a bundle past its time is not returned and no hint is verified with it, also before
+    the paced pass deletes it. A hint that has expired or whose bundle is not held is not stored.
+  - A publisher that posts the bundle and the hint again at `424` needs no change; every client and waker here does,
+    and those of `v2026.12.20` do.
+  - The paced pass puts a held hint's bundle just before the hint, so that a peer which dropped it holds it when the
+    hint comes; before, the two went out at different times in the pass (Impl). A hint published through a node and
+    since replaced there by a newer one is no longer put again by it, which put the older one back in its own store.
+  - A bundle's revocations are verified when it is stored if a hint of its subject is held, so they are kept even when
+    no hint of the subject is verified before the bundle goes (Hints Profile §4 step 2; Impl).
+  - Store: a new table, `bundle-state`, holds the order of puts and the times; `bundles` stays as it was. A store
+    written by an earlier release opens as it is, without a pass over it: the bundle its held hint names is named, and
+    any other counts from when that release last stored it, so those older than 300 s are gone at once. An earlier release
+    opens a store this one wrote and keeps what this one would. A record held already is no longer written again, and a
+    record and its bundles' times are one transaction rather than two.
+  - `dsip-dht`: new module `bundles` (`SubjectBundles`, `T_BUNDLE_S`, `MAX_PROVISIONAL_BUNDLES`), which the store and the
+    conformance runner both use. `DiskStore::bundle` and `bundles_of` take the time. `store::MAX_BUNDLES_PER_SUBJECT`,
+    `store::BUNDLE_GRACE_S` and `DiskStore::is_idle_bundle` are gone, and `DiskStore` no longer implements `HeldBundles`.
+  - `spec/` moves to the DSIP commit with the spec-gap 244 vectors (3,161).
 - **Ending a waker's permission at the gateway** (Wake Profile W§5.3, W§9, DSIP spec-gap 243). A device sends the push
   gateway `wake-revoke`, signed by the handle's wake key, for one waker of the handle or for every one. From then, and
   for W-Registration (30 days) after it came, the gateway answers that waker's wakes for the handle

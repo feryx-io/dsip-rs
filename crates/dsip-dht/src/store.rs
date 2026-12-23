@@ -13,16 +13,24 @@
 //!
 //! Credential bundles (DHT Hints Profile §2.1, §3) are records of the same store: a bundle is the value whose
 //! `sha2-256` multihash is its key, and a hint's key is its subject's, so the two cannot be mistaken. A hint is
-//! verified with the bundle the store holds under the name the hint gives. Spec: DHT Hints Profile §4 — a node keeps
-//! a bundle for as long as it holds an unexpired hint that names it, and holds at most [`MAX_BUNDLES_PER_SUBJECT`]
-//! for one subject, dropping the one named by the oldest hint.
+//! verified with the bundle the store holds under the name the hint gives.
+//!
+//! Spec: DHT Hints Profile §4 "Which bundles a node keeps" (2.0, spec-gap 244) — the bundle the held, unexpired hint
+//! names is kept; any other is provisional, for 300 s and at most four a subject. [`crate::bundles`] decides, and the
+//! store keeps what it decides from: with each record it stores or removes it brings the subject's bundles up to date,
+//! in the same transaction. A bundle past its time is not held, whenever the paced pass gets to deleting it: it is not
+//! returned, no hint is verified with it, and putting it again puts it anew.
+//! Impl: the `bundles` table keeps, per subject and bundle, the time until which the bundle is wanted, which is all an
+//! earlier release (`v2026.12.20`) kept and all it reads; `bundle-state` beside it keeps the order of puts, since when
+//! the bundle is provisional, and the expiry of the hint that names it. A `bundles` entry without a `bundle-state` that
+//! agrees with it was written by such a release: the bundle is named when the held hint names it, and otherwise
+//! provisional since that release last stored it (an hour before the entry's time). So a store moves to this release
+//! and back without a conversion, and no pass over it is needed at start.
 //! Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — the revocations in every bundle held for a subject count
 //! when a hint of that subject is verified, and the ones verified are kept (the `revocations` table) for as long as
 //! a hint of the subject is held, so they outlast the bundle that brought them.
-//! Impl: the `bundles` table keeps, per subject and bundle, the time until which the bundle is wanted: the latest
-//! `expires_at` of a stored hint that named it, and at least [`BUNDLE_GRACE_S`] after it was last stored, since a
-//! publisher puts a bundle before the first hint that names it (§3) and a waker's next scheduled hint may follow the
-//! last one's expiry (spec-gap 205 leaves that time open). The paced pass deletes a bundle past that time.
+//! Impl: a bundle that carries revocations has them verified when it is stored, if a hint of its subject is held:
+//! a provisional bundle may be gone before a hint of the subject is next verified.
 //!
 //! Values are the hint's frame and nothing else, stored deflated behind a one-byte format tag: a
 //! browser's device-signed hint is about 2.2 KB, which redb's 4 KB pages hold one to a page; deflated (about 1.4 KB)
@@ -47,6 +55,7 @@ use libp2p::PeerId;
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use sha2::{Digest, Sha256};
 
+use crate::bundles::{Kept, SubjectBundles};
 use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, evaluate_held, key_for, Evaluation, HeldBundles};
 
 /// (key, frame) pairs read from the store.
@@ -57,35 +66,96 @@ const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
 /// keys of the records this node publishes itself (posted to it, re-announced on its republish interval).
 const HELD: TableDefinition<&[u8], ()> = TableDefinition::new("held");
 
-/// (subject's key ‖ bundle's key) → the time until which the bundle is wanted.
+/// (subject's key ‖ bundle's key) → the time until which the bundle is wanted ([`Kept::wanted_until`]).
 const BUNDLES: TableDefinition<&[u8], i64> = TableDefinition::new("bundles");
+
+/// The same key → [`Kept`]'s `since`, `order` and `named_until`; see the module documentation.
+const BUNDLE_STATE: TableDefinition<&[u8], (i64, u64, Option<i64>)> = TableDefinition::new("bundle-state");
+
+/// How long past its last store an earlier release (`v2026.12.20`) wanted a bundle.
+const EARLIER_GRACE_S: i64 = 3600;
 
 /// (subject's key ‖ SHA-256 of the record's frame) → a `delegation-revocation` of the subject, as its frame: the
 /// ones this node verified in the bundles held for the subject, kept while a hint of the subject is held.
 const REVOCATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("revocations");
 
 /// The most revocations a node keeps for one subject. Impl: the profile sets no number; two bundles' worth for
-/// each of the bundles a subject may have here. Past it the one with the earliest `revoked_at` goes.
+/// each of the provisional bundles a subject may have here. Past it the one with the earliest `revoked_at` goes.
 pub const MAX_REVOCATIONS_PER_SUBJECT: usize = 8;
 
-/// The most credential bundles a node holds for one subject.
-///
-/// Spec: DHT Hints Profile §4.
-pub const MAX_BUNDLES_PER_SUBJECT: usize = 4;
+/// What the store holds at a time: a bundle past its time is not among them, deleted or not.
+struct HeldAt<'s>(&'s DiskStore, i64);
 
-/// How long a bundle is kept after it was last stored, when no unexpired hint names it: one hint lifetime.
-///
-/// Impl: see the module documentation (spec-gap 205 leaves the time open).
-pub const BUNDLE_GRACE_S: i64 = dsip_core::HINT_MAX_VALIDITY_S;
-
-impl HeldBundles for DiskStore {
+impl HeldBundles for HeldAt<'_> {
     fn named(&self, name: &str) -> Option<Vec<u8>> {
-        self.bundle(name)
+        self.0.bundle(name, self.1)
     }
 
     fn of_subject(&self, subject: &str) -> Vec<Vec<u8>> {
-        self.bundles_of(subject)
+        self.0.bundles_of(subject, self.1)
     }
+}
+
+/// The bundles held for the subject whose key is `prefix`, as the tables have them (not brought up to any time), and
+/// whether an entry was an earlier release's.
+///
+/// Impl: see the module documentation for how such an entry is read.
+fn load(
+    bundles: &impl ReadableTable<&'static [u8], i64>,
+    state: &impl ReadableTable<&'static [u8], (i64, u64, Option<i64>)>,
+    records: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    prefix: &[u8],
+) -> std::result::Result<(SubjectBundles, bool), redb::Error> {
+    let mut rows: Vec<(Vec<u8>, i64, Option<Kept>)> = vec![];
+    for item in bundles.range::<&[u8]>(prefix..)? {
+        let (k, until) = item?;
+        let Some(bundle) = k.value().strip_prefix(prefix) else { break };
+        let kept = state.get(k.value())?.map(|v| {
+            let (since, order, named_until) = v.value();
+            Kept { bundle: bundle.to_vec(), order, since, named_until }
+        });
+        rows.push((bundle.to_vec(), until.value(), kept.filter(|k| k.wanted_until() == until.value())));
+    }
+    let earlier = rows.iter().any(|(_, _, kept)| kept.is_none());
+    if !earlier {
+        return Ok((SubjectBundles::from_kept(rows.into_iter().filter_map(|(_, _, kept)| kept).collect()), false));
+    }
+    // the held hint says which one is named, also of the entries that agree: the earlier release may have moved the name
+    let named = records.get(prefix)?.and_then(|v| decode(v.value())).and_then(|v| hint_names(&v)).and_then(|h| Some((h.bundle?, h.expires_at)));
+    let kept = rows.into_iter().map(|(bundle, until, kept)| {
+        let named_until = named.as_ref().filter(|(b, _)| *b == bundle).map(|(_, expires_at)| *expires_at);
+        match kept {
+            Some(k) if k.named_until.is_some() == named_until.is_some() => k,
+            _ => Kept { bundle, order: 0, since: until.saturating_sub(EARLIER_GRACE_S), named_until },
+        }
+    });
+    Ok((SubjectBundles::from_kept(kept.collect()), true))
+}
+
+/// Bring the tables from the state [`load`] gave (`before`) to `after`; `all` writes every entry, changed or not.
+/// A bundle that is gone goes with its record: returns how many records went.
+fn save(
+    bundles: &mut redb::Table<&'static [u8], i64>,
+    state: &mut redb::Table<&'static [u8], (i64, u64, Option<i64>)>,
+    records: &mut redb::Table<&'static [u8], &'static [u8]>,
+    prefix: &[u8],
+    before: &SubjectBundles,
+    after: &SubjectBundles,
+    all: bool,
+) -> std::result::Result<usize, redb::Error> {
+    let mut gone = 0;
+    for k in before.kept().iter().filter(|k| !after.holds(&k.bundle)) {
+        let index = [prefix, &k.bundle].concat();
+        bundles.remove(index.as_slice())?;
+        state.remove(index.as_slice())?;
+        gone += usize::from(records.remove(k.bundle.as_slice())?.is_some());
+    }
+    for k in after.kept().iter().filter(|k| all || !before.kept().contains(k)) {
+        let index = [prefix, &k.bundle].concat();
+        bundles.insert(index.as_slice(), k.wanted_until())?;
+        state.insert(index.as_slice(), (k.since, k.order, k.named_until))?;
+    }
+    Ok(gone)
 }
 
 /// The subject a hint frame's payload names, unchecked.
@@ -100,11 +170,26 @@ fn bundle_subject(bundle: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(bundle).ok()?.get("subject")?.as_str().map(String::from)
 }
 
-/// `(subject, credentials, expires_at)` of a hint's frame, unchecked: the node verified it before storing it.
-fn hint_names(frame: &[u8]) -> Option<(String, String, i64)> {
-    let env = dsip_core::envelope::Envelope::from_frame(std::str::from_utf8(frame).ok()?).ok()?;
+/// What a hint's frame names.
+struct HintNames {
+    subject: String,
+    /// Whether it names a bundle at all: a `did:web` subject's hint signed by a key of its document need not.
+    names: bool,
+    /// The overlay key of the bundle it names; `None` also when the name is not one.
+    bundle: Option<Vec<u8>>,
+    expires_at: i64,
+}
+
+/// What a hint's frame names, unchecked: the node verified it before storing it.
+fn hint_names(frame: &[u8]) -> Option<HintNames> {
+    let env = Envelope::from_frame(std::str::from_utf8(frame).ok()?).ok()?;
     let p: serde_json::Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
-    Some((p["subject"].as_str()?.to_string(), p["credentials"].as_str()?.to_string(), p["expires_at"].as_i64()?))
+    Some(HintNames {
+        subject: p["subject"].as_str()?.to_string(),
+        names: p.get("credentials").is_some(),
+        bundle: p["credentials"].as_str().and_then(bundle_key_of_name),
+        expires_at: p["expires_at"].as_i64()?,
+    })
 }
 
 /// Records read per batch when walking the store.
@@ -164,6 +249,8 @@ pub struct DiskStore {
     max_records: usize,
     count: usize,
     providers: MemoryStore,
+    /// Whether [`RecordStore::put`] takes a hint the rules refuse ([`DiskStore::set_unchecked`]).
+    unchecked: bool,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> String {
@@ -194,6 +281,7 @@ impl DiskStore {
                 let t = w.open_table(RECORDS).map_err(db_err)?;
                 w.open_table(HELD).map_err(db_err)?;
                 w.open_table(BUNDLES).map_err(db_err)?;
+                w.open_table(BUNDLE_STATE).map_err(db_err)?;
                 w.open_table(REVOCATIONS).map_err(db_err)?;
                 t.len().map_err(db_err)? as usize
             };
@@ -204,7 +292,13 @@ impl DiskStore {
             at: path.map(|p| p.display().to_string()).unwrap_or_else(|| "(memory)".into()),
             detail,
         })?;
-        Ok(DiskStore { db, resolver, lifetime: Default::default(), max_records, count, providers: MemoryStore::new(local) })
+        Ok(DiskStore { db, resolver, lifetime: Default::default(), max_records, count, providers: MemoryStore::new(local), unchecked: false })
+    }
+
+    /// Test-only, for [`crate::node::Handle::put_raw`]: whether a value is stored that is no hint this store would take
+    /// (one that has expired, or whose bundle is not held). It names no bundle.
+    pub(crate) fn set_unchecked(&mut self, unchecked: bool) {
+        self.unchecked = unchecked;
     }
 
     /// Records held.
@@ -253,34 +347,41 @@ impl DiskStore {
         t.get(key).ok().flatten().and_then(|v| decode(v.value()))
     }
 
-    /// The credential bundle named `name` (a hint's `credentials`), if held: bytes that hash to that name.
+    /// The credential bundle named `name` (a hint's `credentials`), if held at `now`: bytes that hash to that name.
     ///
-    /// Spec: DHT Hints Profile §2.1, §4 step 1.
-    pub fn bundle(&self, name: &str) -> Option<Vec<u8>> {
+    /// Spec: DHT Hints Profile §2.1, §4 step 1; "Which bundles a node keeps" (2.0, spec-gap 244).
+    pub fn bundle(&self, name: &str, now: i64) -> Option<Vec<u8>> {
         let key = bundle_key_of_name(name)?;
-        self.raw(&key).filter(|b| bundle_key(b) == key)
+        self.raw(&key).filter(|b| bundle_key(b) == key && self.holds_bundle(&key, b, now))
     }
 
-    /// The credential bundles held for `subject`, at most [`MAX_BUNDLES_PER_SUBJECT`].
+    /// The credential bundles held for `subject` at `now`: the one its hint names and at most
+    /// [`crate::bundles::MAX_PROVISIONAL_BUNDLES`] more.
     ///
     /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — the revocations of every bundle a node holds for a
     /// subject count when a hint of that subject is verified.
-    pub fn bundles_of(&self, subject: &str) -> Vec<Vec<u8>> {
-        let prefix = key_for(subject);
-        let read = || -> std::result::Result<Vec<Vec<u8>>, redb::Error> {
+    pub fn bundles_of(&self, subject: &str, now: i64) -> Vec<Vec<u8>> {
+        let held = self.held_at(&key_for(subject), now);
+        held.kept().iter().filter_map(|k| self.raw(&k.bundle).filter(|b| bundle_key(b) == k.bundle)).collect()
+    }
+
+    /// The bundles held at `now` for the subject whose key is `prefix`.
+    fn held_at(&self, prefix: &[u8], now: i64) -> SubjectBundles {
+        let read = || -> std::result::Result<SubjectBundles, redb::Error> {
             let r = self.db.begin_read()?;
-            let t = r.open_table(BUNDLES)?;
-            let mut keys = vec![];
-            for item in t.range::<&[u8]>(prefix.as_slice()..)? {
-                let (k, _) = item?;
-                if !k.value().starts_with(&prefix) {
-                    break;
-                }
-                keys.push(k.value()[prefix.len()..].to_vec());
-            }
-            Ok(keys)
+            Ok(load(&r.open_table(BUNDLES)?, &r.open_table(BUNDLE_STATE)?, &r.open_table(RECORDS)?, prefix)?.0)
         };
-        read().unwrap_or_default().into_iter().filter_map(|k| self.raw(&k).filter(|b| bundle_key(b) == k)).collect()
+        let mut held = read().unwrap_or_else(|e| {
+            tracing::warn!("record store: reading a subject's bundles failed: {e}");
+            SubjectBundles::default()
+        });
+        held.settle(now);
+        held
+    }
+
+    /// Whether the bundle `value` under `key` is held at `now`.
+    fn holds_bundle(&self, key: &[u8], value: &[u8], now: i64) -> bool {
+        bundle_subject(value).is_some_and(|subject| self.held_at(&key_for(&subject), now).holds(key))
     }
 
     /// The revocations of `subject` this node keeps: those it verified in the bundles it held for the subject.
@@ -357,10 +458,10 @@ impl DiskStore {
     ///
     /// Spec: DHT Hints Profile §4 (step 2: 2.0, spec-gap 232).
     pub fn evaluate(&self, frame: &str, ctx: &Context, existing: Option<&Envelope>) -> Evaluation {
-        let Some(subject) = hint_subject(frame.as_bytes()) else { return evaluate_held(frame, ctx, existing, self) };
+        let Some(subject) = hint_subject(frame.as_bytes()) else { return evaluate_held(frame, ctx, existing, &HeldAt(self, ctx.now)) };
         let kept = self.revocations_of(&subject);
         let ev = if kept.is_empty() {
-            evaluate_held(frame, ctx, existing, self)
+            evaluate_held(frame, ctx, existing, &HeldAt(self, ctx.now))
         } else {
             // the node's own held revocations are verified with the records the hint is verified with
             let with = Context {
@@ -375,7 +476,7 @@ impl DiskStore {
                 router: ctx.router,
                 delegation_lifetime: ctx.delegation_lifetime.clone(),
             };
-            evaluate_held(frame, &with, existing, self)
+            evaluate_held(frame, &with, existing, &HeldAt(self, ctx.now))
         };
         if !ev.revocations.is_empty() && (ev.hint.is_some() || self.raw(&key_for(&subject)).is_some()) {
             self.keep_revocations(&subject, &ev.revocations);
@@ -384,96 +485,165 @@ impl DiskStore {
     }
 
     /// Whether the value held under `key` still verifies at `ctx.now`: a hint with its bundle, unexpired; a bundle
-    /// by its hash and its §2.1 check, while it is wanted (see the module documentation).
+    /// by its hash and its §2.1 check, while it is held (see the module documentation).
     ///
     /// Spec: DHT Hints Profile §4.
     pub fn verifies(&self, key: &[u8], value: &[u8], ctx: &Context) -> bool {
         if bundle_key(value) == key {
-            return check_bundle_alone(value, ctx).is_ok() && self.bundle_wanted(key, value, ctx.now);
+            return check_bundle_alone(value, ctx).is_ok() && self.holds_bundle(key, value, ctx.now);
         }
         std::str::from_utf8(value).is_ok_and(|frame| self.evaluate(frame, ctx, None).hint.is_some_and(|h| key_for(&h.subject) == key))
     }
 
-    /// Whether `value` under `key` is a bundle that the unexpired hint held for its subject does not name: such a
-    /// bundle is kept while it is wanted, and not re-announced.
-    ///
-    /// Impl: a node that re-announced every bundle it holds would renew it at its peers, and they at it, for ever;
-    /// a bundle travels with the hints that name it (DHT Hints Profile §3: a publisher puts it again as it does its
-    /// hints).
-    pub fn is_idle_bundle(&self, key: &[u8], value: &[u8], now: i64) -> bool {
-        if bundle_key(value) != key {
-            return false;
-        }
-        let named = bundle_subject(value)
-            .and_then(|subject| self.raw(&key_for(&subject)))
-            .and_then(|hint| hint_names(&hint))
-            .is_some_and(|(_, name, expires_at)| expires_at > now && bundle_key_of_name(&name).as_deref() == Some(key));
-        !named
-    }
-
-    /// Whether the bundle `value` under `key` is still wanted at `now`.
-    fn bundle_wanted(&self, key: &[u8], value: &[u8], now: i64) -> bool {
-        let Some(subject) = bundle_subject(value) else { return false };
-        let index = [key_for(&subject).as_slice(), key].concat();
-        let read = || -> std::result::Result<Option<i64>, redb::Error> {
-            let r = self.db.begin_read()?;
-            Ok(r.open_table(BUNDLES)?.get(index.as_slice())?.map(|v| v.value()))
-        };
-        read().ok().flatten().is_some_and(|until| until > now)
-    }
-
-    /// Note in the bundle index what storing `value` under `key` means: a bundle is wanted for [`BUNDLE_GRACE_S`]
-    /// more, and the bundle a hint names until that hint expires. The bundles a subject has past
-    /// [`MAX_BUNDLES_PER_SUBJECT`] are dropped, the one wanted least long first (the one named by the oldest hint).
-    ///
-    /// Spec: DHT Hints Profile §4.
-    fn note_bundle(&mut self, key: &[u8], value: &[u8]) {
-        let (subject, bundle, until) = if bundle_key(value) == key {
-            let Some(subject) = bundle_subject(value) else { return };
-            (subject, key.to_vec(), crate::node::now_s() + BUNDLE_GRACE_S)
+    /// [`RecordStore::get`], at `now`.
+    pub(crate) fn get_at(&self, k: &RecordKey, now: i64) -> Option<Cow<'_, Record>> {
+        let value = self.raw(k.as_ref())?;
+        let ctx = self.context(now);
+        if bundle_key(&value) == k.as_ref() {
+            check_bundle_alone(&value, &ctx).ok()?;
+            if !self.holds_bundle(k.as_ref(), &value, now) {
+                return None;
+            }
         } else {
-            let Some((subject, name, expires_at)) = hint_names(value) else { return };
-            let Some(bundle) = bundle_key_of_name(&name) else { return };
-            (subject, bundle, expires_at)
-        };
-        let prefix = key_for(&subject);
-        let index = [prefix.as_slice(), bundle.as_slice()].concat();
-        let write = |db: &Database| -> std::result::Result<Vec<Vec<u8>>, redb::Error> {
-            let mut w = db.begin_write()?;
+            self.evaluate(&String::from_utf8_lossy(&value), &ctx, None).hint?;
+        }
+        Some(Cow::Owned(Record { key: k.clone(), value, publisher: None, expires: None }))
+    }
+
+    fn context(&self, now: i64) -> Context<'_> {
+        let mut ctx = Context::new(now, &self.resolver);
+        ctx.delegation_lifetime = self.lifetime.clone();
+        ctx
+    }
+
+    /// [`RecordStore::put`], at `now`: the record, and what storing it means for the bundles of its subject, in one
+    /// transaction. A hint that has expired or whose bundle is not held is not stored. What is held already and
+    /// changes nothing is not written.
+    ///
+    /// Spec: DHT Hints Profile §4 (step 1; "Which bundles a node keeps", 2.0, spec-gap 244).
+    pub(crate) fn put_at(&mut self, r: Record, now: i64) -> Result<()> {
+        if r.value.len() >= MAX_VALUE_BYTES {
+            return Err(Error::ValueTooLarge);
+        }
+        let key = r.key.as_ref();
+        let bundle_of = (bundle_key(&r.value) == key).then(|| bundle_subject(&r.value)).flatten();
+        let prefix = bundle_of.as_deref().map_or_else(|| key.to_vec(), key_for);
+        let hint = if bundle_of.is_none() { hint_names(&r.value).filter(|h| key_for(&h.subject) == key) } else { None };
+        // whether the key is new, and how many records went to make room
+        let write = || -> std::result::Result<Result<(bool, usize)>, redb::Error> {
+            let mut w = self.db.begin_write()?;
             w.set_durability(Durability::None);
-            let mut dropped = vec![];
-            {
-                let mut t = w.open_table(BUNDLES)?;
-                let held = t.get(index.as_slice())?.map(|v| v.value());
-                t.insert(index.as_slice(), held.map_or(until, |h| h.max(until)))?;
-                let mut of: Vec<(i64, Vec<u8>)> = vec![];
-                for item in t.range::<&[u8]>(prefix.as_slice()..)? {
-                    let (k, v) = item?;
-                    if !k.value().starts_with(&prefix) {
-                        break;
-                    }
-                    // the one being noted stays: it is the newest, whatever its time says
-                    if k.value() != index.as_slice() {
-                        of.push((v.value(), k.value().to_vec()));
+            let done = {
+                let (mut bundles, mut state, mut records) = (w.open_table(BUNDLES)?, w.open_table(BUNDLE_STATE)?, w.open_table(RECORDS)?);
+                let held = records.get(key)?.map(|v| decode(v.value()));
+                if held.is_none() && self.count >= self.max_records {
+                    return Ok(Err(Error::MaxRecords));
+                }
+                let (before, earlier) = load(&bundles, &state, &records, &prefix)?;
+                let mut after = before.clone();
+                if bundle_of.is_some() {
+                    after.put(key, now);
+                } else {
+                    let stored = match &hint {
+                        // a name that is none is a bundle nobody holds
+                        Some(h) => after.put_hint(h.names.then(|| h.bundle.as_deref().unwrap_or_default()), h.expires_at, now),
+                        None => false,
+                    };
+                    if !stored {
+                        if hint.is_some() && !self.unchecked {
+                            tracing::debug!("record store: a hint that has expired or whose bundle is not held is not stored");
+                            return Ok(Err(Error::MaxRecords)); // libp2p has no nearer refusal
+                        }
+                        after.drop_hint(now);
                     }
                 }
-                of.sort();
-                while of.len() >= MAX_BUNDLES_PER_SUBJECT {
-                    let (_, k) = of.remove(0);
-                    t.remove(k.as_slice())?;
-                    dropped.push(k[prefix.len()..].to_vec());
+                let same = held.as_ref().is_some_and(|v| v.as_deref() == Some(r.value.as_slice()));
+                if same && after == before {
+                    return Ok(Ok((false, 0)));
                 }
-            }
+                let gone = save(&mut bundles, &mut state, &mut records, &prefix, &before, &after, earlier)?;
+                if !same {
+                    records.insert(key, encode(&r.value).as_slice())?;
+                }
+                (held.is_none(), gone)
+            };
             w.commit()?;
-            Ok(dropped)
+            Ok(Ok(done))
         };
-        match write(&self.db) {
-            Ok(dropped) => {
-                for k in dropped {
-                    self.remove(&RecordKey::new(&k));
+        match write() {
+            Ok(Ok((new, gone))) => {
+                self.count = (self.count + usize::from(new)).saturating_sub(gone);
+                if new && bundle_of.is_some() {
+                    self.keep_revocations_of(&prefix, &r.value, now);
                 }
+                Ok(())
             }
-            Err(e) => tracing::warn!("record store: noting a bundle failed: {e}"),
+            Ok(Err(e)) => Err(e),
+            Err(e) => {
+                tracing::warn!("record store: storing a record failed: {e}");
+                Err(Error::MaxRecords)
+            }
+        }
+    }
+
+    /// Verify and keep the revocations the bundle `value` brought, when a hint of its subject (whose key is `subject`)
+    /// is held: [`DiskStore::evaluate`] keeps what it verifies.
+    ///
+    /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232). Impl: see the module documentation.
+    fn keep_revocations_of(&self, subject: &[u8], value: &[u8], now: i64) {
+        let carries = serde_json::from_slice::<serde_json::Value>(value).is_ok_and(|b| b["revocations"].as_array().is_some_and(|r| !r.is_empty()));
+        if let Some(hint) = carries.then(|| self.raw(subject)).flatten() {
+            self.evaluate(&String::from_utf8_lossy(&hint), &self.context(now), None);
+        }
+    }
+
+    /// [`RecordStore::remove`], at `now`: a bundle leaves its subject's, and the bundle a removed hint named is
+    /// provisional from then.
+    ///
+    /// Spec: DHT Hints Profile §4 "Which bundles a node keeps" (2.0, spec-gap 244).
+    pub(crate) fn remove_at(&mut self, k: &RecordKey, now: i64) {
+        let key = k.as_ref();
+        let write = || -> std::result::Result<usize, redb::Error> {
+            let mut w = self.db.begin_write()?;
+            w.set_durability(Durability::None);
+            let gone = {
+                let mut records = w.open_table(RECORDS)?;
+                let Some(removed) = records.get(key)?.map(|v| decode(v.value()).unwrap_or_default()) else { return Ok(0) };
+                w.open_table(HELD)?.remove(key)?;
+                let bundle_of = (bundle_key(&removed) == key).then(|| bundle_subject(&removed)).flatten();
+                let prefix = bundle_of.as_deref().map_or_else(|| key.to_vec(), key_for);
+                let (mut bundles, mut state) = (w.open_table(BUNDLES)?, w.open_table(BUNDLE_STATE)?);
+                let (before, earlier) = load(&bundles, &state, &records, &prefix)?;
+                let mut after = before.clone();
+                if bundle_of.is_some() {
+                    after.remove(key, now);
+                } else {
+                    after.drop_hint(now);
+                    // the revocations kept of its subject go with it (Hints Profile §4 step 2: kept for as long as a
+                    // hint of the subject is held). The index begins with the hint's own key.
+                    let mut t = w.open_table(REVOCATIONS)?;
+                    let mut kept = vec![];
+                    for item in t.range::<&[u8]>(key..)? {
+                        let (k, _) = item?;
+                        if !k.value().starts_with(key) {
+                            break;
+                        }
+                        kept.push(k.value().to_vec());
+                    }
+                    for k in kept {
+                        t.remove(k.as_slice())?;
+                    }
+                }
+                let gone = save(&mut bundles, &mut state, &mut records, &prefix, &before, &after, earlier)?;
+                let own = records.remove(key)?.is_some();
+                gone + usize::from(own)
+            };
+            w.commit()?;
+            Ok(gone)
+        };
+        match write() {
+            Ok(gone) => self.count = self.count.saturating_sub(gone),
+            Err(e) => tracing::warn!("record store: removing a record failed: {e}"),
         }
     }
 
@@ -538,91 +708,17 @@ impl RecordStore for DiskStore {
     type ProvidedIter<'a> = <MemoryStore as RecordStore>::ProvidedIter<'a>;
 
     /// Spec: DHT Hints Profile §4 — verified on the way out; one that no longer verifies is not returned. §3 — a
-    /// bundle is returned when it hashes to its key and passes §2.1's check.
+    /// bundle is returned when it hashes to its key and passes §2.1's check, while it is held.
     fn get(&self, k: &RecordKey) -> Option<Cow<'_, Record>> {
-        let value = self.raw(k.as_ref())?;
-        let mut ctx = Context::new(crate::node::now_s(), &self.resolver);
-        ctx.delegation_lifetime = self.lifetime.clone();
-        if bundle_key(&value) == k.as_ref() {
-            check_bundle_alone(&value, &ctx).ok()?;
-        } else {
-            self.evaluate(&String::from_utf8_lossy(&value), &ctx, None).hint?;
-        }
-        Some(Cow::Owned(Record { key: k.clone(), value, publisher: None, expires: None }))
+        self.get_at(k, crate::node::now_s())
     }
 
     fn put(&mut self, r: Record) -> Result<()> {
-        if r.value.len() >= MAX_VALUE_BYTES {
-            return Err(Error::ValueTooLarge);
-        }
-        let key = r.key.as_ref();
-        let write = |db: &Database, check_new: bool, at_bound: bool| -> std::result::Result<std::result::Result<bool, Error>, redb::Error> {
-            let mut w = db.begin_write()?;
-            w.set_durability(Durability::None);
-            let new = {
-                let mut t = w.open_table(RECORDS)?;
-                let new = t.get(key)?.is_none();
-                if check_new && new && at_bound {
-                    return Ok(Err(Error::MaxRecords));
-                }
-                t.insert(key, encode(&r.value).as_slice())?;
-                new
-            };
-            w.commit()?;
-            Ok(Ok(new))
-        };
-        match write(&self.db, true, self.count >= self.max_records) {
-            Ok(Ok(new)) => {
-                self.count += usize::from(new);
-                self.note_bundle(key, &r.value);
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(e) => {
-                tracing::warn!("record store: storing a record failed: {e}");
-                Err(Error::MaxRecords)
-            }
-        }
+        self.put_at(r, crate::node::now_s())
     }
 
     fn remove(&mut self, k: &RecordKey) {
-        let write = || -> std::result::Result<bool, redb::Error> {
-            let mut w = self.db.begin_write()?;
-            w.set_durability(Durability::None);
-            let gone = {
-                let mut t = w.open_table(RECORDS)?;
-                let removed = t.remove(k.as_ref())?.map(|v| decode(v.value()));
-                w.open_table(HELD)?.remove(k.as_ref())?;
-                // a bundle leaves the index with its record
-                let value = removed.as_ref().and_then(|v| v.as_deref());
-                if let Some(subject) = value.filter(|v| bundle_key(v) == k.as_ref()).and_then(bundle_subject) {
-                    w.open_table(BUNDLES)?.remove([key_for(&subject).as_slice(), k.as_ref()].concat().as_slice())?;
-                } else if value.is_some() {
-                    // a hint: the revocations kept of its subject go with it (Hints Profile §4 step 2: kept for as
-                    // long as a hint of the subject is held). The index begins with the hint's own key.
-                    let mut t = w.open_table(REVOCATIONS)?;
-                    let mut kept = vec![];
-                    for item in t.range::<&[u8]>(k.as_ref()..)? {
-                        let (key, _) = item?;
-                        if !key.value().starts_with(k.as_ref()) {
-                            break;
-                        }
-                        kept.push(key.value().to_vec());
-                    }
-                    for key in kept {
-                        t.remove(key.as_slice())?;
-                    }
-                }
-                removed.is_some()
-            };
-            w.commit()?;
-            Ok(gone)
-        };
-        match write() {
-            Ok(true) => self.count = self.count.saturating_sub(1),
-            Ok(false) => {}
-            Err(e) => tracing::warn!("record store: removing a record failed: {e}"),
-        }
+        self.remove_at(k, crate::node::now_s())
     }
 
     fn records(&self) -> Self::RecordsIter<'_> {
@@ -758,9 +854,10 @@ mod tests {
         assert_eq!(s.get(&RecordKey::new(&k)).unwrap().value, v);
         // its bundle is a record of its own, returned as its bytes
         assert_eq!(s.get(&RecordKey::new(&bundle_key(&b))).unwrap().value, b);
-        // expired: held, but not served
-        let (k2, v2, b2) = hint(now - 3600, 600);
-        put(&mut s, &k2, &v2, &b2);
+        // stored, and expired since: held, but not served
+        let (k2, v2, b2) = hint(now - 700, 600);
+        s.put_at(rec(&bundle_key(&b2), &b2), now - 700).unwrap();
+        s.put_at(rec(&k2, &v2), now - 700).unwrap();
         assert!(s.get(&RecordKey::new(&k2)).is_none());
         // changed on disk (a flipped byte in the signature): not served
         let (k3, mut v3, b3) = hint(now, 600);
@@ -777,68 +874,282 @@ mod tests {
         let now = crate::node::now_s();
         let mut s = open(None, 10);
         let (k, v, b) = hint(now, 600);
+        assert!(s.put(rec(&k, &v)).is_err(), "no bundle: not stored");
+        s.set_unchecked(true);
         s.put(rec(&k, &v)).unwrap();
+        s.set_unchecked(false);
         let ctx = Context::new(now, &s.resolver);
         assert_eq!(s.evaluate(&String::from_utf8_lossy(&v), &ctx, None).verdict.code, Some(dsip_core::RejectCode::CredentialsMissing));
         assert!(s.get(&RecordKey::new(&k)).is_none(), "no bundle: not served");
         s.put(rec(&bundle_key(&b), &b)).unwrap();
         assert!(s.get(&RecordKey::new(&k)).is_some(), "with its bundle it verifies");
-        assert_eq!(s.bundle(&bundle_name(&b)), Some(b.clone()));
+        assert_eq!(s.bundle(&bundle_name(&b), now), Some(b.clone()));
         // bytes under a key they do not hash to are no bundle, and are read as a hint that does not verify
         let other = bundle_key(b"another");
         s.put(rec(&other, &b)).unwrap();
         assert!(s.get(&RecordKey::new(&other)).is_none());
-        // a bundle is wanted while a stored hint names it, and for a grace after it was stored
-        let ctx = Context::new(now, &s.resolver);
-        assert!(s.verifies(&bundle_key(&b), &b, &ctx));
-        assert!(!s.is_idle_bundle(&bundle_key(&b), &b, now), "the held hint names it");
-        let later = Context::new(now + BUNDLE_GRACE_S + 1, &s.resolver);
-        assert!(!s.verifies(&bundle_key(&b), &b, &later), "no longer wanted once its hint has expired and the grace has passed");
+    }
+
+    /// `n` bundles of one identity, each different (another key agreement delegation), and its hint naming one of them.
+    fn bundles(kp: &KeyPair, now: i64, n: u8) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|n| {
+                let p = serde_json::json!({"type": "KeyAgreementDelegation", "subject": kp.did(),
+                    "key": dsip_core::b64::encode(&dsip_core::hpke::xwing_public(&[n; 32])), "issued_at": now - 60, "expires_at": now + 86_400});
+                let ka = dsip_core::envelope::sign_presenting(&dsip_core::envelope::encode_payload(&p), kp, &kp.kid(), vec![], vec![]);
+                bundle_bytes(&kp.did(), &[kp.record_b64()], None, Some(&serde_json::to_value(ka).unwrap()))
+            })
+            .collect()
+    }
+
+    /// A hint of `identity` that `signer` issues at `at`, its id of that time too (§12.9).
+    fn hint_at(identity: &KeyPair, signer: &KeyPair, bundle: &[u8], at: i64, ttl: i64) -> String {
+        let id = dsip_core::ulid::Ulid::generate_at(at as u64 * 1000).to_string();
+        let relay = [Endpoint::signaling("wss://relay.example/dsip")];
+        let p = crate::record::hint_payload_with_id(&identity.did(), &identity.did(), &relay, at, ttl, Some(&bundle_name(bundle)), &id);
+        sign_hint(&p, signer).frame()
+    }
+
+    fn naming(kp: &KeyPair, bundle: &[u8], at: i64, ttl: i64) -> Record {
+        rec(&key_for(&kp.did()), hint_at(kp, kp, bundle, at, ttl).as_bytes())
+    }
+
+    /// Which of `of` are held at `now`, by index: the same from every way of asking.
+    fn held(s: &DiskStore, kp: &KeyPair, of: &[Vec<u8>], now: i64) -> Vec<usize> {
+        let held: Vec<usize> = (0..of.len()).filter(|&i| s.bundle(&bundle_name(&of[i]), now).is_some()).collect();
+        let of_subject = s.bundles_of(&kp.did(), now);
+        assert_eq!(of_subject.len(), held.len());
+        for (i, b) in of.iter().enumerate() {
+            let is = held.contains(&i);
+            assert_eq!(of_subject.contains(b), is);
+            assert_eq!(s.get_at(&RecordKey::new(&bundle_key(b)), now).is_some(), is);
+            assert_eq!(s.verifies(&bundle_key(b), b, &Context::new(now, &s.resolver)), is);
+        }
+        held
     }
 
     #[test]
-    fn a_subject_holds_at_most_four_bundles() {
-        // DHT Hints Profile §4: the one named by the oldest hint is dropped
-        let mut s = open(None, 100);
-        let kp = KeyPair::generate();
-        let now = crate::node::now_s();
-        let ka = |n: i64| {
-            let p = serde_json::json!({"type": "KeyAgreementDelegation", "subject": kp.did(),
-                "key": dsip_core::b64::encode(&dsip_core::hpke::xwing_public(&[n as u8; 32])), "issued_at": now - 60, "expires_at": now + 86_400});
-            serde_json::to_value(dsip_core::envelope::sign_presenting(&dsip_core::envelope::encode_payload(&p), &kp, &kp.kid(), vec![], vec![])).unwrap()
+    fn a_bundle_no_hint_names_is_kept_300_seconds_whenever_it_is_deleted() {
+        // DHT Hints Profile §4 (2.0, spec-gap 244); no paced pass runs here: what is due is judged by time
+        let now = 1_790_000_000;
+        let (kp, mut s) = (KeyPair::generate(), open(None, 100));
+        let of = bundles(&kp, now, 1);
+        let b = || rec(&bundle_key(&of[0]), &of[0]);
+        s.put_at(b(), now).unwrap();
+        s.put_at(b(), now + 299).unwrap(); // again: renews nothing
+        assert_eq!(held(&s, &kp, &of, now + 299), [0]);
+        assert_eq!(held(&s, &kp, &of, now + 300), [] as [usize; 0]);
+        assert_eq!(s.len(), 1, "on disk still");
+        let late = naming(&kp, &of[0], now + 300, 3600);
+        assert!(s.put_at(late.clone(), now + 300).is_err(), "a hint that names it has no bundle here");
+        // put again after its time: anew
+        s.put_at(b(), now + 300).unwrap();
+        assert_eq!((held(&s, &kp, &of, now + 599), s.len()), (vec![0], 1));
+        s.put_at(late, now + 301).unwrap();
+        assert_eq!(held(&s, &kp, &of, now + 3899), [0], "named: kept while the hint lives");
+        assert_eq!(held(&s, &kp, &of, now + 4199), [0], "and 300 s from its expiry");
+        assert_eq!(held(&s, &kp, &of, now + 4200), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn a_named_bundle_stays_and_a_fifth_provisional_one_takes_the_oldests_place() {
+        let now = 1_790_000_000;
+        let (kp, mut s) = (KeyPair::generate(), open(None, 100));
+        let of = bundles(&kp, now, 7);
+        s.put_at(rec(&bundle_key(&of[0]), &of[0]), now).unwrap();
+        s.put_at(naming(&kp, &of[0], now, 3600), now).unwrap();
+        for (i, b) in of.iter().enumerate().skip(1) {
+            s.put_at(rec(&bundle_key(b), b), now + i as i64).unwrap();
+        }
+        assert_eq!(held(&s, &kp, &of, now + 6), [0, 3, 4, 5, 6]);
+        assert_eq!(s.len(), 6, "the displaced ones are gone from the store: a hint and five bundles");
+        // the hint removed before its time: its bundle is provisional from then, and makes a fifth
+        s.remove_at(&RecordKey::new(&key_for(&kp.did())), now + 100);
+        assert_eq!(held(&s, &kp, &of, now + 100), [0, 4, 5, 6]);
+        assert_eq!(held(&s, &kp, &of, now + 399), [0]);
+        assert_eq!(s.len(), 4);
+        // a due one removed does not bring another back, and the count follows
+        s.remove_at(&RecordKey::new(&bundle_key(&of[4])), now + 400);
+        assert_eq!((held(&s, &kp, &of, now + 400), s.len()), (vec![], 0));
+    }
+
+    #[test]
+    fn devices_that_publish_in_turn_do_not_lose_the_bundle_in_use() {
+        let now = 1_790_000_000;
+        let (kp, mut s) = (KeyPair::generate(), open(None, 100));
+        let of = bundles(&kp, now, 3);
+        // each device: its hint, and where the node lacks the bundle, the bundle and the hint again
+        for turn in 0..30 {
+            let (b, at) = (&of[turn % 3], now + 200 * turn as i64);
+            let hint = naming(&kp, b, at, 3600);
+            if s.put_at(hint.clone(), at).is_err() {
+                s.put_at(rec(&bundle_key(b), b), at).unwrap();
+                s.put_at(hint, at).unwrap();
+            }
+            assert!(s.get_at(&RecordKey::new(&key_for(&kp.did())), at + 199).is_some());
+        }
+    }
+
+    #[test]
+    fn what_is_held_already_is_not_written_again() {
+        let now = 1_790_000_000;
+        let (kp, mut s) = (KeyPair::generate(), open(None, 100));
+        let of = bundles(&kp, now, 1);
+        let hint = naming(&kp, &of[0], now, 3600);
+        s.put_at(rec(&bundle_key(&of[0]), &of[0]), now).unwrap();
+        s.put_at(hint.clone(), now).unwrap();
+        let entries = |s: &DiskStore| {
+            let r = s.db.begin_read().unwrap();
+            let t = r.open_table(BUNDLE_STATE).unwrap();
+            let v: Vec<_> = t.iter().unwrap().map(|i| i.unwrap().1.value()).collect();
+            v
         };
-        let mut bundles = vec![];
-        for n in 0..5i64 {
-            // five bundles of one subject, each named by a hint that expires later than the one before
-            let b = bundle_bytes(&kp.did(), &[kp.record_b64()], None, Some(&ka(n)));
-            let at = now + n;
-            let p = hint_payload(&kp.did(), &kp.did(), &[Endpoint::signaling("wss://relay.example/dsip")], at, 3600, Some(&bundle_name(&b)));
-            put(&mut s, &key_for(&kp.did()), sign_hint(&p, &kp).frame().as_bytes(), &b);
-            bundles.push(b);
+        let before = entries(&s);
+        s.put_at(rec(&bundle_key(&of[0]), &of[0]), now + 100).unwrap();
+        s.put_at(hint, now + 100).unwrap();
+        assert_eq!((entries(&s), s.len()), (before, 2));
+    }
+
+    #[test]
+    fn a_revocation_outlasts_a_bundle_no_hint_ever_named() {
+        // Hints Profile §4 step 2 (2.0, spec-gap 232): the bundle is provisional, gone after 300 s and with no hint of
+        // the subject verified in between
+        let now = 1_790_000_000;
+        let mut s = open(None, 100);
+        let identity = KeyPair::generate();
+        let (lost, lost_bundle) = device_bundle(&identity, now, &[]);
+        let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
+        let id = dsip_core::ulid::Ulid::generate_at(now as u64 * 1000).to_string();
+        let rev = dsip_core::envelope::sign(&dsip_core::delegation::revocation_payload(dsip, &id, &identity.did(), &lost.did(), now, "lost", now), &identity, &identity.kid());
+        let (_, other) = device_bundle(&identity, now, std::slice::from_ref(&rev));
+        let hint = rec(&key_for(&identity.did()), hint_at(&identity, &lost, &lost_bundle, now, 3600).as_bytes());
+        s.put_at(rec(&bundle_key(&lost_bundle), &lost_bundle), now).unwrap();
+        s.put_at(hint, now).unwrap();
+        assert!(s.get_at(&RecordKey::new(&key_for(&identity.did())), now).is_some());
+        s.put_at(rec(&bundle_key(&other), &other), now + 1).unwrap();
+        assert_eq!(s.revocations_of(&identity.did()), vec![rev]);
+        assert!(s.bundle(&bundle_name(&other), now + 301).is_none(), "the bundle that brought it is gone");
+        assert!(s.get_at(&RecordKey::new(&key_for(&identity.did())), now + 301).is_none(), "and the revocation still counts");
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dsip-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_order_of_puts_and_the_provisional_times_survive_a_restart() {
+        let dir = scratch("order");
+        let path = dir.join("records.redb");
+        let now = 1_790_000_000;
+        let kp = KeyPair::generate();
+        // put in an order that is not that of their keys
+        let mut of = bundles(&kp, now, 6);
+        of.sort_by_key(|b| std::cmp::Reverse(bundle_key(b)));
+        {
+            let mut s = open(Some(&path), 100);
+            for b in &of[..4] {
+                s.put_at(rec(&bundle_key(b), b), now).unwrap();
+            }
         }
-        assert!(s.bundle(&bundle_name(&bundles[0])).is_none(), "the bundle of the oldest hint went");
-        for b in &bundles[1..] {
-            assert!(s.bundle(&bundle_name(b)).is_some());
+        {
+            let mut s = open(Some(&path), 100);
+            assert_eq!(held(&s, &kp, &of, now + 10), [0, 1, 2, 3]);
+            s.put_at(rec(&bundle_key(&of[4]), &of[4]), now).unwrap(); // at the same instant: the one put first goes
+            assert_eq!(held(&s, &kp, &of, now + 10), [1, 2, 3, 4]);
+            s.put_at(naming(&kp, &of[1], now + 20, 600), now + 20).unwrap();
         }
-        assert_eq!(s.len(), 5, "one hint and four bundles");
+        let mut s = open(Some(&path), 100);
+        assert_eq!(s.len(), 5);
+        assert_eq!(held(&s, &kp, &of, now + 299), [1, 2, 3, 4]);
+        assert_eq!(held(&s, &kp, &of, now + 300), [1]);
+        assert_eq!(held(&s, &kp, &of, now + 919), [1]);
+        assert_eq!(held(&s, &kp, &of, now + 920), [] as [usize; 0]);
+        s.put_at(rec(&bundle_key(&of[5]), &of[5]), now + 920).unwrap();
+        assert_eq!(s.len(), 2, "what was due went with the next record of the subject; the expired hint waits for the pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turn the store at `path` into what `v2026.12.20` writes: no `bundle-state`, and each bundle wanted until
+    /// `wanted` says.
+    fn as_the_earlier_release(path: &Path, wanted: &[(Vec<u8>, i64)]) {
+        let db = Database::create(path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.delete_table(BUNDLE_STATE).unwrap();
+        {
+            let mut t = w.open_table(BUNDLES).unwrap();
+            for (index, until) in wanted {
+                t.insert(index.as_slice(), until).unwrap();
+            }
+        }
+        w.commit().unwrap();
+    }
+
+    #[test]
+    fn a_store_an_earlier_release_wrote_opens_and_moves_back() {
+        let dir = scratch("earlier");
+        let path = dir.join("records.redb");
+        let now = 1_790_000_000;
+        let kp = KeyPair::generate();
+        let of = bundles(&kp, now, 4);
+        let index = |b: &[u8]| [key_for(&kp.did()), bundle_key(b)].concat();
+        {
+            let mut s = open(Some(&path), 100);
+            for b in &of[..3] {
+                s.put_at(rec(&bundle_key(b), b), now).unwrap();
+            }
+            s.put_at(naming(&kp, &of[0], now, 3000), now).unwrap();
+        }
+        // 0: named, and put an hour's grace ago; 1: stored 100 s ago; 2: stored 1,000 s ago
+        as_the_earlier_release(&path, &[(index(&of[0]), now + 3600), (index(&of[1]), now + 3500), (index(&of[2]), now + 2600)]);
+        let mut s = open(Some(&path), 100);
+        assert_eq!(s.len(), 4);
+        assert_eq!(held(&s, &kp, &of, now), [0, 1], "the named one, and the one stored within 300 s");
+        assert_eq!(held(&s, &kp, &of, now + 200), [0]);
+        assert_eq!(held(&s, &kp, &of, now + 3299), [0], "300 s past its hint's expiry");
+        assert_eq!(held(&s, &kp, &of, now + 3300), [] as [usize; 0]);
+        assert!(s.get_at(&RecordKey::new(&key_for(&kp.did())), now + 200).is_some(), "the hint is served");
+        // the first write of the subject brings its entries over
+        s.put_at(rec(&bundle_key(&of[3]), &of[3]), now + 10).unwrap();
+        assert_eq!(held(&s, &kp, &of, now + 10), [0, 1, 3]);
+        assert_eq!(s.len(), 4);
+
+        // back at the earlier release: it reads `bundles` alone, whose times cover what this release holds
+        let wanted = |s: &DiskStore, b: &[u8]| s.db.begin_read().unwrap().open_table(BUNDLES).unwrap().get(index(b).as_slice()).unwrap().map(|v| v.value());
+        assert_eq!((wanted(&s, &of[0]), wanted(&s, &of[3])), (Some(now + 3300), Some(now + 310)));
+        drop(s);
+        // there a newer hint names 3 (wanted until it expires), and this release comes again: `bundle-state` still says 0
+        {
+            let db = Database::create(&path).unwrap();
+            let w = db.begin_write().unwrap();
+            w.open_table(RECORDS).unwrap().insert(key_for(&kp.did()).as_slice(), encode(&naming(&kp, &of[3], now + 20, 3600).value).as_slice()).unwrap();
+            w.open_table(BUNDLES).unwrap().insert(index(&of[3]).as_slice(), now + 3620).unwrap();
+            w.commit().unwrap();
+        }
+        let s = open(Some(&path), 100);
+        assert!(held(&s, &kp, &of, now + 3619).contains(&3));
+        assert!(!held(&s, &kp, &of, now + 400).contains(&0), "named no longer");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn at_the_bound_a_new_key_is_refused_and_a_held_one_still_replaced() {
         let now = crate::node::now_s();
-        let mut s = open(None, 2);
-        let (a, va, _) = hint(now, 600);
-        let (b, vb, _) = hint(now, 600);
-        let (c, vc, _) = hint(now, 600);
-        s.put(rec(&a, &va)).unwrap();
-        s.put(rec(&b, &vb)).unwrap();
-        assert!(matches!(s.put(rec(&c, &vc)), Err(Error::MaxRecords)));
-        s.put(rec(&a, &vb)).unwrap(); // a replacement, not a new key
-        assert_eq!(s.len(), 2);
+        let mut s = open(None, 4);
+        let (a, va, ba) = hint(now, 600);
+        let (b, vb, bb) = hint(now, 600);
+        let (_, _, bc) = hint(now, 600);
+        put(&mut s, &a, &va, &ba);
+        put(&mut s, &b, &vb, &bb);
+        assert!(matches!(s.put(rec(&bundle_key(&bc), &bc)), Err(Error::MaxRecords)));
+        s.put(rec(&a, &va)).unwrap(); // a held key, not a new one
+        assert_eq!(s.len(), 4);
         s.remove(&RecordKey::new(&a));
-        assert_eq!(s.len(), 1);
-        s.put(rec(&c, &vc)).unwrap();
-        assert_eq!(s.len(), 2);
+        assert_eq!(s.len(), 3);
+        s.put(rec(&bundle_key(&bc), &bc)).unwrap();
+        assert_eq!(s.len(), 4);
     }
 
     #[test]

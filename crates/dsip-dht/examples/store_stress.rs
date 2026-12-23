@@ -117,7 +117,7 @@ fn main() -> anyhow::Result<()> {
         cursor = batch.last().map(|(k, _)| k.clone());
     }
     let pass_secs = t.elapsed().as_secs_f64();
-    assert_eq!(walked, n);
+    assert_eq!(walked, 2 * n, "a hint and its bundle an identity");
 
     let report = serde_json::json!({
         "records": n,
