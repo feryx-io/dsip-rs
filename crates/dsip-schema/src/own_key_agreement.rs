@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use dsip_core::delegation::DELEGATION_MAX_LIFETIME_S;
-use dsip_core::did::{KeyRecords, Resolver};
+use dsip_core::did::{is_schema_did, KeyRecords, Resolver};
 use dsip_core::envelope::{encode_payload, sign_presenting, Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::{b64, hpke};
@@ -60,6 +60,26 @@ pub enum Adopted {
     /// It is the one held.
     Same,
 }
+
+/// Why [`replace`] made no key; nothing is changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotReplaced {
+    /// The secret is one the identity replaced, or its key record's own: neither is named again (§7.3).
+    KeyReplaced,
+    /// The revoked device given is not a DID.
+    NotADevice(String),
+}
+
+impl std::fmt::Display for NotReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotReplaced::KeyReplaced => f.write_str("this key agreement key was replaced and is not named again (§7.3)"),
+            NotReplaced::NotADevice(d) => write!(f, "not the DID of a device: {d:?}"),
+        }
+    }
+}
+
+impl std::error::Error for NotReplaced {}
 
 impl KeyAgreement {
     /// The key of the seed `secret` and the identity's credential naming it, with nothing replaced before it.
@@ -157,13 +177,18 @@ pub fn issue(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair, 
 ///
 /// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236); M§12.4 (2.0, spec-gap 251) — `withheld` names the devices
 /// revoked when the key was made and those the key before it excluded.
+/// An entry of `revoked` that is not a DID as the schemas spell one is refused: a `key-agreement-key` object that names
+/// it is refused by every device it is sent to.
 /// Impl (DSIP spec-gap 236): the caller makes `secret` at random and derives it from nothing: a revoked device may hold
 /// the identity key, and would derive it too.
-pub fn replace(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair, kid: &str, secret: [u8; 32], revoked: &[(String, i64)], now: i64) -> Option<KeyAgreement> {
-    let mut ka = issue(held, identity, controller, kid, secret, now)?;
+pub fn replace(held: Option<&KeyAgreement>, identity: &str, controller: &KeyPair, kid: &str, secret: [u8; 32], revoked: &[(String, i64)], now: i64) -> Result<KeyAgreement, NotReplaced> {
+    if let Some((device, _)) = revoked.iter().find(|(d, _)| !is_schema_did(d)) {
+        return Err(NotReplaced::NotADevice(device.clone()));
+    }
+    let mut ka = issue(held, identity, controller, kid, secret, now).ok_or(NotReplaced::KeyReplaced)?;
     let due = std::mem::take(&mut ka.due);
     join(&mut ka.withheld, due.into_iter().chain(revoked.iter().cloned()));
-    Some(ka)
+    Ok(ka)
 }
 
 /// The key records (§7.2) an identity's delegation of a device presents in its header: what a device that does not hold
@@ -335,7 +360,7 @@ mod tests {
     fn a_replaced_key_is_kept_and_not_named_again() {
         let id = KeyPair::from_seed([1; 32]);
         let first = made(None, 2, &[], NOW);
-        let second = made(Some(&first), 3, &[("did:dsip:gone".into(), NOW)], NOW);
+        let second = made(Some(&first), 3, &[("did:web:gone".into(), NOW)], NOW);
         assert!(second.issued_at() > first.issued_at(), "later than every one before, within the same second too");
         assert_eq!(second.secrets().collect::<Vec<_>>(), vec![[3; 32], [2; 32]]);
         for old in [[2; 32], id.ka_seed()] {
@@ -351,7 +376,7 @@ mod tests {
     #[test]
     fn two_devices_that_replace_the_key_at_once_come_to_the_same_one() {
         let shared = made(None, 2, &[], NOW - 1000);
-        let (x, y) = (("did:dsip:x".to_string(), NOW), ("did:dsip:y".to_string(), NOW));
+        let (x, y) = (("did:web:x".to_string(), NOW), ("did:web:y".to_string(), NOW));
         let a = made(Some(&shared), 3, std::slice::from_ref(&x), NOW);
         let b = made(Some(&shared), 4, std::slice::from_ref(&y), NOW);
         let (mut at_a, mut at_b) = (Some(a.clone()), Some(b.clone()));
@@ -388,15 +413,15 @@ mod tests {
     #[test]
     fn two_copies_of_one_key_are_joined() {
         let id = KeyPair::from_seed([1; 32]);
-        let first = KeyAgreement { withheld: at(&[("x", NOW), ("y", NOW - 50)]), ..made(None, 2, &[], NOW - 100) };
+        let first = KeyAgreement { withheld: at(&[("did:web:x", NOW), ("did:web:y", NOW - 50)]), ..made(None, 2, &[], NOW - 100) };
         let named_again = issue(Some(&first), &id.did(), &id, &id.kid(), [2; 32], NOW).unwrap();
-        let second = KeyAgreement { withheld: at(&[("x", NOW - 50), ("y", NOW)]), ..named_again };
+        let second = KeyAgreement { withheld: at(&[("did:web:x", NOW - 50), ("did:web:y", NOW)]), ..named_again };
         for (mine, theirs) in [(&first, &second), (&second, &first)] {
             let mut held = Some(mine.clone());
             assert_eq!(take(&mut held, theirs), Ok(Adopted::Same));
             for k in [held, later(Some(mine.clone()), Some(theirs.clone()), NOW)] {
                 let k = k.unwrap();
-                assert_eq!((&k.withheld, k.issued_at(), k.retired.len()), (&at(&[("x", NOW), ("y", NOW)]), second.issued_at(), 0));
+                assert_eq!((&k.withheld, k.issued_at(), k.retired.len()), (&at(&[("did:web:x", NOW), ("did:web:y", NOW)]), second.issued_at(), 0));
                 assert!(k.due.is_empty());
             }
         }
@@ -407,32 +432,32 @@ mod tests {
     #[test]
     fn an_unaccounted_device_is_kept_until_a_key_accounts_for_it() {
         let shared = made(None, 2, &[], NOW - 1000);
-        let mut held = Some(made(Some(&shared), 3, &[("x".into(), NOW)], NOW - 20));
-        let b = made(Some(&shared), 4, &[("y".into(), NOW)], NOW - 10);
+        let mut held = Some(made(Some(&shared), 3, &[("did:web:x".into(), NOW)], NOW - 20));
+        let b = made(Some(&shared), 4, &[("did:web:y".into(), NOW)], NOW - 10);
         let c = made(Some(&b), 5, &[], NOW);
         assert_eq!(take(&mut held, &b), Ok(Adopted::Current));
         assert_eq!(take(&mut held, &c), Ok(Adopted::Current));
         // an older key that excludes an earlier revocation of the same device does not take the time back
-        assert_eq!(take(&mut held, &made(Some(&shared), 6, &[("x".into(), NOW - 500)], NOW - 500)), Ok(Adopted::Older));
+        assert_eq!(take(&mut held, &made(Some(&shared), 6, &[("did:web:x".into(), NOW - 500)], NOW - 500)), Ok(Adopted::Older));
         let held = held.unwrap();
-        assert_eq!(held.due, at(&[("x", NOW)]));
+        assert_eq!(held.due, at(&[("did:web:x", NOW)]));
         assert!(held.is_due(NOW + DELEGATION_MAX_LIFETIME_S - 1) && !held.is_due(NOW + DELEGATION_MAX_LIFETIME_S));
         // a copy of this device's state from before the third key knows no more and loses nothing
         assert_eq!(later(Some(held.clone()), Some(b), NOW).unwrap().due, held.due);
         let last = made(Some(&held), 7, &[], NOW + 1);
-        assert_eq!((last.withheld, last.due.len()), (at(&[("x", NOW), ("y", NOW)]), 0));
+        assert_eq!((last.withheld, last.due.len()), (at(&[("did:web:x", NOW), ("did:web:y", NOW)]), 0));
     }
 
     /// Spec-gap 251: the limit of D-Delegation is for what is unaccounted, not for what is excluded.
     #[test]
     fn an_old_revocation_still_keeps_the_key_from_a_group_with_a_lapsed_leaf() {
-        let first = made(None, 2, &[("x".into(), NOW)], NOW);
+        let first = made(None, 2, &[("did:web:x".into(), NOW)], NOW);
         let much_later = NOW + 2 * DELEGATION_MAX_LIFETIME_S;
-        let ka = made(Some(&first), 3, &[("y".into(), much_later)], much_later);
-        assert_eq!(ka.withheld, at(&[("x", NOW), ("y", much_later)]));
-        assert!(!may_send(&ka.withheld, [("z", Some(NOW)), ("x", Some(NOW))]), "covered");
-        assert!(!may_send(&ka.withheld, [("x", None)]), "a delegation that cannot be read");
-        assert!(may_send(&ka.withheld, [("z", Some(NOW)), ("x", Some(NOW + 1))]), "enrolled again");
+        let ka = made(Some(&first), 3, &[("did:web:y".into(), much_later)], much_later);
+        assert_eq!(ka.withheld, at(&[("did:web:x", NOW), ("did:web:y", much_later)]));
+        assert!(!may_send(&ka.withheld, [("did:web:z", Some(NOW)), ("did:web:x", Some(NOW))]), "covered");
+        assert!(!may_send(&ka.withheld, [("did:web:x", None)]), "a delegation that cannot be read");
+        assert!(may_send(&ka.withheld, [("did:web:z", Some(NOW)), ("did:web:x", Some(NOW + 1))]), "enrolled again");
     }
 
     /// Spec-gap 251: an identity that signs with another key since does not go back to an older key agreement key.
@@ -447,8 +472,19 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_device_that_is_not_a_did_is_refused() {
+        let id = KeyPair::from_seed([1; 32]);
+        let first = made(None, 2, &[], NOW);
+        for bad in ["", "tablet", "did:web:", "did:dsip:tablet", &id.did().to_uppercase(), &id.did().replace("did:dsip:", "did:dsip:A")] {
+            let got = replace(Some(&first), &id.did(), &id, &id.kid(), [3; 32], &[(id.did(), NOW), (bad.to_string(), NOW)], NOW);
+            assert_eq!(got, Err(NotReplaced::NotADevice(bad.to_string())));
+        }
+        assert_eq!(replace(Some(&first), &id.did(), &id, &id.kid(), id.ka_seed(), &[], NOW), Err(NotReplaced::KeyReplaced));
+    }
+
+    #[test]
     fn the_object_carries_the_key_and_what_it_excludes_and_nothing_else() {
-        let ka = KeyAgreement { due: at(&[("y", NOW)]), ..made(Some(&made(None, 2, &[], NOW)), 3, &[("x".into(), NOW)], NOW) };
+        let ka = KeyAgreement { due: at(&[("did:web:y", NOW)]), ..made(Some(&made(None, 2, &[], NOW)), 3, &[("did:web:x".into(), NOW)], NOW) };
         let mut object = ka.to_object();
         let got = KeyAgreement::from_object(&object).unwrap();
         assert_eq!(got, KeyAgreement { retired: vec![], due: BTreeMap::new(), ..ka });

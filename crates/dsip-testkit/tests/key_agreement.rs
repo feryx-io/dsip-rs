@@ -242,3 +242,68 @@ async fn a_key_given_with_a_code_is_taken_and_another_copy_of_it_is_joined() {
     assert_eq!((held.secret, &held.withheld, held.secrets().count()), (given.secret, &copy.withheld, 2));
     assert_eq!(b.agent.audience_tag("work"), tag);
 }
+
+/// M§12.4 "Two devices that revoke at once" (spec-gap 251): what a stop between taking a key and replacing it once more
+/// left is done at the next start, on a device that holds the identity key, once.
+#[tokio::test]
+async fn a_key_left_due_to_be_replaced_is_replaced_at_the_next_start() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let other = net.device_of(&id, "Alice's laptop").device.did();
+    let dir = id.dir.clone();
+    let mut alice = net.connect(id, sealing(&net)).await;
+    let mut bob = net.device("Bob").await;
+    share(&mut alice, &mut bob).await;
+    issued(&mut alice).await;
+    let (alice_did, first) = (alice.identity(), alice.agent.key_agreement().unwrap().clone());
+    drop(alice);
+
+    let store = |ka: &KeyAgreement| std::fs::write(dir.join("key-agreement.json"), serde_json::to_string(ka).unwrap()).unwrap();
+    // one whose revocation covers no delegation that is still live is not unaccounted any more
+    store(&KeyAgreement { due: [(other.clone(), now_s() - 31 * 86_400)].into(), ..first.clone() });
+    let alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    assert_eq!(alice.agent.key_agreement().unwrap().secret, first.secret);
+    drop(alice);
+
+    store(&KeyAgreement { due: [(other.clone(), now_s())].into(), ..first.clone() });
+    // a device without the identity key leaves it to one that has it
+    let mut without = Identity::load(&dir).unwrap();
+    without.controller = None;
+    let alice = net.connect(without, sealing(&net)).await;
+    assert_eq!(alice.agent.key_agreement().unwrap().secret, first.secret);
+    drop(alice);
+
+    let mut alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    let delegation = alice.expect("the change", |e| if let AgentEvent::KeyAgreementChanged { delegation } = e { Some(delegation.clone()) } else { None }).await;
+    let ka = alice.agent.key_agreement().unwrap().clone();
+    assert_eq!((&ka.delegation, ka.due.len(), ka.withheld.contains_key(&other)), (&delegation, 0, true));
+    assert_eq!(ka.secrets().skip(1).collect::<Vec<_>>(), vec![first.secret]);
+    // the presence keys changed with it and the grant is followed
+    let grants = issued(&mut alice).await;
+    assert_eq!(grants.len(), 1);
+    assert!(bob.agent.hold_grant(&grants[0]).await.unwrap());
+    let kid = format!("{}.1", alice.agent.audience_tag("work"));
+    assert!(bob.agent.presence_key(&alice_did, &kid).is_some());
+    drop(alice);
+
+    let alice = net.connect(Identity::load(&dir).unwrap(), sealing(&net)).await;
+    assert_eq!(alice.agent.key_agreement(), Some(&ka), "once");
+}
+
+/// §7.2, §7.4: what is not a device's DID is refused before anything is stored or sent.
+#[tokio::test]
+async fn revoking_what_is_not_a_did_changes_nothing() {
+    let net = Network::new();
+    let mut id = net.identity("Alice");
+    id.issue_key_agreement([7; 32], now_s()).unwrap();
+    let file = id.dir.join("key-agreement.json");
+    let mut alice = net.connect(id, sealing(&net)).await;
+    let (before, held) = (std::fs::read(&file).unwrap(), alice.agent.key_agreement().unwrap().clone());
+    for bad in ["laptop", "did:dsip:laptop", ""] {
+        assert!(matches!(alice.agent.revoke_device(bad, "lost").await, Err(dsip_transport::Error::NotADevice(d)) if d == bad));
+        assert!(matches!(alice.agent.replace_key_agreement(&[(bad.into(), now_s())]).await, Err(dsip_transport::Error::NotADevice(_))));
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(alice.agent.key_agreement(), Some(&held));
+}

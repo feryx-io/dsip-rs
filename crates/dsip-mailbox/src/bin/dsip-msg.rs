@@ -1023,6 +1023,7 @@ impl Client {
     async fn revoke_device(&mut self, args: &str) -> Result<()> {
         let (device, reason) = args.split_once(' ').map_or((args, "lost"), |(d, r)| (d, r.trim()));
         anyhow::ensure!(device != self.c.keys.device.did(), "a device does not revoke itself");
+        anyhow::ensure!(dsip_core::did::is_schema_did(device), "not the DID of a device: {device:?}");
         let now = now_s();
         let p = json!({"dsip": wire::version_block(), "type": "delegation-revocation", "id": wire::new_id(now), "from": self.c.identity,
             "subject": self.c.identity, "device": device, "revoked_at": now, "reason": reason, "issued_at": now, "expires_at": now + 300});
@@ -1049,7 +1050,7 @@ impl Client {
         let doc_file = doc_file.cloned().context("this identity's DID document is not among --resolver-file")?;
         let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&doc_file)?)?;
         let ka = dsip_schema::own_key_agreement::replace(self.mx.engine().key_agreement(), &self.c.identity, &self.c.keys.controller,
-            &format!("{}#key-1", self.c.identity), rand::random(), revoked, now).context("the key was replaced before")?;
+            &format!("{}#key-1", self.c.identity), rand::random(), revoked, now)?;
         dsip_core::did::set_key_agreement(&mut doc, &self.c.identity, &ka.public());
         if let Some(rev) = revocation {
             dsip_core::did::add_revocation(&mut doc, rev);

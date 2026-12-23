@@ -25,6 +25,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     the state it is given too, as from a code that enrols a device again.
   - `AgentEvent::KeyAgreementChanged` is said, and `Phone::key_agreement` follows, also when the key stays and the rest of
     the state changes: a host stores it.
+  - A key left due to be replaced once more, by a stop between taking it and replacing it, is replaced when the agent (so
+    the phone) or the page starts again with the identity key; the page also takes then what its messaging device held and
+    the identity did not. `dsip-wasm`: `key_agreement_due`.
+  - A revoked device that is not a DID, a `did:dsip` in its one spelling, is refused before anything is stored or sent:
+    **`own_key_agreement::replace` returns `Result<_, NotReplaced>`**, `Error::NotADevice` in `dsip-transport`, an error
+    from `replace_key_agreement` and `revocation_frame` in `dsip-wasm` and from `revoke-device` in `dsip-msg`.
+    `dsip-core`: `did::is_schema_did`.
   - `spec/` does not move here: the build needs the DSIP commit that has the object's schema.
 - **A revoked device and the identity's key agreement key** (§7.3, §10.4, M§6.9, M§12.4, P§12.1, P§12.5, DSIP spec-gap
   236). A sender that learned an identity's delegated key agreement key keeps to it: a later delegation replaces it, an

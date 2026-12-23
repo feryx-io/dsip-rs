@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use dsip_core::delegation::{issue, longest_expiry, renewal_due_at, MESSAGING_CAPABILITY};
 use dsip_core::envelope::{encode_payload, sign_presenting, Envelope};
 use dsip_core::keys::KeyPair;
-use dsip_schema::own_key_agreement;
+use dsip_schema::own_key_agreement::{self, NotReplaced};
 pub use dsip_schema::own_key_agreement::{Adopted, KeyAgreement};
 
 use crate::error::{file, Error, Result};
@@ -394,7 +394,8 @@ impl Identity {
     }
     /// Replace the identity's key agreement key with a new one, made at random, that none of `revoked` (device →
     /// `revoked_at`) is given: what is sealed to the identity from now on opens with it alone, and what was sealed
-    /// before still opens with the keys kept. Kept in `key-agreement.json` before it returns.
+    /// before still opens with the keys kept. Kept in `key-agreement.json` before it returns. A device that is not a DID
+    /// is refused ([`Error::NotADevice`]) and nothing changes.
     ///
     /// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
     /// Impl (DSIP spec-gap 236): random, not derived from the identity key as [`Identity::derived_key_agreement_secret`]
@@ -403,7 +404,10 @@ impl Identity {
     pub fn replace_key_agreement(&mut self, revoked: &[(String, i64)], now: i64) -> Result<()> {
         let secret: [u8; 32] = rand::random();
         let made = own_key_agreement::replace(self.key_agreement.as_ref(), &self.meta.identity, self.identity_key()?, &self.identity_kid(), secret, revoked, now);
-        self.keep_key_agreement(made.ok_or(Error::KeyAgreementReplaced)?)
+        self.keep_key_agreement(made.map_err(|e| match e {
+            NotReplaced::KeyReplaced => Error::KeyAgreementReplaced,
+            NotReplaced::NotADevice(d) => Error::NotADevice(d),
+        })?)
     }
 
     /// Revoke `device`, one of this identity's: the signed `delegation-revocation` with `reason`, and a new key
@@ -416,6 +420,9 @@ impl Identity {
     pub fn revoke_device(&mut self, device: &str, reason: &str, now: i64) -> Result<Envelope> {
         if device == self.device.did() {
             return Err(Error::OwnDevice);
+        }
+        if !dsip_core::did::is_schema_did(device) {
+            return Err(Error::NotADevice(device.to_string()));
         }
         let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
         let id = dsip_core::ulid::Ulid::generate_at(now as u64 * 1000).to_string();

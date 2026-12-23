@@ -298,6 +298,10 @@ impl Agent {
     /// A delegation that is due for renewal is renewed first, when this device holds its identity's key (§7.4
     /// "Lifetime"; 2.0, spec-gap 231): the `hello` then carries the new one, and the first [`Agent::next`] says so
     /// ([`AgentEvent::DelegationRenewed`]). One issued for longer than D-Delegation, before the bound, is due.
+    ///
+    /// A key agreement key that is due to be replaced once more ([`KeyAgreement::is_due`]) is, when this device holds the
+    /// identity key, as [`Agent::adopt_key_agreement`] does ([`AgentEvent::KeyAgreementChanged`]; M§12.4 "Two devices that
+    /// revoke at once"; 2.0, spec-gap 251).
     pub async fn connect(mut id: Identity, cfg: AgentConfig, resolver: StaticResolver) -> Result<Agent> {
         let supported = Supported::all_known();
         let mut seen = SeenIds::default();
@@ -317,6 +321,16 @@ impl Agent {
         let file: ContactFile = kept(&id.dir.join("contacts.json")).unwrap_or_default();
         let revocations = file.presented_revocations(&id.meta.identity, now_s());
         let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported, revocations), &resolver, &mut seen).await?;
+        // M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251): a stop between taking a key and replacing it once
+        // more, or an identity key that came to this device since, leaves it to do here. Once we are bound, so that the
+        // change of the presence keys, which the core finds below, goes out with it
+        let now = now_s();
+        if id.controller.is_some() && id.key_agreement.as_ref().is_some_and(|k| k.is_due(now)) {
+            match id.replace_key_agreement(&[], now) {
+                Ok(()) => events.extend(id.key_agreement.iter().map(|k| AgentEvent::KeyAgreementChanged { delegation: k.delegation.clone() })),
+                Err(e) => tracing::warn!("the key agreement key is due to be replaced and could not be: {e}"),
+            }
+        }
         let keys = IdentityKeys {
             identity: id.meta.identity.clone(),
             device: id.device.clone(),
