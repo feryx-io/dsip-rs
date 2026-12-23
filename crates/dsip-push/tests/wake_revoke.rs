@@ -35,7 +35,7 @@ impl Drop for Gateway {
 
 fn command(dir: &Path, port: u16) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_dsip-push"));
-    c.args(["--did", &format!("did:web:localhost%3A{port}"), "--listen", &format!("127.0.0.1:{port}"), "--app", "fcm:dsip-test", "--no-fetch-did-web"])
+    c.args(["--did", &format!("did:web:localhost%3A{port}"), "--listen", &format!("127.0.0.1:{port}"), "--app", "fcm:dsip-test", "--no-fetch-did-web", "--log", "stderr"])
         .arg("--state")
         .arg(dir.join("state"))
         .arg("--record-to")
@@ -50,9 +50,12 @@ impl Gateway {
         let dir = std::env::temp_dir().join(format!("dsip-push-revoke-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let child = command(&dir, port).spawn().unwrap();
-        listening(port).await;
+        let (child, port) = loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            if let Some(child) = running(&dir, port).await {
+                break (child, port);
+            }
+        };
         // the document it serves, fetched as any device does (§7.2)
         let ca = std::fs::read(dir.join("state/cert.pem")).unwrap();
         let docs = dsip_transport::DidWebResolver::new().with_ca(&ca).unwrap();
@@ -65,8 +68,17 @@ impl Gateway {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         // what was issued before it starts is refused for 300 s (§12.9): what is sent from here on is issued after
-        self.child = command(&self.dir, self.port).spawn().unwrap();
-        listening(self.port).await;
+        // its port is in its DID: another socket that took it meanwhile (a client's, for one request) is waited out
+        self.child = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(child) = running(&self.dir, self.port).await {
+                    break child;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the gateway gets its port back");
         tokio::time::sleep(Duration::from_millis(1100)).await;
     }
 
@@ -100,14 +112,24 @@ impl Gateway {
     }
 }
 
-async fn listening(port: u16) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+/// The gateway started and listening; `None` when it ended first, as when another socket had taken the port meanwhile.
+/// What it logs once it has the port says so: something else may answer there.
+async fn running(dir: &Path, port: u16) -> Option<Child> {
+    let log = dir.join("log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut child = command(dir, port).stdout(out.try_clone().unwrap()).stderr(out).env("RUST_LOG", "info").spawn().unwrap();
+    let up = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            if std::fs::read_to_string(&log).unwrap_or_default().contains("(listening on ") {
+                return true;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    })
-    .await
-    .expect("the gateway listens");
+    });
+    up.await.expect("the gateway listens").then_some(child)
 }
 
 fn refused(r: Result<(), WakeError>) -> String {
