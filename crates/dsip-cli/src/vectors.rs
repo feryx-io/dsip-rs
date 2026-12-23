@@ -194,8 +194,7 @@ fn dht(v: &Value) -> Value {
     let existing = v["context"].get("existing").and_then(|e| Envelope::from_value(e).ok());
     let bundles: Vec<Vec<u8>> =
         v["context"]["bundles"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(|b| b.as_bytes().to_vec())).collect();
-    let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b) == name).cloned();
-    dsip_dht::record::evaluate_with(&frame, &ctx, existing.as_ref(), &held).to_expect()
+    dsip_dht::record::evaluate_held(&frame, &ctx, existing.as_ref(), bundles.as_slice()).to_expect()
 }
 
 fn env_frame(env: &Value) -> String {

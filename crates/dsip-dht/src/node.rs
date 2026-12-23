@@ -4,7 +4,7 @@
 //! PUT is stored only if [`crate::record::evaluate`] accepts it against
 //! whatever this node already holds for the key; anything else is counted and
 //! dropped (the poisoning path of plan §10.3). GETs return every record the
-//! network offers and the caller ranks them with [`crate::record::select_with`].
+//! network offers and the caller ranks them with [`crate::record::select_held`].
 //!
 //! Spec: DHT Hints Profile §3, §4 (2.0, spec-gap 205) — a credential bundle is a record of its own under the hash of
 //! its bytes, checked before it is stored or returned; a hint is verified with the bundle it names, and a node that
@@ -38,7 +38,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::delegation::LifetimePolicy;
 use dsip_core::envelope::{Context, Envelope};
 
-use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, key_for, select_with, Hint};
+use crate::record::{bundle_key, bundle_key_of_name, check_bundle_alone, key_for, select_held, Hint};
 use crate::store::DiskStore;
 use crate::PROTOCOL;
 
@@ -1012,8 +1012,9 @@ fn context<'r>(now: i64, resolver: &'r StaticResolver, lifetime: &LifetimePolicy
 fn finish_get(g: PendingGet, resolver: &StaticResolver, lifetime: &LifetimePolicy) {
     let ctx = context(now_s(), resolver, lifetime);
     let returned = g.frames.len();
-    let held = |name: &str| g.bundles.iter().find(|b| crate::record::bundle_name(b) == name).cloned();
-    let (winner, candidates) = select_with(&g.frames, &ctx, &held);
+    // each record with the bundle it names, and the revocations of every bundle fetched (Hints Profile §4 step 2;
+    // 2.0, spec-gap 232)
+    let (winner, candidates) = select_held(&g.frames, &ctx, g.bundles.as_slice());
     let credentials = g.bundles.iter().filter_map(|b| String::from_utf8(b.clone()).ok()).collect();
     let _ = g.reply.send(Ok(GetOutcome { did: g.did, winner, candidates, returned, credentials }));
 }

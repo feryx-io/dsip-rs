@@ -338,6 +338,25 @@ pub fn verify_delegation_at(
     carried: &KeyRecords,
     now: i64,
 ) -> Verdict {
+    verify_delegation_shown(deleg, subject, device, capability, ctx, carried, now, &[])
+}
+
+/// [`verify_delegation_at`] with `shown`, the revocations presented with the envelope being verified (in its
+/// protected header, or in the credential bundles held for a hint's subject): they count like those the receiver
+/// holds and those the subject's document publishes.
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_delegation_shown(
+    deleg: &Envelope,
+    subject: &str,
+    device: &str,
+    capability: &str,
+    ctx: &Context,
+    carried: &KeyRecords,
+    now: i64,
+    shown: &[Envelope],
+) -> Verdict {
     let ver = match verify_raw_with(deleg, ctx, carried, false) {
         Ok(v) => v,
         Err(v) => return Verdict::reject(RejectCode::DelegationInvalid).detail(format!("{:?}", v.code)),
@@ -362,7 +381,7 @@ pub fn verify_delegation_at(
         (Some(ia), Some(ea)) if ia <= now && now < ea => ia,
         _ => return Verdict::reject(RejectCode::DelegationExpired),
     };
-    if revocations_for(subject, ctx).iter().any(|r| revokes(r, subject, device, issued_at, ctx, carried)) {
+    if revocations_for(subject, ctx).iter().chain(shown).any(|r| revokes(r, subject, device, issued_at, ctx, carried)) {
         return Verdict::reject(RejectCode::DelegationRevoked);
     }
     Verdict::accept()
@@ -388,14 +407,89 @@ pub fn revocations_for(subject: &str, ctx: &Context) -> Vec<Envelope> {
 /// Spec: v0.8 draft (spec-gap 57) — signed directly by a key of the subject, `from` = `subject`, covering delegations
 /// issued at or before `revoked_at`. The record is a credential: no delivery window applies.
 pub fn revokes(rev: &Envelope, subject: &str, device: &str, delegation_issued_at: i64, ctx: &Context, carried: &KeyRecords) -> bool {
-    let Ok(ver) = verify_raw_with(rev, ctx, carried, false) else { return false };
+    revocation_of(rev, ctx, carried).is_some_and(|r| r.subject == subject && r.device == device && delegation_issued_at <= r.revoked_at)
+}
+
+/// What a verified `delegation-revocation` says.
+///
+/// Spec: §7.4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revocation {
+    /// The identity that revoked, and signed the record.
+    pub subject: String,
+    /// The device whose delegations it covers.
+    pub device: String,
+    /// It covers the delegations issued at or before this instant.
+    pub revoked_at: i64,
+}
+
+/// `rev` as a `delegation-revocation` by its subject: its signature verifies with the documents and key records
+/// the receiver holds and with `carried` (the key records of the envelope or bundle it came with, §7.2), it is
+/// signed directly by a key of its `subject`, its `from` is that subject, and it names a `device` and a
+/// `revoked_at`. `None` for anything else: such a record revokes nothing and is ignored.
+///
+/// Spec: §7.4 (v0.8, spec-gap 57), and "Presented alongside" (2.0, spec-gap 232) — a record that does not verify as
+/// a revocation by its subject is ignored, not a failure.
+pub fn revocation_of(rev: &Envelope, ctx: &Context, carried: &KeyRecords) -> Option<Revocation> {
+    let ver = verify_raw_with(rev, ctx, carried, false).ok()?;
     let p = &ver.payload;
-    p["type"] == "delegation-revocation"
-        && p["subject"] == subject
-        && p["from"] == subject
-        && ver.signer_did == subject
-        && p["device"] == device
-        && p["revoked_at"].as_i64().is_some_and(|t| delegation_issued_at <= t)
+    let subject = p["subject"].as_str()?;
+    if p["type"] != "delegation-revocation" || p["from"] != subject || ver.signer_did != subject {
+        return None;
+    }
+    Some(Revocation { subject: subject.to_string(), device: p["device"].as_str()?.to_string(), revoked_at: p["revoked_at"].as_i64()? })
+}
+
+/// What a `delegation-revocation` says, read from its payload without verifying it: for records verified already
+/// (`crate::envelope::Verified::revocations`, a store's own).
+///
+/// Spec: §7.4.
+pub fn revocation_unchecked(rev: &Envelope) -> Option<Revocation> {
+    let p: Value = serde_json::from_slice(&crate::b64::decode(&rev.payload)?).ok()?;
+    if p["type"] != "delegation-revocation" {
+        return None;
+    }
+    Some(Revocation { subject: p["subject"].as_str()?.to_string(), device: p["device"].as_str()?.to_string(), revoked_at: p["revoked_at"].as_i64()? })
+}
+
+/// The most revocations of one subject a receiver keeps from what envelopes presented ([`keep_presented`]).
+///
+/// Impl (DSIP spec-gap 232): §7.4 "Presented alongside" sets no number. Eight is twice what one header carries; past
+/// it the one with the earliest `revoked_at` goes.
+pub const KEPT_REVOCATIONS_PER_SUBJECT: usize = 8;
+
+/// Keep, in `held`, the revocations an envelope presented that verified (`crate::envelope::Verified::revocations`),
+/// of the subjects `dealt_with` accepts, at most [`KEPT_REVOCATIONS_PER_SUBJECT`] of one subject (those with the
+/// latest `revoked_at`). Returns the ones newly kept: the receiver ends the links they cover.
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — those that verify count for the envelope's own
+/// verification, and a receiver SHOULD keep them, for the subjects it has dealings with, for every later one (a link
+/// made from a delegation they cover ends).
+/// Impl (DSIP spec-gap 232): which subjects a receiver has dealings with is the receiver's to say (`dealt_with`); the
+/// section names none.
+pub fn keep_presented(held: &mut Vec<Envelope>, presented: &[Envelope], dealt_with: &dyn Fn(&str) -> bool) -> Vec<Revocation> {
+    let mut kept = vec![];
+    for r in presented {
+        let Some(rev) = revocation_unchecked(r) else { continue };
+        if held.contains(r) || !dealt_with(&rev.subject) {
+            continue;
+        }
+        let of: Vec<(i64, usize)> = held
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| revocation_unchecked(h).filter(|h| h.subject == rev.subject).map(|h| (h.revoked_at, i)))
+            .collect();
+        if of.len() >= KEPT_REVOCATIONS_PER_SUBJECT {
+            let Some(&(oldest, at)) = of.iter().min() else { continue };
+            if oldest >= rev.revoked_at {
+                continue;
+            }
+            held.remove(at);
+        }
+        held.push(r.clone());
+        kept.push(rev);
+    }
+    kept
 }
 
 /// The delegations a binding may use, and what they are verified with.
@@ -413,6 +507,9 @@ pub struct Candidates<'c> {
     pub carried: &'c KeyRecords,
     /// The clock a delegation's time is judged at.
     pub now: i64,
+    /// Revocations presented with the envelope (its header's `revocations`, a hint's held bundles'): they count
+    /// like those the receiver holds (§7.4 "Presented alongside"; 2.0, spec-gap 232).
+    pub shown: &'c [Envelope],
 }
 
 /// §7.4's checks in the order [`verify_delegation`] makes them: a later failure means more of the delegation held.
@@ -473,7 +570,7 @@ pub fn binding_until_for(subject: &str, device: &str, capability: &str, candidat
             furthest = Some(v);
         }
     };
-    let check = |d: &Envelope| verify_delegation_at(d, subject, device, capability, ctx, candidates.carried, candidates.now);
+    let check = |d: &Envelope| verify_delegation_shown(d, subject, device, capability, ctx, candidates.carried, candidates.now, candidates.shown);
     for d in candidates.held.iter().chain(candidates.beside) {
         if names_pair(&d.payload) {
             consider(check(d), Some(d));
@@ -595,5 +692,38 @@ mod lifetime_tests {
         assert_eq!(renewal_due_at(1_000, 1_000 + 7 * 86_400), 1_000 + 302_400);
         let (_, _, d) = delegated(NOW - 60, longest_expiry(NOW - 60));
         assert_eq!(times(&d), Some((NOW - 60, NOW - 60 + DELEGATION_MAX_LIFETIME_S)));
+    }
+}
+
+#[cfg(test)]
+mod presented_tests {
+    use super::*;
+    use crate::keys::KeyPair;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn revocation(identity: &KeyPair, device: &str, revoked_at: i64) -> Envelope {
+        let dsip = serde_json::json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+        let id = crate::ulid::Ulid::generate_at(revoked_at as u64 * 1000).to_string();
+        crate::envelope::sign(&revocation_payload(dsip, &id, &identity.did(), device, revoked_at, "lost", revoked_at), identity, &identity.kid())
+    }
+
+    #[test]
+    fn presented_revocations_are_kept_for_the_subjects_dealt_with_and_at_most_eight_of_one() {
+        // §7.4 "Presented alongside" (2.0, spec-gap 232); Impl: the per-subject bound
+        let (alice, mallory) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([3; 32]));
+        let mut held = vec![];
+        let ours: Vec<Envelope> = (0..KEPT_REVOCATIONS_PER_SUBJECT as i64).map(|n| revocation(&alice, &format!("did:dsip:d{n}"), NOW + n)).collect();
+        let kept = keep_presented(&mut held, &ours, &|s| s == alice.did());
+        assert_eq!(kept.len(), KEPT_REVOCATIONS_PER_SUBJECT);
+        assert!(keep_presented(&mut held, &ours, &|_| true).is_empty(), "each is kept once");
+        // another subject, not dealt with: not kept
+        assert!(keep_presented(&mut held, &[revocation(&mallory, "did:dsip:m", NOW)], &|s| s == alice.did()).is_empty());
+        // a ninth of Alice's: kept only when it is newer than the oldest, which goes
+        assert!(keep_presented(&mut held, &[revocation(&alice, "did:dsip:old", NOW - 1)], &|_| true).is_empty());
+        let newest = revocation(&alice, "did:dsip:new", NOW + 100);
+        assert_eq!(keep_presented(&mut held, std::slice::from_ref(&newest), &|_| true)[0].device, "did:dsip:new");
+        assert_eq!(held.len(), KEPT_REVOCATIONS_PER_SUBJECT);
+        assert!(!held.contains(&ours[0]) && held.contains(&newest));
     }
 }

@@ -67,7 +67,7 @@ pub fn verify(origin: &str, group: &str, mls: &str, ctx: &Context) -> Result<Ori
     let (from, identity) = (p["from"].as_str().ok_or(INVALID)?, p["on_behalf_of"].as_str().ok_or(INVALID)?);
     // §7.2: the key records the origin presents also serve the delegations checked for it
     let carried = ver.header.key_records();
-    let candidates = Candidates { held: &ctx.delegations, header: &ver.header.delegations, beside: &[], carried: &carried, now: ctx.now };
+    let candidates = Candidates { held: &ctx.delegations, header: &ver.header.delegations, beside: &[], carried: &carried, now: ctx.now, shown: &[] };
     // M§6.2: the adder is an MLS member, so the delegation that binds its device is one for messaging
     let bound = |subject: &str, device: &str| check_binding_for(subject, device, "dsip.messaging", &candidates, ctx).ok();
     if !bound(from, &ver.signer_did) || !bound(identity, from) {

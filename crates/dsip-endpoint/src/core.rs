@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use dsip_core::did::StaticResolver;
-use dsip_core::envelope::{sign_presenting, Context, Envelope};
+use dsip_core::envelope::{sign_presenting_with, Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::presence_seal;
 use dsip_core::ulid::Ulid;
@@ -135,6 +135,14 @@ pub struct ContactFile {
     /// keep a link across a restart without the delegation it came from. Each is verified again when it is loaded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_delegations: Vec<String>,
+    /// The `delegation-revocation` records this endpoint holds, as compact serializations: its own identity's, and
+    /// those peers presented and it verified. Each is held again when the file is loaded, and counts in every
+    /// verification from then on.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep the revocations it verified
+    /// for every later verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revocations: Vec<String>,
     /// Pending introductions received, id → `[identity, device]` (§19.4 requests surface); a grant after a restart
     /// needs them.
     #[serde(default)]
@@ -424,6 +432,38 @@ pub struct Core {
     issued_before: BTreeMap<String, Grant>,
 }
 
+/// Of the `delegation-revocation` records `held`, those `identity` presents with what it signs at `now`: its own,
+/// the newest first, each until D-Delegation after its `revoked_at`, when no delegation it covers can still be live.
+/// None for an identity that is not a `did:dsip`: one with a DID document publishes its revocations there. A host
+/// that has no [`Core`] yet (the first `hello`) reads them from the [`ContactFile`].
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a device of a `did:dsip` identity SHOULD present its
+/// identity's revocations in every `hello` and in every `invite` and `grant` it sends, the newest first when there
+/// are more than 4, until D-Delegation after each one's `revoked_at`; DHT Hints Profile §2.1.
+pub fn presentable_revocations(identity: &str, held: &[Envelope], now: i64) -> Vec<Envelope> {
+    if !identity.starts_with("did:dsip:") {
+        return vec![];
+    }
+    let mut own: Vec<(i64, &Envelope)> = held
+        .iter()
+        .filter_map(|r| dsip_core::delegation::revocation_unchecked(r).map(|v| (v, r)))
+        .filter(|(v, _)| v.subject == identity && v.revoked_at.saturating_add(dsip_core::delegation::DELEGATION_MAX_LIFETIME_S) > now)
+        .map(|(v, r)| (v.revoked_at, r))
+        .collect();
+    own.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    own.into_iter().map(|(_, r)| r.clone()).collect()
+}
+
+impl ContactFile {
+    /// The revocations this file holds that `identity` presents at `now` ([`presentable_revocations`]).
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+    pub fn presented_revocations(&self, identity: &str, now: i64) -> Vec<Envelope> {
+        let held: Vec<Envelope> = self.revocations.iter().filter_map(|c| Envelope::from_compact(c)).collect();
+        presentable_revocations(identity, &held, now)
+    }
+}
+
 impl Core {
     /// Create a core at clock `now` (seconds).
     pub fn new(keys: IdentityKeys, cfg: CoreConfig, resolver: StaticResolver, now: i64) -> Core {
@@ -532,7 +572,9 @@ impl Core {
                 self.subscriptions.pop_front();
             }
         }
-        Ok(sign_presenting(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys())
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): an `invite` and a `grant` present our identity's revocations
+        let revocations = if matches!(p["type"].as_str(), Some("invite" | "grant")) { self.presented_revocations(now) } else { vec![] };
+        Ok(sign_presenting_with(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys(), &revocations)
             .frame())
     }
 
@@ -637,6 +679,38 @@ impl Core {
     /// obtained it, as the CLI does with `--did-document`). `did:web` signers verify against it.
     pub fn add_document(&mut self, doc: dsip_core::did::DidDocument) {
         self.resolver.insert(doc);
+    }
+
+    /// The revocations this endpoint presents with what it signs: its own identity's, the newest first, each until
+    /// D-Delegation after its `revoked_at`, when no delegation it covers can still be live. None for an identity
+    /// with a DID document, which publishes its revocations there. A `hello`, an `invite` and a `grant` carry the
+    /// first [`dsip_core::envelope::MAX_HEADER_REVOCATIONS`] of them, and a credential bundle the first two.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a device of a `did:dsip` identity SHOULD present its
+    /// identity's revocations in every `hello` and in every `invite` and `grant` it sends; DHT Hints Profile §2.1.
+    pub fn presented_revocations(&self, now: i64) -> Vec<Envelope> {
+        presentable_revocations(&self.keys.identity, &self.revocations, now)
+    }
+
+    /// Keep the revocations a verified envelope presented (`dsip_core::envelope::Verified::revocations`: each
+    /// verified as its subject's), for the subjects this endpoint has dealings with.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep them, for the subjects it has
+    /// dealings with, for every later verification; a link made from a delegation they cover ends.
+    /// Impl (DSIP spec-gap 232): the subjects are the identity the envelope's signer acts for, our own identity,
+    /// and the identities of the devices whose links this endpoint holds; at most
+    /// [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`] are kept of one subject. The section sets neither.
+    fn keep_presented(&mut self, presented: &[Envelope], sender: &str) {
+        let linked: BTreeSet<String> = self.ep.identities().values().cloned().collect();
+        let own = self.keys.identity.clone();
+        let mut held = self.revocations.clone();
+        let before = held.clone();
+        dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s));
+        // one evicted for a newer goes; each newly kept ends the links it covers
+        self.revocations.retain(|r| held.contains(r));
+        for r in held.into_iter().filter(|r| !before.contains(r)) {
+            self.hold_revocation(r);
+        }
     }
 
     /// Hold a `delegation-revocation` record: every later verification applies it (§7.4, v0.8: a verifier finds
@@ -840,6 +914,10 @@ impl Core {
         // again here (after the key records, which a delegation's signer may need). `file.identities` alone restores
         // nothing: the device's next envelope presents its delegation, and the link is learned from that.
         let now = self.ep.now;
+        // §7.4 (2.0, spec-gap 232): the revocations held before, first: a delegation one of them covers links nothing
+        for r in file.revocations.iter().filter_map(|c| Envelope::from_compact(c)) {
+            self.hold_revocation(r);
+        }
         for d in file.peer_delegations.iter().filter_map(|c| Envelope::from_compact(c)) {
             self.learn_records_of(&d);
             self.learn_link(&d, now);
@@ -862,6 +940,8 @@ impl Core {
                 .filter(|d| dsip_core::delegation::times(d).is_some_and(|(_, expires_at)| expires_at > self.ep.now))
                 .map(|d| format!("{}.{}.{}", d.protected, d.payload, d.signature))
                 .collect(),
+            // §7.4 (2.0, spec-gap 232): kept for every later verification
+            revocations: self.revocations.iter().map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect(),
             requests: self.ep.contacts.requests.clone(),
             pending_sent: self.ep.contacts.pending_sent.clone(),
             tokens: self.ep.contacts.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -1426,6 +1506,8 @@ impl Core {
         let mut identity = inbound.verified.identity.clone();
         // §7.2: hold the key records the verified envelope presented
         self.learn_records(&inbound.verified.header);
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): and the revocations it presented, which it was verified with
+        self.keep_presented(&inbound.verified.revocations, &inbound.verified.identity);
         // §7.4 (2.0, spec-gap 234): with how long each lasts; one a held revocation covers links nothing
         for d in &inbound.verified.header.delegation_envelopes() {
             if dsip_core::delegation::names(d).is_some_and(|(_, device)| device == signer) {
@@ -1793,7 +1875,9 @@ impl Core {
             dsip_schema::sealed::seal(&mut p, &pk, &dsip_core::hpke::fresh_eseed());
         }
         // The device signs; its delegation rides in the header so peers can learn and verify the identity (spec-gap 8).
-        Ok(sign_presenting(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys()))
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): an `invite` and a `grant` present our identity's revocations
+        let revocations = if matches!(m.msg_type.as_str(), "invite" | "grant") { self.presented_revocations(now) } else { vec![] };
+        Ok(sign_presenting_with(&serde_json::to_vec(&p)?, &self.keys.device, &self.keys.device.kid(), vec![self.keys.delegation.clone()], self.presented_keys(), &revocations))
     }
 }
 

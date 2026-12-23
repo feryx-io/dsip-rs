@@ -85,6 +85,11 @@ impl Envelope {
 /// Spec: §7.2.
 pub const MAX_DSIP_KEYS: usize = 4;
 
+/// The most `delegation-revocation` records a protected header may carry in `revocations`.
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+pub const MAX_HEADER_REVOCATIONS: usize = 4;
+
 /// Protected header fields DSIP reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtectedHeader {
@@ -104,6 +109,13 @@ pub struct ProtectedHeader {
     /// Spec: §7.2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsip_keys: Option<Vec<String>>,
+    /// `delegation-revocation` records presented with the envelope, each an envelope object, at most
+    /// [`MAX_HEADER_REVOCATIONS`]. Kept as received: an object that is no revocation by its subject revokes
+    /// nothing and is ignored, it does not make the header invalid.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_array")]
+    pub revocations: Vec<Value>,
 }
 
 fn lenient_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
@@ -126,10 +138,19 @@ impl ProtectedHeader {
         KeyRecords::from_b64(self.dsip_keys.iter().flatten().map(String::as_str))
     }
 
-    /// Parse the protected header bytes: a JSON object with string `alg` and `kid`, whose `dsip_keys`, when present,
-    /// is an array of at most [`MAX_DSIP_KEYS`] strings (`null` is not one). Anything else is `header-invalid`.
+    /// The presented revocations that are envelope objects, in the order presented.
     ///
-    /// Spec: §10.2, §7.2.
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+    pub fn revocation_envelopes(&self) -> Vec<Envelope> {
+        self.revocations.iter().filter_map(|r| Envelope::from_value(r).ok()).collect()
+    }
+
+    /// Parse the protected header bytes: a JSON object with string `alg` and `kid`, whose `dsip_keys`, when present,
+    /// is an array of at most [`MAX_DSIP_KEYS`] strings (`null` is not one), and whose `revocations`, when present,
+    /// is an array of at most [`MAX_HEADER_REVOCATIONS`] JSON objects (of any content). Anything else is
+    /// `header-invalid`. The rule is of every protected header parsed, a credential's own included.
+    ///
+    /// Spec: §10.2, §7.2, §7.4 "Presented alongside" (2.0, spec-gap 232).
     pub fn parse(raw: &[u8]) -> Result<ProtectedHeader, Verdict> {
         let bad = || Verdict::reject(RejectCode::HeaderInvalid);
         let h: Value = serde_json::from_slice(raw).map_err(|_| bad())?;
@@ -138,6 +159,12 @@ impl ProtectedHeader {
         }
         if let Some(keys) = h.get("dsip_keys") {
             if !keys.as_array().is_some_and(|a| a.len() <= MAX_DSIP_KEYS && a.iter().all(Value::is_string)) {
+                return Err(bad());
+            }
+        }
+        if let Some(revocations) = h.get("revocations") {
+            // §7.4 (2.0, spec-gap 232): more than 4, a value that is not an array, or an entry that is not an object
+            if !revocations.as_array().is_some_and(|a| a.len() <= MAX_HEADER_REVOCATIONS && a.iter().all(Value::is_object)) {
                 return Err(bad());
             }
         }
@@ -161,12 +188,23 @@ pub fn encode_payload(payload: &Value) -> Vec<u8> {
 /// Spec: §10.2. The signing input is the ASCII `protected + "." + payload`. §7.2 — a sender presents the key
 /// records a receiver needs and may not hold.
 pub fn sign_presenting(payload: &[u8], signer: &KeyPair, kid: &str, delegations: Vec<Envelope>, dsip_keys: Vec<String>) -> Envelope {
+    sign_presenting_with(payload, signer, kid, delegations, dsip_keys, &[])
+}
+
+/// [`sign_presenting`], also presenting `revocations` in the protected header: the signer's identity's
+/// `delegation-revocation` records, at most [`MAX_HEADER_REVOCATIONS`] (the first that many are carried; a caller
+/// with more gives the newest first).
+///
+/// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a device of a `did:dsip` identity SHOULD present its
+/// identity's revocations in every `hello` and in every `invite` and `grant` it sends.
+pub fn sign_presenting_with(payload: &[u8], signer: &KeyPair, kid: &str, delegations: Vec<Envelope>, dsip_keys: Vec<String>, revocations: &[Envelope]) -> Envelope {
     let header = ProtectedHeader {
         alg: keys::ALG.into(),
         kid: kid.into(),
         typ: Some("dsip+json".into()),
         delegations: delegations.iter().map(|d| serde_json::to_value(d).expect("envelope serializes")).collect(),
         dsip_keys: (!dsip_keys.is_empty()).then_some(dsip_keys),
+        revocations: revocations.iter().take(MAX_HEADER_REVOCATIONS).map(|r| serde_json::to_value(r).expect("envelope serializes")).collect(),
     };
     let protected = b64::encode(&serde_json::to_vec(&header).expect("header"));
     let payload = b64::encode(payload);
@@ -232,6 +270,11 @@ pub struct Presented<'p> {
     pub delegations: &'p [Envelope],
     /// The clock a delegation's time is judged at when it is not the receiver's: a hint's own `issued_at`.
     pub binding_now: Option<i64>,
+    /// `delegation-revocation` records presented beside the envelope: those of the credential bundles held for a
+    /// hint's subject. They count like any held; one that does not verify as its subject's revokes nothing.
+    ///
+    /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232).
+    pub revocations: &'p [Envelope],
 }
 
 impl<'a> Context<'a> {
@@ -323,6 +366,13 @@ pub struct Verified {
     /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234) — a receiver that
     /// goes on acting on the link (a binding, a record of whose device a peer is) keeps this with it.
     pub link_until: Option<i64>,
+    /// The revocations the protected header presented that verify as a `delegation-revocation` by their subject,
+    /// with the key records the receiver holds and the envelope presents, in the order presented. They counted
+    /// for this envelope's own verification. Set by [`verify`].
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep them, for the subjects it has
+    /// dealings with, for every later verification.
+    pub revocations: Vec<Envelope>,
 }
 
 impl Verified {
@@ -375,14 +425,14 @@ pub fn verify_raw_with(env: &Envelope, ctx: &Context, carried: &KeyRecords, core
         return Err(Verdict::reject(RejectCode::SignatureInvalid));
     }
     let payload = parse_payload(&pay, core_shape)?;
-    Ok(Verified { header, payload, payload_bytes: pay, signer_did: signer_did.clone(), identity: signer_did, link_until: None })
+    Ok(Verified { header, payload, payload_bytes: pay, signer_did: signer_did.clone(), identity: signer_did, link_until: None, revocations: vec![] })
 }
 
 /// Stages 1–11 of the pipeline (see `impl/vectors/README.md`).
 ///
 /// `frame` is the text frame when the envelope arrived over `ws/2.0` (size cap, §13.2).
 pub fn verify(env: &Envelope, ctx: &Context, frame: Option<&str>) -> Result<Verified, Verdict> {
-    verify_presented(env, ctx, frame, &Presented { records: &KeyRecords::new(), delegations: &[], binding_now: None })
+    verify_presented(env, ctx, frame, &Presented { records: &KeyRecords::new(), delegations: &[], binding_now: None, revocations: &[] })
 }
 
 /// [`verify`] with credentials presented beside the envelope: a hint's credential bundle.
@@ -407,12 +457,18 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
     // §7.2: the key records this envelope presents, or its bundle does, also serve the delegations checked for it
     // and the revocations the receiver holds
     let carried = ver.header.key_records().with(beside.records);
+    // §7.4 "Presented alongside" (2.0, spec-gap 232): the revocations this envelope presents, in its header or
+    // beside it, count like any held; one that does not verify as its subject's is ignored
+    let mut shown = ver.header.revocation_envelopes();
+    ver.revocations = shown.iter().filter(|r| crate::delegation::revocation_of(r, ctx, &carried).is_some()).cloned().collect();
+    shown.extend(beside.revocations.iter().cloned());
     let candidates = Candidates {
         held: &ctx.delegations,
         header: &ver.header.delegations,
         beside: beside.delegations,
         carried: &carried,
         now: beside.binding_now.unwrap_or(ctx.now),
+        shown: &shown,
     };
     // §7.4 (2.0, spec-gap 234): the link lasts as long as the delegation that made it
     let mut link_until = binding_until(&from, &ver.signer_did, &candidates, ctx).map_err(with_hello_reason)?;

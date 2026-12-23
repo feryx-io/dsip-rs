@@ -69,6 +69,7 @@ async fn bind(server: &MailboxServer, k: &Keys, url: &str) -> dsip_transport::Re
         device: &k.device,
         on_behalf_of: Some(k.identity.did()),
         delegations: vec![k.delegation.clone()],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     Connection::over(pipe(server), &params, &StaticResolver::default(), &mut SeenIds::default()).await

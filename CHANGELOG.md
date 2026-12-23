@@ -9,6 +9,43 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A revocation presented alongside** (§7.4 "Presented alongside", DSIP Hints Profile §2.1, §4 steps 1–2, DSIP
+  spec-gap 232). A protected header MAY carry `revocations`, at most 4 `delegation-revocation` records as envelope
+  objects, and a credential bundle at most 2. Each that verifies as a revocation by its subject counts for the
+  envelope's own verification (`delegation-revoked`); one that does not is ignored.
+  - `dsip-core`: `ProtectedHeader::revocations` and `revocation_envelopes`; `ProtectedHeader::parse` refuses a
+    `revocations` that is not an array of at most 4 JSON objects (`header-invalid`). `envelope::sign_presenting_with`
+    presents them; `Verified::revocations` holds those that verified. `Presented::revocations` and
+    `delegation::Candidates::shown` count them with the held ones. `delegation::revocation_of`,
+    `revocation_unchecked`, `verify_delegation_shown`, and `keep_presented` with `KEPT_REVOCATIONS_PER_SUBJECT`
+    (Impl: 8 of one subject are kept, those with the latest `revoked_at`).
+  - `dsip-dht`: `Bundle::revocations`, `bundle_bytes_with`, `BUNDLE_MAX_REVOCATIONS`; a hint whose header carries
+    `revocations` is `hint-header`. A hint is verified with the revocations of every bundle held for its subject
+    that passes its check, whichever bundle it names (`HeldBundles`, `evaluate_held`, `select_held`;
+    `Evaluation::revocations`). `DiskStore` keeps those it verified for as long as it holds a hint of the subject
+    (Impl: at most `MAX_REVOCATIONS_PER_SUBJECT`, 8), and they count after the bundle that brought them goes.
+  - `dsip-relay`, `dsip-mailbox`: the revocations a `hello` or any other verified frame presents are kept, for the
+    identity the sender acts for and for identities with a device bound there, and the binding of a device one of
+    them covers ends at once, as for a revocation handed as a frame (relay) or in `mailbox-config` (mailbox); its
+    next `hello` is refused. The mailbox reads hints with every bundle the nodes returned.
+  - `dsip-endpoint`: `Core` presents its identity's revocations it holds (`presented_revocations`, newest first,
+    each until D-Delegation after its `revoked_at`; none for an identity that is not a `did:dsip`) in every
+    `invite` and `grant`, and `hello::client_hello_presenting` in a `hello`. The revocations an inbound envelope
+    presented are kept for the sender's identity, our own and the identities of the devices we hold links for, end
+    the links they cover, and are saved in `ContactFile::revocations` (read back on load).
+    `core::presentable_revocations` and `ContactFile::presented_revocations` give the same list without a `Core`.
+  - `dsip-transport`: `ConnectParams::revocations`. `Agent` presents them in the first `hello` (from the contacts
+    file), on redial, at other relays and when it says `hello` again. `hints::credentials_presenting` and
+    `reachability_presenting` carry them in the bundle; `Records::winner` reads with every bundle returned. The
+    CLI's `hints publish` carries the identity's revocations from the contacts file.
+  - `dsip-wasm`, browser client: `Endpoint.hello_frame` presents them; `hint_frame` and `hint_credentials` take the
+    identity's revocation frames (and `hint_credentials` the same `now`), and the client passes those it issued;
+    `hint_select` reads with every bundle returned.
+  - A service from before this ignores the header member and binds or answers as before; a revoked device stays
+    bound there until its delegation ends or the revocation is handed to it as a frame. A node or reader from before
+    this accepts a bundle that carries `revocations` (the bundle's schema admits members it does not know) and
+    ignores them. A receiver from before this ignores the header member. No order of deployment is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 232 vectors (3,093).
 - **What a delegation made lasts as long as the delegation** (§7.4, §13.2, M§4.3, W§4.3, DSIP spec-gap 234). A
   verifier that goes on acting on a device's link to its identity keeps, with the link, the `expires_at` of the
   delegation it verified, and the link ends at that instant and at a revocation that covers the delegation. Before,

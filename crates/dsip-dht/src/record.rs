@@ -90,6 +90,54 @@ pub struct Bundle {
     pub delegation: Option<Envelope>,
     /// The subject's key agreement delegation, if it carries one (core §7.3).
     pub key_agreement: Option<Value>,
+    /// The `delegation-revocation` records it carries, at most [`BUNDLE_MAX_REVOCATIONS`], as presented: the bundle
+    /// check holds them to the schema alone, and one that does not verify as a revocation by the subject is
+    /// ignored when a hint binds.
+    ///
+    /// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232).
+    pub revocations: Vec<Envelope>,
+}
+
+/// The most `delegation-revocation` records a credential bundle may carry.
+///
+/// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232); the `credential-bundle` schema enforces it.
+pub const BUNDLE_MAX_REVOCATIONS: usize = 2;
+
+/// The bundles a node or a reader holds, as hint verification asks for them.
+///
+/// Spec: DHT Hints Profile §4 steps 1–2 — a hint is verified with the bundle it names, and (2.0, spec-gap 232) with
+/// the revocations of every bundle held for its subject.
+pub trait HeldBundles {
+    /// The bytes of the bundle named `name` (a hint's `credentials`, [`bundle_name`]), if held.
+    fn named(&self, name: &str) -> Option<Vec<u8>>;
+    /// The bytes of the bundles held that may be of `subject`: every one held for it. One of another subject, or
+    /// one that does not pass its check, is not read.
+    fn of_subject(&self, subject: &str) -> Vec<Vec<u8>>;
+}
+
+/// A set of bundles held together: what a reader was given with the records of one DID, or a waker holds for a
+/// device.
+impl HeldBundles for [Vec<u8>] {
+    fn named(&self, name: &str) -> Option<Vec<u8>> {
+        self.iter().find(|b| bundle_name(b) == name).cloned()
+    }
+
+    fn of_subject(&self, _subject: &str) -> Vec<Vec<u8>> {
+        self.to_vec()
+    }
+}
+
+/// Bundles found by name alone: the holder cannot say which others are of a subject.
+struct ByName<'f>(&'f dyn Fn(&str) -> Option<Vec<u8>>);
+
+impl HeldBundles for ByName<'_> {
+    fn named(&self, name: &str) -> Option<Vec<u8>> {
+        (self.0)(name)
+    }
+
+    fn of_subject(&self, _subject: &str) -> Vec<Vec<u8>> {
+        vec![]
+    }
 }
 
 /// Check a credential bundle for a hint of `subject`, in the profile's order, refusing it as a whole on the first
@@ -99,7 +147,9 @@ pub struct Bundle {
 /// with the bundle's `keys` presented, is a `DeviceDelegation` for the subject signed by a key of the subject, and
 /// keeps §7.4's `mls_key` rule and its lifetime rule (2.0, spec-gap 231); `key-agreement-invalid` unless `key_agreement`, when present, verifies as a key
 /// agreement delegation of the subject with the clock at its own `issued_at`. Capability, expiry and revocation of
-/// the delegation are judged when a hint binds.
+/// the delegation are judged when a hint binds. `revocations` (2.0, spec-gap 232) is held to the schema alone, at
+/// most [`BUNDLE_MAX_REVOCATIONS`] envelope objects: an entry that does not verify is ignored when a hint binds
+/// and refuses nothing here.
 ///
 /// Spec: DHT Hints Profile §2.1.
 pub fn check_bundle(bundle: &[u8], subject: &str, ctx: &Context) -> Result<Bundle, Verdict> {
@@ -157,7 +207,9 @@ pub fn check_bundle(bundle: &[u8], subject: &str, ctx: &Context) -> Result<Bundl
             return Err(Verdict::reject(RejectCode::KeyAgreementInvalid).detail(why));
         }
     }
-    Ok(Bundle { subject: subject.to_string(), keys, delegation, key_agreement })
+    // the schema held each entry to an envelope object
+    let revocations = b["revocations"].as_array().into_iter().flatten().filter_map(|r| Envelope::from_value(r).ok()).collect();
+    Ok(Bundle { subject: subject.to_string(), keys, delegation, key_agreement, revocations })
 }
 
 /// Normalize a DID for keying: the `did:` prefix and method are case-folded;
@@ -244,12 +296,24 @@ pub fn hint_payload_with_id(
 /// signing device's record and its delegation, and the subject's key agreement delegation. Publish it once; every
 /// hint signed with these credentials names it.
 pub fn bundle_bytes(subject: &str, keys: &[String], delegation: Option<&Envelope>, key_agreement: Option<&Value>) -> Vec<u8> {
+    bundle_bytes_with(subject, keys, delegation, key_agreement, &[])
+}
+
+/// [`bundle_bytes`], also carrying `revocations`: the subject's `delegation-revocation` records, the first
+/// [`BUNDLE_MAX_REVOCATIONS`] of them (a caller with more gives the newest first).
+///
+/// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232) — a publisher whose identity has revoked a device SHOULD carry
+/// them, newest first, until D-Delegation after each one's `revoked_at`.
+pub fn bundle_bytes_with(subject: &str, keys: &[String], delegation: Option<&Envelope>, key_agreement: Option<&Value>, revocations: &[Envelope]) -> Vec<u8> {
     let mut b = json!({"subject": subject, "keys": keys});
     if let Some(d) = delegation {
         b["delegation"] = serde_json::to_value(d).expect("envelope serializes");
     }
     if let Some(k) = key_agreement {
         b["key_agreement"] = k.clone();
+    }
+    if !revocations.is_empty() {
+        b["revocations"] = revocations.iter().take(BUNDLE_MAX_REVOCATIONS).map(|r| serde_json::to_value(r).expect("envelope serializes")).collect();
     }
     serde_json::to_vec(&b).expect("json")
 }
@@ -318,6 +382,13 @@ pub struct Evaluation {
     pub winner: &'static str,
     /// Conflict classification.
     pub conflict: Conflict,
+    /// The revocations of the hint's subject that the bundles held for it carry and that verify as the subject's,
+    /// with the key records the hint is verified with. Set whenever the hint got as far as its binding, also when
+    /// it was then refused.
+    ///
+    /// Spec: DHT Hints Profile §4 step 2 (2.0, spec-gap 232) — a node SHOULD keep the revocations it has verified
+    /// for as long as it holds any hint of their subject.
+    pub revocations: Vec<Envelope>,
 }
 
 impl Evaluation {
@@ -343,17 +414,29 @@ pub fn evaluate(frame: &str, ctx: &Context, existing: Option<&Envelope>) -> Eval
     evaluate_with(frame, ctx, existing, &|_| None)
 }
 
-/// Verify a hint frame and resolve it against an optional existing record. `bundle` gives the bytes of a held
-/// credential bundle by its name.
+/// [`evaluate_held`] for a holder that finds a bundle by its name and cannot say which others it holds for a
+/// subject: `bundle` gives the bytes of a held credential bundle by its name, and the revocations counted are those
+/// of the bundle the hint names.
+pub fn evaluate_with(frame: &str, ctx: &Context, existing: Option<&Envelope>, bundle: &dyn Fn(&str) -> Option<Vec<u8>>) -> Evaluation {
+    evaluate_held(frame, ctx, existing, &ByName(bundle))
+}
+
+/// Verify a hint frame and resolve it against an optional existing record, with the credential bundles `held`.
 ///
 /// Pipeline (DHT Hints Profile §4 steps 1–2; the first failure is the verdict): envelope stages 2–3 → `hint-header`
-/// when the protected header carries `delegations` or `dsip_keys` → the payload parse, here before the signature
-/// because the payload names what the signature is checked with → `hint-too-large` → `credentials-missing` and the
-/// bundle check → the envelope pipeline from stage 4, with the bundle's keys and delegation presented and the
-/// delegation's time judged at the hint's own `issued_at` → `identity == subject` → §11 version → hint schema →
-/// §8.3 conflict. `existing` is assumed to have been accepted earlier; only its liveness and `seq` are consulted.
-pub fn evaluate_with(frame: &str, ctx: &Context, existing: Option<&Envelope>, bundle: &dyn Fn(&str) -> Option<Vec<u8>>) -> Evaluation {
-    let reject = |v: Verdict| Evaluation { verdict: v, hint: None, winner: "existing", conflict: Conflict::None };
+/// when the protected header carries `delegations`, `dsip_keys` or `revocations` → the payload parse, here before
+/// the signature because the payload names what the signature is checked with → `hint-too-large` →
+/// `credentials-missing` and the bundle check → the envelope pipeline from stage 4, with the bundle's keys and
+/// delegation presented, the delegation's time judged at the hint's own `issued_at`, and the revocations of every
+/// held bundle that passes its check for the hint's subject counted (whichever bundle the hint names, and also
+/// when it names none; each verified with the key records the hint itself is verified with: the holder's own and
+/// the named bundle's `keys`) → `identity == subject` → §11 version → hint schema → §8.3 conflict. `existing` is
+/// assumed to have been accepted earlier; only its liveness and `seq` are consulted.
+///
+/// Spec: DHT Hints Profile §4 steps 1–2 (2.0, spec-gaps 205 and 232).
+pub fn evaluate_held(frame: &str, ctx: &Context, existing: Option<&Envelope>, held: &(impl HeldBundles + ?Sized)) -> Evaluation {
+    let bundle = |name: &str| held.named(name);
+    let reject = |v: Verdict| Evaluation { verdict: v, hint: None, winner: "existing", conflict: Conflict::None, revocations: vec![] };
     let env = match Envelope::from_frame(frame) {
         Ok(e) => e,
         Err(v) => return reject(v),
@@ -363,7 +446,7 @@ pub fn evaluate_with(frame: &str, ctx: &Context, existing: Option<&Envelope>, bu
         Err(v) => return reject(v),
     };
     let header_json: Value = b64::decode(&env.protected).and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-    if header_json.get("delegations").is_some() || header_json.get("dsip_keys").is_some() || header.dsip_keys.is_some() {
+    if ["delegations", "dsip_keys", "revocations"].iter().any(|member| header_json.get(member).is_some()) || header.dsip_keys.is_some() {
         return reject(Verdict::reject(RejectCode::HintHeader));
     }
     let unverified = match dsip_core::wire::parse_payload(&pay, true) {
@@ -385,14 +468,39 @@ pub fn evaluate_with(frame: &str, ctx: &Context, existing: Option<&Envelope>, bu
     }
     let none = KeyRecords::new();
     let delegations: Vec<Envelope> = checked.iter().filter_map(|b| b.delegation.clone()).collect();
+    // §4 step 2 (2.0, spec-gap 232): the revocations of every held bundle of this subject that passes its check,
+    // the named one among them
+    let subject = unverified["subject"].as_str().unwrap_or_default();
+    let mut revocations: Vec<Envelope> = checked.iter().flat_map(|b| b.revocations.clone()).collect();
+    let named = unverified.get("credentials").and_then(Value::as_str);
+    for other in held.of_subject(subject) {
+        if named.is_some_and(|name| bundle_name(&other) == name) {
+            continue; // read above
+        }
+        if let Ok(b) = check_bundle(&other, subject, ctx) {
+            revocations.extend(b.revocations.into_iter().filter(|r| !revocations.contains(r)).collect::<Vec<_>>());
+        }
+    }
     let beside = Presented {
         records: checked.as_ref().map_or(&none, |b| &b.keys),
         delegations: &delegations,
         binding_now: unverified["issued_at"].as_i64(),
+        revocations: &revocations,
+    };
+    // those that are the subject's own, for a holder that keeps them
+    let verified = |ctx: &Context| -> Vec<Envelope> {
+        revocations
+            .iter()
+            .filter(|r| dsip_core::delegation::revocation_of(r, ctx, beside.records).is_some_and(|rev| rev.subject == subject))
+            .cloned()
+            .collect()
     };
     let ver = match envelope::verify_presented(&env, ctx, None, &beside) {
         Ok(v) => v,
-        Err(v) => return reject(v),
+        Err(v) => {
+            let kept = if v.code == Some(RejectCode::DelegationRevoked) { verified(ctx) } else { vec![] };
+            return Evaluation { revocations: kept, ..reject(v) };
+        }
     };
     let p = &ver.payload;
     if p.get("subject").and_then(Value::as_str) != Some(ver.identity.as_str()) {
@@ -440,7 +548,7 @@ pub fn evaluate_with(frame: &str, ctx: &Context, existing: Option<&Envelope>, bu
             }
         }
     }
-    Evaluation { verdict: envelope::accept_verdict(&ver), hint: Some(hint), winner, conflict }
+    Evaluation { verdict: envelope::accept_verdict(&ver), hint: Some(hint), winner, conflict, revocations: verified(ctx) }
 }
 
 /// Fold a set of candidate frames (e.g. every record a GET returned) down to the winning hint.
@@ -456,10 +564,20 @@ pub fn select(frames: &[String], ctx: &Context) -> (Option<Hint>, Vec<(String, V
 ///
 /// Spec: DHT Hints Profile §5.
 pub fn select_with(frames: &[String], ctx: &Context, bundle: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Option<Hint>, Vec<(String, Value)>) {
+    select_held(frames, ctx, &ByName(bundle))
+}
+
+/// [`select`] with the credential bundles `held`: each record is verified with the bundle it names and with the
+/// revocations of every bundle held for its subject ([`evaluate_held`]). The winner's bundle is where the reader
+/// takes the subject's key records and key agreement delegation from ([`Hint::keys`], [`Hint::key_agreement`]).
+///
+/// Spec: DHT Hints Profile §5; §4 step 2 (2.0, spec-gap 232) — a reader counts the verified revocations of every
+/// bundle it holds for the subject.
+pub fn select_held(frames: &[String], ctx: &Context, held: &(impl HeldBundles + ?Sized)) -> (Option<Hint>, Vec<(String, Value)>) {
     let mut best: Option<(Hint, Envelope)> = None;
     let mut report = vec![];
     for f in frames {
-        let ev = evaluate_with(f, ctx, best.as_ref().map(|(_, e)| e), bundle);
+        let ev = evaluate_held(f, ctx, best.as_ref().map(|(_, e)| e), held);
         report.push((f.clone(), ev.to_expect()));
         if let Some(h) = ev.hint {
             if ev.winner == "input" {

@@ -264,7 +264,12 @@ impl Agent {
                 Err(e) => tracing::warn!("this device's delegation is due for renewal and could not be renewed: {e}"),
             }
         }
-        let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported), &resolver, &mut seen).await?;
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): the first `hello` presents the identity's revocations this
+        // device holds, read from the contacts file the core loads below
+        let file: ContactFile =
+            std::fs::read(id.dir.join("contacts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let revocations = file.presented_revocations(&id.meta.identity, now_s());
+        let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported, revocations), &resolver, &mut seen).await?;
         let keys = IdentityKeys {
             identity: id.meta.identity.clone(),
             device: id.device.clone(),
@@ -290,8 +295,6 @@ impl Agent {
         };
         let mut core = Core::new(keys, core_cfg, resolver.clone(), now_s());
         // Seed persisted contacts (§19.4) so grants survive restarts.
-        let file: ContactFile =
-            std::fs::read(id.dir.join("contacts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         core.load_contacts(&file);
         // P§7, P§12.5: our relay is the presence authority; the core sends it the revocations a share's end needs
         core.set_authority(Some(conn.relay.did.clone()));
@@ -303,13 +306,16 @@ impl Agent {
                    kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None })
     }
 
-    fn params<'a>(id: &'a Identity, cfg: &AgentConfig, supported: &Supported) -> ConnectParams<'a> {
+    /// What a `hello` from this device is made with; `revocations` are the identity's that it presents (§7.4
+    /// "Presented alongside"; 2.0, spec-gap 232).
+    fn params<'a>(id: &'a Identity, cfg: &AgentConfig, supported: &Supported, revocations: Vec<dsip_core::envelope::Envelope>) -> ConnectParams<'a> {
         ConnectParams {
             url: cfg.relay_url.clone(),
             tls: cfg.tls.clone(),
             device: &id.device,
             on_behalf_of: Some(id.meta.identity.clone()),
             delegations: vec![id.delegation.clone()],
+            revocations,
             supported: supported.clone(),
         }
     }
@@ -371,7 +377,9 @@ impl Agent {
         let mut said = vec![];
         if self.redial.is_none() {
             let id = self.core.new_id(now);
-            let env = dsip_endpoint::hello::client_hello(self.core.keys(), &self.supported, &id, &self.cfg.relay_url, now);
+            // §7.4 "Presented alongside" (2.0, spec-gap 232): with the identity's revocations
+            let revocations = self.core.presented_revocations(now);
+            let env = dsip_endpoint::hello::client_hello_presenting(self.core.keys(), &self.supported, &id, &self.cfg.relay_url, now, &revocations);
             match self.conn.send(&env).await {
                 Ok(()) => said.push((self.cfg.relay_url.clone(), id)),
                 Err(e) => {
@@ -383,7 +391,8 @@ impl Agent {
         let urls: Vec<String> = self.peers.keys().cloned().collect();
         for url in urls {
             let id = self.core.new_id(now);
-            let env = dsip_endpoint::hello::client_hello(self.core.keys(), &self.supported, &id, &url, now);
+            let revocations = self.core.presented_revocations(now);
+            let env = dsip_endpoint::hello::client_hello_presenting(self.core.keys(), &self.supported, &id, &url, now, &revocations);
             if let Some(conn) = self.peers.get_mut(&url) {
                 if conn.send(&env).await.is_ok() {
                     said.push((url, id));
@@ -817,7 +826,7 @@ impl Agent {
         if self.peers.contains_key(url) {
             return Ok(());
         }
-        let mut params = Self::params(&self.id, &self.cfg, &self.supported);
+        let mut params = Self::params(&self.id, &self.cfg, &self.supported, self.core.presented_revocations(now_s()));
         params.url = url.to_string();
         let mut seen = SeenIds::default();
         let stream = self.cfg.peer_dialer.as_ref().and_then(|d| d.dial(url));
@@ -1166,6 +1175,8 @@ impl Agent {
     /// unaffected. The task ends with the connection, or with nothing once the host is closing (or the agent is gone).
     fn redial(&self) -> Redial {
         let (device, identity, delegation) = (self.id.device.clone(), self.id.meta.identity.clone(), self.id.delegation.clone());
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): each redial's `hello` presents the identity's revocations
+        let revocations = self.core.presented_revocations(now_s());
         let (url, tls, dialer) = (self.cfg.relay_url.clone(), self.cfg.tls.clone(), self.cfg.dialer.clone());
         // the documents held now (the relay's, from its first `hello`)
         let (supported, resolver) = (self.supported.clone(), self.resolver.clone());
@@ -1192,6 +1203,7 @@ impl Agent {
                         device: &device,
                         on_behalf_of: Some(identity.clone()),
                         delegations: vec![delegation.clone()],
+                        revocations: revocations.clone(),
                         supported: supported.clone(),
                     };
                     Connection::dial(dialer.as_deref(), &params, &resolver, &mut seen).await

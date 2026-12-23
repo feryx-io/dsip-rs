@@ -1031,14 +1031,17 @@ async function publishReachabilityOnce() {
   const endpoints = [{ uri }];
   const mb = mailboxOf();
   if (mb && mailboxInfo && mailboxInfo.did === mb.did) endpoints.push({ uri: mb.uri, service: 'DSIPMailbox', mailbox: mb.did, priority: 0, profiles: ['messaging/2.0'], accepts: ['text', 'audio'], voicemail: { max_duration_s: VOICEMAIL_MAX_S } });
-  const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, seq, now());
+  // §7.4 "Presented alongside", profile §2.1 (2.0, spec-gap 232): the bundle carries this identity's revocations; the
+  // credentials posted below are made with the same ones at the same time, so they are the bundle the hint names
+  const at = now(), revocations = revoked.map((r) => r.frame);
+  const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, seq, at, revocations);
   for (const n of nodesInEffect()) {
     try {
       const post = () => fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
       let r = await post();
       if (r.status === 424) {
         // 2.0 (profile §2.1, §10): the node does not hold the credential bundle the hint names: post it, then the hint
-        const c = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/credentials`, { method: 'POST', body: hint_credentials(JSON.stringify(identity)), headers: { 'content-type': 'text/plain' } });
+        const c = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/credentials`, { method: 'POST', body: hint_credentials(JSON.stringify(identity), revocations, at), headers: { 'content-type': 'text/plain' } });
         log(`credential bundle posted → ${n}: ${c.status}`, 'profile §2.1');
         r = await post();
       }

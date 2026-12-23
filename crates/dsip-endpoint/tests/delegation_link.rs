@@ -120,3 +120,50 @@ fn a_link_is_kept_across_a_restart_only_with_its_delegation() {
     late.load_contacts(&saved);
     assert_eq!(late.endpoint().identities().get(&device), None);
 }
+
+/// The device of the identity of `seed` whose own seed is `device_seed`, under a delegation issued a minute before
+/// [`NOW`].
+fn other_device(seed: u8, device_seed: u8) -> Core {
+    let controller = controller(seed);
+    let device = KeyPair::from_seed([device_seed; 32]);
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), NOW - 60, NOW + 86_400, &["dsip.signaling", "dsip.media.interactive"], Some(&device.mls_public()));
+    let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: "peer".into() };
+    Core::new(keys, CoreConfig::default(), StaticResolver::default(), NOW)
+}
+
+#[test]
+fn a_revocation_presented_with_an_invite_ends_the_link_it_covers_and_is_kept() {
+    // §7.4 "Presented alongside" (2.0, spec-gap 232): Alice's second device holds her identity's revocation of her
+    // first and presents it with the invite it sends Bob. Bob keeps it: the first device's link ends at once, and
+    // stays ended across a restart, with no frame handed to Bob for it.
+    let (mut lost, mut bob) = (core(1, NOW + 86_400), core(2, NOW + 86_400));
+    let (identity, device) = (lost.keys().identity.clone(), lost.keys().device.did());
+    bob.inbound(&introduction(&mut lost, &bob, NOW, "A"), NOW).unwrap();
+    assert_eq!(introduced_by(&bob, &ulid(NOW, "A")), Some(identity.clone()));
+
+    let key = controller(1);
+    let dsip = serde_json::json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+    let revocation: Envelope = sign(&dsip_core::delegation::revocation_payload(dsip, &ulid(NOW + 1, "R"), &identity, &device, NOW + 1, "lost", NOW + 1), &key, &key.kid());
+    let mut kept = other_device(1, 150);
+    kept.hold_revocation(revocation.clone());
+    assert_eq!(kept.presented_revocations(NOW + 2), vec![revocation.clone()], "its own identity's, while it can still cover a live delegation");
+    assert!(kept.presented_revocations(NOW + 1 + dsip_core::delegation::DELEGATION_MAX_LIFETIME_S).is_empty(), "not past D-Delegation");
+
+    let sid = kept.new_id(NOW + 2);
+    let out = kept.local(LocalEvent::PlaceCall { session: sid, to: bob.keys().identity.clone() }, NOW + 2).unwrap();
+    let invite = out.into_iter().find_map(|e| match e { CoreEvent::Send { frame, msg_type, .. } if msg_type == "invite" => Some(frame), _ => None }).expect("an invite");
+    let header = dsip_core::envelope::ProtectedHeader::parse(&dsip_core::b64::decode(&Envelope::from_frame(&invite).unwrap().protected).unwrap()).unwrap();
+    assert_eq!(header.revocation_envelopes(), vec![revocation.clone()], "the invite presents the identity's revocation");
+
+    bob.tick(NOW + 2).unwrap();
+    bob.inbound(&invite, NOW + 2).unwrap();
+    assert_eq!(bob.endpoint().link_until(&device), Some(NOW + 2), "the link the revocation covers ends at once");
+    assert!(bob.contacts().revocations.iter().any(|c| *c == format!("{}.{}.{}", revocation.protected, revocation.payload, revocation.signature)), "kept");
+    bob.inbound(&introduction(&mut lost, &bob, NOW + 3, "B"), NOW + 3).unwrap();
+    assert_eq!(introduced_by(&bob, &ulid(NOW + 3, "B")), Some(device.clone()), "the revoked device acts for no identity");
+
+    let mut restarted = core_at(2, NOW - 60, NOW + 86_400, NOW + 4);
+    restarted.load_contacts(&bob.contacts());
+    restarted.inbound(&introduction(&mut lost, &restarted, NOW + 4, "C"), NOW + 4).unwrap();
+    assert_eq!(introduced_by(&restarted, &ulid(NOW + 4, "C")), Some(device), "kept across a restart");
+}

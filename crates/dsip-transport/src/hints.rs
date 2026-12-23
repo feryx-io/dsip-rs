@@ -65,6 +65,15 @@ impl Credentials {
 /// profile describes a bundle's delegation as not doing. A device cannot sign another form of it, the bundle verifies
 /// either way, and it stays inside the 32,768-byte cap (about 29 KB with a key agreement delegation).
 pub fn credentials(identity: &str, device: &KeyPair, delegation: &Envelope, key_agreement: Option<&Envelope>) -> Credentials {
+    credentials_presenting(identity, device, delegation, key_agreement, &[])
+}
+
+/// [`credentials`], also carrying `revocations`: the identity's `delegation-revocation` records, the newest first
+/// (`dsip_endpoint::core::presentable_revocations`); the first [`dsip_dht::record::BUNDLE_MAX_REVOCATIONS`] go in.
+///
+/// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232) — a publisher whose identity has revoked a device SHOULD carry
+/// them, newest first, until D-Delegation after each one's `revoked_at`.
+pub fn credentials_presenting(identity: &str, device: &KeyPair, delegation: &Envelope, key_agreement: Option<&Envelope>, revocations: &[Envelope]) -> Credentials {
     let presented = dsip_core::b64::decode(&delegation.protected)
         .and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok())
         .map(|h| h.key_records())
@@ -72,7 +81,7 @@ pub fn credentials(identity: &str, device: &KeyPair, delegation: &Envelope, key_
     let mut keys: Vec<String> = presented.get_b64(identity).into_iter().collect();
     keys.push(device.record_b64());
     let ka = key_agreement.map(|ka| json!({"protected": ka.protected, "payload": ka.payload, "signature": ka.signature}));
-    let bytes = dsip_dht::record::bundle_bytes(identity, &keys, Some(delegation), ka.as_ref());
+    let bytes = dsip_dht::record::bundle_bytes_with(identity, &keys, Some(delegation), ka.as_ref(), revocations);
     Credentials::of(String::from_utf8(bytes).expect("JSON is UTF-8"))
 }
 
@@ -113,10 +122,12 @@ impl Records {
     }
 
     /// The winning hint for `did` at `now` (§8.3; DHT Hints Profile §5: every record verified with the bundle it
-    /// names), or `None`. `documents` resolves a `did:web` subject or signer.
+    /// names, and with the revocations of every bundle returned, §4 step 2), or `None`. `documents` resolves a
+    /// `did:web` subject or signer.
     pub fn winner(&self, did: &str, documents: &StaticResolver, now: i64) -> Option<Hint> {
         let ctx = Context::new(now, documents);
-        let (winner, _) = dsip_dht::record::select_with(&self.hints, &ctx, &|name| self.bundle(name));
+        let held: Vec<Vec<u8>> = self.credentials.iter().map(|c| c.clone().into_bytes()).collect();
+        let (winner, _) = dsip_dht::record::select_held(&self.hints, &ctx, held.as_slice());
         winner.filter(|h| h.subject == did)
     }
 }
@@ -314,7 +325,27 @@ pub fn reachability_listing(
     key_agreement: Option<&Envelope>,
     extensions: &[&str],
 ) -> Signed {
-    let credentials = credentials(identity, device, delegation, key_agreement);
+    reachability_presenting(identity, device, delegation, endpoints, seq, now, ttl_s, key_agreement, extensions, &[])
+}
+
+/// As [`reachability_listing`], its credential bundle carrying the identity's `revocations`
+/// ([`credentials_presenting`]).
+///
+/// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232).
+#[allow(clippy::too_many_arguments)] // a hint's fields, as `reachability`'s
+pub fn reachability_presenting(
+    identity: &str,
+    device: &KeyPair,
+    delegation: &Envelope,
+    endpoints: &[Endpoint],
+    seq: i64,
+    now: i64,
+    ttl_s: i64,
+    key_agreement: Option<&Envelope>,
+    extensions: &[&str],
+    revocations: &[Envelope],
+) -> Signed {
+    let credentials = credentials_presenting(identity, device, delegation, key_agreement, revocations);
     let hint = sign_naming(identity, device, &credentials.name, endpoints, seq, now, ttl_s, extensions);
     Signed { hint, credentials }
 }

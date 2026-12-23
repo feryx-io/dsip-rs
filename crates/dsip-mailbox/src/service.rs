@@ -174,6 +174,8 @@ struct Service {
     /// Each connected device → the `expires_at` of the delegation its latest `hello` presented (§7.4, M§4.3; 2.0,
     /// spec-gap 234): its connections are closed when the clock reaches it. A DID bound as itself has no entry.
     hello_until: HashMap<String, i64>,
+    /// Each connected device → the identity it bound for: whose revocation ends its binding (§7.4). Not saved.
+    bound_as: HashMap<String, String>,
     /// Connections to other identities' mailboxes, by the member identity they were resolved for.
     peers: HashMap<String, mpsc::UnboundedSender<PeerMsg>>,
     /// `delegation-revocation` records from the owner identities (spec-gap 57).
@@ -589,6 +591,45 @@ impl Service {
                 if let Some(w) = self.wakes.as_mut() {
                     w.bound(&d, false); // W§5.1
                 }
+            }
+        }
+    }
+
+    /// Keep the revocations a verified envelope presented in its header (`Verified::revocations`, each verified as its
+    /// subject's), for an identity this mailbox serves, the sender's own (`sender`, the identity it acts for) and one
+    /// a device bound here acts for; and end, at once, the binding of a device one of them covers.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232) — a receiver SHOULD keep them for every later
+    /// verification, and a link made from a delegation they cover ends; §7.4 — a service that is handed a revocation
+    /// for a device it has bound MUST end that binding at once. Impl (DSIP spec-gap 232): the subjects kept for are
+    /// these, at most [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`] of one.
+    fn keep_presented(&mut self, presented: &[Envelope], sender: &str, now: i64) {
+        if presented.is_empty() {
+            return;
+        }
+        let subjects: std::collections::HashSet<String> = presented
+            .iter()
+            .filter_map(dsip_core::delegation::revocation_unchecked)
+            .map(|r| r.subject)
+            .filter(|s| s == sender || self.serves(s) || self.bound_as.values().any(|b| b == s))
+            .collect();
+        let kept = dsip_core::delegation::keep_presented(&mut self.revocations, presented, &|s| subjects.contains(s));
+        for r in kept {
+            tracing::info!("delegation of {} revoked by {} (presented)", r.device, r.subject);
+            if self.bound_as.get(&r.device) == Some(&r.subject) {
+                self.hello_until.remove(&r.device);
+                self.bound_as.remove(&r.device);
+                for tx in [self.bound.remove(&r.device), self.standby.remove(&r.device)].into_iter().flatten() {
+                    let _ = tx.send(CLOSE_SENTINEL.to_string());
+                }
+                if let Some(o) = self.owned.get_mut(&r.subject) {
+                    o.mailbox.step(&json!({"unbind": {"device": r.device}}));
+                }
+                tracing::info!("closed the binding of {}: delegation-revoked", r.device);
+            }
+            let Service { wakes, key, .. } = self;
+            if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(&r.device) == Some(r.subject.as_str())) {
+                w.revoked(&r.device, key, now); // W§4.3
             }
         }
     }
@@ -1452,6 +1493,7 @@ impl MailboxServer {
             standby: HashMap::new(),
             peers: HashMap::new(),
             hello_until: HashMap::new(),
+            bound_as: HashMap::new(),
             revocations: vec![],
             blob_dir: cfg.state.join("blobs"),
             blob_endpoint: cfg.blob_endpoint,
@@ -1845,6 +1887,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
             return Err(Error::NotHello(inb.msg_type().to_string()));
         }
         let (device, identity) = (inb.device().to_string(), inb.identity().to_string());
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
+        st.keep_presented(&inb.verified.revocations, &identity, now_s());
         let id = inb.payload()["id"].as_str().unwrap_or("").to_string();
         let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities());
         st.seen.insert(&id, now_s(), now_s());
@@ -1869,6 +1913,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
             Some(until) => st.hello_until.insert(device.clone(), until),
             None => st.hello_until.remove(&device),
         };
+        st.bound_as.insert(device.clone(), identity.clone());
         if let Some(w) = st.wakes.as_mut() {
             w.delegation(&device, until); // W§4.3: a registration follows the delegation presented now
         }
@@ -1965,6 +2010,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     }
     if !st.bound.contains_key(&device) && !st.standby.contains_key(&device) {
         st.hello_until.remove(&device); // no connection of the device is left to close
+        st.bound_as.remove(&device);
     }
     result
 }
@@ -2055,6 +2101,8 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         }
     }
     let signer = inb.device().to_string();
+    // §7.4 "Presented alongside" (2.0, spec-gap 232): what the frame's header presented, it was verified with
+    st.keep_presented(&inb.verified.revocations, inb.identity(), now);
     st.stats.frame_in(inb.payload()["type"].as_str().unwrap_or(""));
     let outs = dispatch(service, &mut st, &inb, &frame, sender, bound_identity, &resolver, now);
     st.trees.clear(); // one fetched for this deposit, if its dispatch did not come to use it
@@ -2795,7 +2843,7 @@ fn document_mailboxes(identity: &str, resolver: &Documents) -> Option<Vec<Value>
 }
 
 /// Resolve `identity`'s mailbox to `(mailbox DID, uri)`: the document's entries through the vector-pinned
-/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_with`)
+/// `select_mailbox` (M§4.2); with no document, the hints nodes' records folded by §8.3 (`dsip_dht::record::select_held`)
 /// and their `DSIPMailbox` endpoints offered as `hint_entries`; with neither, this mailbox when the identity is
 /// enrolled here (its URI empty: it is not dialled). `None` when nothing usable is found.
 ///
@@ -2861,9 +2909,10 @@ async fn resolve_mailbox(service: &Arc<Mutex<Service>>, identity: &str, fresh: b
             let resolver = StaticResolver::default();
             let mut ctx = Context::new(now_s(), &resolver);
             ctx.delegation_lifetime = delegation_lifetime;
-            // a bundle is found by hashing what was received, so a node cannot pass one off as another
-            let held = |name: &str| bundles.iter().find(|b| dsip_dht::record::bundle_name(b.as_bytes()) == name).map(|b| b.clone().into_bytes());
-            let (winner, _) = dsip_dht::record::select_with(&frames, &ctx, &held);
+            // a bundle is found by hashing what was received, so a node cannot pass one off as another; the revocations
+            // of every bundle returned count (Hints Profile §4 step 2; 2.0, spec-gap 232)
+            let held: Vec<Vec<u8>> = bundles.iter().map(|b| b.clone().into_bytes()).collect();
+            let (winner, _) = dsip_dht::record::select_held(&frames, &ctx, held.as_slice());
             let Some(hint) = winner.filter(|h| h.subject == identity) else {
                 // Impl (DSIP spec-gap 196): an identity enrolled here (M§4.1) whose hint has lapsed is delivered to
                 // here. A hint lives an hour and only a device re-signs it, so a sleeping phone has none: without
@@ -3185,6 +3234,7 @@ async fn peer_run(
         device: key,
         on_behalf_of: None,
         delegations: vec![],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     // The resolver is built and dropped inside the call: `&dyn Resolver` is not Send across awaits.

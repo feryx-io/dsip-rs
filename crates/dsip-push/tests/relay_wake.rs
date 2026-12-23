@@ -43,6 +43,7 @@ async fn bind(relay: &RelayServer, k: &IdentityKeys) -> Connection {
         device: &k.device,
         on_behalf_of: Some(k.identity.clone()),
         delegations: vec![k.delegation.clone()],
+        revocations: vec![],
         supported: Supported::all_known(),
     };
     Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound")

@@ -21,7 +21,7 @@ pub fn credential(env: &Envelope, ctx: &Context) -> Option<Value> {
     // §7.2: the key records the grant presents also serve the delegations in its header
     let carried = ver.header.key_records();
     let candidates =
-        crate::delegation::Candidates { held: &[], header: &ver.header.delegations, beside: &[], carried: &carried, now: ctx.now };
+        crate::delegation::Candidates { held: &[], header: &ver.header.delegations, beside: &[], carried: &carried, now: ctx.now, shown: &[] };
     if !crate::delegation::check_binding(from, &ver.signer_did, &candidates, ctx).ok() {
         return None;
     }
