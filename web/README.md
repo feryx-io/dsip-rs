@@ -267,6 +267,8 @@ test/presence-audiences.mjs
                         family, sees busy, Carol with a 30 s share and no audience sees available; the share ends her watch
                         at its end; "Change grant" sends a grant that follows Alice's (spec-gap 150): calls only ends her
                         watch, presence again lets her watch with the new grant, no introduction needed
+test/key-agreement.mjs     a lost device: the identity's key agreement key replaced, its presence keys changed, the other
+                           devices given the new key (§7.3, P§12.5, M§12.4)
 test/presence-sealed.mjs
                         sealed presence (P§12): Bob turns on "seal my presence"; Dave, granted before, sees that Bob has
                         presence but cannot read it; Alice, granted family after, opens both of Bob's records (the family

@@ -9,6 +9,45 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A revoked device and the identity's key agreement key** (§7.3, §10.4, M§6.9, M§12.4, P§12.1, P§12.5, DSIP spec-gap
+  236). A sender that learned an identity's delegated key agreement key keeps to it: a later delegation replaces it, an
+  earlier one, an expired one's end or a source that names none does not take the sender back, to an older key or to the
+  `#ka`. A client that revokes a device replaces the identity's key agreement key, changes every presence key at once
+  and follows the grants that carried them; an audience goes on under its new tag, which the grants that follow name
+  (before, they named the old one).
+  - A device is revoked with `Agent::revoke_device`, `Phone::revoke_device`, or `Identity::revoke_device` where no agent
+    runs. The new key is random, never derived (Impl), and replaced whatever the reason (Impl; a MUST for `lost` and
+    `compromised`). It is kept before anything is sent, and what a stop leaves undone is done at the next start.
+  - The identity's other devices get it in the personal group, as an object `key-agreement-key`, once no device it is
+    withheld from has a leaf there (Impl); a device without a personal group is given it by its host, with
+    `adopt_key_agreement`. Two devices that revoke at the same time end with one key that neither revoked device has.
+  - `dsip-schema`: `own_key_agreement` (`KeyAgreement`, `Adopted`); `key_agreement::{hold, current, verify_undated,
+    must_replace_after}`; the `after-revocation` vectors.
+  - `dsip-transport`: **`KeyAgreement` gains `retired`, `withheld` and `due`**: make it with `KeyAgreement::new`. A host
+    that keeps the secrets itself keeps these too. `Identity::{replace_key_agreement, revoke_device,
+    adopt_key_agreement, publish_in}`; **`issue_key_agreement` refuses a key the identity replaced**
+    (`Error::KeyAgreementReplaced`); `Agent::{revoke_device, replace_key_agreement, adopt_key_agreement,
+    key_agreement, replaced_audience_tags}`; **`AgentEvent::KeyAgreementChanged`**, on which a host publishes its hint
+    again and stores the state.
+  - A grant of such a change that never went out is passed over: the next one follows the grant the contact holds
+    (`ContactFile::grants_unsent`, `Core::{grant_sent, unsent_grants}`). A host that delivers `IssuedGrant`s at a mailbox
+    says so with `Agent::grant_delivered` or `Phone::grant_delivered`.
+  - `dsip-phone`: `Phone::{revoke_device, adopt_key_agreement, key_agreement}`, the last a `watch::Receiver` to follow.
+  - `dsip-endpoint`: **`PresenceSealing` gains `audiences`**, the labels sealed; without it an audience keeps its old
+    tag when the key changes. `Core::{set_key_agreement, hold_earlier_secrets, repeat_presence_change,
+    sealed_audience_tags, replaced_audience_tags, presence_change_waits}`. `dsip-broadcast`: `Publisher::rename`.
+  - `dsip-messenger`: **`engine_identity_with` takes the `KeyAgreement`**, not its 32 bytes. `dsip-messaging-device`:
+    `Messenger::{key_agreement, set_key_agreement, devices_to_remove}`; **events `key_agreement_key` and
+    `key_agreement_key_sent`**: on the first a host stores the state and gives it to its calling engine.
+  - `dsip-wasm`: `replace_key_agreement`, `adopt_key_agreement`; the identity JSON gains `key_agreement`; `Endpoint` and
+    `Messenger` gain `set_key_agreement`, and `Messenger` `remove_device`. `did_document` and `hint_frame` name the
+    delegated key. The browser client's **Revoke** does all of the above and removes the device from its groups.
+  - `dsip-msg`: `revoke-device <did> [reason]` replaces the key and names it in the identity's document.
+  - Files written by earlier releases open. An earlier release opens the new ones, uses the current key and drops the
+    earlier ones and the record of what is withheld when it writes the identity: what was sealed to an earlier key does
+    not open there. A device of an earlier release ignores `key-agreement-key` and goes on with the key it has: update
+    an identity's devices before one of them revokes another.
+  - `spec/` does not move here: the 236 vectors need the DSIP commits of the gaps before it.
 - **What survives a restart** (§12.9, §13.3, §7.4, §19.4, DSIP spec-gap 235). What a component holds in order to
   refuse something later, and what a relay holds for delivery, outlasts a restart.
   - Relay: `queue.redb` keeps, beside the queues and the known recipients, the replay ids, the introduction rate

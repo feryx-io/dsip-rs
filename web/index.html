@@ -188,7 +188,8 @@
   appears here when you add its DID, shown on its own Settings screen; with a mailbox set, this device then adds it to
   the personal group and every conversation and re-sends the archive keys, so it reads the history (M§12.3). Revoking a device signs a
   <code>delegation-revocation</code> with the identity key (§7.4) and hands it to the relay, which ends that device's
-  binding and refuses its next hello; it is held here too. A <code>did:web</code> identity would publish it in its
+  binding and refuses its next hello; it is held here too. The identity's key agreement key is replaced at the same time (§7.3), and your other devices are
+  given the new one. A <code>did:web</code> identity would publish it in its
   document instead, where every verifier finds it.</p>
   <ul id="device-list" class="list"></ul>
   <form id="device-add" class="row">
