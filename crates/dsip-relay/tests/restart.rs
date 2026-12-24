@@ -3,7 +3,7 @@
 //! opens it.
 //!
 //! Spec: §13.3 "What a relay holds outlasts a restart", §12.9 "What survives a restart" (2.0, spec-gap 235); P§3, P§7,
-//! P§8 for the presence authority; §19.4 and §13.3 "Bounded store" for the introductions held (2.0, spec-gap 240): what
+//! P§8 for the presence authority, §9.3 for the targets it has seen (2.0, spec-gap 249); §19.4 and §13.3 "Bounded store" for the introductions held (2.0, spec-gap 240): what
 //! gave way stays away. A relay with no store: §13.3 (`offline_retention_s: 0`), §12.9 (the replay window
 //! floor).
 
@@ -383,6 +383,42 @@ async fn a_revoked_grant_stays_revoked_and_a_record_stays_through_its_grace() {
     b.send(&f).await;
     let refused = b.next("refusal", |p| p["type"] == "error").await;
     assert_eq!(refused["reason"], "policy.rate-limited", "{refused}");
+    second.kill().await;
+}
+
+#[tokio::test]
+async fn a_target_is_seen_for_the_retention_window_after_its_last_binding_and_across_a_restart() {
+    const WINDOW_S: i64 = 4;
+    let dir = Dir::new("seen");
+    let cfg = || RelayConfig { offline_retention: WINDOW_S, ..RelayConfig::default() };
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), cfg());
+    let here = first.relay.did().to_string();
+    let mut b = first.bind(&bob).await;
+    let now = now_s();
+    let (id, intro) = (b.core.new_id(now), b.core.new_id(now));
+    let (g, _) = b.core.grant_request(&intro, &alice.identity, id, vec!["dsip.subscribe".into()], now + 86_400, None, now).unwrap();
+    let env = Envelope::from_compact(&g.expect("a grant")).unwrap();
+    let grant = json!({"type": "dsip-grant", "grant": {"protected": env.protected, "payload": env.payload, "signature": env.signature}});
+    // Bob goes, and a while later the relay stops
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let gone = now_s(); // no earlier than the end of his binding
+    first.kill().await;
+
+    let second = Process::start(Some(&dir.store()), cfg());
+    let mut a = second.bind(&alice).await;
+    let f = a.subscribe(&here, &bob.identity, vec![grant.clone()]);
+    a.send(&f).await;
+    let n = a.next("answer", |p| p["type"] == "reject" || p["type"] == "notify").await;
+    assert_eq!((n["type"].as_str(), n["body"]["state"].as_str()), (Some("notify"), Some("offline")), "seen, as a known recipient is known: {n}");
+    // the window runs from the end of his binding, not from the restart: past it he is a target like one never seen
+    while now_s() <= gone + WINDOW_S {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let f = a.subscribe(&here, &bob.identity, vec![grant]);
+    a.send(&f).await;
+    assert_eq!(a.next("refusal", |p| p["type"] == "reject").await["reason"], "policy.blocked");
     second.kill().await;
 }
 

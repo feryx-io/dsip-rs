@@ -9,6 +9,20 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **How long a presence target counts as seen** (§9.3, §13.3, DSIP spec-gap 249). A grant admits a watcher to a target
+  the authority has seen: one bound there now, or one whose last binding ended no more than `offline_retention_s` ago,
+  across a restart too. Before, dsip-rs's authority counted every identity whose device had ever bound to it, or only
+  sent it something, for as long as the process ran.
+  - `dsip-broadcast`: new `Authority::offline_retention` (`OFFLINE_RETENTION_S`, 86,400, unless the host sets it) and
+    `Authority::restore_seen`. `Authority::learn_identity` no longer makes the identity a target; those given to
+    `Authority::new` are targets from the start, as before.
+  - `dsip-relay`: the authority has the relay's `offline_retention_s`, and takes the times it needs from the recipients
+    the store keeps (Impl): no new table. A state written by an earlier release loads.
+  - **At a relay with no store (`offline_retention_s: 0`) a contact's presence can be watched only while the contact is
+    bound**: a `subscribe`, a renewal too, is answered `policy.blocked` while it is away, and a watcher asks again. A
+    target the operator lists as public (`presence_public`) is known without a binding.
+  - Configuration: no new keys. Order of deployment: none is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 249 vectors (3,240).
 - **A revoked device and the identity's key agreement key** (§7.3, §10.4, M§6.9, M§12.4, P§12.1, P§12.5, DSIP spec-gap
   236). A sender that learned an identity's delegated key agreement key keeps to it: a later delegation replaces it, an
   earlier one, an expired one's end or a source that names none does not take the sender back, to an older key or to the

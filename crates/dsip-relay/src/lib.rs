@@ -228,6 +228,7 @@ impl RelayServer {
             }
         });
         let offline_retention = if kept.is_some() { cfg.offline_retention } else { 0 };
+        authority.offline_retention = offline_retention; // §9.3, §13.3: one window for the relay and its authority (spec-gap 249)
         let mut tracker = Relay::with_retention(now, offline_retention);
         let mut frames = HashMap::new();
         let (mut seen, mut intro_log, mut intro_inbox) = (SeenIds::starting_at(now), HashMap::new(), HashMap::new());
@@ -239,15 +240,17 @@ impl RelayServer {
             Some((store, held)) => {
                 let n: usize = held.inbox.values().map(Vec::len).sum();
                 tracing::info!("queue store: {n} envelopes held for {} recipients, {} recipients known", held.inbox.len(), held.known.len());
-                // §9.3 (spec-gap 149 (a)): a target the authority has seen stays one across a restart, as the
-                // recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
+                // §9.3 (2.0, spec-gap 249): a target the authority has seen stays one across a restart, for the window
+                // its recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
                 // `policy.blocked`, as for a target that does not exist, until a device of the target binds again.
-                for k in &held.known {
+                let known = ended_at_the_stop(held.known, held.running, now);
+                for k in &known {
                     if let Some(identity) = &k.identity {
                         authority.learn_identity(&k.who, identity);
                     }
                 }
-                tracker.restore(held.inbox, ended_at_the_stop(held.known, held.running, now));
+                authority.restore_seen(known.iter().filter_map(|k| Some((k.identity.as_ref().unwrap_or(&k.who).clone(), k.last_bound?))));
+                tracker.restore(held.inbox, known);
                 frames = held.frames;
                 // §12.9 (2.0, spec-gap 235): what this relay refuses by, for as long as it would have held it
                 seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
