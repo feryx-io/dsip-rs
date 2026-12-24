@@ -12,7 +12,9 @@
 //! it, not from the protocol: `hello` capabilities are untouched (spec-gap 114).
 //! TURN credentials follow the TURN REST API convention coturn implements
 //! (`use-auth-secret`): username `<expiry>:<name>`, password
-//! `base64(HMAC-SHA1(secret, username))`.
+//! `base64(HMAC-SHA1(secret, username))`. Impl: `<name>` is `dsip-` and a tag of the client's address, so that
+//! coturn's `user-quota`, which counts by that name, holds for each client and not for all of them together; the tag
+//! is keyed, so coturn's log does not name the address by it.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -33,6 +35,26 @@ pub struct Turn {
     pub ttl_s: i64,
 }
 
+impl Turn {
+    /// HMAC-SHA1 under the shared secret, as coturn computes it.
+    fn mac(&self, text: &str) -> Option<[u8; 20]> {
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(self.secret.as_bytes()).ok()?;
+        mac.update(text.as_bytes());
+        Some(mac.finalize().into_bytes().into())
+    }
+
+    /// One client's tag: the same for every request from its IPv4 address or its IPv6 /64 (one host picks freely
+    /// within a /64). Half of a MAC over a text that is no username (those begin with the expiry), so a tag is never
+    /// a credential.
+    fn client_tag(&self, client: std::net::IpAddr) -> Option<String> {
+        let net = match client.to_canonical() {
+            std::net::IpAddr::V4(a) => a.to_string(),
+            std::net::IpAddr::V6(a) => format!("{:x}", u128::from(a) >> 64),
+        };
+        Some(self.mac(&format!("client {net}"))?[..10].iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 /// What the origin answers besides the WebSocket.
 #[derive(Default)]
 pub struct Routes {
@@ -47,13 +69,12 @@ pub struct Routes {
 }
 
 impl Routes {
-    /// Short-lived TURN credentials: `{"iceServers":[{urls, username, credential}], "ttl": s}`.
-    pub fn turn_credentials(&self, now: i64) -> Option<Value> {
+    /// Short-lived TURN credentials for the client at `client`:
+    /// `{"iceServers":[{urls, username, credential}], "ttl": s}`.
+    pub fn turn_credentials(&self, now: i64, client: std::net::IpAddr) -> Option<Value> {
         let t = self.turn.as_ref()?;
-        let username = format!("{}:dsip", now + t.ttl_s);
-        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(t.secret.as_bytes()).ok()?;
-        mac.update(username.as_bytes());
-        let credential = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let username = format!("{}:dsip-{}", now + t.ttl_s, t.client_tag(client)?);
+        let credential = base64::engine::general_purpose::STANDARD.encode(t.mac(&username)?);
         Some(json!({"iceServers": [{"urls": t.uris, "username": username, "credential": credential}], "ttl": t.ttl_s}))
     }
 }
@@ -143,7 +164,7 @@ pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: 
             Some(c) => ("200 OK", "application/json", c.to_string().into_bytes()),
             None => ("404 Not Found", "text/plain", b"no client config".to_vec()),
         },
-        "/turn" => match routes.turn_credentials(now) {
+        "/turn" => match routes.turn_credentials(now, client) {
             Some(c) => ("200 OK", "application/json", c.to_string().into_bytes()),
             None => ("404 Not Found", "text/plain", b"no turn".to_vec()),
         },
@@ -251,6 +272,30 @@ fn resolve(www: &Path, path: &str) -> Option<(PathBuf, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_credentials_name_the_client_they_are_for() {
+        let turn = Turn { uris: vec!["turn:t.example:3478".into()], secret: "s".into(), ttl_s: 600 };
+        let routes = Routes { turn: Some(turn), ..Routes::default() };
+        let at = |now: i64, ip: &str| {
+            let c = routes.turn_credentials(now, ip.parse().unwrap()).unwrap();
+            let s = c["iceServers"][0].clone();
+            let username = s["username"].as_str().unwrap().to_string();
+            let mac = routes.turn.as_ref().unwrap().mac(&username).unwrap();
+            assert_eq!(s["credential"], base64::engine::general_purpose::STANDARD.encode(mac));
+            let (expiry, name) = username.split_once(':').unwrap();
+            assert_eq!(expiry, (now + 600).to_string());
+            assert!(name.starts_with("dsip-") && name.len() == 25 && !name.contains("203.0"), "{name}");
+            name.to_string()
+        };
+        // one name for one client, however often it asks
+        assert_eq!(at(1000, "203.0.113.9"), at(2000, "203.0.113.9"));
+        assert_eq!(at(1000, "203.0.113.9"), at(1000, "::ffff:203.0.113.9"));
+        assert_eq!(at(1000, "2001:db8:1:2::1"), at(1000, "2001:db8:1:2:ffff::9"));
+        // and another for another
+        assert_ne!(at(1000, "203.0.113.9"), at(1000, "203.0.113.10"));
+        assert_ne!(at(1000, "2001:db8:1:2::1"), at(1000, "2001:db8:1:3::1"));
+    }
 
     #[test]
     fn the_node_sees_the_connections_address_never_the_clients_claim() {
