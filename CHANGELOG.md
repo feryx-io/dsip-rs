@@ -33,7 +33,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Configuration: no new keys. Order of deployment: mailboxes before the clients that ask for a release: one on
     `v2026.12.20` deletes at once and takes `release: false` for nothing. A state written by an earlier release loads with
     no release waiting, and an earlier release that opens this one's state forgets those that wait.
-  - `spec/` moves to the DSIP commit with the spec-gap 237 vectors (3,216).
+  - `spec/` moves to the DSIP commit with the spec-gap 237 vectors (3,220).
 - **A number in a payload is an integer from -(2^53-1) to 2^53-1, written with digits only** (§10.3, DSIP spec-gap 247):
   `0`, or an optional `-`, a digit from 1 to 9 and further digits. A fraction, an exponent, `-0` and anything outside the
   range are refused as written, whatever value a parser gives them, in a member nothing reads too. Before, 2^53, 2^64 - 1
