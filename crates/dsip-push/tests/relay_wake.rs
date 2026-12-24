@@ -126,6 +126,7 @@ async fn world(tag: &str) -> World {
         resolver: StaticResolver::default(),
         web: None,
         limits: Limits::default(),
+        wakers: None,
         delegation_lifetime: Default::default(),
         ended: Some(dir.join("ended.json")),
         revocations: Some(Arc::new(dsip_push::Revocations::open(&dir.join("revoked.redb")).unwrap())),
