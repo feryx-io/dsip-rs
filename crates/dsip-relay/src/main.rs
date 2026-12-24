@@ -152,6 +152,12 @@ struct Args {
     /// reaches the node through the origin that served it.
     #[arg(long)]
     node_proxy: Option<String>,
+    /// Send `Strict-Transport-Security` with this `max-age` in seconds: a browser that has seen it reaches this host over
+    /// TLS only, on every port of the name, and lets nobody pass a certificate warning, until that time is over. For a
+    /// relay under a name of its own with a certificate browsers accept; start with a short time. Browsers ignore it for
+    /// an IP address and for a certificate they do not accept. 0: none is sent.
+    #[arg(long, default_value_t = 0)]
+    hsts_max_age: u64,
     /// Serve `GET /status` (JSON; `?detail=1` adds DIDs and sessions), `GET /metrics` (Prometheus) and the admin
     /// commands (`dsip-relay admin`) on this address, plain HTTP: bound devices, sessions, queues, refusals. Keep it
     /// on loopback (`dsipctl relay-status`).
@@ -338,7 +344,7 @@ async fn main() -> Result<ExitCode> {
     if let Some(n) = &args.node_proxy {
         tracing::info!("forwarding /dsip/v1/* to the hints node at {n}");
     }
-    let routes = Arc::new(www::Routes { www: args.www.clone(), client_config, turn, node_proxy: args.node_proxy.clone() });
+    let routes = Arc::new(www::Routes { www: args.www.clone(), client_config, turn, node_proxy: args.node_proxy.clone(), hsts_max_age_s: args.hsts_max_age });
     let listener = TcpListener::bind(args.listen).await.with_context(|| format!("binding {}", args.listen))?;
     // logged once bound: scripts wait for this line before they dial
     if args.cert.is_some() {

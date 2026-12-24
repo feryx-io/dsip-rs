@@ -65,6 +65,10 @@
 # www = "/usr/share/dsip-web"                      # static files served on the TLS port
 # client_config = "/etc/dsip-relay/client.json"    # served as /config.json: the operator's client defaults
 # node_proxy = "127.0.0.1:8080"                    # /dsip/v1/* forwarded to a hints node
+# Strict-Transport-Security, in seconds; 0 (the default) sends none. Browsers that have seen it reach this name over TLS
+# only, on every port, and let nobody pass a certificate warning until the time is over: turn it on for a name whose
+# every service has a certificate browsers accept, start with a day, and raise it (31536000 is a year) when that held.
+# hsts_max_age = 86400
 # turn_uri = ["turn:turn.example.com:3478"]         # minted into short-lived credentials at /turn
 # turn_secret_file = "/etc/dsip-relay/turn.secret" # coturn's static-auth-secret (not `turn_secret`: keep it in a file)
 # turn_ttl = 3600

@@ -126,7 +126,7 @@ try {
   // export and import: a third browser imports Alice's identity file and is Alice
   const file = await alice.page.evaluate(() => window.dsip.exportIdentity('correct horse battery'));
   check('export is an encrypted identity file naming the identity', JSON.parse(file)['dsip-identity'] === 1 && JSON.parse(file).identity === alice.did && !file.includes('seed_hex'));
-  const ctxC = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctxC = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: true });
   const pageC = await ctxC.newPage();
   pageC.on('dialog', (d) => d.accept('correct horse battery'));
   await pageC.goto(URL);

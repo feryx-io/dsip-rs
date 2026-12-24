@@ -58,9 +58,12 @@ export async function submit(page, id) {
   await page.locator(`#${id} input`).first().press('Enter');
 }
 
-/** A fresh browser context (fresh storage, so a fresh identity) with a page at `url`, on the welcome screen. */
-export async function openPage(browser, name, url = URL) {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, permissions: which === 'chromium' ? ['camera', 'microphone'] : [] });
+/** A fresh browser context (fresh storage, so a fresh identity) with a page at `url`, on the welcome screen. The page's
+ *  Content-Security-Policy is off, since Playwright's `evaluate` needs the `eval` it refuses; with `policy` it is on, the
+ *  test keeps to the DOM, and the page says on its console what the policy refused (headers.mjs). */
+export async function openPage(browser, name, url = URL, { policy = false } = {}) {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: !policy, permissions: which === 'chromium' ? ['camera', 'microphone'] : [] });
+  if (policy) await ctx.addInitScript(() => document.addEventListener('securitypolicyviolation', (e) => console.warn(`policy refused ${e.effectiveDirective} ${e.blockedURI}`)));
   await ctx.addInitScript(heartbeat);
   await ctx.addInitScript(socketTap);
   const page = await ctx.newPage();

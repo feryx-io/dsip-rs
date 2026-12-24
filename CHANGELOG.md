@@ -9,6 +9,19 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The client's origin tells the browser what the page may do.** Everything the relay answers over HTTP now carries a
+  `Content-Security-Policy` made for the browser client (its own script and WebAssembly only, nothing inline, no frames;
+  connections over `https:` and `wss:` anywhere, since relays, mailboxes and `did:web` documents are), with
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin` and a
+  `Permissions-Policy` that keeps the camera, the microphone and the screen to the origin. Answers passed on from the hints
+  node carry them too.
+  - For operators: a page of your own under `www` is held to the same policy (no inline script or style, nothing loaded
+    from elsewhere), and no page can be shown in another site's frame. An HTTP proxy in front must pass the headers on.
+  - The client in a browser reaches a hints node over `https:` only; an `http://` one on the loopback, set by hand, is
+    refused now. Use `node_proxy`.
+  - New key `hsts_max_age` (`--hsts-max-age`, seconds; `configure --hsts-max-age` on one host): `Strict-Transport-Security`,
+    off by default. See `docs/one-host.md` before turning it on.
+  - `dsip-relay`: `www::Routes` has `hsts_max_age_s`; `www::BROWSER_POLICY`.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.

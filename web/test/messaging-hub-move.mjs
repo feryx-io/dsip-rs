@@ -65,7 +65,7 @@ const holder = () => {
   window.__releaseGi = () => { localStorage.removeItem('test-hold-gi'); const h = window.__heldGi.splice(0); for (const [ws, d] of h) send.call(ws, d); return h.length; };
 };
 async function holdingPerson(name) {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: true });
   await ctx.addInitScript(holder);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`  [${name}] page error: ${e.message}`));

@@ -140,6 +140,14 @@ and WebCrypto, and refuses wasm from `file://`.
 The app is static files: any origin can serve it, and Settings → Network points it at any relay. Only the relay must
 be reachable by both ends. Hosting is the runbook below.
 
+**What the page may do.** The relay sends the page a `Content-Security-Policy` (`BROWSER_POLICY` in
+`crates/dsip-relay/src/www.rs`): it runs its own script files and its own wasm, nothing inline and nothing from elsewhere,
+has no frames, workers or plugins, and is shown in nobody's frame. Connections go anywhere over `https:` and `wss:`,
+because relays, mailboxes, hints nodes, blobs and `did:web` documents are wherever their owners put them; TURN is not
+governed by it. A change to the page keeps to it: no `style` or `on…` attributes, no script in `index.html`.
+`test/headers.mjs` runs a call and a conversation under it. An origin other than the relay that serves these files should
+send the same headers.
+
 ## Runbook: hosting it (stage 5)
 
 What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator would set it up. Everything below is
@@ -279,6 +287,8 @@ test/presence-sealed.mjs
                         "Change grant" gives Dave the new key; Bob's second device adopts the epoch from its own watch
 test/relay-replaced.mjs one device in two tabs (§13.2, spec-gap 158): the second tab's hello replaces the first's connection;
                         the relay says transport.replaced and the first tab says so and does not reconnect; both bind once
+test/headers.mjs        what the relay's answers tell the browser, and the page under it: first contact, a video call, text
+                        and a voice message, with nothing refused
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named

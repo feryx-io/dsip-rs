@@ -49,6 +49,19 @@ Either way the relay sees each client's own connection. Neither is tested here, 
 recommended: the relay always speaks TLS, so the proxy would re-encrypt to it, and the relay would see every client as
 the proxy's address, which it passes to the hints node for its per-client limit.
 
+**Headers for the browser.** The relay sends a `Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`,
+`Cross-Origin-Opener-Policy` and `Permissions-Policy` with everything it answers, made for the client's page. In both
+recipes nothing stands between it and the browser, so they arrive as sent, and TCP forwarding does not touch them. An HTTP
+proxy would have to pass them on, and add no second `Content-Security-Policy`: a browser holds a page to both. The policy
+is on every file under `www`, so a page of your own put there cannot have inline scripts or styles, or load from
+elsewhere: serve it from another name.
+
+`Strict-Transport-Security` is off until you ask for it: `configure --hsts-max-age 86400`, or `hsts_max_age` in the
+compose's `relay.toml`. A browser that has seen it uses only TLS for this name, on every port, and lets nobody pass a
+certificate warning, until the time is over, and removing the option does not take that back. Turn it on once everything
+under the name has a certificate browsers accept and renewals are known to work; start with a day (`86400`) and raise it.
+Certbot's challenge on port 80 is not affected.
+
 ## 3. The certificate
 
 One certificate for the name, used by both the relay and the mailbox. With certbot, while nothing else listens on 80:
