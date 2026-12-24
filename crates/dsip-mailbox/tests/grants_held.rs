@@ -287,7 +287,8 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     mx.sync(&mut host, true).await.unwrap();
     run(&mut mx, &mut host, 500).await;
 
-    // Carol's grant comes through the mailbox, unsolicited; it takes her budget
+    // Carol's grant comes through the mailbox, unsolicited; it takes her budget. The user has granted her in a call
+    mx.engine_mut().dealt_with(&[carol.identity.did()]);
     let (hers, envelope) = grant(&carol, &me, &wire::new_id(now_s()));
     let mut c = bind(&server, &carol).await;
     assert_eq!(deposit(&mut c, &carol, &hub, &me, &envelope).await, Ok(()));
@@ -345,6 +346,124 @@ async fn a_device_lists_the_grants_it_holds_however_they_came() {
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, Ok(()));
     assert_eq!(deposit(&mut m, &mallory, &hub, &me, &grant(&mallory, &me, &third).1).await, limited());
     assert_eq!(deposit(&mut b, &bob, &hub, &me, &grant(&bob, &me, &third).1).await, Ok(()));
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// Whether what `by` sends after `follows` passes at a mailbox that takes one first-contact deposit a sender: its id.
+async fn follows(server: &MailboxServer, by: &Keys, me: &str, follows: &str) -> Option<String> {
+    let hub = server.did().to_string();
+    let mut conn = bind(server, by).await;
+    // its budget is spent, by this or by what it sent before
+    let nobody = KeyPair::generate().did();
+    let _ = deposit(&mut conn, by, &hub, &nobody, &grant(by, &nobody, &wire::new_id(now_s())).1).await;
+    let (id, envelope) = grant(by, me, follows);
+    let answer = deposit(&mut conn, by, &hub, me, &envelope).await;
+    assert!(answer == Ok(()) || answer == limited(), "{answer:?}");
+    answer.is_ok().then_some(id)
+}
+
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_of_many_strangers_leave_the_contacts_entries_alone() {
+    let w = world("strangers");
+    let many = dsip_messaging::mailbox::GRANTS_HELD_KEPT + 8;
+    let (server, uri) = served(&w, "one", 1).await;
+    let hub = server.did().to_string();
+    let me = w.id.meta.identity.clone();
+    let bob = keys();
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    let his_grant = (bob.identity.did(), relayed);
+    mx.engine_mut().note_grants(std::slice::from_ref(&his_grant));
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 500).await;
+
+    // more strangers than the mailbox keeps entries each send one; the device takes them all
+    let mut strangers = vec![];
+    for n in 0..many {
+        let k = keys();
+        let (id, envelope) = grant(&k, &me, &wire::new_id(now_s()));
+        assert_eq!(deposit(&mut bind(&server, &k).await, &k, &hub, &me, &envelope).await, Ok(()));
+        strangers.push((k, id, envelope));
+        // her inbox holds one that nobody asked for: each is delivered before the next comes
+        for _ in 0..500 {
+            if host.granted <= n {
+                run(&mut mx, &mut host, 20).await;
+            }
+        }
+        assert_eq!(host.granted, n + 1);
+    }
+    // the calling side was given two of them to hold, and says so
+    let said: Vec<_> = strangers[..2].iter().map(|(k, _, e)| (k.identity.did(), e.clone())).chain([his_grant]).collect();
+    mx.engine_mut().note_grants(&said);
+    run(&mut mx, &mut host, 800).await;
+
+    let (server, mut mx) = restarted(&w, mx, &mut host, "one", "two").await;
+    let (first, second) = (&strangers[0], &strangers[1]);
+    let his = follows(&server, &bob, &me, &his).await.expect("the contact's entry is there");
+    assert!(follows(&server, &first.0, &me, &first.1).await.is_none());
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+
+    // the user answers the first: what it sent is listed, and the second's is not
+    mx.engine_mut().grant(&first.0.identity.did(), None, now_s() as f64);
+    run(&mut mx, &mut host, 800).await;
+    let hers = follows(&server, &first.0, &me, &first.1).await.expect("listed once the user dealt with them");
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+    run(&mut mx, &mut host, 500).await;
+
+    // both sides start again
+    let (server, mut mx) = restarted(&w, mx, &mut host, "two", "three").await;
+    let hers = follows(&server, &first.0, &me, &hers).await.expect("still listed");
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+
+    // and a mailbox that has no list is told of the two, and of no stranger
+    let state = mx.engine().state();
+    drop(mx);
+    let (server, uri) = served(&w, "other", 1).await;
+    let mut mx = messenger(&w, (server.did().to_string(), uri), &state);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_some());
+    assert!(follows(&server, &first.0, &me, &hers).await.is_some());
+    assert!(follows(&server, &second.0, &me, &second.1).await.is_none());
+    assert!(host.refused.is_empty(), "{:?}", host.refused);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A state of v2026.12.20 has one grant of each identity and not how it came.
+///
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_upgraded_lists_the_grants_of_those_its_user_dealt_with() {
+    let w = world("upgraded");
+    let (server, uri) = served(&w, "one", 1).await;
+    let me = w.id.meta.identity.clone();
+    let (bob, carol) = (keys(), keys());
+    let (his, relayed) = grant(&bob, &me, &wire::new_id(now_s()));
+    let (hers, unasked) = grant(&carol, &me, &wire::new_id(now_s()));
+    let held = [(bob.identity.did(), relayed), (carol.identity.did(), unasked)];
+    let mut old = messenger(&w, (server.did().to_string(), uri.clone()), &Value::Null);
+    old.engine_mut().set_grants(&held.iter().cloned().collect());
+    let mut state = old.engine().state();
+    drop(old);
+    assert!(state.as_object_mut().unwrap().remove("held_grants").is_some());
+
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (server.did().to_string(), uri), &state);
+    mx.engine_mut().note_grants(&held);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_none(), "neither says that it was asked for");
+    mx.engine_mut().dealt_with(&[bob.identity.did()]);
+    run(&mut mx, &mut host, 500).await;
+    assert!(follows(&server, &bob, &me, &his).await.is_some());
+    assert!(follows(&server, &carol, &me, &hers).await.is_none());
     assert!(host.refused.is_empty(), "{:?}", host.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
