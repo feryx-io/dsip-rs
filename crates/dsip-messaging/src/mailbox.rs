@@ -628,14 +628,19 @@ impl Mailbox {
     /// Impl: a key with no time left in the window says nothing, and any number of senders passes through a mailbox. Such
     /// keys are looked for once in an eighth of the window, not at every deposit, and are kept no longer than that.
     fn recent(&mut self, key: &str) -> &mut Vec<i64> {
+        self.sweep_intro_log();
+        let (now, window) = (self.now, self.intro_window);
+        let log = self.intro_log.entry(key.to_string()).or_default();
+        log.retain(|t| *t > now - window);
+        log
+    }
+
+    fn sweep_intro_log(&mut self) {
         let (now, window) = (self.now, self.intro_window);
         if self.intro_swept.is_none_or(|at| now - at > window / 8) {
             self.intro_swept = Some(now);
             self.intro_log.retain(|_, log| log.last().is_some_and(|t| *t > now - window));
         }
-        let log = self.intro_log.entry(key.to_string()).or_default();
-        log.retain(|t| *t > now - window);
-        log
     }
 
     /// Spec: core §19.4 carried to mailboxes, M§14.1 (2.0, spec-gap 240). Only the sender's own limit is answered. The
@@ -688,6 +693,7 @@ impl Mailbox {
         if counted {
             // §19.4: the sender's own limit, whoever it writes to, is the only one answered
             let sender = format!("sender:{}", issuer(e["sender_identity"].as_str().unwrap_or("")));
+            self.sweep_intro_log(); // before it is said to be full: what fills it may have ended
             if self.intro_log.len() >= SENDERS_FOLLOWED && !self.intro_log.contains_key(&sender) {
                 let retry = (window / 8).max(1); // when those with nothing in the window are next forgotten
                 return vec![json!({"error": {"to": e["from"], "in_reply_to": e["id"], "reason": "policy.rate-limited", "retry_after": retry}})];
@@ -1497,6 +1503,17 @@ mod tests {
 
     fn introduce(m: &mut Mailbox, id: &str, from: &str) -> Value {
         m.step(&json!({"first_contact": {"id": id, "from": from, "sender_identity": from, "recipient": B, "kind": "introduction", "expires_at": 9000}}))[0].clone()
+    }
+
+    #[test]
+    fn a_table_of_senders_that_is_full_has_room_again_when_their_time_has_passed() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "intro_limit": 5, "intro_window": 3600}));
+        introduce(&mut m, "x", "first"); // which sweeps, so that the next is not due at once
+        m.intro_log.extend((0..SENDERS_FOLLOWED).map(|n| (format!("sender:{n}"), vec![1000])));
+        assert_eq!(introduce(&mut m, "y", "second")["error"]["reason"], "policy.rate-limited");
+        m.step(&json!({"advance": 3601}));
+        assert!(introduce(&mut m, "z", "second").get("accepted").is_some());
+        assert_eq!(m.senders_followed(), 1);
     }
 
     fn held(m: &Mailbox) -> Vec<i64> {

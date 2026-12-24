@@ -37,6 +37,12 @@ const COUNTERS_AT_ONCE: usize = 500;
 const EARLIER: [&str; 9] =
     ["blob_owners", "trees_named", "fanout", "conversations", "hub_refs", "revocations", "welcomes_sent", "replicate_later", "seen"];
 
+/// Whether the group of `h` has nobody left it is hubbed for here: it moved to another hub (M§7.4), or has no members. A
+/// personal group with none is its owner's still, who may join it again (M§6.8).
+fn over(h: &Hub) -> bool {
+    h.is_moved() || (h.owner().is_none() && h.members().1 == 0)
+}
+
 fn text_of(e: &Envelope) -> String {
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
@@ -55,9 +61,13 @@ impl Service {
         let tidy = clock && now - self.tidied >= TIDY_S;
         if tidy {
             self.revocations.forget_ended(now); // §12.9 (2.0, spec-gap 235)
+            self.seen.sweep(now);
         }
         self.unsaved_seen.extend(self.seen.take_new());
         self.unsaved_revocations.extend(self.revocations.take_changes());
+        for key in &self.gone {
+            self.db.forget(key); // one written again in this save is written, whatever it said before
+        }
         let mut save = Save { parts: self.gone.iter().map(|k| (k.clone(), None)).collect(), ..Save::default() };
         let Service { db, owned, hubs, views, hosting, blobs, enrolment, drop_box, hub_refs, welcomes_sent, replicate_later, key, revocations,
             unsaved_revocations, unsaved_seen, mls_retention, .. } = &mut *self;
@@ -95,7 +105,14 @@ impl Service {
         }
         for (g, h) in hubs.iter_mut().filter(|(_, h)| h.changed()) {
             // a payload is kept while its seq is queued for some mailbox; the latest GroupInfo, until there is a later one
-            hosting.keep_queued(g, &h.queued_seqs());
+            let queued = h.queued_seqs();
+            hosting.keep_queued(g, &queued);
+            if queued.is_empty() && over(h) {
+                hosting.end(g);
+                if h.is_moved() {
+                    views.remove(g); // a group that comes back brings its own (M§7.4, spec-gap 128)
+                }
+            }
             save.ordered.extend(h.ordered().map(|(d, seq)| Ordered { group: g.clone(), digest: d.clone(), seq, at: now }));
             parts.push((format!("hub/{g}"), Some(h.quietly().full_state_without_digests())));
         }
@@ -362,6 +379,9 @@ impl Service {
         for (g, conversation) in of("conversations") {
             let owner = self.hosted_before(g);
             self.hosting.load(g, Hosted { conversation: conversation.clone(), owner });
+        }
+        for (g, _) in self.hubs.iter().filter(|(_, h)| over(h) && h.queued_seqs().is_empty()) {
+            self.hosting.end(g);
         }
         let item = |it: &Value| serde_json::from_value::<Item>(it.clone()).map_err(|e| bad("saved fan-out", e));
         for (key, it) in of("fanout/") {

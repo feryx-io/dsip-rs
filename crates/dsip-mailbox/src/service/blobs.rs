@@ -549,7 +549,14 @@ pub(super) async fn replicate_blob(service: Arc<Mutex<Service>>, owner: String, 
             st.persist();
             return;
         }
-        let Some(client) = client(st.ca.as_deref(), st.addresses) else { return };
+        let Some(client) = client(st.ca.as_deref(), st.addresses) else {
+            // the certificates cannot be read now: not an attempt, no host was asked
+            tracing::warn!("not replicating {uri} now: --ca cannot be read (again in {RETRY_MAX_S}s)");
+            drop(room);
+            st.copy_later(&owner, &entry, attempt, RETRY_MAX_S);
+            st.persist();
+            return;
+        };
         st.blobs.copying.insert(copy.clone());
         if waiting {
             st.replicate_later.insert(copy.clone(), (entry.clone(), attempt, now_s() + COPY_MOST_S)); // for a restart meanwhile

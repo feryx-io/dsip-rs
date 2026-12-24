@@ -49,7 +49,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use dsip_core::envelope::{self, Context, Envelope};
@@ -113,6 +113,10 @@ const HINT_REUSE_S: i64 = 60;
 /// Admission codes a device may have refused within [`ADMISSION_WINDOW_S`] before the rest are refused
 /// `policy.rate-limited` unlooked-at (M§14.3, spec-gap 185). Codes are 128-bit random, so this only bounds the work.
 const ADMISSION_REFUSALS: u32 = 5;
+/// First-contact deposits an identity may bring in an hour that others signed. Impl: a device brings its own, and one of
+/// another identity has no business here; this leaves room for a service that hands them on. The senders followed are a
+/// table everyone shares ([`dsip_messaging::mailbox::SENDERS_FOLLOWED`]), and it takes two hundred such to fill it.
+const CARRIED_PER_HOUR: u32 = 1_000;
 /// The window of [`ADMISSION_REFUSALS`], seconds.
 const ADMISSION_WINDOW_S: i64 = 600;
 /// How many bytes of KeyPackages a device may have here (M§5.5). Impl: one is about 10 KB (its ML-DSA and X-Wing keys, the
@@ -250,6 +254,8 @@ struct Service {
     rates: Rates,
     limits: Limits,
     connections: Connections,
+    /// The services that forward deposits of members of groups hubbed here, each until when ([`Service::frame_wait`]).
+    carriers: HashMap<String, i64>,
 }
 
 /// The bounds of [`MailboxConfig`] that are applied as frames come.
@@ -283,6 +289,8 @@ struct Peer {
 /// How many messages may wait for one peer. Impl: a hub sends a member one item of each group at a time, and the next once
 /// that one is answered, so these are as many groups; what finds no room stays queued and is sent again.
 const PEER_WAITING: usize = 256;
+/// How long a service that forwarded a deposit of a member of a group hubbed here is taken for one that does, seconds.
+const CARRIER_S: i64 = 3_600;
 /// How many hubs, and how many members' mailboxes, may be connected to at once, and how many of either for one identity.
 /// Impl: one that nothing is sent on is closed after [`PEER_IDLE`], so these are the ones in use within a minute. An
 /// identity's are those of a group with the most devices a group may have, each in a mailbox of its own.
@@ -1248,7 +1256,8 @@ pub struct MailboxConfig {
     /// How many groups may be hubbed here for one identity, the one whose device brought the group here; past it the next
     /// is refused `mailbox.quota-exceeded`. 0: no limit.
     ///
-    /// Impl: every direct conversation is a group, so this is a person's conversations begun from here, over years.
+    /// Impl: every direct conversation is a group, so this is a person's conversations begun from here, over years. One that
+    /// moved to another hub, or has no members, does not count once nothing of it waits; there may be ten times as many.
     pub max_hub_groups_per_identity: usize,
     /// How many devices a group hubbed here may have; a group, or a commit, that would have more is refused
     /// `policy.blocked`. 0: no limit.
@@ -1281,12 +1290,12 @@ pub struct MailboxConfig {
     /// member identity".
     /// Impl: past it a connection is read more slowly, and nothing is refused: a client takes a refusal other than
     /// `mailbox.quota-exceeded` and `mailbox.hub-unreachable` as final and gives the message up. The one that is refused,
-    /// `transport.rate-limited` with `retry_after`, is a deposit another mailbox forwarded for a member that sends too much:
-    /// that connection is not the member's. The limit is above a relay's: a device that comes back archives every item it
-    /// shows (M§12.2), thousands at once, and says nothing else until they are through.
+    /// `mailbox.quota-exceeded` with `retry_after`, is a deposit another mailbox forwarded for a member that sends too much:
+    /// that connection is not the member's, and its device deposits it again. The limit is above a relay's: a device that
+    /// comes back archives every item it shows (M§12.2), thousands at once, and says nothing else until they are through.
     pub rates: RateLimits,
     /// How many devices' worth a hub may send whose groups identities here have joined: its connection carries what
-    /// everyone in them says. 0: no limit.
+    /// everyone in them says. So may a mailbox that forwards the deposits of members of groups hubbed here. 0: no limit.
     pub service_rate_factor: u32,
     /// How often in an hour one identity may fetch the KeyPackages of another (M§5.5); past it the fetch is refused
     /// `transport.rate-limited` with `retry_after`. Its own it may fetch as often as it likes. 0: no limit.
@@ -1553,6 +1562,7 @@ impl MailboxServer {
             wakes: None,
             liveness: cfg.liveness,
             rates: Rates::new(cfg.rates, tokio::time::Instant::now()),
+            carriers: HashMap::new(),
             limits: Limits {
                 hub_for: cfg.hub_for,
                 hub_groups: cfg.max_hub_groups_per_identity,
@@ -1749,7 +1759,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     let served = service.lock().await.hello_served.clone();
     // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
     // mailbox serves. Either refusal is `transport.hello-rejected`, answered and closed as for any hello.
-    let verdict = verify(&service, &first, true).await.1.and_then(|inb| {
+    let (_, verdict, st) = verify(&service, &first, true).await;
+    let verdict = verdict.and_then(|inb| {
         // anything but a client hello is refused below as not a hello
         let client_hello = inb.msg_type() == "hello" && inb.payload().get("in_reply_to").is_none();
         if !client_hello || served.admits(inb.payload()) {
@@ -1759,7 +1770,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         }
     });
     let answered = {
-        let mut st = service.lock().await;
+        let mut st = st;
         match verdict {
             Ok(inb) if inb.msg_type() != "hello" => return Err(Error::NotHello(inb.msg_type().to_string())),
             Ok(inb) => {
@@ -1776,7 +1787,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                         let release_at = st.enrolment.release_at(&identity);
                         let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities(&identity));
                         st.seen.insert(&id, now_s(), now_s());
-                        Ok((device, identity, env, inb.verified.link_until, release_at))
+                        Ok((device, identity, env, inb.verified.link_until, release_at, st.revocations.about_frame(&first)))
                     }
                 }
             }
@@ -1786,7 +1797,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
             }
         }
     };
-    let (device, identity, hello_env, until, release_at) = match answered {
+    let (device, identity, hello_env, until, release_at, revoked) = match answered {
         Ok(a) => a,
         Err((env, why)) => {
             let _ = tokio::time::timeout(CLOSE_WAIT, ws.send(WsMessage::Text(env.frame().into()))).await;
@@ -1799,6 +1810,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
     let (tx, outgoing, liveness);
     {
         let mut st = service.lock().await;
+        if st.revocations.about_frame(&first) != revoked {
+            // revoked while its hello was answered (M§12.4): it is not bound. One the revocation is not about comes again
+            drop(st);
+            tracing::info!("{device} is not bound: a revocation came");
+            let _ = tokio::time::timeout(CLOSE_WAIT, ws.close(None)).await;
+            return Err(Error::HelloRejected("delegation-revoked".into()));
+        }
         liveness = st.liveness;
         (tx, outgoing) = outbox(st.limits.send_queue_bytes);
         st.stats.bound();
@@ -1965,12 +1983,13 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// Verify `frame`, with `to_us` as one this service must be the receiver of: one addressed to another is then `misdirected`
 /// (stage 7b), after its signer is bound and before the replay stages. Not for what the service routes (a `deposit` for
-/// another hub, M§5.2). With the verdict, the documents it was reached with.
+/// another hub, M§5.2). With the verdict, the documents it was reached with, and the service, locked since: who acts on
+/// the verdict does so before anything can come that would change it, or looks at the revocations again.
 ///
 /// Spec: §10.2 ("Addressed to the receiver").
 /// Impl: the service is not locked meanwhile, so what the verdict rests on is looked at again after: a frame whose id was
 /// seen, or whose sender was revoked, in between is judged again.
-async fn verify(service: &Arc<Mutex<Service>>, frame: &str, to_us: bool) -> (Documents, std::result::Result<Inbound, Rejection>) {
+async fn verify<'a>(service: &'a Arc<Mutex<Service>>, frame: &str, to_us: bool) -> (Documents, std::result::Result<Inbound, Rejection>, MutexGuard<'a, Service>) {
     let env = Envelope::from_frame(frame).ok();
     let (resolver, first) = {
         let st = service.lock().await;
@@ -1986,8 +2005,7 @@ async fn verify(service: &Arc<Mutex<Service>>, frame: &str, to_us: bool) -> (Doc
         // seen from now on: the same frame on another connection is a duplicate
         st.seen.insert(inb.payload()["id"].as_str().unwrap_or(""), now_s(), now_s());
     }
-    drop(st);
-    (resolver, verdict)
+    (resolver, verdict, st)
 }
 
 /// What a frame is judged with, besides the documents, taken out of the service so that it is not locked meanwhile.
@@ -2058,7 +2076,10 @@ impl Service {
                 _ => return Err(("policy.blocked", "this hub is for groups of the identities it serves")),
             }
         };
-        if self.limits.hub_groups > 0 && self.hosting.used(&owner).groups >= self.limits.hub_groups {
+        // Impl: a group that is over is no conversation any more and does not count; what the hub remembers of it stays
+        // (M§7.4, M§9.3), so there is a number of those too, ten times the other
+        let used = self.hosting.used(&owner);
+        if self.limits.hub_groups > 0 && (used.groups >= self.limits.hub_groups || used.over >= self.limits.hub_groups.saturating_mul(10)) {
             return Err(("mailbox.quota-exceeded", "as many groups as this hub has for one identity"));
         }
         Ok(owner)
@@ -2096,14 +2117,16 @@ impl Service {
     ///
     /// Spec: M§14.3. Impl: a hub sends what many people say, so one whose groups an identity here has joined may send
     /// [`MailboxConfig::service_rate_factor`] devices' worth. A service is a DID that bound as itself, and so is anyone who
-    /// makes one: that no identity here knows it is looked at only when it is over a device's limit.
+    /// makes one: that no identity here knows it is looked at only when it is over a device's limit. So may another mailbox
+    /// that forwards the deposits of members of a group hubbed here (M§5.2): each of those counts for its member already.
     fn frame_wait(&mut self, device: &str, identity: &str) -> i64 {
         let wait = match self.rate(device, identity) {
             Rate::Within => return 0,
             Rate::Over(wait) => wait,
             Rate::FarOver => 1,
         };
-        let hub = identity == device && self.hub_refs.values().any(|of| of.values().any(|h| h["did"] == device));
+        let hub = identity == device
+            && (self.carriers.contains_key(device) || self.hub_refs.values().any(|of| of.values().any(|h| h["did"] == device)));
         let most = self.rates.limits().envelopes_per_minute.saturating_mul(self.limits.service_rate_factor);
         if !hub {
             return wait;
@@ -2111,9 +2134,16 @@ impl Service {
         self.rates.one_more(&format!("hub:{device}"), most, Duration::from_secs(60), tokio::time::Instant::now())
     }
 
+    /// One more first-contact deposit that `identity` brings of another: 0, or the seconds until there is room for it.
+    /// Spec: M§14.3 (deposits are limited per sending identity).
+    fn carries_one_more(&mut self, identity: &str) -> i64 {
+        self.rates.one_more(&format!("carried:{identity}"), CARRIED_PER_HOUR, Duration::from_secs(3600), tokio::time::Instant::now())
+    }
+
     /// Forget what is no longer of use: endpoints that lapsed, connections that ended, welcomes nobody waits for.
     fn sweep(&mut self, now: i64) {
         self.hinted.retain(|_, (_, _, until)| *until > now);
+        self.carriers.retain(|_, until| *until > now);
         self.peers.retain(|_, p| !p.tx.is_closed());
         let hubs = &self.hubs;
         self.welcomes_sent.retain(|_, (group, identity, seq)| hubs.get(group).is_some_and(|h| h.welcome_waits(identity, *seq)));
@@ -2183,8 +2213,7 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
     // §10.2 (stage 7b): every message this service acts on is addressed to it. A `deposit` may be for another service, the
     // group's hub, to which this one forwards it unchanged (M§5.2): it is routed, and `dispatch` acts on a deposit only when
     // it is addressed here. The type is read before verification to choose, and it is the verified payload's own.
-    let (resolver, verdict) = verify(service, &frame, claimed.as_deref() != Some("deposit")).await;
-    let mut st = service.lock().await;
+    let (resolver, verdict, mut st) = verify(service, &frame, claimed.as_deref() != Some("deposit")).await;
     st.catch_up(now);
     let inb = match verdict {
         Ok(i) => i,
@@ -2211,9 +2240,15 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         };
         if wait > 0 {
             tracing::info!("{} of {identity} sends too much through {sender}: refused", inb.device());
-            st.stats.refused("transport.rate-limited", "");
-            let fields = json!({"reason": "transport.rate-limited", "in_reply_to": inb.payload()["id"], "retry_after": wait});
+            // Impl: `transport.rate-limited` would say it better, and a device takes that as final and gives its message up;
+            // this one it keeps and deposits again (M§9.3), as when its hub has no room
+            st.stats.refused("mailbox.quota-exceeded", "");
+            let fields = json!({"reason": "mailbox.quota-exceeded", "in_reply_to": inb.payload()["id"], "retry_after": wait,
+                "detail": "sent too fast"});
             return vec![wire::message(&st.key, "error", inb.device(), now, wire::TTL_S, fields).frame()];
+        }
+        if inb.payload()["group"].as_str().and_then(|g| st.hubs.get(g)).is_some_and(|h| h.is_member(&identity, inb.device())) {
+            st.carriers.insert(sender.to_string(), now + CARRIER_S);
         }
     }
     if let Some(blob) = tree_to_fetch(&st, &inb, &identity) {
@@ -2398,6 +2433,12 @@ fn dispatch(
                 let (solicited, answers) = st.owned.get(&to).map_or((false, false), |o| {
                     (o.mailbox.solicited(&event["first_contact"]), o.mailbox.answers_introduction(&event["first_contact"]))
                 });
+                let wait = if solicited || sender == identity || sender == device { 0 } else { st.carries_one_more(&identity) };
+                if wait > 0 {
+                    tracing::info!("{class} from {sender} refused: {identity} brings too many of others");
+                    let fields = json!({"reason": "transport.rate-limited", "in_reply_to": id, "retry_after": wait});
+                    return vec![Out::Device(device.clone(), wire::message(&st.key, "error", &device, now, wire::TTL_S, fields))];
+                }
                 let gate = if solicited { vec![] } else { st.count_first_contact(&event) };
                 let mut emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
@@ -3546,7 +3587,7 @@ async fn peer_run(
                     sent(conn.send(&env)).await?
                 }
                 Some(PeerMsg::Forward(env, device)) => {
-                    if let Some(id) = wire::payload_of(&env).and_then(|p| p["id"].as_str().map(String::from)) {
+                    if let Some(id) = awaited(&env) {
                         forwarded.insert(id, device);
                     }
                     if forwarded.len() > FORWARDS_WAITING {
@@ -3634,6 +3675,14 @@ async fn peer_run(
     Ok(())
 }
 
+/// The id under which a hub answers the forwarded deposit `env`; `None` for an `ephemeral`, which it hands on and does not
+/// answer.
+///
+/// Spec: M§11.2 (never sequenced, never stored: there is no `accepted`). Impl: a refusal of one is so not passed on.
+fn awaited(env: &Envelope) -> Option<String> {
+    wire::payload_of(env).filter(|p| p["class"] != "ephemeral").and_then(|p| p["id"].as_str().map(String::from))
+}
+
 /// `send` on a connection to a peer, given as long as a bound connection has to take a frame (§13.2: 90 s of silence).
 async fn sent(send: impl std::future::Future<Output = dsip_transport::Result<()>>) -> Result<()> {
     match tokio::time::timeout(LivenessConfig::default().dead_after, send).await {
@@ -3654,6 +3703,9 @@ fn too_large(identity: &str, class: &str, seq: i64, welcome_seq: Option<i64>) ->
         _ => json!({"refused": {"identity": identity, "seq": seq, "reason": "mailbox.object-too-large"}}),
     }
 }
+
+#[cfg(test)]
+mod interleaved;
 
 #[cfg(test)]
 mod tests {

@@ -158,7 +158,8 @@ struct Args {
     /// the hub of already stays.
     #[arg(long, value_enum, default_value_t)]
     hub_for: HubFor,
-    /// How many groups may be hubbed here for one identity; past it the next is refused `mailbox.quota-exceeded`. 0: no limit.
+    /// How many groups may be hubbed here for one identity; past it the next is refused `mailbox.quota-exceeded`. One that
+    /// moved away does not count. 0: no limit.
     #[arg(long, default_value_t = defaults().max_hub_groups_per_identity)]
     max_hub_groups_per_identity: usize,
     /// How many devices a group hubbed here may have; what would make it more is refused `policy.blocked`. 0: no limit.
@@ -176,14 +177,15 @@ struct Args {
     #[arg(long, default_value_t = defaults().blob_disk_bytes)]
     blob_disk_bytes: i64,
     /// How many frames a minute one device may send, all of a minute's at once if it likes; past it its connection is read no
-    /// faster than that. A deposit that another mailbox forwards for such a device is refused `transport.rate-limited`. 0: no
-    /// limit.
+    /// faster than that. A deposit that another mailbox forwards for such a device is refused `mailbox.quota-exceeded` until
+    /// there is room, and the device keeps it. 0: no limit.
     #[arg(long, default_value_t = defaults().rates.envelopes_per_minute)]
     envelopes_per_minute: u32,
     /// How many devices' worth all the devices of one identity may send together. 0: no such limit.
     #[arg(long, default_value_t = defaults().rates.identity_factor)]
     identity_rate_factor: u32,
-    /// How many devices' worth a hub may send whose groups identities here have joined. 0: no limit.
+    /// How many devices' worth a hub may send whose groups identities here have joined, or a mailbox that forwards the
+    /// deposits of members of groups hubbed here. 0: no limit.
     #[arg(long, default_value_t = defaults().service_rate_factor)]
     service_rate_factor: u32,
     /// How often in an hour one identity may fetch the KeyPackages of another; past it the fetch is refused

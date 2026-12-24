@@ -197,6 +197,160 @@ async fn what_waits_for_a_member_that_is_not_there_is_bounded_and_the_member_can
     assert_eq!(said(&answer(&mut alice, env).await), "accepted");
 }
 
+#[tokio::test]
+async fn a_group_that_moved_away_makes_room_for_another() {
+    let d = dir("moved");
+    let cfg = || {
+        let mut c = MailboxConfig::new(d.clone(), "https://mailbox.invalid/blobs".into());
+        (c.serve_any, c.max_hub_groups_per_identity) = (Some(4), 1);
+        c
+    };
+    let server = MailboxServer::open(cfg()).unwrap();
+    let mut alice = dev(&server).await;
+    let (_, mut group) = host(&mut alice, &server, "g1").await;
+    assert_eq!(said(&host(&mut alice, &server, "g2").await.0), "mailbox.quota-exceeded");
+    let joined = json!({"subject": alice.identity.did(), "groups": [{"group": dsip_core::b64::encode(b"g1"), "state": "joined", "hub": server.did()}]});
+    assert_eq!(said(&ask(&mut alice, &server, "mailbox-config", joined).await), "accepted");
+    let hub = json!({"did": KeyPair::generate().did(), "uri": "wss://other.invalid/dsip"});
+    let away = dsip_messaging_device::commits::build(&alice.mls, &mut group, dsip_messaging_device::commits::Change::MoveHub(&hub)).unwrap();
+    let gid = dsip_core::b64::encode(b"g1");
+    let handshake = |alice: &Dev| wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], server.did(), now_s(), &gid, "handshake", away.fields(&[]));
+    let env = handshake(&alice);
+    assert_eq!(said(&answer(&mut alice, env).await), "accepted");
+    // once her mailbox has the commit
+    for n in 0.. {
+        if server.status().await["hubs"]["pending_fanout"] == 0 {
+            break;
+        }
+        assert!(n < 100);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for name in ["g3", "g4"] {
+        let said = said(&host(&mut alice, &server, name).await.0).to_string();
+        assert_eq!(said, if name == "g3" { "accepted" } else { "mailbox.quota-exceeded" });
+    }
+    // what this hub has to say of the one that left it goes on saying (M§7.4), after a restart as well
+    let env = handshake(&alice);
+    assert_eq!(said(&answer(&mut alice, env).await), "mailbox.unknown-group");
+    let copy = dir("moved-copy");
+    std::fs::create_dir_all(copy.join("blobs")).unwrap();
+    for f in std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+    }
+    let again = MailboxServer::open(MailboxConfig { state: copy, max_hub_groups_per_identity: 2, ..cfg() }).unwrap();
+    let mut alice = try_dev(&again, &alice.identity, KeyPair::generate(), 1 << 20).await.expect("bound");
+    assert_eq!(again.status().await["hubs"]["groups"], 2);
+    assert_eq!(said(&host(&mut alice, &again, "g5").await.0), "accepted");
+}
+
+/// A connection of a service: it is bound as itself.
+async fn service(server: &MailboxServer, key: &KeyPair) -> Connection {
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let s = server.clone();
+    tokio::spawn(async move {
+        let _ = s.accept(theirs).await;
+    });
+    let params = ConnectParams { url: "wss://mailbox.invalid/dsip".into(), tls: None, device: key, on_behalf_of: None, delegations: vec![],
+        revocations: vec![], supported: Supported::all_known() };
+    Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound")
+}
+
+/// `env` sent over `conn`, and its answer.
+async fn over(conn: &mut Connection, env: &Envelope) -> Value {
+    let id = wire::payload_of(env).unwrap()["id"].clone();
+    conn.send(env).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let p = wire::payload_of(&Envelope::from_frame(&conn.recv().await.unwrap().expect("open")).unwrap()).unwrap();
+            if p["in_reply_to"] == id {
+                return p;
+            }
+        }
+    })
+    .await
+    .expect("answered in time")
+}
+
+#[tokio::test]
+async fn a_mailbox_that_forwards_for_members_is_not_one_device_and_each_member_is() {
+    let server = open("carrier", 4, |c| c.rates = RateLimits { envelopes_per_minute: 12, invites_per_minute: 0, identity_factor: 0 });
+    let (mut alice, mut bob) = (dev(&server).await, dev(&server).await);
+    for (d, name) in [(&mut alice, "a"), (&mut bob, "b")] {
+        assert_eq!(said(&host(d, &server, name).await.0), "accepted");
+    }
+    let key = KeyPair::generate();
+    let mut mailbox = service(&server, &key).await;
+    // whether the hub orders them is all the same to the rate
+    let deposit = |d: &Dev, name: &str| wire::deposit_delegated(&d.key, vec![d.delegation.clone()], server.did(), now_s(),
+        &dsip_core::b64::encode(name.as_bytes()), "application", json!({"mls": "AAAA"}));
+    let mut refused = vec![];
+    for (d, name) in [(&alice, "a"), (&bob, "b")] {
+        let mut within = 0;
+        loop {
+            let a = over(&mut mailbox, &deposit(d, name)).await;
+            if a["retry_after"].is_i64() {
+                refused.push(a);
+                break;
+            }
+            within += 1;
+            assert!(within < 13, "{a}");
+        }
+        assert!(within >= 8, "{within}");
+    }
+    // a device keeps what is refused so, and deposits it again
+    assert!(refused.iter().all(|a| said(a) == "mailbox.quota-exceeded"), "{refused:?}");
+}
+
+/// A mailbox on a port of its own, and its URI.
+async fn served(name: &str, tls: &tokio_rustls::TlsAcceptor, ca: &std::path::Path) -> (MailboxServer, String) {
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("wss://{}/dsip", tcp.local_addr().unwrap());
+    let server = open(name, 4, |c| {
+        c.ca = Some(ca.into());
+        c.hub_for = HubFor::Any;
+    });
+    let (s, tls) = (server.clone(), tls.clone());
+    tokio::spawn(async move { s.serve_tls(tcp, tls).await });
+    (server, uri)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_forwarded_to_a_hub_is_not_waited_for() {
+    let at = dir("tls");
+    std::fs::create_dir_all(&at).unwrap();
+    let (cert, key) = dsip_transport::tls::ensure_self_signed(&at, &["127.0.0.1".into()]).unwrap();
+    let tls = dsip_transport::tls::acceptor(&cert, &key).unwrap();
+    let ((hub, uri), (mailbox, _)) = (served("fw-hub", &tls, &cert).await, served("fw-mailbox", &tls, &cert).await);
+    let mut alice = dev(&mailbox).await;
+    let gid = dsip_core::b64::encode(b"g");
+    let config = json!({"subject": alice.identity.did(), "groups": [{"group": gid, "state": "joined", "hub": hub.did(), "hub_uri": uri}]});
+    assert_eq!(said(&ask(&mut alice, &mailbox, "mailbox-config", config).await), "accepted");
+    assert_eq!(said(&host(&mut alice, &hub, "g").await.0), "accepted");
+    let deposit = |alice: &Dev, class: &str, fields: Value| {
+        wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], hub.did(), now_s(), &gid, class, fields)
+    };
+    // more than may wait for a hub's answer
+    for n in 0..1_100 {
+        let env = deposit(&alice, "ephemeral", json!({"sealed": "AAAA"}));
+        alice.conn.send(&env).await.unwrap();
+        if n % 100 == 0 {
+            // what goes through an open connection waits for its turn there, 256 at once
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    let env = deposit(&alice, "application", json!({"mls": "AAAA"}));
+    let id = wire::payload_of(&env).unwrap()["id"].clone();
+    alice.conn.send(&env).await.unwrap();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(30), alice.conn.recv()).await.expect("answered").unwrap().expect("open");
+        let p = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
+        assert_ne!(said(&p), "mailbox.hub-unreachable", "{p}");
+        if p["in_reply_to"] == id {
+            break;
+        }
+    }
+}
+
 // --- blobs
 
 /// PUT `bytes` as `d`'s: the status.

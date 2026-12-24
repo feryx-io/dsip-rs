@@ -25,6 +25,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Hubs: `max_hub_groups_per_identity` (2,000), `max_group_devices` (1,024, `policy.blocked`), and for what waits for
     members' mailboxes `hub_quota_bytes` (1 GiB, all the groups of one identity) and `hub_group_bytes` (256 MiB, one
     group), past which a deposit is refused `mailbox.quota-exceeded` with `retry_after`; commits have an eighth more.
+    A group that moved to another hub does not count once its last items are delivered; there may be ten times as many of
+    those.
   - Blobs: a blob is copied from another mailbox, and a ratchet tree fetched, from public addresses, without redirects, no
     larger than its manifest says, in a bounded time, eight at once and two from one host, and only while an item its owner
     has here names it. An owner's quota counts its own blobs and what is being uploaded or copied for it. A blob named as
@@ -35,8 +37,10 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     group is that owner's only. An identity not served here changes nothing here: its archive is `mailbox.not-served`.
     `key_package_fetches_per_hour` (120, of one identity's by one other).
   - Rates: `envelopes_per_minute` (3,000), `identity_rate_factor` (4) and `service_rate_factor` (20, for a hub whose groups
-    are joined here). Past them a connection is read more slowly and nothing is refused; a deposit that another mailbox
-    forwards is refused `transport.rate-limited` with `retry_after`.
+    are joined here, and for a mailbox that forwards deposits of members of groups hubbed here). Past them a connection is
+    read more slowly and nothing is refused; a deposit that another mailbox forwards is refused `mailbox.quota-exceeded`
+    with `retry_after`, which its device keeps and deposits again. An identity brings 1,000 first-contact deposits of others
+    an hour.
   - Connections: `max_connections` (20,000), `max_unbound_per_address` (256), `max_bound_per_address` (10,000),
     `max_devices_per_identity` (256), `send_queue_bytes` (32 MiB). TLS, the upgrade and the `hello` each have the time a
     `hello` has, and a write 90 s. A connection to another mailbox is closed after a minute with nothing on it.

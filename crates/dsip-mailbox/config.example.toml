@@ -58,7 +58,7 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 # mls_retention = 2592000
 # hub_for = "served"                               # groups the identities served bring here, and those that move here with
 #                                                  #   one of them as a member; "any": a hub for others too
-# max_hub_groups_per_identity = 2000               # 0: no limit, here and below
+# max_hub_groups_per_identity = 2000               # without those that moved away. 0: no limit, here and below
 # max_group_devices = 1024
 # hub_quota_bytes = 1073741824                     # waiting for members' mailboxes, in all the groups of one identity
 # hub_group_bytes = 268435456                      # the same, in one group
@@ -66,7 +66,8 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 # --- connections and rates (M§14.3); 0: no limit
 # envelopes_per_minute = 3000                      # from one device; past it its connection is read no faster than that
 # identity_rate_factor = 4                         # devices' worth that all the devices of one identity may send
-# service_rate_factor = 20                         # devices' worth that a hub may send whose groups owners here joined
+# service_rate_factor = 20                         # devices' worth that a hub may send whose groups owners here joined,
+#                                                  #   or a mailbox that forwards for members of groups hubbed here
 # max_connections = 20000
 # max_unbound_per_address = 256                    # connections from one public address before hello, or for a blob
 # max_bound_per_address = 10000                    # hubs of earlier releases keep one for each member served here

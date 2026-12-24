@@ -193,6 +193,11 @@ impl Db {
         (self.written.get(&key) != Some(&digest(&text))).then_some((key, Some(text)))
     }
 
+    /// Take the document `key` for one never written, whatever it says: it is to go, or did.
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.written.remove(key);
+    }
+
     /// Write a save in one transaction: all of it, or nothing. Returns the messages it forgot
     /// ([`Save::forget_ordered`]).
     pub(crate) fn write(&mut self, save: &Save) -> rusqlite::Result<Vec<Ordered>> {

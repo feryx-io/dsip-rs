@@ -6,7 +6,7 @@
 //! so it is counted by itself: for the group, and for the identity the group is hosted for, the one whose device brought
 //! it here ([`super::MailboxConfig::hub_quota_bytes`], [`super::MailboxConfig::hub_group_bytes`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +33,8 @@ pub(super) struct Hosted {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Used {
     pub(super) groups: usize,
+    /// Groups that are over ([`Hosting::end`]), not among `groups`.
+    pub(super) over: usize,
     pub(super) bytes: i64,
 }
 
@@ -44,12 +46,14 @@ pub(super) struct Hosting {
     /// Bytes of payloads, by group.
     bytes: HashMap<String, i64>,
     by_owner: HashMap<String, Used>,
+    over: HashSet<String>,
 }
 
 impl Hosting {
     /// Host `group`, or take what is said of it now in place of what was.
     pub(super) fn host(&mut self, group: &str, hosted: Hosted) {
         self.count_group(group, -1);
+        self.over.remove(group);
         self.groups.insert(group.to_string(), hosted);
         self.count_group(group, 1);
     }
@@ -62,16 +66,30 @@ impl Hosting {
 
     pub(super) fn unhost(&mut self, group: &str) {
         self.count_group(group, -1);
+        self.over.remove(group);
         self.groups.remove(group);
+    }
+
+    /// `group` is over here: it moved away or has no members, and nothing of it waits for anyone. It no longer counts among
+    /// the groups of whom it is hosted for, and its latest GroupInfo goes, which only members are given. That it was here
+    /// stays known: a deposit for one that moved is refused, and it may come back (M§7.4).
+    pub(super) fn end(&mut self, group: &str) {
+        if self.groups.contains_key(group) && !self.over.contains(group) {
+            self.remove(group, LATEST);
+            self.count_group(group, -1);
+            self.over.insert(group.to_string());
+            self.count_group(group, 1);
+        }
     }
 
     fn count_group(&mut self, group: &str, by: i64) {
         let Some(owner) = self.groups.get(group).and_then(|h| h.owner.clone()) else { return };
         let bytes = self.group_bytes(group);
         let used = self.by_owner.entry(owner.clone()).or_default();
-        used.groups = used.groups.saturating_add_signed(by as isize);
+        let of = if self.over.contains(group) { &mut used.over } else { &mut used.groups };
+        *of = of.saturating_add_signed(by as isize);
         used.bytes += by * bytes;
-        if used.groups == 0 {
+        if used.groups + used.over == 0 {
             self.by_owner.remove(&owner);
         }
     }
@@ -193,13 +211,21 @@ mod tests {
         h.insert("g1", LATEST, item(10));
         h.insert("g1", LATEST, item(20)); // in place of the one before
         assert_eq!(h.group_bytes("g1"), 170 + 3 * base);
-        assert_eq!(h.used("a"), Used { groups: 2, bytes: 270 + 4 * base });
+        assert_eq!(h.used("a"), Used { groups: 2, over: 0, bytes: 270 + 4 * base });
         h.keep_queued("g1", &BTreeSet::from([2]));
         assert_eq!((h.group_bytes("g1"), h.get("g1", 1).is_none(), h.get("g1", LATEST).is_some()), (70 + 2 * base, true, true));
         h.host("g1", hosted("b"));
-        assert_eq!((h.used("a").groups, h.used("b")), (1, Used { groups: 2, bytes: 170 + 3 * base }));
+        assert_eq!((h.used("a").groups, h.used("b")), (1, Used { groups: 2, over: 0, bytes: 170 + 3 * base }));
         h.unhost("g2");
         assert_eq!(h.used("a"), Used::default());
+        // one that is over counts by itself, until it is hosted again
+        h.insert("g3", LATEST, item(10));
+        h.remove("g3", 1);
+        h.end("g3");
+        h.end("g3");
+        assert_eq!((h.used("b"), h.group_bytes("g3")), (Used { groups: 1, over: 1, bytes: 70 + 2 * base }, 0));
+        h.host("g3", hosted("b"));
+        assert_eq!((h.used("b").groups, h.used("b").over), (2, 0));
         // one that only passes is not to be saved
         h.saved();
         h.insert("g1", PASSING, item(5));
