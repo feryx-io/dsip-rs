@@ -141,9 +141,14 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn open(state: &Path, limit: usize, cap: usize) -> MailboxServer {
+    open_window(state, limit, 3600, cap)
+}
+
+fn open_window(state: &Path, limit: usize, window: i64, cap: usize) -> MailboxServer {
     let mut cfg = MailboxConfig::new(state.to_path_buf(), "https://mailbox.invalid/blobs".into());
     cfg.serve_any = Some(1); // whoever is served first; the rest are strangers here
     cfg.intro_limit = limit;
+    cfg.intro_window = window;
     cfg.inbox_cap = cap;
     MailboxServer::open(cfg).unwrap()
 }
@@ -263,5 +268,104 @@ async fn a_contact_token_the_mailbox_cannot_check_changes_nothing() {
     assert_eq!(bob.held(&server).await, [bearing]);
     let (next, _) = dev(&server).await.introduce(&server, &me).await;
     assert_eq!(bob.held(&server).await, [next]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The limits are the operator's: a mailbox that starts again goes by what it is configured with now, not by what it was
+/// when its state was saved.
+#[tokio::test]
+async fn a_restarted_mailbox_goes_by_the_limits_it_is_configured_with() {
+    let dir = temp("configured");
+    let server = open(&dir.join("one"), 50, 5);
+    let mut bob = dev(&server).await;
+    let me = bob.identity.did();
+    assert!(bob.held(&server).await.is_empty(), "his mailbox is served from here on");
+    let mut ids = vec![];
+    for _ in 0..5 {
+        ids.push(dev(&server).await.introduce(&server, &me).await.0);
+    }
+    assert_eq!(bob.held(&server).await, ids);
+
+    // a lower hold bound: nothing held goes for it, until a new one needs the room, and then it is kept to
+    copy_dir(&dir.join("one"), &dir.join("two"));
+    let server = open(&dir.join("two"), 50, 2);
+    bob.rebind(&server).await;
+    assert_eq!(bob.held(&server).await, ids);
+    ids.push(dev(&server).await.introduce(&server, &me).await.0);
+    assert_eq!(bob.held(&server).await, ids[4..]);
+
+    // a lower limit, of a sender's over the whole service and of the inbox; what gave way did so for good
+    copy_dir(&dir.join("two"), &dir.join("three"));
+    let server = open(&dir.join("three"), 1, 9);
+    bob.rebind(&server).await;
+    assert_eq!(bob.held(&server).await, ids[4..]);
+    let mut carol = dev(&server).await;
+    ids.push(carol.introduce(&server, &me).await.0);
+    assert_eq!(bob.held(&server).await, ids[5..], "at its limit the inbox holds the new one in the oldest's place");
+    let nobody = KeyPair::generate().did();
+    assert_eq!(carol.introduce(&server, &nobody).await.1["reason"], "policy.rate-limited");
+
+    // a higher one, and a higher hold bound
+    copy_dir(&dir.join("three"), &dir.join("four"));
+    let server = open(&dir.join("four"), 50, 9);
+    bob.rebind(&server).await;
+    carol.rebind(&server).await;
+    for _ in 0..4 {
+        let (id, a) = carol.introduce(&server, &me).await;
+        assert_eq!(a["type"], "accepted", "{a}");
+        ids.push(id);
+    }
+    assert_eq!(bob.held(&server).await, ids[5..]);
+
+    // a shorter window: hers are past it, as the inbox's are
+    copy_dir(&dir.join("four"), &dir.join("five"));
+    let server = open_window(&dir.join("five"), 1, 1, 9);
+    bob.rebind(&server).await;
+    carol.rebind(&server).await;
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let (id, a) = carol.introduce(&server, &me).await;
+    assert_eq!(a["type"], "accepted", "{a}");
+    ids.push(id);
+    assert_eq!(bob.held(&server).await, ids[5..]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A state file as mailboxes wrote it before the database, of an owner who enrolled: it has the limits of its time.
+#[tokio::test]
+async fn the_state_of_an_earlier_release_goes_by_the_configured_limits() {
+    let dir = temp("earlier");
+    let first = open(&dir.join("key"), 50, 5);
+    let mut bob = dev(&first).await;
+    let me = bob.identity.did();
+    let mut v = dsip_messaging::mailbox::Mailbox::new(&json!({"now": now_s(), "owner": me, "serves": [me], "devices": [bob.key.did()],
+        "intro_limit": 50, "intro_window": 3600, "inbox_cap": 5}));
+    for n in 0..5 {
+        v.step(&json!({"first_contact": {"id": format!("i{n}"), "from": format!("d{n}"), "sender_identity": format!("s{n}"), "recipient": me,
+            "kind": "introduction", "expires_at": now_s() + 86_400}}));
+    }
+    let mut mailbox = v.full_state();
+    let mut store = serde_json::Map::new();
+    let mut ids = vec![];
+    for it in mailbox["items"].as_array_mut().unwrap() {
+        it.as_object_mut().unwrap().remove("counted");
+        let id = wire::new_id(now_s());
+        let payload = dsip_core::b64::encode(json!({"id": id}).to_string().as_bytes());
+        store.insert(it["cursor"].as_str().unwrap().into(), json!({"class": "introduction", "group": "", "source": "",
+            "stored_at": now_s(), "envelope": format!("e30.{payload}.e30")}));
+        ids.push(id);
+    }
+    let drop_box = dsip_messaging::mailbox::Mailbox::new(&json!({"now": now_s(), "intro_limit": 50, "inbox_cap": 5})).full_state();
+    std::fs::create_dir_all(dir.join("old")).unwrap();
+    std::fs::copy(dir.join("key").join("service.key"), dir.join("old").join("service.key")).unwrap();
+    let state = json!({"format": 2, "owners": {me.clone(): {"mailbox": mailbox, "store": {"items": store, "key_packages": {}, "last_resort": {}}}}, "enrolled": [me], "drop_box": drop_box});
+    std::fs::write(dir.join("old").join("mailbox-state.json"), state.to_string()).unwrap();
+
+    let server = open(&dir.join("old"), 1, 2);
+    bob.rebind(&server).await;
+    assert_eq!(bob.held(&server).await, ids);
+    let mut carol = dev(&server).await;
+    ids.push(carol.introduce(&server, &me).await.0);
+    assert_eq!(bob.held(&server).await, ids[4..]);
+    assert_eq!(carol.introduce(&server, &KeyPair::generate().did()).await.1["reason"], "policy.rate-limited");
     let _ = std::fs::remove_dir_all(&dir);
 }

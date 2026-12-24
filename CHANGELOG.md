@@ -134,6 +134,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     page's clock with a fraction (`Date.now() / 1000`) stays fine: times are cut to seconds before they are written.
   - Configuration: no new keys. Order of deployment: none is needed; nothing released writes such a number of its own.
   - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,216).
+- **The one-host recipe's coturn relays to public addresses and its own clients only** (`packaging/one-host`, both
+  `configure` and the compose's `init`). Private, shared, link-local, loopback and multicast peers are refused, and
+  there are no TCP relay addresses. One client address may hold 24 allocations, of 8 Mbit/s each way.
+  - **Open 49160–49999/udp in the firewall before running `configure` or `./init` again**: the relayed ports were
+    49160–49200. A TURN server set up by hand needs the same settings (docs/one-host.md §4).
+  - `dsip-relay`: the username minted at `/turn` is `<expiry>:dsip-<tag>` and no longer `<expiry>:dsip`, with a keyed
+    tag of the client's address, by which coturn counts `user-quota`. `Routes::turn_credentials` takes that address.
+  - `dsip-transport`: a device takes at most four servers from a relay's `/turn`, for at most a day. `TurnServer` and
+    `dsip-media`'s `TurnConfig` print without their password.
 - **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
   A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
   30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
@@ -254,6 +263,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `ack_through` beyond every cursor issued was refused already, and a lower one took nothing back. A device that sends
   back the cursor it was given sees no difference; on the refusal it syncs from `null`, without `ack_through`, as before.
   - `dsip-messaging`: `mailbox::cursor_num` is `None` for what `mailbox::cursor` does not produce.
+- **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
+  state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
+  hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
+  after it. Now the configuration holds for every owner, configured or enrolled, for the first contact of those not served
+  here, and for every hub, a state of an earlier release included.
+  - A lowered first-contact limit removes nothing by itself: what is held stays until the next introduction needs the
+    room, and then the oldest go until the bound is kept to. With `inbox_cap` 0 nothing new is held, and what is held
+    stays for its owner. A shorter `mls_retention` counts for what a hub has queued already, as M§6.5 has it: a member
+    that has acknowledged nothing for longer loses its queues when the hub's clock next runs.
+  - `admit` is as it was: the owner's, set with `mailbox-config` (M§5.7), and the configured one is what a new owner
+    starts with. An owner served before a change of the configured one keeps what it had (Impl: a state does not say
+    whether the owner chose it).
+  - `retry_after` of a sender over a limit that was lowered says when there is room for it again.
+  - **Before updating, check these settings**: one changed since the mailbox first ran takes effect with this release.
+  - `dsip-messaging`: `Mailbox::set_limits`, `Hub::set_retention`.
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
