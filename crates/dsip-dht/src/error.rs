@@ -19,6 +19,11 @@ pub enum Error {
     /// A publish superseded by a newer record already held (§8.3).
     #[error("refusing to publish: superseded by a record already held ({0})")]
     Superseded(String),
+    /// A record that passed its checks and is held nowhere: this node's store is full, and what it was given comes first
+    /// in what a full store sheds (DHT Hints Profile §4, 2.0, spec-gap 245), and no peer took it. Not a verdict on the
+    /// record: it may be given again later, or to another node.
+    #[error("the node's store is full and has no place for this record")]
+    NoRoom,
     /// A control request naming no known operation.
     #[error("unknown op {0}")]
     UnknownOp(String),

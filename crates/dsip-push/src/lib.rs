@@ -4,12 +4,15 @@
 //!
 //! Spec: sections owned by this crate — W§2.1 (one signed envelope per HTTPS `POST`, one signed envelope back), W§3
 //! (enrolment: the handle), W§5.3 (the gateway's checks, the push it forwards, `wake.registration-ended` once the
-//! provider reports the token unknown, rate limits answered `transport.rate-limited` with `retry_after`), W§9.
-//! The rules themselves are `dsip-wake`'s ([`dsip_wake::check_enrol`], [`dsip_wake::check_wake`]); this crate is the
-//! service around them: [`Gateway`] (the requests), [`providers`] (APNs, FCM, and a recording provider for tests),
+//! provider reports the token unknown, rate limits answered `transport.rate-limited` with `retry_after`, and
+//! `wake-revoke`, by which a device ends a waker's permission here), W§9.
+//! The rules themselves are `dsip-wake`'s ([`dsip_wake::check_enrol`], [`dsip_wake::check_wake`],
+//! [`dsip_wake::check_revoke`]); this crate is the service around them: [`Gateway`] (the requests), [`revocations`] (what
+//! devices ended, on disk), [`providers`] (APNs, FCM, and a recording provider for tests),
 //! [`server`] (HTTPS, and the gateway's own `did:web` document).
 //!
-//! §12.9 "What survives a restart" (2.0, spec-gap 235): the handles that ended outlast one ([`GatewayConfig::ended`]).
+//! §12.9 "What survives a restart" (2.0, spec-gap 235): the handles that ended outlast one ([`GatewayConfig::ended`]),
+//! and so do the revocations ([`GatewayConfig::revocations`]; W§5.3, spec-gap 243).
 //! Impl (DSIP spec-gap 235): the replay ids do not. For 300 s after it starts the gateway refuses what was issued
 //! before (`replay-window`), as §12.9 allows: it has no store of its own, writing one for every wake would cost each of
 //! them a disk sync, and what it refuses this way is only the wakes in flight while it restarted. The rate windows
@@ -19,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 pub mod providers;
+pub mod revocations;
 pub mod server;
 
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +41,8 @@ use dsip_transport::verify::SeenIds;
 use dsip_wake::Handle;
 
 pub use providers::{Outcome, Provider};
+pub use revocations::Revocations;
+use revocations::Keeping;
 
 /// The largest request a gateway reads: the `ws/2.0` envelope cap (§13.2). Spec: W§2.1
 pub const MAX_REQUEST_BYTES: usize = dsip_core::WS_MAX_ENVELOPE_BYTES;
@@ -97,6 +103,11 @@ pub struct GatewayConfig {
     /// The file that keeps the handles that ended across a restart (§12.9, W§5.3; 2.0, spec-gap 235). `None`: in
     /// memory only; after a restart the provider is asked once more for each.
     pub ended: Option<PathBuf>,
+    /// The revocations devices sent (`wake-revoke`, W§5.3; 2.0, spec-gap 243), on disk.
+    ///
+    /// Impl: `None` for a gateway with nowhere durable: it cannot keep a revocation across a restart, so it takes none,
+    /// answering `transport.routing-refused` as a gateway from before `wake-revoke` does.
+    pub revocations: Option<Arc<Revocations>>,
 }
 
 struct State {
@@ -277,6 +288,7 @@ impl Gateway {
         }
         match verified.msg_type() {
             "wake-enrol" => self.enrol(p, &from, &id, now),
+            "wake-revoke" => self.revoke(p, &from, &id, now).await,
             "wake" => self.wake(p, &from, &id, now).await,
             _ => self.error(&from, &id, "transport.routing-refused", None, now),
         }
@@ -303,9 +315,57 @@ impl Gateway {
         }
     }
 
+    /// A device ends a waker's permission: on disk before it is answered.
+    ///
+    /// Spec: W§5.3 `wake-revoke` (2.0, spec-gap 243), §12.9.
+    async fn revoke(&self, p: &Value, from: &str, id: &str, now: i64) -> Reply {
+        let r = match dsip_wake::check_revoke(p, now, |h| self.open_handle(h)) {
+            Ok(r) => r,
+            Err(r) => return self.error(from, id, r.reason.unwrap_or("transport.routing-refused"), None, now),
+        };
+        let Some(store) = self.cfg.revocations.clone() else {
+            return self.error(from, id, "transport.routing-refused", None, now);
+        };
+        // the wake key is the handle's: `check_revoke` compared them
+        let (key, waker) = (p["from"].as_str().unwrap_or("").to_string(), r.waker.clone());
+        match tokio::task::spawn_blocking(move || store.keep(&key, &r, now)).await {
+            Ok(Ok(Keeping::Kept)) => {
+                tracing::info!("a device ended {} at one of its handles", waker.as_deref().unwrap_or("every waker"));
+                self.signed(&dsip_wake::accepted_message(&self.cfg.did, from, id, None, now))
+            }
+            Ok(Ok(Keeping::Full { retry_after })) => {
+                tracing::warn!("a revocation was refused: no place for it for {retry_after} s");
+                self.error(from, id, "transport.rate-limited", Some(retry_after), now)
+            }
+            // not accepted, so the device sends it again (W§2.1: a transport failure)
+            Ok(Err(e)) => {
+                tracing::error!("{e}");
+                Reply::Status(503, "the revocation could not be kept")
+            }
+            Err(e) => {
+                tracing::error!("keeping a revocation: {e}");
+                Reply::Status(503, "the revocation could not be kept")
+            }
+        }
+    }
+
     /// Spec: W§5.3 — the checks, then the dead-token answer, then the rate limits, then the provider.
     async fn wake(&self, p: &Value, waker: &str, id: &str, now: i64) -> Reply {
-        let fwd = match dsip_wake::check_wake(p, waker, &self.cfg.did, now, |h| self.open_handle(h)) {
+        // Impl: a store that fails while it runs answers nothing: the wake is not forwarded (a transport failure, W§2.1)
+        let failed = std::cell::Cell::new(false);
+        let revoked = |handle: &str, w: Option<&str>| {
+            let key = self.open_handle(handle)?.key;
+            self.cfg.revocations.as_ref()?.until(&key, handle, w).unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                failed.set(true);
+                None
+            })
+        };
+        let checked = dsip_wake::check_wake(p, waker, &self.cfg.did, now, |h| self.open_handle(h), revoked);
+        if failed.get() {
+            return Reply::Status(503, "the revocations cannot be read");
+        }
+        let fwd = match checked {
             Ok(f) => f,
             Err(r) => return self.error(waker, id, r.reason.unwrap_or("transport.routing-refused"), None, now),
         };
@@ -399,6 +459,7 @@ mod tests {
             limits: Limits::default(),
             delegation_lifetime: Default::default(),
             ended: None,
+            revocations: None,
         })
     }
 

@@ -175,8 +175,12 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
             Err(e) if e.0.contains("NoMatchingKeyPackage") => return Ok(Outcome::NotForDevice),
             Err(e) => return Err(e),
         };
-        let conv: Value = serde_json::from_slice(&conversation_extension(&joined).ok_or_else(|| MlsError("no dsip_conversation".into()))?)
-            .map_err(mls_err("dsip_conversation"))?;
+        let ext = conversation_extension(&joined).ok_or_else(|| MlsError("no dsip_conversation".into()))?;
+        let Some(conv) = dsip_mls::conversation_value(&ext) else {
+            // M§6.3, §10.3: what is no wire-format JSON object names no conversation, and leaves no group behind
+            joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
+            return Ok(Outcome::Dropped("welcome refused: its dsip_conversation is no wire-format JSON object".into()));
+        };
         // M§7.1 (2.0, spec-gap 225): a group of kind personal is this identity's by its leaves, and a device that holds
         // its personal group takes no other but that group's successor. A refused Welcome leaves no group behind (MLS
         // joins no group it already holds, so the state deleted is the Welcome's own)
@@ -229,7 +233,13 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
     let (mut sender, sender_device, sender_capabilities) = who.map(|w| (w.identity, w.device, w.capabilities)).unwrap_or_default();
     match processed.into_content() {
         ProcessedMessageContent::ApplicationMessage(app) => {
-            let obj: Value = serde_json::from_slice(&app.into_bytes()).map_err(mls_err("content json"))?;
+            // M§8.1: the plaintext is one UTF-8 JSON object obeying §10.3, read by the one parse of a payload, which
+            // judges a number as written (2.0, spec-gap 247)
+            let obj = match dsip_core::wire::parse_payload(&app.into_bytes(), false) {
+                Ok(o) => o,
+                Err(v) if v.code == Some(dsip_core::RejectCode::PayloadFloat) => return Ok(Outcome::Dropped("payload-float".into())),
+                Err(v) => return Err(MlsError(format!("content json: {:?}", v.code))),
+            };
             if let Some(device) = lapsed_leaf {
                 return Ok(Outcome::Unauthenticated(format!("{} from {device}: its delegation no longer verifies", obj["id"])));
             }

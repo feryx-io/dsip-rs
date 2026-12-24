@@ -6,7 +6,7 @@
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::sign;
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, Error, IdentityKeys, Invite};
 use serde_json::json;
 
 const NOW: i64 = 1_790_000_000;
@@ -52,6 +52,25 @@ fn a_refused_subscription_reaches_the_host_and_is_not_answered() {
     let events = alice.inbound(&refusal(&mut relay, &alice_id, &id), NOW).unwrap();
     assert!(events.iter().any(|e| matches!(e, CoreEvent::Received { message, .. } if message.msg_type == "reject")), "{events:?}");
     assert!(sends(&events).is_empty(), "§9.3: nothing answers a refused subscription: {events:?}");
+}
+
+/// §10.3 (2.0, spec-gap 247): what a host gives to send with a number no receiver takes is refused, and nothing moves.
+#[test]
+fn a_number_no_receiver_takes_is_not_signed() {
+    let (mut alice, _) = core(1, "Alice");
+    let (_, bob) = core(2, "Bob");
+    for n in [json!(1.5), json!(1.79e9), json!(9_007_199_254_740_992_i64), json!(-0.0)] {
+        let p = json!({"dsip": dsip(), "type": "subscribe", "to": bob, "target": bob, "events": ["presence"], "expires_in": n});
+        assert!(matches!(alice.sign_payload(p, NOW, 30), Err(Error::NumberRange(_))), "{n}");
+        let info = Command::Info { session: "01K742SGZ8J9J7XY75S4YY8Y78".into(), data: json!({"candidates": [{"sdpMLineIndex": n}]}) };
+        assert!(matches!(alice.command(info, NOW), Err(Error::NumberRange(_))), "{n}");
+        let session = alice.new_id(NOW);
+        let claims = vec![json!({"type": "tel", "number": "+15550100", "x": n})];
+        let call = Command::PlaceCall { session: session.clone(), to: bob.clone(), invite: Invite { claims, ..Invite::default() } };
+        assert!(matches!(alice.command(call, NOW), Err(Error::NumberRange(_))), "{n}");
+        let call = Command::PlaceCall { session, to: bob.clone(), invite: Invite::default() };
+        assert_eq!(sends(&alice.command(call, NOW).unwrap()), ["invite"], "the refused command placed no call");
+    }
 }
 
 #[test]

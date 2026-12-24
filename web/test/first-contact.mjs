@@ -44,6 +44,13 @@ try {
   check('Bob: an introduction never rings', !(await bob.page.isVisible('#view-incoming')) && (await state(bob)) === null);
   await bob.page.click('#request-list button:text-is("Grant")');
   await until(alice.page, (did) => window.dsip.contactStatus(did) === 'they granted you', bob.did);
+  // M§5.7 (spec-gap 241): it came over the relay, so her messaging device lists it at her mailbox, which accepts it
+  await until(alice.page, async (did) => {
+    await window.dsip.saved();
+    const held = (await window.dsip.messengerSaved())?.state?.held_grants?.grants || {};
+    return Object.values(held).some((g) => g.from === did && g.known);
+  }, bob.did);
+  check('Alice: the grant is listed at her mailbox', true);
   check('Alice: holds the grant', true);
   await until(bob.page, () => window.dsip.requests().length === 0);
 

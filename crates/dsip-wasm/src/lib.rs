@@ -524,6 +524,7 @@ impl Endpoint {
             resolve_on_demand: true,
             unseal_keys: unseal,
             presence,
+            grant_claims: cfgv.grant_claims.as_deref().and_then(|s| s.parse().ok()).unwrap_or_default(),
         };
         let calls = CallsConfig {
             media: true,

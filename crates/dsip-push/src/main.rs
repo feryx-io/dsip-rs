@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dsip_core::keys::KeyPair;
 use dsip_push::providers::{Apns, Fcm, Recorder};
-use dsip_push::{Gateway, GatewayConfig, Limits, Provider};
+use dsip_push::{Gateway, GatewayConfig, Limits, Provider, Revocations};
 use dsip_transport::logging::LogTo;
 use dsip_transport::tls;
 use tokio::net::TcpListener;
@@ -32,7 +32,9 @@ struct Args {
     /// Address to listen on (HTTPS).
     #[arg(long, default_value = "0.0.0.0:8445")]
     listen: SocketAddr,
-    /// State directory: the gateway's signing key seed, its handle key and, without --cert, a self-signed certificate.
+    /// State directory: the gateway's signing key seed, its handle key, the handles that ended (`ended.json`), the
+    /// wakers that devices revoked (`revoked.redb`, §12.9: a gateway that cannot read it does not start) and, without
+    /// --cert, a self-signed certificate.
     #[arg(long, default_value = "dsip-push-state")]
     state: PathBuf,
     /// TLS certificate chain (PEM). Without it a self-signed certificate is written to the state directory.
@@ -168,8 +170,13 @@ async fn main() -> Result<ExitCode> {
     let resolver = dsip_transport::resolver::build_resolver(&args.did_document, &[]).await?;
     let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref())?;
     let limits = Limits { per_handle: args.per_handle, per_waker: args.per_waker, ..Limits::default() };
+    // W§5.3 `wake-revoke`, §12.9 (2.0, spec-gap 243): what devices ended stays ended; a file that cannot be read stops
+    // the start
+    let revoked_path = args.state.join("revoked.redb");
+    let revocations = Revocations::open(&revoked_path).with_context(|| format!("opening {}", revoked_path.display()))?;
+    tracing::info!("{} revocations held", revocations.held()?);
     let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, delegation_lifetime: args.delegation_lifetime,
-                                                    ended: Some(args.state.join("ended.json")) }));
+                                                    ended: Some(args.state.join("ended.json")), revocations: Some(Arc::new(revocations)) }));
 
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     hosts.push(host.split(':').next().unwrap_or(&host).to_string());

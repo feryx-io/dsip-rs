@@ -329,7 +329,8 @@ impl Relay {
         }));
     }
 
-    /// Give up envelope `id`, held for `to`, which could not be kept: whether it was held.
+    /// Give up envelope `id`, held for `to`, which could not be kept or gives way ([`Relay::oldest_introduction`]):
+    /// whether it was held.
     ///
     /// Spec: §13.3 (2.0, spec-gap 235) — what a relay holds outlasts a restart. A host that cannot write an envelope to
     /// its store takes it back here and refuses it to its sender, as at any bound.
@@ -342,6 +343,33 @@ impl Relay {
             self.inbox.remove(to);
         }
         gone
+    }
+
+    /// The identity whose inbox an introduction to `to` goes to: that of a device this relay knows, else `to`.
+    ///
+    /// Spec: §19.4 "Rate limits" (2.0, spec-gap 240) — the inbox is the recipient identity's: an introduction `to` a
+    /// device and one `to` its identity count and are held together.
+    pub fn inbox_identity<'a>(&'a self, to: &'a str) -> &'a str {
+        self.devices.get(to).map_or(to, String::as_str)
+    }
+
+    /// Every envelope held for `identity`, in its own queue and in those of its devices known here: each with the
+    /// recipient whose queue it is in ([`Relay::inbox`]).
+    ///
+    /// Spec: §13.3, §19.4 (2.0, spec-gap 240).
+    pub fn held_for<'a>(&'a self, identity: &'a str) -> impl Iterator<Item = (&'a str, &'a Queued)> {
+        let devices = self.devices.iter().filter(move |(d, i)| *i == identity && *d != identity).map(|(d, _)| d.as_str());
+        std::iter::once(identity).chain(devices).filter_map(|to| self.inbox.get_key_value(to)).flat_map(|(to, q)| q.iter().map(move |e| (to.as_str(), e)))
+    }
+
+    /// The introduction held longest for `identity`, with the recipient whose queue it is in: the one that gives way to
+    /// a new introduction at the inbox's limit or the hold bound, by [`Relay::give_up`]. Only an introduction ever gives
+    /// way, there and when another envelope finds its queue full.
+    ///
+    /// Spec: §19.4, §13.3 "Bounded store" (2.0, spec-gap 240). A host applies the limits: they are its own choice, and
+    /// it emits nothing about them.
+    pub fn oldest_introduction<'a>(&'a self, identity: &'a str) -> Option<(&'a str, &'a Queued)> {
+        self.held_for(identity).filter(|(_, e)| e.message.msg_type == "introduction").min_by_key(|(_, e)| e.arrival)
     }
 
     /// Spec: §12.9, §13.3 (2.0, spec-gap 235) — attempts end with the process and every binding ends as an unbind at

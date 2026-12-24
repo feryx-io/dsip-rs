@@ -50,7 +50,8 @@ struct Args {
     /// Extra hostnames for the self-signed certificate.
     #[arg(long)]
     host: Vec<String>,
-    /// Introductions allowed per sender identity and per recipient inbox within --intro-window (§19.4 mandatory rate limit).
+    /// Introductions within --intro-window (§19.4 mandatory rate limit). Per sender identity: past it the sender is
+    /// answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives way to the new one.
     #[arg(long, default_value_t = 5)]
     intro_limit: usize,
     /// Rate-limit window in seconds.
@@ -64,7 +65,8 @@ struct Args {
     /// presenting a grant of its with `dsip.subscribe`.
     #[arg(long = "presence-public")]
     presence_public: Vec<String>,
-    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary).
+    /// Maximum queued envelopes per recipient (§13.3 store-and-forward boundary). At it a new envelope takes the place of
+    /// the oldest introduction held for that recipient, and is refused when none is held.
     #[arg(long, default_value_t = 100)]
     inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients — the relay's store-and-forward memory budget.
@@ -94,7 +96,7 @@ struct Args {
     #[arg(long, requires = "cert")]
     key: Option<PathBuf>,
     /// A JSON file served as `/config.json`: the operator's defaults for the client it serves (`relay`, `nodes`,
-    /// `gateway`, `tn_policy`, `ice`, `publish_hint`); the client's own settings override them.
+    /// `gateway`, `tn_policy`, `ice`, `publish_hint`, `grant_claims`); the client's own settings override them.
     #[arg(long)]
     client_config: Option<PathBuf>,
     /// ICE server URI(s) (`turn:host:3478`, `stun:host:3478`; repeatable) minted into short-lived credentials at
@@ -121,7 +123,9 @@ struct Args {
     #[arg(long)]
     status_listen: Option<SocketAddr>,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): answer `wake-register`, advertise
-    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it.
+    /// `wake` in the relay's `hello`, and ask a device's gateway to wake it when an invite is held for it. A
+    /// device that registers `callers: granted` is woken only for an invite that presents a grant from its identity
+    /// (W§5.1); every other invite is held and delivered to it as before.
     #[arg(long)]
     wake: bool,
     /// A push gateway (its DID) devices may register through (repeatable). None given: any gateway (W§4.2).

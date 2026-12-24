@@ -124,7 +124,7 @@ impl VerifiedKeys {
     /// taken: this store holds no recovery designation to check it against.
     pub fn rotation(&mut self, record: &Envelope) -> bool {
         let Ok((header, payload, sig)) = dsip_core::envelope::verify_shape_and_header(record) else { return false };
-        let Ok(p) = serde_json::from_slice::<Value>(&payload) else { return false };
+        let Ok(p) = dsip_core::wire::parse_payload(&payload, false) else { return false };
         let s = |k: &str| p[k].as_str();
         let (Some(subject), Some(previous), Some(reason), Some(issued_at)) = (s("subject"), s("previous"), s("reason"), p["issued_at"].as_i64()) else {
             return false;

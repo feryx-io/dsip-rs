@@ -63,6 +63,57 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   device side's protocol is here for the app (A5d): `dsip_transport::wake::enrol`, `dsip_wake::registration` and
   `seal_keys`, `Phone::wake_register` (the relay, its answer read apart from the endpoint, which knows only the core's
   types) and `Messenger::wake_register` (the mailbox), tested against `dsip_testkit::PushGateway`.
+  Both take `callers` (W§4.2, spec-gap 242): with `granted` the device is woken for the callers its identity granted
+  and for messages, not for a stranger's call or introduction, which are there when it next binds. An app whose user
+  admits callers without a grant registers `None`.
+  A device ends a waker's permission at the gateway too (`wake-revoke`, W§5.3, spec-gap 243), so that it does not
+  depend on the waker acting on `remove`. What the app does, since it alone keeps the wake keys and handles:
+  - when the user turns waking off, or the push token goes: `Phone::wake_stop` and `Messenger::wake_stop` where it called
+    `wake_remove`. They send `remove` and the revocation together; the part of `Stopped` that failed is sent again;
+  - when it changes relay or mailbox: `dsip_transport::wake::revoke` naming the old one, which it is no longer bound to;
+  - when a `remove` is refused or not answered: the same;
+  - when it gives a handle up (a new token or gateway): `revoke` naming no waker, once the new handle is registered. It
+    keeps the old wake key, handle and gateway until the gateway has answered;
+  - **when it returns to a waker it revoked, it enrols again** and registers the new handle. It keeps, with each
+    enrolment, the wakers it revoked for it: the old handle would be accepted by the waker and end at its first wake. FCM's one
+    token has one handle for the relay and the mailbox, so after changing one of them back, enrol again for that one;
+  - `transport.routing-refused` is a gateway from before `wake-revoke`: nothing more to send. `transport.rate-limited`:
+    revoke the handle for every waker and enrol again.
+  The app's own invites present the grants it holds, which releases up to `v2026.12.20` refuse. Until the relays and the
+  installed apps have moved past it, the app builds its phone with `PhoneBuilder::grant_claims(GrantClaims::Omitted)`:
+  calls work as before, and a callee registered `granted` sleeps through them, so no app registers `granted` in that
+  time. The setting is removed (`Presented`, the default) once those releases are out of use, and `granted` is offered
+  from then on.
+  What a contact sends after its first grant (a renewal, a changed share or card) is not counted as first contact at the
+  mailbox once the app's messenger has listed the grant it follows (M§5.7 `grants_held`, spec-gap 241); the answer to an
+  introduction the mailbox enters itself. The messenger knows the grants that came through the mailbox and lists them;
+  the phone holds the ones that came over the relay. The app wires:
+  - `Phone::held_grants` to the messenger's engine: `mx.engine_mut().note_grants(&held)` when both have started, and at
+    every `changed()` of it. The whole list each time: what was said before costs nothing. This is also what lists the
+    grants an updated app already holds;
+  - the messenger's clock, `Messenger::tick` once a second, and its `sync` after connecting, as before: the lists go out
+    on them, each in a `mailbox-config` of its own. Nothing is to be sent or retried by the app;
+  - `mx.engine_mut().dealt_with(&identities)` with the identities of the user's contacts, those granted, introduced to or
+    answered in a call, at start and whenever one is added. A grant that came through the mailbox unasked is listed only
+    once its issuer is one of them (M§5.7, spec-gap 240): never say a stranger who only sent something. What the user does
+    through the messenger it knows. After an update from v2026.12.20 this is what has the contacts' grants listed: the
+    older state does not say how a grant came;
+  - `set_grants` as before, for the one grant of each identity that is presented to its mailbox (M§14.2);
+  - what the phone issues (`Phone::issued_grant`, a renewal, a changed card): `mx.deposit_grant(&host, &to, &grant)`. `false`
+    is not a failure: the grantee's mailbox was full or away, and the messenger deposits it again on its clock until the
+    grant's `expires_at`, up to 7 days after it was signed (core §19.4, spec-gap 254). A contact away for that long still
+    gets it. After `true`, and on `Output::GrantDelivered`, tell the phone: `phone.grant_delivered(&grant)`, so that the
+    next grant follows this one (spec-gap 236). `Output::GrantUndelivered` says it did not succeed: issue it again. The next grant to that contact, given to
+    `deposit_grant`, takes the place of the one it follows;
+  - withdrawing: after `Phone::revoke_grants_to(&did)`, `mx.withdraw_grants_to(&host, &did)`, or a grant still on its way
+    is deposited after all;
+  - blocking: `mx.engine_mut().set_blocked(&identities)` with the whole block list, at start and whenever it changes, on
+    each of the identity's devices. The messenger has its mailbox drop what it held of a blocked contact
+    (`dropped_contacts`), and lists nothing of it until it is unblocked. It hides nothing: messages, calls and requests
+    of a blocked identity are the app's to refuse or not show;
+  - a `drop` event that names the list of held grants or of dropped contacts comes from a mailbox not updated yet: log
+    it, show nothing. The messenger sends it again a day later. Until then the introduction such a mailbox still holds
+    an entry for is answered outside the limits, once. Mailboxes are updated before the app that lists.
 - **A2. The running client (`dsip-app` crate).** The app as a long-lived thing, as Anvil's `anvil-app` is: it owns
   the identity, a `dsip-phone` and a `dsip-messenger`, keeps the state a screen shows (identity, devices, contacts and
   their grants, conversations, calls, presence, settings), and publishes every change on one stream. Commands go in;

@@ -108,6 +108,10 @@ every call. Reconnects with backoff (§13.2) happen inside the phone.
   (§12.7 rule 6), so a call to an identity that isn't bound still ends by T-Establish. `error()` tells you why,
   for example `transport.unknown-recipient`.
 
+A call to someone whose grant the phone holds (`hold_grant`) presents that grant in its invite (§19.4). The callee's
+relay can then wake a phone that registered with `wake_register(…, callers)` as `granted` (W§5.1 "Whose call"): such a
+phone sleeps through every other call, and is still given it if it binds while the call is held.
+
 ### Incoming calls
 
 **`phone.incoming().await`** yields an `IncomingCall`. Its `from` (the verified caller) and `display_name` (a claim,
@@ -223,6 +227,22 @@ Before someone you have never talked to can create a conversation with you, they
 grant to dsip-msg, which runs `create direct <bot> <grant file>`. In a real application the grant reaches the
 other person out of band, or as a sealed introduction (M§6.9).
 
+An application that runs a phone beside the messenger hands it the grants the phone holds: `note_grants` with
+`Phone::held_grants`, at start and as they change. The messenger lists them at the mailbox, so that those contacts'
+renewals are not counted there as first contact (M§5.7). It also gives `dealt_with` the identities its user granted
+or introduced themselves to on the phone: a grant that came through the mailbox unasked is listed only once its
+issuer is one of those, or the user dealt with it through the messenger.
+
+### Leaving a mailbox
+
+`Messenger::release` asks the mailbox to release the identity. Nothing is deleted yet: 604,800 s later the mailbox deletes
+everything it holds for the identity, for all of its devices, and until then it serves them as before (M§4.1, spec-gap
+237). Every device of the identity gets `Ui::ReleaseWaiting { at, asked_here }`, and `Engine::release_at` says it for as
+long as it waits. Show it with a way to call `Messenger::cancel_release`, above all where `asked_here` is false: another
+device asked, which may not be in the user's hands any more. The messenger does not cancel by itself. `Ui::ReleaseOver`
+says that nothing waits any more. Once the release has taken effect the messenger stays offline until `connect`, since
+the next sync would enrol the identity again. Release only once the identity's document names another mailbox (M§4.2).
+
 ### dsip-msg
 
 `crates/dsip-mailbox/src/bin/dsip-msg.rs` is a complete host. It is a console client with every command, an SQLite
@@ -236,7 +256,7 @@ relay.spawn_clock();                                   // timers: invite expiry,
 relay.serve_tls(listener, dsip_transport::tls::acceptor(&cert, &key)?, Arc::new(www::Routes::default())).await?;
 ```
 
-- `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits, presence, queue budgets, which identities it serves and offline retention.
+- `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits (a sender past its own is refused; a recipient's inbox past its own lets the oldest introduction held give way and tells nobody, §19.4), presence, queue budgets, which identities it serves and offline retention.
 - `RelayConfig::queue_store` (`QueueStore::open(path)`) is what outlasts a restart (§13.3, §12.9): the envelopes held,
   the recipients known and what the relay refuses by. Without it, as in the lines above, the relay holds nothing for an
   offline device: it advertises `offline_retention_s: 0` and refuses such an envelope at once.
@@ -255,7 +275,7 @@ The relay is the binary in a library. What the binary runs in production, the li
 let mut cfg = MailboxConfig::new(state_dir, "https://mailbox.example/blobs".into());
 cfg.owners = vec!["did:web:alice.example".into()];     // or cfg.serve_any = Some(n), as an operator
 let mailbox = MailboxServer::open(cfg)?;               // loads saved state
-mailbox.spawn_tasks();                                 // fan-out retries, idle release, blob replication
+mailbox.spawn_tasks();                                 // fan-out retries, releases that are due, blob replication
 mailbox.serve_tls(listener, acceptor).await?;
 ```
 

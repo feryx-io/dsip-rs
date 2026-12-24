@@ -510,13 +510,14 @@ pub enum ResolveError {
 }
 
 /// The DIDs a frame needs documents for and `resolver` does not hold: the signer of the envelope and the signer of
-/// each delegation in its header, `did:web` only (`did:dsip` needs no document). Empty when the frame does not parse.
+/// each delegation in its header, `did:web` only (`did:dsip` needs no document). Empty when the frame or its
+/// header does not parse; a delegation whose header does not adds none.
 ///
 /// Spec: §10.2 (the verifier resolves `kid`), §7.4 (a delegation is verified against its issuer's key).
 pub fn missing_web_dids(frame: &str, resolver: &dyn Resolver) -> Vec<String> {
     let Ok(env) = crate::envelope::Envelope::from_frame(frame) else { return vec![] };
     let header = |e: &crate::envelope::Envelope| -> Option<crate::envelope::ProtectedHeader> {
-        serde_json::from_slice(&crate::b64::decode(&e.protected)?).ok()
+        crate::envelope::ProtectedHeader::parse(&crate::b64::decode(&e.protected)?).ok()
     };
     let Some(h) = header(&env) else { return vec![] };
     let mut kids = vec![h.kid.clone()];

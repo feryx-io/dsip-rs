@@ -364,6 +364,14 @@ impl Authority {
         self.identities.insert(device.into(), identity.into());
     }
 
+    /// Whether this authority holds `identity`'s revocation of `grant`: it admits nothing more, neither a subscription
+    /// nor an invite where the relay judges one by its grant.
+    ///
+    /// Spec: §19.4 (`grant-revocation`), P§7, W§5.1 "Whose call" (2.0, spec-gap 242).
+    pub fn grant_revoked(&self, identity: &str, grant: &str) -> bool {
+        self.revoked.contains_key(&(identity.to_string(), grant.to_string()))
+    }
+
     /// Set a target's policy.
     pub fn set_policy(&mut self, target: &str, mode: &str, allow: Vec<String>) {
         self.policy.insert(target.into(), Policy { mode: mode.into(), allow, audience: None });

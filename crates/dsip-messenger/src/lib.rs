@@ -42,6 +42,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
+use dsip_messaging_device::grant_outbox::Delivery;
 pub use dsip_messaging_device::KeyAgreement;
 use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
@@ -211,6 +212,25 @@ pub enum Output {
         /// The members added.
         members: Vec<String>,
     },
+    /// A grant given to [`Messenger::deposit_grant`] and kept was accepted by the grantee's mailbox on a later deposit. A
+    /// host whose calling engine issued it says so there (`Phone::grant_delivered`), as when `deposit_grant` answers
+    /// `true`: the next grant to that identity follows this one (core §19.4, P§12.5; spec-gap 236).
+    GrantDelivered {
+        /// The grantee.
+        to: String,
+        /// The signed grant.
+        grant: String,
+    },
+    /// A grant given to [`Messenger::deposit_grant`] and kept is not going to be delivered: the grantee's mailbox refused
+    /// it for good, or could not take it before its `expires_at`. The host issues another (M§9.3, spec-gap 241).
+    GrantUndelivered {
+        /// The grantee.
+        to: String,
+        /// The signed grant.
+        grant: String,
+        /// Why.
+        error: String,
+    },
     /// Creating the successor failed; it is retried with backoff and the items stay pending (M§9.4, spec-gap 72).
     SuccessorRetry {
         /// The dead group.
@@ -278,6 +298,8 @@ pub struct Messenger<S: Store> {
     hello_due: bool,
     /// The id of the `hello` said again on the connection and not answered yet.
     hello_sent: Option<String>,
+    /// The id of the release sent on this connection, until it is refused or the mailbox's `hello` after it comes.
+    release_sent: Option<String>,
     seen: SeenIds,
     /// Answers awaited by request id, taken off the connection before the engine sees them.
     replies: HashMap<String, Option<(Value, String)>>,
@@ -415,7 +437,7 @@ pub async fn peer_exchange(conn: &mut Connection, frame: &str) -> Result<Value> 
     conn.send(&envelope(frame)?).await?;
     let reply = conn.recv().await?.ok_or(Error::NoAnswer)?;
     conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "done").await;
-    wire::payload_of(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
+    wire::read_payload(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
 }
 
 impl<S: Store> Messenger<S> {
@@ -424,7 +446,7 @@ impl<S: Store> Messenger<S> {
     pub fn new(engine: Engine<S>, cfg: Config, pending_blobs: Vec<Value>) -> Result<Messenger<S>> {
         let tls = dsip_transport::tls::client_config(cfg.ca.as_deref())?;
         let http = http_client(cfg.ca.as_deref())?;
-        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None,
+        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
@@ -564,7 +586,7 @@ impl<S: Store> Messenger<S> {
         let size = sealed.bytes.len() as u64;
         let resp = self.http.put(&uri).header("Authorization", format!("DSIP {auth}")).body(sealed.bytes).send().await?;
         let status = resp.status().as_u16();
-        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         if !matches!(status, 200 | 201) || answer["type"] != "accepted" {
             return Err(Error::Blob(format!("upload refused: {status} {}", answer["reason"])));
         }
@@ -586,7 +608,7 @@ impl<S: Store> Messenger<S> {
             let outcome = match self.http.put(&u.uri).header("Authorization", format!("DSIP {auth}")).body(bytes).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
                     if matches!(status, 200 | 201) && answer["type"] == "accepted" { Ok(()) } else { Err(format!("{status} {}", answer["reason"])) }
                 }
                 Err(e) => Err(e.to_string()),
@@ -708,13 +730,20 @@ impl<S: Store> Messenger<S> {
         host.output(&self.m, Output::Connected { identity: self.cfg.identity.clone(), mailbox: self.cfg.mailbox.0.clone() }).await;
         // M§4.3: where this identity's blobs go, a ratchet tree among them (M§6.4)
         self.m.set_blob_endpoint(conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from));
+        // M§4.3 (2.0, spec-gap 237): whether a release of this identity waits there
+        let said = self.m.mailbox_hello(&conn.relay.capabilities, Self::now());
         self.conn = Some(conn);
+        self.release_sent = None;
         // this binding was made under the delegation held now
         self.hello_due = false;
         self.hello_sent = None;
         self.held_offline = false;
         self.reconnect_at = None;
         self.reconnect_ceiling = 1;
+        for e in said {
+            host.output(&self.m, Output::Event(e)).await;
+        }
+        self.m.grants_reconnected(Self::now());
         let frames = self.m.rebind(Self::now());
         Box::pin(self.upload_trees(host)).await;
         for f in &frames {
@@ -732,14 +761,52 @@ impl<S: Store> Messenger<S> {
         self.held_offline = true;
     }
 
-    /// Stay offline once the connection ends, without dropping it now (a `release` the mailbox closes the binding for).
+    /// Stay offline once the connection ends, without dropping it now. Not for a release: the mailbox serves this device
+    /// until it takes effect, and [`Messenger::release`] sees to what follows.
     pub fn hold_offline(&mut self) {
         self.held_offline = true;
     }
 
-    /// The connection dropped without being asked to: schedule a redial (§13.2).
+    /// Ask our mailbox to release this identity, connecting first if need be: 604,800 s later it deletes everything it holds
+    /// for the identity and closes the bindings of all its devices. Until then nothing changes for them, and any of them
+    /// cancels it ([`Messenger::cancel_release`]). [`Ui::ReleaseWaiting`] says when it takes effect, here and on the
+    /// identity's other devices ([`Engine::release_at`] keeps saying it); a refusal comes as [`Event::Error`]
+    /// (`mailbox.not-enrolled`: the identity is configured there, and its operator ends it).
+    ///
+    /// Once it has taken effect the messenger stays offline until [`Messenger::connect`]: the sync after a redial would
+    /// enrol the identity again.
+    ///
+    /// Spec: M§4.1 "Release", M§5.7 (2.0, spec-gap 237).
+    /// Impl: `hello` is said again right after the request, since only the mailbox's `hello` says the time. A mailbox from
+    /// before releases waited deletes at once and closes the connection before it answers; a connection that ends between
+    /// the two is taken for that, and this device stays offline, as it did.
+    pub async fn release(&mut self, host: &mut impl Host<S>) -> Result<()> {
+        let frame = self.m.release(Self::now());
+        self.send_frame(host, &frame).await?;
+        self.release_sent = Some(frame_id(&frame));
+        self.hello_again().await;
+        self.save(host)
+    }
+
+    /// Cancel the release that waits for this identity at our mailbox, whichever of its devices asked for it, connecting
+    /// first if need be. [`Ui::ReleaseOver`] says it is cancelled; [`Ui::ReleaseWaiting`] on a later binding, that it is not.
+    ///
+    /// Spec: M§4.1, M§5.7 (2.0, spec-gap 237).
+    pub async fn cancel_release(&mut self, host: &mut impl Host<S>) -> Result<()> {
+        let frame = self.m.cancel_release(Self::now());
+        self.send_frame(host, &frame).await?;
+        self.hello_again().await;
+        Ok(())
+    }
+
+    /// The connection dropped without being asked to: schedule a redial (§13.2). None when it ended because the mailbox
+    /// released this identity: the device stays offline until [`Messenger::connect`] (M§4.1; 2.0, spec-gap 237).
     pub fn lost_connection(&mut self) {
         self.conn = None;
+        if self.release_sent.take().is_some() || self.m.release_due(Self::now()) {
+            self.held_offline = true;
+            return;
+        }
         self.schedule_reconnect();
     }
 
@@ -850,19 +917,41 @@ impl<S: Store> Messenger<S> {
 
     /// Register this device with our mailbox to be woken for messages (W§4.2; the mailbox's owner operation, spec-gap
     /// 176): `registration` is the device's signed `WakeRegistration` naming the mailbox, `kinds` the kinds wanted (none:
-    /// every kind). A mailbox seals no hint, so no seal key goes. Returns its verified answer: `Accepted`, or `Refused` with
-    /// its reason. Spec: W§4.2, W§4.3.
-    pub async fn wake_register(&mut self, host: &mut impl Host<S>, registration: Value, kinds: Option<Vec<String>>)
+    /// every kind), `callers` whom the device is woken for: `None` (or [`dsip_wake::CALLERS_ANY`]) for every item stored,
+    /// [`dsip_wake::CALLERS_GRANTED`] for all but introductions and grants that answer none of ours, which wait for the
+    /// next sync (W§5.1 "Whose call"; 2.0, spec-gap 242). A mailbox from before `callers` refuses a registration that
+    /// has it (`transport.routing-refused`). A mailbox seals no hint, so no seal key goes. Returns its verified answer:
+    /// `Accepted`, or `Refused` with its reason. A handle revoked for this mailbox ([`Messenger::wake_stop`]) is not
+    /// registered again: the mailbox takes it, and it ends at the first wake (W§5.3). Spec: W§4.2, W§4.3.
+    pub async fn wake_register(&mut self, host: &mut impl Host<S>, registration: Value, kinds: Option<Vec<String>>, callers: Option<String>)
         -> Result<dsip_transport::wake::Answer> {
         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
-        let msg = dsip_wake::register_message(&self.cfg.device.did(), &self.cfg.mailbox.0, &registration, None, kinds.as_deref(), Self::now() as i64);
+        let msg = dsip_wake::register_message(&self.cfg.device.did(), &self.cfg.mailbox.0, &registration, None, kinds.as_deref(), callers.as_deref(), Self::now() as i64);
         self.wake_request(host, msg).await
     }
 
-    /// End this device's registration at our mailbox (`remove: true`, W§4.2).
+    /// End this device's registration at our mailbox (`remove: true`, W§4.2). The gateway is not told: a device that
+    /// stops being woken by this mailbox ends it there too, with [`Messenger::wake_stop`].
     pub async fn wake_remove(&mut self, host: &mut impl Host<S>) -> Result<dsip_transport::wake::Answer> {
         let msg = dsip_wake::remove_message(&self.cfg.device.did(), &self.cfg.mailbox.0, Self::now() as i64);
         self.wake_request(host, msg).await
+    }
+
+    /// Stop being woken by our mailbox: `remove` to the mailbox (W§4.2) and, at the same time and whatever becomes of it,
+    /// `wake-revoke` naming the mailbox to `gateway`, which issued `handle` to `wake_key` (W§5.3). With the mailbox out
+    /// of reach the revocation is sent all the same. Another waker of the handle (a relay) keeps waking this device.
+    ///
+    /// The handle is not for this mailbox any more: a device that returns to it enrols again
+    /// ([`dsip_transport::wake::enrol`]) and registers the new handle. To give a handle up altogether, revoke it for
+    /// every waker with [`dsip_transport::wake::revoke`].
+    ///
+    /// Spec: W§5.3 (2.0, spec-gap 243: sent with `remove`, and when a `remove` is not acknowledged).
+    pub async fn wake_stop(&mut self, host: &mut impl Host<S>, client: &dsip_transport::wake::WakeClient, gateway: &str,
+                           wake_key: &dsip_core::keys::KeyPair, handle: &str) -> dsip_transport::wake::Stopped<Error> {
+        let mailbox = self.cfg.mailbox.0.clone();
+        let revoke = dsip_transport::wake::revoke(client, gateway, wake_key, handle, Some(&mailbox));
+        let (removed, revoked) = tokio::join!(self.wake_remove(host), revoke);
+        dsip_transport::wake::Stopped { removed, revoked }
     }
 
     /// Whether our mailbox keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then
@@ -933,17 +1022,33 @@ impl<S: Store> Messenger<S> {
 
     /// One frame from the mailbox: an answer a request waits for, or the engine's to process.
     pub async fn on_frame(&mut self, host: &mut impl Host<S>, frame: &str) {
-        let p = Envelope::from_frame(frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let p = Envelope::from_frame(frame).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         if self.hello_sent.is_some() && p["in_reply_to"].as_str() == self.hello_sent.as_deref() && matches!(p["type"].as_str(), Some("hello" | "error")) {
             // §13.2, §20.5: the mailbox's answer to the hello said again is verified like its first; one that does
             // not verify, or a refusal, and the binding is made anew
             let sent = self.hello_sent.take().unwrap_or_default();
             let r = resolver(&self.cfg.resolver_files);
-            if !self.conn.as_ref().is_some_and(|c| c.hello_answer(frame, &sent, &r, &Supported::all_known())) {
+            self.release_sent = None; // it did not end the connection
+            if !self.conn.as_mut().is_some_and(|c| c.hello_answer(frame, &sent, &r, &Supported::all_known())) {
                 host.output(&self.m, Output::Disconnected).await;
                 self.lost_connection();
+                return;
+            }
+            // M§4.3 (2.0, spec-gap 237): whether a release waits, as this hello says it
+            let said = self.conn.as_ref().map(|c| c.relay.capabilities.clone()).unwrap_or_default();
+            let out = self.m.mailbox_hello(&said, Self::now());
+            if !out.is_empty() {
+                for e in out {
+                    host.output(&self.m, Output::Event(e)).await;
+                }
+                if let Err(e) = self.save(host) {
+                    host.output(&self.m, Output::Error(e.to_string())).await;
+                }
             }
             return;
+        }
+        if p["type"] == "error" && self.release_sent.is_some() && p["in_reply_to"].as_str() == self.release_sent.as_deref() {
+            self.release_sent = None; // refused: nothing ends
         }
         if let Some(slot) = p["in_reply_to"].as_str().and_then(|id| self.replies.get_mut(id)) {
             if slot.is_none() && p["type"] != "items" {
@@ -1002,6 +1107,7 @@ impl<S: Store> Messenger<S> {
     /// The engine's clock (M§9.4 retries and outages, M§10.3, M§11.2, M§6.5 gaps), and blob fetches that are due again
     /// (spec-gap 106); the engine's clock waits while there is no connection. Call once a second.
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
+        self.retry_grants(host).await;
         if self.hello_due {
             self.hello_again().await;
         }
@@ -1228,16 +1334,93 @@ impl<S: Store> Messenger<S> {
         self.save(host)
     }
 
+    /// Deposit `grant`, a signed grant this identity issued to `to` (a renewal, a changed share or card), at `to`'s
+    /// mailbox. `true` once accepted. `false` when the mailbox could not be reached or could not store it
+    /// (`mailbox.quota-exceeded`): it is kept with the device's state and deposited again on [`Messenger::tick`], with the
+    /// §13.2 backoff (up to an hour), until its `expires_at`, up to 7 days; [`Output::GrantDelivered`] says when that
+    /// succeeded and [`Output::GrantUndelivered`] when it did not. An error is
+    /// final: a grant that ended, one to a blocked identity, or another refusal.
+    ///
+    /// A grant kept is not sent any more once another that follows it is given here, once the host says it was withdrawn
+    /// ([`Messenger::withdraw_grant`], [`Messenger::withdraw_grants_to`]), or once its grantee is blocked.
+    ///
+    /// Spec: M§14.1, M§9.3, M§4.4 (2.0, spec-gap 241), core §19.4 "Validity of a grant's delivery" (spec-gap 254).
+    pub async fn deposit_grant(&mut self, host: &impl Host<S>, to: &str, grant: &str) -> Result<bool> {
+        if !self.m.queue_grant(to, grant, Self::now()) {
+            return Err(Error::Refused("not a grant that can still be deposited".into()));
+        }
+        self.save(host)?; // before the deposit: a device that stops here deposits it again
+        let delivery = self.try_grant(to, grant).await;
+        self.save(host)?;
+        match delivery {
+            Delivery::Accepted => Ok(true),
+            Delivery::Kept => Ok(false),
+            Delivery::Refused(reason) => Err(Error::Refused(format!("grant refused: {reason}"))),
+        }
+    }
+
+    /// The owner withdrew grant `id`: it is not deposited any more, if it was kept. Whether it was. The host says so for
+    /// each grant it revokes. Spec: core §19.4.
+    pub fn withdraw_grant(&mut self, host: &impl Host<S>, id: &str) -> Result<bool> {
+        let kept = self.m.withdraw_grant(id);
+        self.save(host).map(|()| kept)
+    }
+
+    /// The owner withdrew every grant to `identity`: none kept is deposited any more. How many there were.
+    /// Spec: core §19.4.
+    pub fn withdraw_grants_to(&mut self, host: &impl Host<S>, identity: &str) -> Result<usize> {
+        let kept = self.m.withdraw_grants_to(identity);
+        self.save(host).map(|()| kept)
+    }
+
+    /// One deposit of a queued grant, and what its answer made of it.
+    async fn try_grant(&mut self, to: &str, grant: &str) -> Delivery {
+        let answer = self.first_contact_answer(to, "grant", grant).await; // no mailbox found, or no answer: kept
+        self.m.grant_answered(grant, answer.ok().as_ref(), Self::now())
+    }
+
+    /// Deposit the queued grants that are due again, and say which will not be delivered.
+    async fn retry_grants(&mut self, host: &mut impl Host<S>) {
+        let mut over: Vec<(String, String, String)> = self.m.grants_undelivered(Self::now()).into_iter()
+            .map(|g| (g.to, g.grant, "not taken before it expired, or before newer ones needed its place".to_string())).collect();
+        let due = self.m.grants_due(Self::now());
+        if over.is_empty() && due.is_empty() {
+            return;
+        }
+        let mut accepted = vec![];
+        for g in due {
+            match self.try_grant(&g.to, &g.grant).await {
+                Delivery::Accepted => accepted.push(g),
+                Delivery::Refused(reason) => over.push((g.to, g.grant, reason)),
+                Delivery::Kept => {}
+            }
+        }
+        if let Err(e) = self.save(host) {
+            host.output(&self.m, Output::Error(e.to_string())).await;
+        }
+        for g in accepted {
+            host.output(&self.m, Output::GrantDelivered { to: g.to, grant: g.grant }).await;
+        }
+        for (to, grant, error) in over {
+            host.output(&self.m, Output::GrantUndelivered { to, grant, error }).await;
+        }
+    }
+
     /// Deposit an introduction or a grant (`class`) for `recipient` at its mailbox (M§14.1, spec-gap 54).
     async fn deposit_first_contact(&mut self, recipient: &str, class: &str, envelope: &str) -> Result<()> {
-        let mut conn = self.peer_connect(recipient).await?;
-        let did = conn.relay.did.clone();
-        let frame = self.m.first_contact_frame(&did, class, recipient, envelope, Self::now());
-        let answer = peer_exchange(&mut conn, &frame).await?;
+        let answer = self.first_contact_answer(recipient, class, envelope).await?;
         if answer["type"] != "accepted" {
             return Err(Error::Refused(format!("{class} refused: {}", answer["reason"])));
         }
         Ok(())
+    }
+
+    /// The payload `recipient`'s mailbox answers a first-contact deposit with.
+    async fn first_contact_answer(&mut self, recipient: &str, class: &str, envelope: &str) -> Result<Value> {
+        let mut conn = self.peer_connect(recipient).await?;
+        let did = conn.relay.did.clone();
+        let frame = self.m.first_contact_frame(&did, class, recipient, envelope, Self::now());
+        peer_exchange(&mut conn, &frame).await
     }
 
     /// A short-lived connection to another identity's mailbox (M§5.5 fetch, M§14.1 first contact).

@@ -124,6 +124,8 @@ fn run_one(v: &Value) -> Result<(bool, Value, Value)> {
     let kind = v["kind"].as_str().unwrap_or("");
     let actual = match kind {
         "envelope" | "transport" => envelope_like(v),
+        "dht" if v["input"]["check"] == "bundle-store" => dsip_dht::bundles::run_vector(v),
+        "dht" if v["input"]["check"] == "puts" => dsip_dht::record::run_puts_vector(v),
         "dht" => dht(v),
         "payload" => {
             let schema = v["input"]["schema"].as_str().unwrap_or("");

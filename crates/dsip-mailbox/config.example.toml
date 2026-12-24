@@ -38,9 +38,10 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 
 # --- policy and limits (M§4.3, M§5.7, §19.4)
 # admit = "grant"                                  # or "open"
-# intro_limit = 5
+# intro_limit = 5                                  # introductions within intro_window: a sender past it is refused;
+#                                                  #   an inbox past it lets the oldest held give way, and tells nobody
 # intro_window = 3600
-# inbox_cap = 16                                   # introductions held per recipient inbox
+# inbox_cap = 16                                   # introductions held per recipient inbox; at it the oldest gives way
 # max_blob_bytes = 16777216
 # quota_bytes = 10737418240                        # per owner: stored items plus blobs
 

@@ -230,13 +230,19 @@ impl Connection {
     }
 
     /// Whether `frame` is this server's `hello` answering the one sent again with id `sent`: verified like the first
-    /// (it echoes the id, §20.5) and from the same server.
+    /// (it echoes the id, §20.5) and from the same server. One that is replaces the first: what it says of the server is
+    /// in [`Connection::relay`] from then on.
     ///
     /// Spec: §13.2, §20.5.
-    pub fn hello_answer(&self, frame: &str, sent: &str, resolver: &dyn Resolver, supported: &Supported) -> bool {
+    pub fn hello_answer(&mut self, frame: &str, sent: &str, resolver: &dyn Resolver, supported: &Supported) -> bool {
         let sem = SemanticContext { supported: supported.clone(), sent_hello_id: Some(sent.to_string()), ..Default::default() };
-        verify_frame(frame, now_s(), resolver, &[], &mut SeenIds::default(), &sem)
-            .is_ok_and(|inbound| inbound.verified.msg_type() == "hello" && inbound.verified.identity == self.relay.did)
+        match verify_frame(frame, now_s(), resolver, &[], &mut SeenIds::default(), &sem) {
+            Ok(inbound) if inbound.verified.msg_type() == "hello" && inbound.verified.identity == self.relay.did => {
+                self.relay.capabilities = inbound.verified.payload["capabilities"].clone();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Send one envelope as one text frame. Enforces the size cap before sending.

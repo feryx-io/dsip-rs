@@ -46,7 +46,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 pub use dsip_endpoint::calls::AcceptPolicy;
-pub use dsip_endpoint::{AnswerPolicy, Invite};
+pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite};
 pub use dsip_transport::agent::AgentConfig;
 pub use dsip_transport::conn::Dialer;
 pub use dsip_transport::identity::{Adopted, Identity, KeyAgreement};
@@ -213,7 +213,7 @@ enum Cmd {
 
 /// What a device asks of its relay about waking it (W§4.2).
 enum WakeAsk {
-    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>> },
+    Register { registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>, callers: Option<String> },
     Remove,
     /// One `hint-schedule` message: its hints (envelope objects), and whether it replaces the schedule held.
     Schedule { hints: Vec<serde_json::Value>, replace: bool, credentials: Option<String> },
@@ -254,6 +254,8 @@ pub struct Phone {
     delegation: watch::Receiver<dsip_core::envelope::Envelope>,
     /// The identity's key agreement key as this device holds it (§7.3).
     key_agreement: watch::Receiver<Option<KeyAgreement>>,
+    /// The grants held ([`Phone::held_grants`]).
+    held: watch::Receiver<Vec<(String, String)>>,
     identity: String,
     device: String,
     relay_did: String,
@@ -453,9 +455,19 @@ impl Phone {
         self.key_agreement.clone()
     }
 
+    /// The live grants this device holds, `(the identity that issued it, the signed grant)` each, the oldest first,
+    /// whichever way they came, as they are now and as they change. An app that also runs a messenger hands them to it
+    /// (its engine's `Messenger::note_grants`) at start and at every change: the messenger lists them at the
+    /// mailbox, beside those it received there, so that what those contacts send next (a renewal, a changed share or
+    /// card) is not counted there as first contact. Spec: §19.4, M§5.7 (2.0, spec-gap 241), M§14.1.
+    pub fn held_grants(&self) -> watch::Receiver<Vec<(String, String)>> {
+        self.held.clone()
+    }
+
     /// Withdraw every live grant issued to `identity`: each, with its rotation chain, is revoked at our relay, which
     /// ends what they admitted (P§7), and the presence keys they carried rotate (P§12.5). Returns how many were
-    /// withdrawn.
+    /// withdrawn. A host that gave them to a messenger's `deposit_grant` calls its `withdraw_grants_to` too: one the
+    /// grantee's mailbox has not taken yet would be deposited for up to 7 days (§19.4, spec-gap 254).
     pub async fn revoke_grants_to(&self, identity: &str) -> Result<usize> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::Revoke { identity: identity.into(), reply }) {
@@ -542,7 +554,9 @@ impl Phone {
         answer.await.map_err(|_| Error::Closed)?
     }
 
-    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed.
+    /// The next grant the phone issued for the host to deliver ([`IssuedGrant`]); `None` once the phone has closed. A host
+    /// that runs a messenger gives it to its `deposit_grant`, which keeps one the grantee's mailbox cannot store and
+    /// deposits it again (M§9.3).
     pub async fn issued_grant(&self) -> Option<IssuedGrant> {
         self.issued.lock().await.recv().await
     }
@@ -566,19 +580,42 @@ impl Phone {
 
     /// Register this device with our relay to be woken for calls (W§4.2): `registration` is the device's signed
     /// `WakeRegistration` naming the relay (a [`dsip_core::envelope::Envelope`] as JSON), `seal_key` the X-Wing public key (1,216 bytes)
-    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind). Returns the relay's answer:
-    /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last.
+    /// the relay seals a call's hint to (W§6), `kinds` the kinds wanted (none: every kind), `callers` whom the device is
+    /// woken for: `None` (or [`dsip_wake::CALLERS_ANY`]) for every call, [`dsip_wake::CALLERS_GRANTED`] for the callers
+    /// that present a grant from our identity (W§5.1 "Whose call"; 2.0, spec-gap 242). Any other call is still held for
+    /// us and delivered when we bind; a phone that admits callers without a grant registers `None`. A relay from before
+    /// `callers` refuses a registration that has it (`transport.routing-refused`). Returns the relay's answer:
+    /// `Accepted`, or `Refused` with its `wake.*` reason. A new registration replaces the last. A handle revoked for this
+    /// relay ([`Phone::wake_stop`]) is not registered again: the relay takes it, and it ends at the first wake (W§5.3).
     /// The relay ends a registration when the delegation this device last said `hello` under ends (W§4.3, §7.4):
     /// a device whose delegation ran out before it was renewed registers again once it is bound.
     /// Spec: W§4.2, W§4.3 (a device registers again when its registration has less than half its life left).
-    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>)
-        -> Result<dsip_transport::wake::Answer> {
-        self.wake(WakeAsk::Register { registration, seal_key, kinds }).await
+    pub async fn wake_register(&self, registration: serde_json::Value, seal_key: Option<Vec<u8>>, kinds: Option<Vec<String>>,
+                               callers: Option<String>) -> Result<dsip_transport::wake::Answer> {
+        self.wake(WakeAsk::Register { registration, seal_key, kinds, callers }).await
     }
 
-    /// End this device's registration at our relay (`remove: true`, W§4.2).
+    /// End this device's registration at our relay (`remove: true`, W§4.2). The gateway is not told: a device that stops
+    /// being woken by this relay ends it there too, with [`Phone::wake_stop`].
     pub async fn wake_remove(&self) -> Result<dsip_transport::wake::Answer> {
         self.wake(WakeAsk::Remove).await
+    }
+
+    /// Stop being woken by our relay: `remove` to the relay (W§4.2) and, at the same time and whatever becomes of it,
+    /// `wake-revoke` naming the relay to `gateway`, which issued `handle` to `wake_key` (W§5.3). The relay may be out of
+    /// reach, or this phone closed: the revocation is sent all the same. Another waker of the handle (a mailbox) keeps
+    /// waking this device.
+    ///
+    /// The handle is not for this relay any more: a device that returns to it enrols again
+    /// ([`dsip_transport::wake::enrol`]) and registers the new handle. To give a handle up altogether, revoke it for
+    /// every waker with [`dsip_transport::wake::revoke`].
+    ///
+    /// Spec: W§5.3 (2.0, spec-gap 243: sent with `remove`, and when a `remove` is not acknowledged).
+    pub async fn wake_stop(&self, client: &dsip_transport::wake::WakeClient, gateway: &str, wake_key: &dsip_core::keys::KeyPair, handle: &str)
+        -> dsip_transport::wake::Stopped<Error> {
+        let revoke = dsip_transport::wake::revoke(client, gateway, wake_key, handle, Some(&self.relay_did));
+        let (removed, revoked) = tokio::join!(self.wake_remove(), revoke);
+        dsip_transport::wake::Stopped { removed, revoked }
     }
 
     /// Whether our relay keeps hint schedules (`hint_schedule` in its `wake` capability, W§4.4): then
@@ -663,6 +700,7 @@ pub struct PhoneBuilder {
     turn: Option<dsip_transport::turn::TurnClient>,
     seal_presence: bool,
     pq_media: bool,
+    grant_claims: GrantClaims,
 }
 
 /// An adjustment to the agent configuration ([`PhoneBuilder::configure`]).
@@ -751,6 +789,15 @@ impl PhoneBuilder {
         self
     }
 
+    /// Whether the phone's invites present the signed grants it holds (§19.4); [`GrantClaims::Presented`] when unset.
+    /// [`GrantClaims::Omitted`] is for the time callees or relays from before spec-gap 242 are in use, which refuse
+    /// such an invite: the phone then names its grant by id only, and a callee registered `granted`
+    /// ([`Phone::wake_register`]) is not woken by its calls. Spec: W§5.1 "Whose call"
+    pub fn grant_claims(mut self, claims: GrantClaims) -> PhoneBuilder {
+        self.grant_claims = claims;
+        self
+    }
+
     /// Adjust the agent configuration the builder made (timers, sealing, first contact) before it connects.
     pub fn configure(mut self, f: impl FnOnce(&mut AgentConfig) + Send + 'static) -> PhoneBuilder {
         self.configure = Some(Box::new(f));
@@ -806,7 +853,8 @@ impl PhoneBuilder {
         if let Some(f) = self.configure {
             f(&mut cfg);
         }
-        let agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        let mut agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
+        agent.set_grant_claims(self.grant_claims);
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();
@@ -818,10 +866,11 @@ impl PhoneBuilder {
         let (presence_tx, presence) = watch::channel(Default::default());
         let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
         let (key_agreement_tx, key_agreement) = watch::channel(agent.key_agreement().cloned());
+        let (held_tx, held) = watch::channel(agent.held_grants());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx };
+        let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, identity, device,
+        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }

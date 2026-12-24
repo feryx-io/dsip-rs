@@ -96,9 +96,13 @@ async fn only_the_introduced_identitys_grant_is_the_answer_asked_for() {
     assert_eq!(grant(&mut mallory, &hub, &me, &intro).await, accepted);
     assert_eq!(grant(&mut mallory, &hub, &me, &intro).await, accepted);
     assert_eq!(grant(&mut mallory, &hub, &me, &intro).await, limited);
-    // the entry stayed: Carol's grant is the answer, stored though the inbox's budget is spent
+    // the entry stayed: Carol's grant is the answer, taken though her own budget is spent
+    let nobody = KeyPair::generate().did();
+    for _ in 0..2 {
+        assert_eq!(grant(&mut carol, &hub, &nobody, &intro).await, accepted);
+    }
     assert_eq!(grant(&mut carol, &hub, &me, &intro).await, accepted);
-    // one introduction, one answer: her next grant naming it is unsolicited, and the inbox is over its budget
+    // one introduction, one answer: her next grant naming it is unsolicited, and she is over her budget
     assert_eq!(grant(&mut carol, &hub, &me, &intro).await, limited);
 
     // an introduction listed by its bare id is answered by whoever names it first (a device that does not send `to`)

@@ -111,3 +111,50 @@ async fn a_bundle_whose_delegation_lasts_too_long_is_refused_unless_the_node_is_
     assert_eq!(r["credentials"], serde_json::json!([a_year]));
     assert!(seen.load(std::sync::atomic::Ordering::Relaxed) >= 1, "each one let through is counted");
 }
+
+#[tokio::test]
+async fn a_scheduled_hint_is_found_after_the_node_dropped_its_bundle() {
+    // DHT Hints Profile §4 "Which bundles a node keeps" (2.0, spec-gap 244), §10; W§4.5: a waker posts the bundle a
+    // scheduled hint names where a node lacks it, and so does every publisher
+    use dsip_transport::hints::{endpoints, reachability, HintsClient, Published};
+    use dsip_transport::waker::{publish_scheduled, DueHint};
+    let (h, id) = dsip_dht::node::start(Default::default()).await.unwrap();
+    let base = serve(dsip_node::Node::new(Some(h), id.to_string(), None)).await;
+    let client = HintsClient::new(vec![base.clone()], None).unwrap();
+    let identity = KeyPair::generate();
+    let relay = endpoints(Some("wss://relay.example/dsip"), None);
+    let documents = dsip_core::did::StaticResolver::default();
+    let device = || {
+        let (device, now) = (KeyPair::generate(), now_s());
+        let d = dsip_core::delegation::issue(&identity, &identity.kid(), &identity.did(), &device.did(), &["dsip.signaling"], None, now - 60, now + 86_400);
+        (device, d)
+    };
+    let signed = |(device, d): &(KeyPair, dsip_core::envelope::Envelope), at: i64, ttl: i64| reachability(&identity.did(), device, d, &relay, at, ttl);
+    let sleeper = device();
+    let first = signed(&sleeper, now_s(), 3);
+    assert!(matches!(client.publish(&first).await[0].1, Published::Accepted { .. }), "424, the bundle, and the hint again");
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert!(client.lookup(&identity.did(), &documents, now_s()).await.is_none(), "expired: a gap");
+    // four other devices' bundles come: the sleeper's, named by nothing, makes room
+    let http = reqwest::Client::new();
+    for _ in 0..4 {
+        let other = signed(&device(), now_s(), 600).credentials.text;
+        assert_eq!(http.post(format!("{base}/dsip/v1/credentials")).body(other).send().await.unwrap().status(), 204);
+    }
+    let next = signed(&sleeper, now_s(), 600);
+    assert_eq!(next.credentials, first.credentials);
+    assert_eq!(http.post(format!("{base}/dsip/v1/hints")).body(next.frame()).send().await.unwrap().status(), 424, "dropped");
+    // the waker's turn
+    let hint = dsip_wake::ScheduledHint { issued_at: now_s(), seq: now_s(), expires_at: now_s() + 600, frame: next.frame() };
+    publish_scheduled(client.clone(), vec![DueHint { device: sleeper.0.did(), hint, credentials: Some(next.credentials.text.clone()) }]).await;
+    let found = client.lookup(&identity.did(), &documents, now_s()).await.expect("found again");
+    assert_eq!(found.credentials, Some(next.credentials.name.clone()));
+    // and two devices that publish in turn are each found after their own turn
+    let other = device();
+    for turn in 1..=6 {
+        let hint = signed(if turn % 2 == 0 { &sleeper } else { &other }, now_s() + turn, 600);
+        assert!(matches!(client.publish(&hint).await[0].1, Published::Accepted { .. }));
+        let found = client.lookup(&identity.did(), &documents, now_s()).await.expect("found");
+        assert_eq!(found.credentials, Some(hint.credentials.name));
+    }
+}

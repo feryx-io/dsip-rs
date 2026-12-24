@@ -65,13 +65,15 @@ struct Args {
     /// Admit policy (M§5.7): `grant` (default) or `open`.
     #[arg(long, default_value = "grant")]
     admit: String,
-    /// Introductions (and grants) allowed per sender identity and per recipient inbox within `--intro-window` (§19.4).
+    /// Introductions, and grants nobody asked for, within `--intro-window` (§19.4). Per sender identity: past it the
+    /// sender is answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives way to the new one.
     #[arg(long, default_value_t = 5)]
     intro_limit: usize,
     /// Rate-limit window for introductions, seconds (§19.4).
     #[arg(long, default_value_t = 3600)]
     intro_window: i64,
-    /// Introductions held per recipient inbox (§19.4, RECOMMENDED 16).
+    /// Introductions, and grants nobody asked for, held per recipient inbox (§19.4, RECOMMENDED 16): at it the oldest
+    /// gives way to a new one.
     #[arg(long, default_value_t = 16)]
     inbox_cap: usize,
     /// Largest blob accepted on the blob endpoint, bytes (M§4.3 `max_blob_bytes`).
@@ -106,7 +108,9 @@ struct Args {
     admission: bool,
     /// Wake sleeping devices through their push gateways (Wake Profile, draft): answer `wake-register`, advertise
     /// `wake` in the mailbox's `hello`, and ask a device's gateway to wake it when an item is stored for its identity
-    /// (`message`, at most one a minute per device). Registrations are kept in `<state>/wake-registrations.json`.
+    /// (`message`, at most one a minute per device). A device that registers `callers: granted` is not woken for an
+    /// introduction, nor for a grant that answers none its owner sent (W§5.1). Registrations are kept in
+    /// `<state>/wake-registrations.json`.
     #[arg(long)]
     wake: bool,
     /// A gateway devices may register through (repeatable, W§4.2); unset: any.

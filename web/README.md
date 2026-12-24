@@ -61,7 +61,8 @@ sent, one step at a time in the order the steps were made, so a page that goes a
 sent (`driveMailbox` in `app.js`); what was stored and not yet sent goes at the next binding (M§9.3). The identity's mailbox comes from Settings → Network
 or the operator's `config.json` (`mailbox: {uri, did}`); the device binds there with the same `hello` (the mailbox's
 is verified under the DID the entry names, M§4.2), the mailbox enrols the identity on its first owner operation
-(`dsip-mailbox --serve-any`, spec-gap 115), fresh KeyPackages go up on every bind (M§5.5), the personal group is
+(`dsip-mailbox --serve-any`, spec-gap 115); a release of the identity that waits there is shown under Messages with a
+button that cancels it, on every device (M§4.1, spec-gap 237); fresh KeyPackages go up on every bind (M§5.5), the personal group is
 created with its first archive key (M§7.1, M§12.1), and the hint the client publishes names the mailbox beside the
 relay (a `DSIPMailbox` endpoint, M§4.2). "Message" on a contact finds their mailbox (their document, else their hint:
 hint-sourced, said so), fetches a KeyPackage there presenting the grant they issued (M§5.5, M§14.2: the Grant button
@@ -163,7 +164,9 @@ What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator woul
    ```json
    {"nodes": ["https://<this relay>:8443", "https://<another relay>:8443"], "publish_hint": true}
    ```
-   (`gateway`, `tn_policy`, `ice` and `relay` are the other keys; a person's own Settings override every one.) Then:
+   (`gateway`, `tn_policy`, `ice` and `relay` are other keys; a person's own Settings override every one. `"grant_claims":
+   "omitted"` keeps signed grants out of the client's invites while callees or relays from before spec-gap 242 are in use:
+   they refuse such an invite. A callee registered to be woken for `granted` callers is not woken by one without.) Then:
    ```bash
    ROLE=relay PREBUILT=<dir with the binaries> RELAY_HOST=<name> \
      RELAY_CERT=/etc/letsencrypt/live/<name>/fullchain.pem RELAY_KEY=/etc/letsencrypt/live/<name>/privkey.pem \

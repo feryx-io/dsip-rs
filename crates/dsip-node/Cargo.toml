@@ -22,6 +22,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+dsip-transport.workspace = true
+dsip-wake.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 
