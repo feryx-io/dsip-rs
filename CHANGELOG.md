@@ -56,7 +56,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `dsip_messaging_device::Messenger::send` an error, where such a message was sent and refused by every receiver. A
     page's clock with a fraction (`Date.now() / 1000`) stays fine: times are cut to seconds before they are written.
   - Configuration: no new keys. Order of deployment: none is needed; nothing released writes such a number of its own.
-  - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,212).
+  - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,216).
 - **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
   A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
   30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
