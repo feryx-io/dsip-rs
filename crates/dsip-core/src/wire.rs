@@ -1,7 +1,7 @@
 //! Wire-format payload rules enforced at parse.
 //!
 //! Spec: §10.3 — UTF-8, no number but an integer from -(2^53-1) to 2^53-1 written with digits only, integer
-//! timestamps. These are enforced *before* any schema runs, on the decoded payload bytes, so a
+//! timestamps, and no object that names a member twice. These are enforced *before* any schema runs, on the decoded payload bytes, so a
 //! payload that merely looks schema-valid after lossy parsing never gets that far.
 
 use serde_json::Value;
@@ -15,8 +15,76 @@ use crate::verdict::{RejectCode, Verdict};
 /// Spec: §10.3 (2.0, spec-gap 247; the range of I-JSON, RFC 7493 §2.2).
 pub const MAX_INTEGER: i64 = (1 << 53) - 1;
 
+/// Read a JSON text in which every object, at any depth, names each member once. An error for one that names a member
+/// twice, equal values included, as for a text that is not JSON. What else §10.3 asks (an object, the numbers) is the
+/// caller's.
+///
+/// Spec: §10.3 (2.0, spec-gap 255) — names are compared once their escapes are decoded, character by character, with no
+/// case folding and no Unicode normalization; §10.2 (the same for an envelope's text).
+/// Impl: serde_json's own `Value` keeps the last of two members. This builds the same `Value` in the same single pass
+/// and looks at what each insertion into the object's hash map replaced, so an object with many members costs no more
+/// than it did; serde_json's limit on nesting (128) holds as before.
+pub fn members_once(text: &str) -> serde_json::Result<Value> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Once;
+    impl<'de> DeserializeSeed<'de> for Once {
+        type Value = Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(Once)
+        }
+    }
+    impl<'de> Visitor<'de> for Once {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON that names each member once")
+        }
+        fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
+            Ok(Value::Bool(b))
+        }
+        fn visit_i64<E: Error>(self, n: i64) -> Result<Value, E> {
+            Ok(n.into())
+        }
+        fn visit_u64<E: Error>(self, n: u64) -> Result<Value, E> {
+            Ok(n.into())
+        }
+        fn visit_f64<E: Error>(self, x: f64) -> Result<Value, E> {
+            Ok(x.into())
+        }
+        fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
+            Ok(s.into())
+        }
+        fn visit_string<E: Error>(self, s: String) -> Result<Value, E> {
+            Ok(Value::String(s))
+        }
+        fn visit_unit<E: Error>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+            let mut v = vec![];
+            while let Some(x) = a.next_element_seed(Once)? {
+                v.push(x);
+            }
+            Ok(Value::Array(v))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+            let mut m = serde_json::Map::new();
+            while let Some(k) = a.next_key::<String>()? {
+                if m.insert(k, a.next_value_seed(Once)?).is_some() {
+                    return Err(A::Error::custom("a member named twice"));
+                }
+            }
+            Ok(Value::Object(m))
+        }
+    }
+    let mut d = serde_json::Deserializer::from_str(text);
+    let v = Once.deserialize(&mut d)?;
+    d.end()?;
+    Ok(v)
+}
+
 /// Parse payload bytes into a JSON object under the §10.3 rules. In this order: `payload-not-utf8`, `payload-not-json`
-/// (not JSON, not an object, or a lone surrogate, which serde_json refuses), `payload-float` (a number that is not a
+/// (not JSON, not an object, a lone surrogate, which serde_json refuses, or a member named twice: [`members_once`]),
+/// `payload-float` (a number that is not a
 /// wire-format integer, as written: [`numbers_are_integers`]).
 ///
 /// `core_shape` additionally requires the DSIP core fields (`dsip`, `type`, `id`,
@@ -24,7 +92,7 @@ pub const MAX_INTEGER: i64 = (1 << 53) - 1;
 /// for delegation credentials, whose payload is not a message.
 pub fn parse_payload(raw: &[u8], core_shape: bool) -> Result<Value, Verdict> {
     let text = std::str::from_utf8(raw).map_err(|_| Verdict::reject(RejectCode::PayloadNotUtf8))?;
-    let value: Value = match serde_json::from_str(text) {
+    let value: Value = match members_once(text) {
         Ok(v) => v,
         // §10.3: "whatever value its parser would give it" — serde_json gives `1e400` none, and calls it a syntax error
         Err(_) if json_but_for_numbers(text).is_some_and(|v| v.is_object()) => return Err(Verdict::reject(RejectCode::PayloadFloat)),
@@ -90,8 +158,7 @@ fn is_wire_integer(n: &[u8]) -> bool {
 /// `0` or as an optional `-`, a digit from 1 to 9 and further digits: no fraction, no exponent, no `-0`.
 ///
 /// Spec: §10.3 (2.0, spec-gap 247) — a number is judged as written, whatever value a parser gives it.
-/// Impl: the text is read, not serde_json's `Value`, which has `1e3` and `1000.0` alike and drops the first of two
-/// members of one name. One pass, nothing copied, no recursion.
+/// Impl: the text is read, not serde_json's `Value`, which has `1e3` and `1000.0` alike. One pass, nothing copied, no recursion.
 pub fn numbers_are_integers(json: &[u8]) -> bool {
     number_tokens(json).all(|r| is_wire_integer(&json[r]))
 }
@@ -112,7 +179,7 @@ fn json_but_for_numbers(text: &str) -> Option<Value> {
         return None;
     }
     out.push_str(&text[from..]);
-    serde_json::from_str(&out).ok()
+    members_once(&out).ok()
 }
 
 /// Whether `n` is a number by JSON's grammar (RFC 8259 §6).
@@ -191,7 +258,7 @@ mod tests {
         }
         for bad in ["-0", "0.0", "-0.0", "1.0", "1e3", "1E3", "1e+3", "10e-1", "0e0", "9007199254740992", "-9007199254740992", "9007199254740993",
                     "9223372036854775808", "18446744073709551616", "100000000000000000000000000000", "1e400", "-1e400", "1e99999999999999999999"] {
-            for t in [format!(r#"{{"a":{bad}}}"#), format!(r#"{{"a":[1,{{"b":{bad}}}]}}"#), format!(r#"{{"a":{bad},"a":1}}"#),
+            for t in [format!(r#"{{"a":{bad}}}"#), format!(r#"{{"a":[1,{{"b":{bad}}}]}}"#),
                       format!(r#"{{"s":"\\\"","a":{bad}}}"#)] {
                 assert_eq!(code(&t), Some(RejectCode::PayloadFloat), "{t}");
             }
@@ -200,13 +267,48 @@ mod tests {
                 assert_eq!(code(&t), None, "{t}");
             }
             // what is no JSON object is said first
-            for t in [format!(r#"{{"a":{bad}"#), format!(r#"{{"a":{bad},"b":01}}"#), format!(r#"{{"a":{bad},"b":"\ud83d"}}"#), format!("[{bad}]"), bad.to_string()] {
+            for t in [format!(r#"{{"a":{bad},"a":1}}"#), format!(r#"{{"a":1,"a":{bad}}}"#), format!(r#"{{"a":{bad}"#), format!(r#"{{"a":{bad},"b":01}}"#), format!(r#"{{"a":{bad},"b":"\ud83d"}}"#), format!("[{bad}]"), bad.to_string()] {
                 assert_eq!(code(&t), Some(RejectCode::PayloadNotJson), "{t}");
             }
         }
         for t in [r#"{"a":01}"#, r#"{"a":1.}"#, r#"{"a":+1}"#, r#"{"a":1e}"#, r#"{"a":-}"#, r#"{"a":.5}"#, r#"{"a":1-1}"#, r#"{"a":-01}"#] {
             assert_eq!(code(t), Some(RejectCode::PayloadNotJson), "{t}");
         }
+    }
+
+    #[test]
+    fn an_object_names_each_member_once() {
+        let code = |t: &str| parse_payload(t.as_bytes(), false).err().and_then(|v| v.code);
+        for twice in [r#"{"to":1,"to":2}"#, r#"{"to":1,"to":1}"#, r#"{"to":1,"\u0074o":1}"#, r#"{"a":[{"b":{"c":1,"d":2,"c":3}}]}"#, r#"{"":0,"":0}"#,
+                      r#"{"\ud83d\ude00":1,"\uD83D\uDE00":1}"#, "{\"\u{1f600}\":1,\"\\ud83d\\ude00\":1}", r#"{"a":null,"a":null}"#] {
+            assert_eq!(code(twice), Some(RejectCode::PayloadNotJson), "{twice}");
+        }
+        for once in [r#"{"to":1,"To":1}"#, r#"{"a":{"b":1},"b":{"a":1}}"#, r#"{"a":[{"b":1},{"b":1}]}"#, "{\"\u{e9}\":1,\"e\u{301}\":1}",
+                     r#"{"a":"\"a\":1","b":1}"#, r#"{"a":1,"a\u0000":1}"#] {
+            assert_eq!(code(once), None, "{once}");
+        }
+    }
+
+    /// What it reads is what serde_json reads: the order, the numbers, the strings, and where it stops.
+    #[test]
+    fn a_text_that_names_each_member_once_is_read_as_before() {
+        for t in [r#"{"z":[1,-2,18446744073709551615,1.5,1e3,-0,null,true,""],"a":{"\n":"\u00e9"}}"#, "[]", " 1 ", "\"x\"", "null", "", "{", "{} {}", "{\"a\":1,}", "1e400"] {
+            let (ours, theirs) = (members_once(t).ok(), serde_json::from_str::<Value>(t).ok());
+            assert_eq!(ours.as_ref().map(Value::to_string), theirs.as_ref().map(Value::to_string), "{t}");
+        }
+        let nested = |n: usize| format!("{}1{}", "{\"a\":[".repeat(n), "]}".repeat(n));
+        assert!(members_once(&nested(60)).is_ok());
+        assert!(members_once(&nested(100_000)).is_err(), "refused, not followed to the end of the stack");
+    }
+
+    /// Tens of thousands of names in one object, as many as an envelope at the transport's cap holds: a compare of each
+    /// with each would take minutes in a debug build.
+    #[test]
+    fn an_object_of_many_members_is_read_in_one_pass() {
+        let many = |last: &str| format!("{{{}\"{last}\":0}}", (0..60_000).map(|i| format!("\"{i}\":0,")).collect::<String>());
+        let t = std::time::Instant::now();
+        assert!(members_once(&many("x")).is_ok() && members_once(&many("0")).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
     #[test]

@@ -169,7 +169,7 @@ pub fn check_semantic(payload: &Value, ctx: &SemanticContext) -> Verdict {
     }
     if t == "introduction" {
         if let Some(size) = ctx.encoded_size {
-            // §19.4: 4,096, or 16,384 with `sealed` and profile-card/1.0 listed (spec-gap 186)
+            // §19.4: 32,768, or 45,056 with `sealed` and profile-card/1.0 listed (spec-gap 186), of the text received
             if size > dsip_core::profile_card::introduction_cap(payload) {
                 return Verdict::reject(RejectCode::IntroductionTooLarge);
             }

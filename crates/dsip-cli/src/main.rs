@@ -538,7 +538,9 @@ async fn main() -> Result<()> {
             }
             match envelope::verify(&env, &ctx, Some(&text)) {
                 Ok(ver) => {
-                    let sem = dsip_schema::check_payload(&ver.payload, &dsip_schema::SemanticContext::default());
+                    // §19.4: of the text received; the line end a file has after it is the file's
+                    let sem_ctx = dsip_schema::SemanticContext { encoded_size: Some(text.trim_end().len()), ..Default::default() };
+                    let sem = dsip_schema::check_payload(&ver.payload, &sem_ctx);
                     println!("envelope: accept (signer {}, identity {})", ver.signer_did, ver.identity);
                     println!("payload:  {}", serde_json::to_string(&sem.to_expect())?);
                     println!("{}", serde_json::to_string_pretty(&ver.payload)?);

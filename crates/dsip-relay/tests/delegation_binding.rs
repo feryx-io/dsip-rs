@@ -224,3 +224,35 @@ async fn a_hello_said_again_under_a_delegation_that_ran_out_is_refused_and_the_b
     assert!(answer["detail"].as_str().is_some_and(|d| d.starts_with("delegation-expired")), "{answer}");
     assert_eq!(next(&mut ws, Duration::from_secs(2)).await, Err("nothing"));
 }
+
+#[tokio::test]
+async fn a_relay_judges_the_text_it_received() {
+    // §10.2, §10.3 (2.0, spec-gap 255): a frame that names a member twice is no envelope, whichever of the two a parser
+    // would keep; §19.4: an introduction is measured as received, whitespace included
+    let relay = relay();
+    let (mut alice, mut bob) = (bind(&relay, 7, 3_600).await, bind(&relay, 4, 3_600).await);
+    let to = controller(4).did();
+    let now = now_s();
+    let device = device_key(7);
+    let introduction = || {
+        let id = Ulid::generate().to_string();
+        let p = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "introduction", "id": id, "from": device.did(), "to": to,
+                       "purpose": "hello", "issued_at": now, "expires_at": now + 600});
+        (id, sign_bytes(&serde_json::to_vec(&p).unwrap(), &device, &device.kid(), vec![delegation(7, 3_600)]))
+    };
+    let (_, env) = introduction();
+    for twice in [format!(r#"{{"payload":"e30",{}"#, &env.frame()[1..]), format!(r#"{{"p\u0061yload":"e30",{}"#, &env.frame()[1..]),
+                  format!(r#"{{"payload":"{}",{}"#, env.payload, &env.frame()[1..])] {
+        alice.send(WsMessage::Text(twice.into())).await.unwrap();
+    }
+    assert_eq!(next(&mut bob, A_WHILE).await, Err("nothing"));
+
+    let cap = dsip_core::INTRODUCTION_MAX_BYTES;
+    let spaced = |env: &Envelope, size: usize| env.frame().replacen(',', &format!(",{}", " ".repeat(size - env.frame().len())), 1);
+    let (_, over) = introduction();
+    alice.send(WsMessage::Text(spaced(&over, cap + 1).into())).await.unwrap();
+    assert_eq!(next(&mut bob, A_WHILE).await, Err("nothing"));
+    let (id, at) = introduction();
+    alice.send(WsMessage::Text(spaced(&at, cap).into())).await.unwrap();
+    assert_eq!(next(&mut bob, SOON).await.unwrap()["id"], json!(id));
+}

@@ -42,7 +42,8 @@ pub fn lists_profile_card(payload: &Value) -> bool {
     payload["dsip"]["extensions"].as_array().is_some_and(|e| e.iter().any(|x| x == PROFILE_CARD_EXT))
 }
 
-/// The cap of an introduction: 16,384 bytes when it carries `sealed` and lists the extension, 4,096 otherwise. A
+/// The cap of an introduction, of the text received, whitespace included (2.0, spec-gap 255): 45,056 bytes when it
+/// carries `sealed` and lists the extension, 32,768 otherwise. A
 /// holder cannot see whether the sealed plaintext holds a card, so the cap is the extension's, not the card's.
 ///
 /// Spec: §19.4.
@@ -56,7 +57,8 @@ pub fn introduction_cap(payload: &Value) -> usize {
 
 /// The cap of an introduction carried as a compact envelope (a mailbox deposit): the holder reads its payload for
 /// `sealed` and the extension. An envelope that cannot be read as three parts with a JSON object payload stays at
-/// 4,096.
+/// 32,768. This only chooses the cap, so any JSON object will do, one §10.3 refuses included: it is refused when it is
+/// verified.
 ///
 /// Spec: §19.4, M§14.1.
 pub fn introduction_cap_compact(envelope: &str) -> usize {

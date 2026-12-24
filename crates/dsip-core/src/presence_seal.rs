@@ -222,7 +222,8 @@ pub fn open_record(fields: &RecordFields, sealed_state: &str, keys: impl Fn(&str
     let pt = Aes256Gcm::new(&key.into())
         .decrypt(Nonce::<Aes256Gcm>::from_slice(&sealed[..12]), Payload { msg: &sealed[12..], aad: &fields.aad() })
         .map_err(|_| Unreadable::OpenFailed)?;
-    let body: Value = std::str::from_utf8(&pt).ok().and_then(|t| serde_json::from_str(t).ok()).ok_or(Unreadable::PlaintextInvalid)?;
+    // §10.3 (2.0, spec-gap 255): the one parse of a payload, before P§12's own shape
+    let body = crate::wire::parse_payload(&pt, false).map_err(|_| Unreadable::PlaintextInvalid)?;
     match body.as_object() {
         Some(o) if o.len() == 1 => match o.get("state").and_then(Value::as_str) {
             Some(s) if crate::is_presence_audience(s) => Ok(s.to_string()),
@@ -285,7 +286,8 @@ pub fn open_grant_keys(grant: &Value, secret: &[u8; 32]) -> Result<BTreeMap<Stri
     if pt.is_empty() || pt.len() % 256 != 0 {
         return Err(bad);
     }
-    let body: Value = std::str::from_utf8(&pt).ok().and_then(|t| serde_json::from_str(t).ok()).ok_or(bad)?;
+    // §10.3 (2.0, spec-gap 255), as for a record
+    let body = crate::wire::parse_payload(&pt, false).map_err(|_| bad)?;
     let entries = match body.as_object() {
         Some(o) if o.len() == 1 => o.get("keys").and_then(Value::as_array).ok_or(bad)?,
         _ => return Err(bad),
