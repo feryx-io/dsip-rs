@@ -52,7 +52,17 @@ struct Args {
     /// Limit loopback connections by their `X-Forwarded-For` client (the co-located relay's proxy sets it).
     #[arg(long)]
     trust_x_forwarded_for: bool,
-    /// The most overlay records held [default: 1000000].
+    /// The most disk the overlay records held take, MB: at the bound the farthest hints are shed [default: 4096].
+    #[arg(long)]
+    max_store_mb: Option<u64>,
+    /// The most one overlay peer may make this node store in 1200 s, MB [default: four times --max-store-mb, at least
+    /// 16384; 0: no limit].
+    #[arg(long)]
+    accept_per_peer_mb: Option<u64>,
+    /// Hints and bundles accepted over HTTP from one client IP in 1200 s [default: 20000; 0: no limit].
+    #[arg(long)]
+    http_accepted_per_ip: Option<u32>,
+    /// The most overlay records held too, hints and bundles alike [default: no such bound].
     #[arg(long)]
     max_records: Option<usize>,
     /// Memory for the record store's page cache, MB [default: 256].
@@ -133,7 +143,9 @@ async fn main() -> Result<()> {
             peers_file: state.as_ref().map(StateDir::overlay_peers),
             records_file: state.as_ref().map(StateDir::overlay_records),
             records_db: state.as_ref().map(StateDir::overlay_db),
-            max_records: a.max_records.or(cfg.overlay.max_records).unwrap_or(dsip_dht::store::DEFAULT_MAX_RECORDS),
+            max_store_bytes: a.max_store_mb.or(cfg.overlay.max_store_mb).map(|mb| mb.saturating_mul(1 << 20)).unwrap_or(dsip_dht::store::DEFAULT_MAX_BYTES),
+            max_records: a.max_records.or(cfg.overlay.max_records),
+            accept_per_peer_bytes: a.accept_per_peer_mb.or(cfg.limits.accept_per_peer_mb).map(|mb| mb.saturating_mul(1 << 20)),
             store_cache_bytes: a.store_cache_mb.or(cfg.overlay.store_cache_mb).map(|mb| mb << 20).unwrap_or(dsip_dht::store::DEFAULT_CACHE_BYTES),
             ban_secs: a.ban_secs.or(cfg.limits.ban_secs).unwrap_or(600),
             ban_ip: a.ban_ip || cfg.limits.ban_ip.unwrap_or(false),
@@ -151,6 +163,7 @@ async fn main() -> Result<()> {
     let mut node = dsip_node::Node::new(overlay, peer_id, state);
     node.limits = dsip_node::Limits {
         http_per_ip_per_min: a.http_requests_per_ip_per_min.or(cfg.limits.http_requests_per_ip_per_min).unwrap_or(120),
+        accepted_per_ip: a.http_accepted_per_ip.or(cfg.limits.http_accepted_per_ip).unwrap_or(20_000),
         trust_forwarded_for: a.trust_x_forwarded_for || cfg.limits.trust_x_forwarded_for.unwrap_or(false),
     };
     if let Some(p) = a.tn_policy.clone().or(cfg.numbers.policy.clone()) {
