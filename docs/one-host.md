@@ -32,6 +32,12 @@ DNS: one `A` record (and `AAAA` if the host has IPv6) for the name. Users' `did:
 own web hosts, not this one; their documents name this host's relay (`wss://dsip.example.com/dsip`) and mailbox
 (`wss://dsip.example.com:9443/dsip`) as endpoints.
 
+The relay and the mailbox fetch those documents over HTTPS on port 443 (or the port the DID names), directly: allow both
+outgoing TCP to the internet, for a proxy set in their environment is not used. They ask public addresses only. A `did:web`
+host, or a push gateway a device registers with, whose name resolves on this machine to a private or loopback address (a
+split-horizon DNS, an `/etc/hosts` line such as Debian's `127.0.1.1` for the host's own name) is not asked unless
+`private_addresses = "allow"` is in `relay.toml` and `mailbox.toml`. The log then says `has no public address`.
+
 The hints node's API is not published on its own port. Clients reach it at `https://<name>/dsip/v1/`; the relay passes
 each one's address to the node as `X-Forwarded-For`, which the node trusts from loopback only, so its per-client limit
 counts browsers, not the relay. Other hints nodes find this one over the overlay and Mainline, not over HTTP.

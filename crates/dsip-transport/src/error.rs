@@ -66,9 +66,23 @@ pub enum Error {
     Fetch {
         /// The document URL.
         url: String,
-        /// The HTTP failure.
-        source: reqwest::Error,
+        /// Why.
+        source: crate::outbound::Failure,
     },
+    /// The certificates given for document hosts, or the HTTPS client made with them.
+    #[error("the HTTPS client for did:web documents: {0}")]
+    FetchClient(reqwest::Error),
+    /// A fetched document is not a DID document.
+    #[error("{url}: not a DID document: {source}")]
+    NotADocument {
+        /// The document URL.
+        url: String,
+        /// The parse failure.
+        source: serde_json::Error,
+    },
+    /// Too many documents are being fetched already: this one was not asked for.
+    #[error("{0}: not fetched, too many fetches are under way")]
+    FetchBusy(String),
     /// A fetched DID document names a different DID.
     #[error("document id {got} does not match {did}")]
     DocumentMismatch {

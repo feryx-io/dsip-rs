@@ -95,6 +95,21 @@ impl SeenIds {
         self.ids.extend(entries);
     }
 
+    /// Whether `id` is tracked: the envelope that carries it again is a duplicate (§12.9).
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    /// How many ids are tracked.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether no id is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     /// The set view used by the verification context.
     pub fn set(&self) -> std::collections::HashSet<String> {
         self.ids.keys().cloned().collect()
