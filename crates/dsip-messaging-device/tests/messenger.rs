@@ -252,7 +252,7 @@ fn first_contact_and_any_object_sent() {
     assert!(m.introduce_with_card(&bob.did(), "lunch?", true, Some(&card), NOW as f64).is_err());
     assert!(m.introduce_with_card(&bob.did(), "lunch?", false, Some(&json!({"display_name": ""})), NOW as f64).is_err());
 
-    // a grant, and the release that is not kept pending (it would release the next binding too)
+    // a grant, and the release, not kept pending (the next binding would ask for it again)
     let grant = m.grant(&bob.did(), None, NOW as f64);
     assert_eq!(grant.split('.').count(), 3);
     assert!(m.accept_request("nope", NOW as f64).is_err());
@@ -778,4 +778,35 @@ fn a_grant_nobody_asked_for_is_listed_once_the_conversation_is_accepted() {
     saved["state"]["messages"] = json!([]);
     let old = Messenger::new(&id, &hub.did(), "wss://mbx.example/dsip", Some(saved.to_string()), NOW as f64).unwrap();
     assert_eq!(listable(&old), [false]);
+}
+
+#[test]
+fn a_release_that_waits_is_told_once_kept_and_over_when_the_mailbox_says_so() {
+    // M§4.3, M§5.7 (2.0, spec-gap 237): only the mailbox's hello says whether a release waits, and until when
+    let ident = identity_json(&KeyPair::from_fixture_name("alice"), &KeyPair::from_fixture_name("alice-phone"));
+    let open = |saved: Option<String>, mailbox: &str| Messenger::new(&ident, mailbox, "wss://m.example/dsip", saved, NOW as f64).unwrap();
+    let hello = |at: Option<i64>| json!({"mailbox": at.map_or(json!({"hub": true}), |at| json!({"hub": true, "release_at": at}))});
+    let said = |ev: Vec<dsip_messaging_device::Event>| serde_json::to_value(ev).unwrap();
+    let at = NOW + 604_800;
+    let mut m = open(None, "did:web:m.example");
+    assert_eq!(said(m.mailbox_hello(&hello(None), NOW as f64)), json!([]));
+    // another device asked; the same hello again says nothing new, and a restart keeps it
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([{"ui": "release_waiting", "at": at, "asked_here": false}]));
+    let mut m = open(Some(m.save()), "did:web:m.example");
+    assert_eq!(m.release_at(), Some(at));
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([]));
+    assert!(!m.release_due(NOW as f64) && m.release_due(at as f64));
+    // cancelled
+    let cancel = wire::payload_of(&Envelope::from_frame(&m.cancel_release(NOW as f64)).unwrap()).unwrap();
+    assert_eq!((&cancel["type"], &cancel["release"]), (&json!("mailbox-config"), &json!(false)));
+    assert_eq!(m.release_at(), Some(at), "until the mailbox says so");
+    assert_eq!(said(m.mailbox_hello(&hello(None), NOW as f64)), json!([{"ui": "release_over", "at": at, "due": false}]));
+    // asked here, and due
+    m.release(NOW as f64);
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([{"ui": "release_waiting", "at": at, "asked_here": true}]));
+    // a mailbox the identity moved to has none of it
+    assert_eq!(open(Some(m.save()), "did:web:other.example").release_at(), None);
+    assert_eq!(said(m.mailbox_hello(&hello(None), at as f64)), json!([{"ui": "release_over", "at": at, "due": true}]));
+    // no time is not a time
+    assert_eq!(said(m.mailbox_hello(&json!({"mailbox": {"release_at": "soon"}}), NOW as f64)), json!([]));
 }

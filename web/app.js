@@ -1943,6 +1943,8 @@ async function startMessagingNow() {
       messenger.set_blob_endpoint(blobEndpoint() ?? undefined);
       const caps = /** @type {{ mailbox?: { hub?: boolean, modes?: string[] } } | undefined} */ (r.capabilities);
       log(`← hello        mailbox ${short(r.did)} bound us (in_reply_to matched); ${caps?.mailbox?.hub ? 'a hub' : 'no hub'}, modes ${(caps?.mailbox?.modes || []).join('/')}`, 'M§4.3 · §20.5');
+      await driveMailbox(messenger.mailbox_hello(r.capabilities, now()));  // M§4.3: whether a release of this identity waits there
+      if (!mine() || !messenger) return;
       await driveMailbox(messenger.on_bound(now()));                      // pending items again, then sync live (M§9.3, M§5.4)
       if (!mine() || !messenger) return;                                   // messaging restarted meanwhile (another mailbox chosen)
       await driveMailbox([messenger.key_packages_frame(2, now())]);        // M§5.5: fresh KeyPackages on every bind
@@ -1964,15 +1966,28 @@ async function startMessagingNow() {
       renderMessages();
       reconcileDevices();                                                  // M§12.3: siblings this browser knows of join the groups
     },
+    again: async (r) => { if (mine()) { mailboxInfo = r; await driveMailbox(m.mailbox_hello(r.capabilities, now())); } },
     refused: (x) => { if (mine()) log(`✗ mailbox hello rejected: ${x.code}`, '§20.5'); },
     rejected: (code) => { if (mine()) { log(`✗ mailbox refused our hello: ${code}${FINAL_REJECTIONS.has(code) ? '; not reconnecting' : ''}`, 'M§4.3'); renderMessages(); } },
     frame: async (text) => { if (mine()) await driveMailbox(m.inbound(text, now())); },
-    closed: (was) => { if (was && mine()) { mailboxInfo = null; log(`mailbox ${mb.uri} dropped the connection; reconnecting`, '§13.2'); renderMessages(); } },
+    closed: (was) => { if (was && mine()) { mailboxInfo = null;
+      if (m.release_due(now())) {   // M§4.1: the release took effect; binding and syncing again would enrol this identity anew
+        conn.close(); log(`mailbox ${mb.uri} released this identity: not reconnecting`, 'M§4.1'); renderMessages(); return;
+      }
+      log(`mailbox ${mb.uri} dropped the connection; reconnecting`, '§13.2'); renderMessages(); } },
     dropped: (f) => { if (mine()) log(`✗ mailbox not connected: a ${payloadOf(f).type || 'frame'} was not sent`); },
   }, now);
   mailboxConn = conn;
   conn.connect();
   log(`messaging: mailbox ${mb.uri} (${short(mb.did)})`, 'M§4.2');
+}
+
+/** Ask our mailbox to release this identity, or cancel the release that waits (M§4.1, M§5.7; 2.0, spec-gap 237). Hello is
+ *  said again after it: only the mailbox's hello says whether a release waits, and until when. */
+async function mailboxRelease(ask) {
+  if (!messenger || !mailboxInfo) return notify('the mailbox is not connected');
+  await driveMailbox([ask ? messenger.release(now()) : messenger.cancel_release(now())]);
+  mailboxConn?.helloAgain();
 }
 
 /** Act on what the Messenger returned (its emissions, or frames): store its state (MLS and delivery state together,
@@ -2115,12 +2130,14 @@ function onMessagingUi(e) {
     key_packages_uploaded: 'M§5.5', archive_key: 'M§12.1', archive_key_created: 'M§12.1', granted: 'M§14.1', request: 'M§14.1', duplicate: 'M§8.5', self: 'spec-gap 47', hold: 'M§6.5', released: 'M§6.5', conflict: 'M§6.5',
     archive: 'M§12.2', archived: 'M§12.2', archive_held: 'M§12.3', history: 'M§12.3', history_receipt: 'M§12.2', history_applied: 'M§12.2', read_private_kept: 'M§10.5',
     call_record: 'C§9', recording: 'C§5', recorder_content: 'C§5', repropose: 'M§6.5', recording_accepted: 'C§5', receipt_withheld: 'C§5', left: 'M§7.3', leave_proposed: 'M§7.3', leave_committing: 'M§7.3', leave_proposals: 'M§7.3', leave_proposal_refused: 'M§7.3', hub_down: 'M§9.4', hub_retry: 'M§9.4', hub_back: 'M§9.4', handed_over: 'M§9.4', successor: 'M§7.5', successor_vouched: 'M§7.5', successor_declined: 'M§7.5', successor_left: 'M§7.5', hub_moved: 'M§7.4', moved_check: 'M§7.4', hub_arriving: 'M§7.4', hub_arrival_expired: 'M§7.4',
-    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4', delegation_expiring: '§7.4' }[e.ui] || 'M§';
+    gap_timeout: 'M§6.5', unprocessable: 'spec-gap 138', tree_wanted: 'M§6.4', delegation_expiring: '§7.4', release_waiting: 'M§4.1', release_over: 'M§4.1' }[e.ui] || 'M§';
   const fields = Object.entries(e).filter(([k]) => k !== 'ui' && k !== 'text' && k !== 'object').map(([k, v]) => `${k}=${typeof v === 'string' ? short(v) : JSON.stringify(v)}`).join(' ');
   log(`◇ ${e.ui} ${fields}`, sec);
   if (e.ui === 'message') { if (!activeConv) activeConv = e.group; notify(`Message from ${nameOf(e.from) || short(e.from)}`); }
   if (e.ui === 'joined' && e.kind === 'direct' && e.members.includes(settings.record_keeper)) setTimeout(flushRecords, 0);
   if (e.ui === 'leave_committing') notify(`${nameOf(e.identity) || short(e.identity)} left a conversation; this device commits their removal`);
+  if (e.ui === 'release_waiting') notify(`${e.asked_here ? 'This device' : 'Another of your devices'} asked your mailbox to delete everything it holds for you on ${new Date(e.at * 1000).toLocaleString()}${e.asked_here ? '' : '. If that was not you, keep your mailbox under Messages'}`);
+  if (e.ui === 'release_over' && !e.due) notify('Your mailbox is kept: nothing will be deleted');
   if (e.ui === 'left') notify('another of your devices left a conversation');
   if (e.ui === 'call_record') notify(`call record from ${nameOf(e.from) || short(e.from)}: ${e.outcome}`);
   if (e.ui === 'joined' && e.kind === 'direct') { activeConv = activeConv || e.group; notify(`${nameOf(e.members.find((m) => m !== identity.identity)) || 'someone'} opened a conversation with you`); }
@@ -2653,6 +2670,11 @@ function renderMessages() {
     : !mailboxInfo ? `mailbox ${mb.uri} (${short(mb.did)}): connecting…`
     : `mailbox ${mb.uri} (${short(mb.did)}): bound · personal group ${messenger.personal() ? 'yes' : devices.length > 1 ? 'waiting to be added by another device (M§12.3)' : 'pending'} · this device's MLS state is kept in this browser's storage`;
   $('mailbox-status').textContent = status;
+  // M§5.7: a release that waits is shown on every device of the identity until it is cancelled or takes effect
+  const releaseAt = messenger?.release_at();
+  $('mailbox-release').classList.toggle('hidden', releaseAt === undefined);
+  $('mailbox-release-text').textContent = releaseAt === undefined ? '' : `One of your devices asked this mailbox to release you: on ${new Date(releaseAt * 1000).toLocaleString()} it deletes everything it holds for you.`;
+  $('btn-keep-mailbox').disabled = !mailboxInfo;
   const convs = messenger ? messenger.conversations(now()).filter((c) => c.kind !== 'personal') : [];
   const rows = convs.map((c) => ({
     group: c.group, active: c.group === activeConv,
@@ -2870,6 +2892,7 @@ function renderMessages() {
   $('introduce-cancel').onclick = () => $('introduce-form').classList.add('hidden');
   $('compose').onsubmit = async (e) => { e.preventDefault(); const t = $('compose-text').value; $('compose-text').value = ''; await sendText(t); };
   $('compose-voice').onclick = () => toggleVoice();
+  $('btn-keep-mailbox').onclick = () => mailboxRelease(false);
   $('btn-new-group').onclick = () => {
     const ul = $('group-picker-list'); ul.innerHTML = '';
     for (const c of contacts) { const li = document.createElement('li'); li.innerHTML = '<label><input type="checkbox"> <span></span></label>'; li.querySelector('input').value = c.did; li.querySelector('span').textContent = c.name || short(c.did); ul.append(li); }
@@ -3060,5 +3083,8 @@ function renderMessages() {
     media: (id) => (media[id] ? { state: media[id].state, from: media[id].from, size: media[id].size, why: media[id].why } : null),
     playAudio: async (id) => { const a = /** @type {HTMLAudioElement | null} */ (document.querySelector(`audio[data-id="${id}"]`)); if (!a) return false; await a.play().catch(() => {}); return true; },
     blobEndpoint,
+    // a release of this identity at its mailbox (spec-gap 237)
+    releaseMailbox: () => mailboxRelease(true),
+    releaseAt: () => messenger?.release_at() ?? null,
   };
 })();
