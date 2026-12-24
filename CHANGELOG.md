@@ -52,7 +52,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     service that reached the internet through `HTTPS_PROXY` needs a direct way out. (4) A push gateway behind a proxy on
     the same host: the proxy must append the client's address to `X-Forwarded-For`; without it, all requests are taken as
     the proxy's and have no bound per address. Behind a proxy with a public address, all count as that one: raise
-    `per_address` and `max_connections_per_address`.
+    `per_address` and `max_connections_per_address`. A proxy that reaches it from a private address that is not loopback
+    (a container network) is not asked for the header, and its requests have no bound per address either.
   - Order of deployment: none is needed.
 - **A number in a payload is an integer from -(2^53-1) to 2^53-1, written with digits only** (§10.3, DSIP spec-gap 247):
   `0`, or an optional `-`, a digit from 1 to 9 and further digits. A fraction, an exponent, `-0` and anything outside the
