@@ -1,0 +1,409 @@
+//! What one identity, device, address or far end may take of a mailbox: groups hubbed for it, blobs, KeyPackages and their
+//! fetches, connections, frames, and what waits to be written to it. What another tenant has is not touched by any of it.
+//!
+//! Spec: M§4.4, M§5.5, M§5.6, M§6.5, M§14.3; §13.2.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::*;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use dsip_core::did::StaticResolver;
+use dsip_core::envelope::{sign, Envelope};
+use dsip_core::keys::KeyPair;
+use dsip_core::version::Supported;
+use dsip_mailbox::service::HubFor;
+use dsip_mailbox::{wire, MailboxConfig, MailboxServer};
+use dsip_mls::Device;
+use dsip_transport::conn::{ConnectParams, Connection};
+use dsip_transport::limits::{ConnectionLimits, RateLimits};
+use dsip_transport::now_s;
+use dsip_transport::verify::SeenIds;
+
+struct Dev {
+    identity: KeyPair,
+    key: KeyPair,
+    delegation: Envelope,
+    mls: Device,
+    conn: Connection,
+}
+
+fn dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dsip-mailbox-bounds-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// A mailbox that enrols `serve_any` identities, set up by `with`.
+fn open(name: &str, serve_any: usize, with: impl FnOnce(&mut MailboxConfig)) -> MailboxServer {
+    let mut cfg = MailboxConfig::new(dir(name), "https://mailbox.invalid/blobs".into());
+    cfg.serve_any = Some(serve_any);
+    with(&mut cfg);
+    MailboxServer::open(cfg).unwrap()
+}
+
+/// Bind a device of `identity`, over a pipe of `pipe` bytes, and sync once.
+async fn try_dev(server: &MailboxServer, identity: &KeyPair, key: KeyPair, pipe: usize) -> dsip_transport::Result<Dev> {
+    let caps = &["dsip.signaling", "dsip.messaging"];
+    let p = dsip_core::delegation::delegation_payload(&identity.did(), &key.did(), now_s() - 60, now_s() + 86_400, caps, Some(&key.mls_public()));
+    let delegation = sign(&p, identity, &identity.kid());
+    let (ours, theirs) = tokio::io::duplex(pipe);
+    let s = server.clone();
+    tokio::spawn(async move {
+        let _ = s.accept(theirs).await;
+    });
+    let params = ConnectParams { url: "wss://mailbox.invalid/dsip".into(), tls: None, device: &key, on_behalf_of: Some(identity.did()),
+        delegations: vec![delegation.clone()], revocations: vec![], supported: Supported::all_known() };
+    let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await?;
+    let mls = Device::new(key.clone(), format!("{}.{}.{}", delegation.protected, delegation.payload, delegation.signature));
+    let mut d = Dev { identity: identity.clone(), key, delegation, mls, conn };
+    // the first owner operation enrols its identity where there is room (M§4.1)
+    ask(&mut d, server, "sync", json!({"since": null, "limit": 1})).await;
+    Ok(d)
+}
+
+async fn dev(server: &MailboxServer) -> Dev {
+    try_dev(server, &KeyPair::generate(), KeyPair::generate(), 1 << 20).await.expect("bound")
+}
+
+/// Send `env` and wait for its answer.
+async fn answer(d: &mut Dev, env: Envelope) -> Value {
+    let id = wire::payload_of(&env).unwrap()["id"].clone();
+    d.conn.send(&env).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let p = wire::payload_of(&Envelope::from_frame(&d.conn.recv().await.unwrap().expect("open")).unwrap()).unwrap();
+            if p["in_reply_to"] == id {
+                return p;
+            }
+        }
+    })
+    .await
+    .expect("answered")
+}
+
+async fn ask(d: &mut Dev, server: &MailboxServer, kind: &str, fields: Value) -> Value {
+    let env = wire::message(&d.key, kind, server.did(), now_s(), wire::TTL_S, fields);
+    answer(d, env).await
+}
+
+fn said(a: &Value) -> &str {
+    a[if a["type"] == "error" { "reason" } else { "type" }].as_str().unwrap_or("")
+}
+
+/// `d` creates a group with this service as its hub, and deposits its first GroupInfo.
+async fn host(d: &mut Dev, server: &MailboxServer, name: &str) -> (Value, MlsGroup) {
+    host_as(d, server, name, json!({})).await
+}
+
+async fn host_as(d: &mut Dev, server: &MailboxServer, name: &str, mut fields: Value) -> (Value, MlsGroup) {
+    let conv = json!({"conversation": dsip_core::ulid::Ulid::generate_at(now_s() as u64 * 1000).as_str(), "kind": "group",
+                      "hub": {"did": server.did(), "uri": "wss://mailbox.invalid/dsip"}, "successor_of": null});
+    let group = d.mls.create_group(name.as_bytes(), &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let info = group.export_group_info(d.mls.provider().crypto(), &d.mls.signer(), true).unwrap().tls_serialize_detached().unwrap();
+    let gid = dsip_core::b64::encode(name.as_bytes());
+    fields["mls"] = json!(dsip_core::b64::encode(&info));
+    let env = wire::deposit_delegated(&d.key, vec![d.delegation.clone()], server.did(), now_s(), &gid, "group-info", fields);
+    (answer(d, env).await, group)
+}
+
+// --- hubs
+
+#[tokio::test]
+async fn a_group_is_hosted_for_an_identity_served_here_and_as_many_as_it_may_have() {
+    // one is enrolled and the place is taken
+    let server = open("hub-for", 1, |c| c.max_hub_groups_per_identity = 2);
+    let (mut alice, mut stranger) = (dev(&server).await, dev(&server).await);
+    assert_eq!(said(&host(&mut alice, &server, "a1").await.0), "accepted");
+    assert_eq!(said(&host(&mut stranger, &server, "s1").await.0), "policy.blocked");
+    assert_eq!(said(&host(&mut alice, &server, "a2").await.0), "accepted");
+    assert_eq!(said(&host(&mut alice, &server, "a3").await.0), "mailbox.quota-exceeded");
+    assert_eq!(server.status().await["hubs"]["groups"], 2);
+    // one that says it moves here has nobody served here in it either
+    let moved = host_as(&mut stranger, &server, "s2", json!({"handover_seq": 7})).await.0;
+    assert_eq!(said(&moved), "policy.blocked");
+
+    let any = open("hub-any", 1, |c| c.hub_for = HubFor::Any);
+    let (_alice, mut stranger) = (dev(&any).await, dev(&any).await);
+    assert_eq!(said(&host(&mut stranger, &any, "s1").await.0), "accepted");
+}
+
+#[tokio::test]
+async fn a_group_of_more_devices_than_the_hub_takes_is_refused() {
+    let server = open("devices", 4, |c| c.max_group_devices = 1);
+    let (mut alice, bob) = (dev(&server).await, dev(&server).await);
+    let (first, mut group) = host(&mut alice, &server, "g").await;
+    assert_eq!(said(&first), "accepted");
+    let resolver = StaticResolver::default();
+    let ctx = dsip_core::envelope::Context::new(now_s(), &resolver);
+    let kp = dsip_mls::authenticate_key_package(&bob.mls.key_package().unwrap(), alice.mls.provider(), &ctx).unwrap().0;
+    let add = dsip_messaging_device::commits::build(&alice.mls, &mut group, dsip_messaging_device::commits::Change::Add(&[kp])).unwrap();
+    let gid = dsip_core::b64::encode(b"g");
+    let env = wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], server.did(), now_s(), &gid, "handshake", add.fields(&[]));
+    assert_eq!(said(&answer(&mut alice, env).await), "policy.blocked");
+    // the hub's view is what it was: a commit that adds nobody is ordered
+    group.clear_pending_commit(alice.mls.provider().storage()).unwrap();
+    let update = dsip_messaging_device::commits::build(&alice.mls, &mut group, dsip_messaging_device::commits::Change::Update).unwrap();
+    let env = wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], server.did(), now_s(), &gid, "handshake", update.fields(&[]));
+    assert_eq!(said(&answer(&mut alice, env).await), "accepted");
+}
+
+#[tokio::test]
+async fn what_waits_for_a_member_that_is_not_there_is_bounded_and_the_member_can_be_removed() {
+    use dsip_messaging_device::commits::{build, Change};
+    let server = open("waiting", 4, |c| c.hub_group_bytes = 800_000);
+    let mut alice = dev(&server).await;
+    let (_, mut group) = host(&mut alice, &server, "g").await;
+    // Bob is served nowhere: what the group says waits for him
+    let (bob, phone) = (KeyPair::generate(), KeyPair::generate());
+    let caps = &["dsip.signaling", "dsip.messaging"];
+    let p = dsip_core::delegation::delegation_payload(&bob.did(), &phone.did(), now_s() - 60, now_s() + 86_400, caps, Some(&phone.mls_public()));
+    let d = sign(&p, &bob, &bob.kid());
+    let phone = Device::new(phone, format!("{}.{}.{}", d.protected, d.payload, d.signature));
+    let resolver = StaticResolver::default();
+    let ctx = dsip_core::envelope::Context::new(now_s(), &resolver);
+    let kp = dsip_mls::authenticate_key_package(&phone.key_package().unwrap(), alice.mls.provider(), &ctx).unwrap().0;
+    let gid = dsip_core::b64::encode(b"g");
+    let deposit = |alice: &Dev, class: &str, fields: Value| {
+        wire::deposit_delegated(&alice.key, vec![alice.delegation.clone()], server.did(), now_s(), &gid, class, fields)
+    };
+    let add = build(&alice.mls, &mut group, Change::Add(&[kp])).unwrap();
+    let env = deposit(&alice, "handshake", add.fields(&[]));
+    assert_eq!(said(&answer(&mut alice, env).await), "accepted");
+    group.merge_pending_commit(alice.mls.provider()).unwrap();
+    let text = "a".repeat(80_000);
+    let mut refused = None;
+    for _ in 0..12 {
+        let mls = group.create_message(alice.mls.provider(), &alice.mls.signer(), text.as_bytes()).unwrap().tls_serialize_detached().unwrap();
+        let env = deposit(&alice, "application", json!({"mls": dsip_core::b64::encode(&mls)}));
+        let a = answer(&mut alice, env).await;
+        if a["type"] == "error" {
+            refused = Some(a);
+            break;
+        }
+    }
+    let refused = refused.expect("a bound");
+    assert_eq!(said(&refused), "mailbox.quota-exceeded");
+    assert!(refused["retry_after"].as_i64().unwrap() > 0);
+    let status = server.status().await;
+    assert!(status["hubs"]["fanout_bytes"].as_i64().unwrap() <= 800_000, "{status}");
+    // the commit that removes him has room, and what waited goes with him
+    let bob = group.members().find(|m| m.index != group.own_leaf_index()).unwrap().index;
+    let remove = build(&alice.mls, &mut group, Change::Remove(&[bob])).unwrap();
+    let env = deposit(&alice, "handshake", remove.fields(&[]));
+    assert_eq!(said(&answer(&mut alice, env).await), "accepted");
+}
+
+// --- blobs
+
+/// PUT `bytes` as `d`'s: the status.
+async fn put(d: &Dev, server: &MailboxServer, bytes: &[u8]) -> u16 {
+    use sha2::Digest as _;
+    let sha: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let auth = wire::message_delegated(&d.key, vec![d.delegation.clone()], "blob-put", server.did(), now_s(), wire::TTL_S, json!({"sha256": sha, "size": bytes.len()}));
+    let (mut ours, theirs) = tokio::io::duplex(1 << 20);
+    let s = server.clone();
+    tokio::spawn(async move {
+        let _ = s.accept(theirs).await;
+    });
+    let head = format!("PUT /blobs/{sha} HTTP/1.1\r\nHost: mailbox.invalid\r\nAuthorization: DSIP {}.{}.{}\r\nContent-Length: {}\r\n\r\n",
+        auth.protected, auth.payload, auth.signature, bytes.len());
+    ours.write_all(head.as_bytes()).await.unwrap();
+    let _ = ours.write_all(bytes).await; // refused before the body, perhaps
+    let mut said = String::new();
+    let _ = ours.read_to_string(&mut said).await;
+    said.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+#[tokio::test]
+async fn an_owner_is_charged_for_its_own_blobs_and_the_disk_has_a_bound_of_its_own() {
+    let server = open("blobs", 4, |c| {
+        c.quota_bytes = 10_000;
+        c.blob_disk_bytes = 15_000;
+    });
+    let (alice, bob) = (dev(&server).await, dev(&server).await);
+    assert_eq!(put(&alice, &server, &[1; 9_000]).await, 201);
+    assert_eq!(put(&alice, &server, &[2; 2_000]).await, 507, "over her own quota");
+    // what Alice has is not Bob's
+    assert_eq!(put(&bob, &server, &[3; 5_000]).await, 201);
+    // Bob has room in his quota, and the disk has none
+    assert_eq!(put(&bob, &server, &[4; 4_000]).await, 507);
+    let status = server.status().await;
+    assert_eq!((&status["storage"]["blob_bytes_on_disk"], &status["storage"]["blob_disk_bytes"]), (&json!(14_000), &json!(15_000)), "{status}");
+}
+
+// --- tables
+
+#[tokio::test]
+async fn key_packages_of_one_identity_are_fetched_so_often_by_another() {
+    let server = open("fetch", 4, |c| c.key_package_fetches_per_hour = 2);
+    let (mut alice, bob, mut carol) = (dev(&server).await, dev(&server).await, dev(&server).await);
+    let target = json!({"target": bob.identity.did()});
+    for _ in 0..2 {
+        assert_ne!(said(&ask(&mut alice, &server, "key-package-fetch", target.clone()).await), "transport.rate-limited");
+    }
+    let refused = ask(&mut alice, &server, "key-package-fetch", target.clone()).await;
+    assert_eq!(said(&refused), "transport.rate-limited");
+    assert!(refused["retry_after"].as_i64().unwrap() > 0);
+    // neither another requester nor another target is held to it
+    assert_ne!(said(&ask(&mut carol, &server, "key-package-fetch", target).await), "transport.rate-limited");
+    let other = json!({"target": carol.identity.did()});
+    assert_ne!(said(&ask(&mut alice, &server, "key-package-fetch", other).await), "transport.rate-limited");
+}
+
+#[tokio::test]
+async fn the_hub_one_owner_registers_for_a_group_is_not_anothers() {
+    let server = open("hub-refs", 4, |_| {});
+    let (mut alice, mut bob) = (dev(&server).await, dev(&server).await);
+    let hub = KeyPair::generate().did();
+    for (d, uri) in [(&mut alice, "wss://127.0.0.1:1/alice"), (&mut bob, "wss://127.0.0.1:1/bob")] {
+        let config = json!({"subject": d.identity.did(), "groups": [{"group": "R1JP", "state": "joined", "hub": hub, "hub_uri": uri}]});
+        assert_eq!(said(&ask(d, &server, "mailbox-config", config).await), "accepted");
+    }
+    // both have a hub to forward to; a third identity, which registered none, has not, whatever the others said
+    let mut carol = dev(&server).await;
+    let mut to_hub = Vec::new();
+    for d in [&mut alice, &mut carol] {
+        let env = wire::deposit_delegated(&d.key, vec![d.delegation.clone()], &hub, now_s(), "R1JP", "application", json!({"mls": "AAAA"}));
+        to_hub.push(answer(d, env).await);
+    }
+    assert_eq!(said(&to_hub[0]), "mailbox.hub-unreachable", "{}", to_hub[0]);
+    assert_ne!(to_hub[1]["detail"], to_hub[0]["detail"], "{}", to_hub[1]);
+}
+
+#[tokio::test]
+async fn an_identity_not_served_keeps_nothing_here() {
+    let server = open("unserved", 1, |_| {});
+    let (_alice, mut stranger) = (dev(&server).await, dev(&server).await);
+    let hub = server.did().to_string();
+    let env = wire::message(&stranger.key, "deposit", &hub, now_s(), wire::TTL_S,
+        json!({"group": "R1JP", "class": "archive", "akid": "01K0000000000000000000000A", "ref_group": "R1JP", "ref_seq": 1, "archive": "AAAA"}));
+    assert_eq!(said(&answer(&mut stranger, env).await), "mailbox.not-served");
+    let packages = ask(&mut stranger, &server, "key-packages", json!({"subject": "did:web:x.example", "key_packages": ["AAAA"]})).await;
+    assert_eq!(packages["type"], "error", "{packages}");
+}
+
+// --- connections and rates
+
+#[tokio::test]
+async fn a_device_over_its_rate_is_answered_later_and_no_other_is() {
+    let server = open("rate", 4, |c| c.rates = RateLimits { envelopes_per_minute: 60, invites_per_minute: 0, identity_factor: 0 });
+    let (mut busy, mut other) = (dev(&server).await, dev(&server).await);
+    let sync = json!({"since": null, "limit": 1});
+    for _ in 0..60 {
+        assert_eq!(ask(&mut busy, &server, "sync", sync.clone()).await["type"], "items");
+    }
+    let start = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(ask(&mut busy, &server, "sync", sync.clone()).await["type"], "items", "nothing is refused");
+    }
+    assert!(start.elapsed() > Duration::from_millis(900), "{:?}", start.elapsed());
+    let start = Instant::now();
+    assert_eq!(ask(&mut other, &server, "sync", sync).await["type"], "items");
+    assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn an_identity_has_so_many_devices_bound() {
+    let server = open("bound", 4, |c| c.connections = ConnectionLimits { devices_per_identity: 2, ..ConnectionLimits::default() });
+    let bob = KeyPair::generate();
+    let first = KeyPair::generate();
+    let _one = try_dev(&server, &bob, first.clone(), 1 << 20).await.expect("bound");
+    let _two = try_dev(&server, &bob, KeyPair::generate(), 1 << 20).await.expect("bound");
+    let refused = try_dev(&server, &bob, KeyPair::generate(), 1 << 20).await.err().expect("refused");
+    assert!(format!("{refused:?}").contains("transport.rate-limited"), "{refused:?}");
+    // one that is bound binds again, and others are not concerned
+    assert!(try_dev(&server, &bob, first, 1 << 20).await.is_ok());
+    dev(&server).await;
+}
+
+#[tokio::test]
+async fn a_device_that_does_not_read_is_closed_and_others_are_served() {
+    let server = open("slow", 4, |c| c.send_queue_bytes = 200_000);
+    let bob = KeyPair::generate();
+    let mut slow = try_dev(&server, &bob, KeyPair::generate(), 64 * 1024).await.expect("bound");
+    let mut other = dev(&server).await;
+    let hub = server.did().to_string();
+    // what its own archive comes to is asked for again and again, and never read
+    for n in 1..=4 {
+        let fields = json!({"group": "R1JP", "class": "archive", "akid": "01K0000000000000000000000A", "ref_group": "R1JP", "ref_seq": n, "archive": "A".repeat(60_000)});
+        let env = wire::message(&slow.key, "deposit", &hub, now_s(), wire::TTL_S, fields);
+        assert_eq!(said(&answer(&mut slow, env).await), "accepted");
+    }
+    for _ in 0..12 {
+        let env = wire::message(&slow.key, "sync", &hub, now_s(), wire::TTL_S, json!({"since": null}));
+        if slow.conn.send(&env).await.is_err() {
+            break;
+        }
+    }
+    for n in 0.. {
+        assert_eq!(ask(&mut other, &server, "sync", json!({"since": null})).await["type"], "items");
+        let c = server.status().await["connections"].clone();
+        if c["cut_off"] == 1 {
+            break;
+        }
+        assert!(n < 100, "{c}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // what is stored is there when it binds again
+    let mut again = try_dev(&server, &bob, KeyPair::generate(), 1 << 20).await.expect("bound");
+    assert_eq!(ask(&mut again, &server, "sync", json!({"since": null})).await["items"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_connection_past_the_total_is_closed_and_an_ended_one_gives_its_place() {
+    let server = open("total", 4, |c| c.connections = ConnectionLimits { total: 1, ..ConnectionLimits::default() });
+    let one = dev(&server).await;
+    assert!(try_dev(&server, &KeyPair::generate(), KeyPair::generate(), 1 << 20).await.is_err());
+    drop(one);
+    for n in 0.. {
+        if try_dev(&server, &KeyPair::generate(), KeyPair::generate(), 1 << 20).await.is_ok() {
+            break;
+        }
+        assert!(n < 50);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// --- what is saved
+
+#[tokio::test]
+async fn what_was_accepted_is_there_after_a_stop_with_no_warning() {
+    let d = dir("restart");
+    let cfg = || {
+        let mut c = MailboxConfig::new(d.clone(), "https://mailbox.invalid/blobs".into());
+        c.serve_any = Some(4);
+        c
+    };
+    let copy = dir("restart-copy");
+    let (alice, gid) = {
+        let server = MailboxServer::open(cfg()).unwrap();
+        let mut alice = dev(&server).await;
+        assert_eq!(said(&host(&mut alice, &server, "g").await.0), "accepted");
+        let packages = json!({"subject": alice.identity.did(), "key_packages": ["AAAA", "BBBB"], "last_resort": "CCCC"});
+        assert_eq!(said(&ask(&mut alice, &server, "key-packages", packages).await), "accepted");
+        for n in 1..=3 {
+            let fields = json!({"group": "R1JP", "class": "archive", "akid": "01K0000000000000000000000A", "ref_group": "R1JP", "ref_seq": n, "archive": "AAAA"});
+            assert_eq!(said(&ask(&mut alice, &server, "deposit", fields).await), "accepted");
+        }
+        // the store as it is at this moment, the service running: what a crash leaves
+        std::fs::create_dir_all(copy.join("blobs")).unwrap();
+        for f in std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.path().is_file()) {
+            std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+        }
+        (alice, dsip_core::b64::encode(b"g"))
+    };
+    let mut c = cfg();
+    c.state = copy;
+    let server = MailboxServer::open(c).unwrap();
+    let status = server.status().await;
+    assert_eq!(status["hubs"]["groups"], 1, "{gid}: {status}");
+    let mut again = try_dev(&server, &alice.identity, KeyPair::generate(), 1 << 20).await.expect("bound");
+    assert_eq!(ask(&mut again, &server, "sync", json!({"since": null})).await["items"].as_array().unwrap().iter()
+        .filter(|i| i["class"] == "archive").count(), 3);
+    let own = ask(&mut again, &server, "key-package-fetch", json!({"target": alice.identity.did()})).await;
+    assert_eq!(own["key_packages"], json!(["AAAA"]), "{own}");
+}

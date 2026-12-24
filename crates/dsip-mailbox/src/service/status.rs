@@ -21,6 +21,7 @@ pub struct Stats {
     blob_requests: BTreeMap<(String, u16), u64>,
     binds: u64,
     tls_failed: u64,
+    cut_off: u64,
 }
 
 impl Stats {
@@ -39,14 +40,22 @@ impl Stats {
         *self.refused.entry((reason.to_string(), code.to_string())).or_default() += 1;
     }
 
-    /// Count the `error`s among frames about to leave.
-    pub fn refusals_in(&mut self, envs: &[&dsip_core::envelope::Envelope]) {
+    /// Count the `error`s among frames about to leave. Whether there was one.
+    pub fn refusals_in(&mut self, envs: &[&dsip_core::envelope::Envelope]) -> bool {
+        let mut any = false;
         for env in envs {
             let Some(p) = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
             if p["type"] == "error" {
+                any = true;
                 self.refused(p["reason"].as_str().unwrap_or(""), p["detail"].as_str().unwrap_or(""));
             }
         }
+        any
+    }
+
+    /// A connection was closed because what was sent to it was not read.
+    pub fn cut_off(&mut self) {
+        self.cut_off += 1;
     }
 
     /// A blob endpoint request, by method and the status answered.
@@ -89,7 +98,7 @@ pub(super) fn owners(st: &Service, now: i64) -> Vec<OwnerRow> {
                 identity: id.clone(),
                 configured: st.configured.contains(id),
                 items: snap["items"].as_array().map_or(0, Vec::len),
-                used_bytes: o.mailbox.used_bytes(),
+                used_bytes: st.used_by(id),
                 devices: devices.len(),
                 devices_bound: devices.iter().filter(|d| st.bound.contains_key(*d)).count(),
                 groups: snap["groups"].as_object().map_or(0, |g| g.len()),
@@ -100,16 +109,14 @@ pub(super) fn owners(st: &Service, now: i64) -> Vec<OwnerRow> {
         .collect()
 }
 
-fn blob_dir(st: &Service) -> (usize, u64) {
-    std::fs::read_dir(&st.blob_dir)
-        .map(|d| {
-            d.flatten()
-                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                .filter_map(|e| e.metadata().ok())
-                .filter(|m| m.is_file())
-                .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
-        })
-        .unwrap_or((0, 0))
+fn blob_dir(st: &Service) -> (usize, i64) {
+    (st.blobs.held.len(), st.blobs.total())
+}
+
+/// The connections open, those refused by which limit, and the bytes that wait to be written to them.
+fn connections(st: &Service) -> (usize, BTreeMap<&'static str, u64>, usize) {
+    let (open, refused) = st.connections.count();
+    (open, refused, st.bound.values().chain(st.standby.values()).map(|t| t.waiting()).sum())
 }
 
 pub(super) fn quota_pct(used: i64, quota: i64) -> f64 {
@@ -124,6 +131,8 @@ pub fn status(st: &Service, now: i64, detail: bool) -> Value {
     let enrolled = st.enrolment.entries().len();
     let fullest = rows.iter().max_by_key(|r| r.used_bytes);
     let pending_fanout: usize = st.hubs.values().map(|h| h.snapshot()["pending"].as_object().map_or(0, |p| p.values().map(|q| q.as_array().map_or(0, Vec::len)).sum())).sum();
+    let (open, refused_connections, waiting) = connections(st);
+    let (rates, on) = (st.rates.limits(), st.connections.limits());
     let mut v = json!({
         "mailbox": st.key.did(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -133,14 +142,23 @@ pub fn status(st: &Service, now: i64, detail: bool) -> Value {
             "configured": st.configured.len(), "enrolled": enrolled, "serve_any": st.serve_any,
             "free": st.serve_any.map(|n| n.saturating_sub(enrolled)), "releases_waiting": st.enrolment.releases().len(), "release_idle": st.release_idle, "mls_retention_s": st.mls_retention,
         },
-        "connections": {"devices_bound": st.bound.len(), "standby": st.standby.len(), "peer_mailboxes": st.peers.len()},
+        "connections": {"devices_bound": st.bound.len(), "standby": st.standby.len(), "peer_mailboxes": st.peers.len(),
+            "open": open, "refused": refused_connections, "cut_off": s.cut_off, "waiting_bytes": waiting},
+        "limits": {
+            "envelopes_per_minute": rates.envelopes_per_minute, "identity_rate_factor": rates.identity_factor,
+            "service_rate_factor": st.limits.service_rate_factor, "key_package_fetches_per_hour": st.limits.key_package_fetches,
+            "max_connections": on.total, "max_unbound_per_address": on.unbound_per_address, "max_bound_per_address": on.bound_per_address,
+            "max_devices_per_identity": on.devices_per_identity, "send_queue_bytes": st.limits.send_queue_bytes,
+            "hub_for": format!("{:?}", st.limits.hub_for).to_lowercase(), "max_hub_groups_per_identity": st.limits.hub_groups,
+            "max_group_devices": st.limits.group_devices, "hub_quota_bytes": st.limits.hub_quota_bytes, "hub_group_bytes": st.limits.hub_group_bytes,
+        },
         "storage": {
             "owners": rows.len(), "items": rows.iter().map(|r| r.items).sum::<usize>(),
             "used_bytes": rows.iter().map(|r| r.used_bytes).sum::<i64>(), "quota_bytes_each": st.quota_bytes,
             "fullest": fullest.map(|r| json!({"used_bytes": r.used_bytes, "quota_pct": quota_pct(r.used_bytes, st.quota_bytes)})),
-            "max_blob_bytes": st.max_blob_bytes, "blobs_on_disk": blobs, "blob_bytes_on_disk": blob_bytes,
+            "max_blob_bytes": st.max_blob_bytes, "blobs_on_disk": blobs, "blob_bytes_on_disk": blob_bytes, "blob_disk_bytes": st.blobs.disk_bytes(),
         },
-        "hubs": {"groups": st.hubs.len(), "pending_fanout": pending_fanout, "fanout_payloads": st.fanout.len(),
+        "hubs": {"groups": st.hubs.len(), "pending_fanout": pending_fanout, "fanout_payloads": st.hosting.len(), "fanout_bytes": st.hosting.total_bytes(),
                  "retrying": st.retry.len(), "replicate_later": st.replicate_later.len()},
         "totals": {
             "binds": s.binds, "tls_failed": s.tls_failed, "frames_in": s.frames_in,
@@ -194,9 +212,18 @@ pub fn metrics(st: &Service, now: i64) -> String {
     m.gauge("dsip_mailbox_used_bytes_max", "The fullest owner's bytes counted against its quota.", &[], rows.iter().map(|r| r.used_bytes).max().unwrap_or(0));
     m.gauge("dsip_mailbox_quota_bytes", "Each owner's quota (--quota-bytes).", &[], st.quota_bytes);
     m.gauge("dsip_mailbox_blobs", "Blobs on disk.", &[], blobs as i64);
-    m.gauge("dsip_mailbox_blob_bytes", "Bytes of blobs on disk.", &[], blob_bytes as i64);
+    m.gauge("dsip_mailbox_blob_bytes", "Bytes of blobs on disk.", &[], blob_bytes);
+    m.gauge("dsip_mailbox_blob_disk_bytes", "Bytes of blobs that may be on disk (--blob-disk-bytes); 0: no limit.", &[], st.blobs.disk_bytes());
     m.gauge("dsip_mailbox_hub_groups", "Groups this service hubs.", &[], st.hubs.len() as i64);
-    m.gauge("dsip_mailbox_fanout_payloads", "Fan-out payloads held until every member mailbox acknowledges.", &[], st.fanout.len() as i64);
+    m.gauge("dsip_mailbox_fanout_payloads", "Fan-out payloads held until every member mailbox acknowledges.", &[], st.hosting.len() as i64);
+    m.gauge("dsip_mailbox_fanout_bytes", "Bytes of the fan-out payloads held.", &[], st.hosting.total_bytes());
+    let (open, refused_connections, waiting) = connections(st);
+    m.gauge("dsip_mailbox_connections", "Connections open now, bound or not.", &[], open as i64);
+    m.gauge("dsip_mailbox_send_queue_bytes", "Bytes waiting to be written to bound devices.", &[], waiting as i64);
+    for (limit, n) in &refused_connections {
+        m.counter("dsip_mailbox_connections_refused_total", "Connections refused, by the limit that was reached.", &[("limit", limit)], *n);
+    }
+    m.counter("dsip_mailbox_cut_off_total", "Connections closed because what was sent to them was not read.", &[], s.cut_off);
     m.counter("dsip_mailbox_binds_total", "Devices bound since start.", &[], s.binds);
     m.counter("dsip_mailbox_tls_failed_total", "TLS handshakes that failed.", &[], s.tls_failed);
     for (t, n) in &s.frames_in {
