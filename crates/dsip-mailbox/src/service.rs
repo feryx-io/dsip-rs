@@ -234,11 +234,11 @@ enum PeerMsg {
     Forward(Envelope, String),
 }
 
-fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, revocations: &[Envelope], delegation_lifetime: &LifetimePolicy) -> Context<'a> {
+fn ctx_of<'a>(resolver: &'a Documents, seen: Option<&'a SeenIds>, supported: &Supported, revocations: &[Envelope], delegation_lifetime: &LifetimePolicy) -> Context<'a> {
     let mut ctx = Context::new(now_s(), resolver);
     // §7.4 "Lifetime" (2.0, spec-gap 231): the rule, or the transition setting [`MailboxConfig::delegation_lifetime`]
     ctx.delegation_lifetime = delegation_lifetime.clone();
-    ctx.seen_ids = seen.set();
+    ctx.seen = seen.map(|s| s as &dyn envelope::SeenStore);
     ctx.supported = supported.clone();
     // spec-gap 57: revocations the owner sent are applied to every binding, beside those in DID documents
     ctx.revocations = revocations.to_vec();
@@ -253,12 +253,12 @@ fn ctx_of<'a>(resolver: &'a Documents, seen: &SeenIds, supported: &Supported, re
 fn ctx_for<'a>(
     own: &KeyPair,
     resolver: &'a Documents,
-    seen: &SeenIds,
+    seen: &'a SeenIds,
     supported: &Supported,
     revocations: &[Envelope],
     delegation_lifetime: &LifetimePolicy,
 ) -> Context<'a> {
-    ctx_of(resolver, seen, supported, revocations, delegation_lifetime).addressed_as([own.did()])
+    ctx_of(resolver, Some(seen), supported, revocations, delegation_lifetime).addressed_as([own.did()])
 }
 
 /// The `id` a frame's payload carries, for answering a frame refused after its signer was bound.
@@ -1225,6 +1225,7 @@ impl Service {
             return refused.into_iter().map(|o| match o { Out::Device(_, e) | Out::Identity(_, e) => e.frame() }).collect();
         }
         let did = self.key.did();
+        let ctx = ctx_for(&self.key, resolver, &self.seen, &self.supported, &self.revocations, &self.delegation_lifetime);
         let Some(w) = self.wakes.as_mut() else { return vec![] };
         let env = match w.schedule(p, device, identity, &ctx) {
             Ok(_) => envelope::sign(&dsip_wake::accepted_message(&did, device, &id, None, now), &self.key, &self.key.kid()),
@@ -1756,7 +1757,7 @@ async fn blob_request<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<
             let (authorization, mbx, stored) = {
                 let mut st = service.lock().await;
                 let resolver = st.resolver();
-                let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+                let ctx = ctx_of(&resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
                 let auth = credential.as_ref().and_then(|env| {
                     let ver = envelope::verify(env, &ctx, None).ok()?;
                     if ver.msg_type() != "blob-put" || dsip_messaging::checks::check_message(&ver.payload)["verdict"] != "accept" {
@@ -2144,7 +2145,7 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
         // verified payload's own.
         let routed = claimed_type(&frame).as_deref() == Some("deposit");
         let ctx = if routed {
-            ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime)
+            ctx_of(&resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime)
         } else {
             ctx_for(&st.key, &resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime)
         };
@@ -2317,7 +2318,7 @@ fn dispatch(
     let identity = if device == hello_device {
         bound_identity.to_string()
     } else {
-        let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+        let ctx = ctx_of(resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
         delegated_identity(&inb.verified, &ctx).unwrap_or_else(|| device.clone())
     };
     let id = p["id"].as_str().unwrap_or("").to_string();
@@ -2331,7 +2332,7 @@ fn dispatch(
             let here = p["to"].as_str() == Some(st.key.did().as_str());
             if here && matches!(class, "introduction" | "grant") {
                 // First contact (M§14.1, spec-gap 54): a signed introduction or grant for an identity, under §19.4's rules.
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+                let ctx = ctx_of(resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
                 let Carried { sender, to, expires_at, grant } = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
                     Ok(v) => v,
                     Err(why) => {
@@ -2395,7 +2396,7 @@ fn dispatch(
             }
             let recipient = s_of(&p["recipient"]);
             if here && class == "welcome" && st.serves(&recipient) {
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+                let ctx = ctx_of(resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
                 // M§14.2: the deposit carries a grant from each identity it adds; the one for this mailbox is its owner's
                 let grant = p["grants"].as_array().into_iter().flatten().filter_map(Value::as_str)
                     .filter_map(|g| grant_payload(g, &ctx)).find(|g| g["from"] == recipient.as_str()).unwrap_or(Value::Null);
@@ -2509,7 +2510,7 @@ fn dispatch(
             st.mailbox_out(&identity, emissions, now)
         }
         "key-package-fetch" => {
-            let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+            let ctx = ctx_of(resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
             let grant = p["grant"].as_str().and_then(|g| grant_payload(g, &ctx)).unwrap_or(Value::Null);
             tracing::info!("key-package-fetch from {identity} for {}: grant {}", p["target"],
                 if p["grant"].is_null() { "none" } else if grant.is_null() { "presented, does not verify as the target's consent (M§14.2)" } else { "verified" });
@@ -2566,7 +2567,7 @@ fn dispatch(
                 let mut parts = c.split('.');
                 let mut next = || parts.next().unwrap_or("").to_string();
                 let rev = Envelope { protected: next(), payload: next(), signature: next() };
-                let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+                let ctx = ctx_of(resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
                 let device_of = envelope::verify_raw(&rev, &ctx, false).ok().and_then(|ver| {
                     let q = &ver.payload;
                     (q["type"] == "delegation-revocation" && q["subject"] == json!(identity) && q["from"] == json!(identity)
@@ -2701,7 +2702,8 @@ fn hub_deposit(
     let id = p["id"].as_str().unwrap_or("").to_string();
     let mls = p["mls"].as_str().unwrap_or("");
     let bytes = dsip_core::b64::decode(mls).unwrap_or_default();
-    let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+    // for the delegations in leaves, which are no messages: a replayed id is not asked about here
+    let ctx = ctx_of(resolver, None, &st.supported, &st.revocations, &st.delegation_lifetime);
     // Spec: M§9.3 (spec-gap 99) — what a deposit may change here, restored if it cannot be made durable
     let before = HubSnapshot {
         hub: st.hubs.get(&group).map(Hub::full_state),
@@ -3226,7 +3228,7 @@ async fn peer_step(
                         let resolver = st.resolver();
                         let me = st.key.did();
                         let inb = {
-                            let ctx = ctx_of(&resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
+                            let ctx = ctx_of(&resolver, Some(&st.seen), &st.supported, &st.revocations, &st.delegation_lifetime);
                             match verify_frame(&frame, &ctx) {
                                 Ok(i) => i,
                                 Err(r) => {

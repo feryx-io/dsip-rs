@@ -690,6 +690,7 @@ impl DiskStore {
                 resolver: ctx.resolver,
                 delegations: ctx.delegations.clone(),
                 seen_ids: ctx.seen_ids.clone(),
+                seen: ctx.seen,
                 supported: ctx.supported.clone(),
                 revocations: ctx.revocations.iter().cloned().chain(kept).collect(),
                 key_records: ctx.key_records.clone(),

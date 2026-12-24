@@ -245,6 +245,14 @@ pub fn sign(payload: &Value, signer: &KeyPair, kid: &str) -> Envelope {
     sign_bytes(&encode_payload(payload), signer, kid, vec![])
 }
 
+/// A receiver's store of the ids seen within the replay window ([`Context::seen`]).
+///
+/// Spec: §12.9.
+pub trait SeenStore: Sync {
+    /// Whether `id` was seen and is still tracked.
+    fn contains(&self, id: &str) -> bool;
+}
+
 /// Receiver-side verification context.
 ///
 /// Spec: §8.1 (resolver is the authority), §7.2 (key record store), §7.4 (delegation store), §12.9
@@ -258,6 +266,9 @@ pub struct Context<'a> {
     pub delegations: Vec<Envelope>,
     /// Ids seen within the replay window.
     pub seen_ids: HashSet<String>,
+    /// The receiver's own store of such ids, asked in place, so that verifying a frame costs the same however many
+    /// ids are tracked; an id in either is a duplicate.
+    pub seen: Option<&'a dyn SeenStore>,
     /// Supported versions/profiles/extensions.
     pub supported: Supported,
     /// `delegation-revocation` records the receiver holds (v0.8 draft, spec-gap 57); the subject's DID document is
@@ -301,6 +312,7 @@ impl<'a> Context<'a> {
             resolver,
             delegations: vec![],
             seen_ids: HashSet::new(),
+            seen: None,
             supported: Supported::default(),
             revocations: vec![],
             key_records: KeyRecords::new(),
@@ -345,6 +357,7 @@ impl<'a> Context<'a> {
             resolver,
             delegations,
             seen_ids,
+            seen: None,
             supported: Supported::from_json(ctx.get("supported")),
             revocations: ctx
                 .get("revocations")
@@ -578,7 +591,7 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
     // re-observed hint, `seq` a re-observed presence record (P§3)
     let id = p["id"].as_str().ok_or_else(|| shape("id"))?;
     let kept = matches!(msg_type.as_str(), "reachability-hint" | "presence");
-    if !kept && ctx.seen_ids.contains(id) {
+    if !kept && (ctx.seen_ids.contains(id) || ctx.seen.is_some_and(|s| s.contains(id))) {
         return Err(Verdict::reject(RejectCode::DuplicateId));
     }
     // Stage 11: ULID timestamp vs issued_at (§20.6)

@@ -702,3 +702,55 @@ fn a_bye_addressed_to_another_receiver_is_dropped() {
         assert_eq!(a.state(&sid), Some(SessionState::Ended), "addressed to {}", if to_identity { "the identity" } else { "the device" });
     }
 }
+
+/// An `info` with `n` candidates that `b` signs in `sid`, whatever its own glue would send.
+fn candidates_from(b: &mut Side, sid: &str, n: usize, end: bool) -> String {
+    let list: Vec<Value> = (0..n).map(|i| json!({"candidate": format!("candidate:{i} 1 udp 1 192.0.2.1 {} typ host", 1024 + i), "sdp_mid": "0"})).collect();
+    let data = json!({"candidates": list, "end_of_candidates": end});
+    let out = b.core.command(dsip_endpoint::Command::Info { session: sid.into(), data }, NOW).unwrap();
+    out.into_iter().find_map(|e| match e { CoreEvent::Send { frame, .. } => Some(frame), _ => None }).expect("an info")
+}
+
+/// How many remote candidates `a`'s media was handed.
+fn handed(a: &Side) -> usize {
+    a.media.iter().map(|m| match m { MediaRequest::RemoteCandidates { candidates, .. } => candidates.len(), _ => 0 }).sum()
+}
+
+#[test]
+fn the_other_sides_candidates_are_handed_on_up_to_a_number_and_to_their_end() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    for _ in 0..5 {
+        let f = candidates_from(&mut b, &sid, 40, false);
+        deliver(&mut a, &f);
+    }
+    assert_eq!(handed(&a), 100);
+    // a new description of theirs starts a new count, and its end ends it (B§4.2)
+    a.command(CallCommand::Update { session: sid.clone() });
+    pump(&mut a, &mut b);
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    pump(&mut a, &mut b);
+    let before = handed(&a);
+    for (n, end) in [(3, false), (2, true), (7, false), (0, true)] {
+        let f = candidates_from(&mut b, &sid, n, end);
+        deliver(&mut a, &f);
+    }
+    assert_eq!(handed(&a) - before, 5, "B§4.2: what comes after the end is ignored");
+}
+
+#[test]
+fn our_own_candidates_wait_up_to_a_number() {
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    let c = |i: usize| json!({"candidate": format!("candidate:{i} 1 udp 1 192.0.2.1 9 typ host"), "sdp_mid": "0"});
+    a.result(MediaResult::Candidates { session: sid.clone(), candidates: (0..500).map(c).collect() });
+    a.result(MediaResult::Candidate { session: sid.clone(), candidate: Some(c(501)) });
+    a.result(MediaResult::Candidate { session: sid.clone(), candidate: None });
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Accept { session: sid });
+    pump(&mut a, &mut b);
+    let info = &a.sent_of("info")[0]["data"];
+    assert_eq!(info["candidates"].as_array().map(Vec::len), Some(100));
+    assert_eq!(info["end_of_candidates"], true, "the end is said all the same");
+}

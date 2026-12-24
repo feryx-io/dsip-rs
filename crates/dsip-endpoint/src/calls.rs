@@ -22,6 +22,10 @@ pub use dsip_recording::AcceptPolicy;
 
 /// Seconds a call rings while it waits on the user.
 pub const RING_TIMEOUT_S: i64 = 120;
+/// ICE candidates kept of one side of a call: of the other side's, for each description it sent, handed on to the
+/// media; of our own, held until the call is ACTIVE. A device with a dozen addresses behind STUN and two TURN servers,
+/// each over UDP and TCP, gathers some sixty; the ones that come first are the best ones.
+pub const CANDIDATES_PER_CALL: usize = 100;
 /// Seconds a call rings before an automatic answer or decline.
 pub const AUTO_RING_TIMEOUT_S: i64 = 60;
 
@@ -370,9 +374,25 @@ struct Call {
     update_out: Option<String>,
     /// What `video` was before our `update`: it is that again when the update is refused or lapses (§12.8 rule 5).
     video_before: bool,
+    /// The other side's candidates handed on since its last description, and whether it said they ended (B§4.2).
+    remote_candidates: usize,
+    remote_candidates_ended: bool,
 }
 
 impl Call {
+    /// A new description of the other side is applied: its candidates and their end are counted anew (B§4.2: the end is
+    /// said once per description).
+    fn described(&mut self) {
+        (self.remote_candidates, self.remote_candidates_ended) = (0, false);
+    }
+
+    /// Hold a candidate of ours, or their end, until it may be sent; one more than [`CANDIDATES_PER_CALL`] is left out.
+    fn gathered(&mut self, candidate: Option<Value>) {
+        if candidate.is_none() || self.candidates.len() < CANDIDATES_PER_CALL {
+            self.candidates.push(candidate);
+        }
+    }
+
     fn new(callee: bool, policy: AcceptPolicy) -> Call {
         Call {
             placed: None,
@@ -387,6 +407,8 @@ impl Call {
             updating: false,
             update_out: None,
             video_before: false,
+            remote_candidates: 0,
+            remote_candidates_ended: false,
         }
     }
 }
@@ -629,12 +651,23 @@ impl Calls {
             "answer" => {
                 call.updating = false;
                 call.update_out = None;
+                call.described();
                 if let (true, Some(sdp)) = (media, remote_sdp) {
                     out.push(CallOut::Media(MediaRequest::ApplyAnswer { session: sid.to_string(), sdp }));
                 }
             }
             "info" if media && payload["about"] == "transport:webrtc" => {
-                let candidates = payload["data"]["candidates"].as_array().cloned().unwrap_or_default();
+                // B§4.2: candidates after the end are ignored, and a repeated end is tolerated
+                if call.remote_candidates_ended {
+                    return Ok(out);
+                }
+                call.remote_candidates_ended = payload["data"]["end_of_candidates"] == true;
+                let sent = payload["data"]["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let candidates: Vec<Value> = sent.iter().take(CANDIDATES_PER_CALL - call.remote_candidates).cloned().collect();
+                call.remote_candidates += candidates.len();
+                if candidates.is_empty() && !sent.is_empty() {
+                    return Ok(out);
+                }
                 out.push(CallOut::Media(MediaRequest::RemoteCandidates { session: sid.to_string(), candidates }));
             }
             _ => {}
@@ -721,12 +754,12 @@ impl Calls {
         match result {
             MediaResult::Candidate { session, candidate } => {
                 let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
-                call.candidates.push(candidate);
+                call.gathered(candidate);
                 self.flush(core, &session, now)
             }
             MediaResult::Candidates { session, candidates } => {
                 let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
-                call.candidates.extend(candidates.into_iter().map(Some));
+                candidates.into_iter().for_each(|c| call.gathered(Some(c)));
                 self.flush(core, &session, now)
             }
             MediaResult::Offer { session, sdp } | MediaResult::Answer { session, sdp } => {
@@ -803,6 +836,7 @@ impl Calls {
                 let Some(in_reply_to) = call.pending_update.take() else { return Ok(vec![]) };
                 if let (true, Some(offer)) = (media, call.remote_offer.take()) {
                     call.awaiting = Some(Awaiting::AnswerUpdate { in_reply_to });
+                    call.described();
                     return Ok(vec![CallOut::Media(MediaRequest::Answer { session, offer, screening: false })]);
                 }
                 self.run(core, Command::AnswerUpdate { session, in_reply_to, answered_by: Some("user".into()), sdp: None }, now)
