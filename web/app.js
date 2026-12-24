@@ -19,7 +19,7 @@
 // stored together at each step, before what the step made is sent).
 
 import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, replace_key_agreement, adopt_key_agreement, key_agreement_due, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
-import { store } from './host/store.js';
+import { store, Unreadable } from './host/store.js';
 import { Engine } from './host/engine.js';
 import { Relay, FINAL_REJECTIONS } from './host/relay.js';
 import { Media } from './host/media.js';
@@ -435,6 +435,7 @@ async function addDocument(text) {
 /** Rehome to did:web (§7.2): the same keys under a hosted name; the delegation is re-signed under `<did>#key-1`. */
 async function useDidWeb(did) {
   did = did.trim();
+  if (!mayReload()) return;
   if (!/^did:web:[a-z0-9.%:-]+$/i.test(did)) return alert('a did:web DID looks like did:web:alice.example (or did:web:host:path)');
   identity = JSON.parse(rehome(JSON.stringify(identity), did, now()));
   await store.set(key('identity'), identity);
@@ -498,10 +499,59 @@ let lastPersist = Promise.resolve();
 /** The Messenger's steps, one after another ([`driveMailbox`]): each stores the Messenger's state, then sends. It
  *  settles once every step asked for so far is done, and never rejects (for tests: `window.dsip.saved`). */
 let messengerQueue = Promise.resolve();
-/** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. */
+/** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. One that fails is said
+ *  by [`notStored`], and the next one writes all of it again. */
 function persist() {
-  lastPersist = store.set(key('engine.contacts'), engine.contactsFile());
+  lastPersist = store.set(key('engine.contacts'), engine.contactsFile()).catch(() => {});
   return lastPersist;
+}
+
+/** Something about what this browser keeps that the person has to know: over whatever screen is up, until dismissed. */
+function pageNote(text) { $('page-note-text').textContent = text; $('page-note').classList.toggle('hidden', !text); if (text) log(text); }
+
+let storageKept = true;      // false: this window keeps nothing past the page (host/store.js)
+let notStoredSaid = false;
+/** A write to storage failed (it is full, or was closed). Said once: the next write may succeed. */
+function notStored(e) {
+  log(`✗ not stored: ${e?.message || e}`);
+  if (notStoredSaid) return;
+  notStoredSaid = true;
+  pageNote(`This browser could not store what changed (${e?.message || e}). Messages are not sent until it can: make room for this site, and export your identity (Settings) if you have not.`);
+}
+
+/** Open the storage and say what the person has to know of it. */
+async function openStorage() {
+  $('page-note-ok').onclick = () => $('page-note').classList.add('hidden');
+  const s = await store.open({
+    blocked: () => pageNote('DSIP is open in another tab, in the version from before an update. Close that tab to go on here.'),
+    failing: notStored,
+  });
+  pageNote('');
+  storageKept = s.kept;
+  if (!s.kept) {
+    pageNote('This window cannot keep keys safely (a private window often cannot), so nothing is stored: your identity, contacts and messages here are gone when the page is closed or loaded again. Export your identity (Settings) to keep it.'
+      + (s.clear ? ' What an earlier version of DSIP stored here, not encrypted, is still there.' : ' If you have used DSIP in this browser before, what it keeps is not lost: open it in an ordinary window.'));
+  } else if (s.clear) log(`what this browser kept is encrypted now: ${s.clear} record(s), and the copies in clear are removed`);
+  if (s.aside.some((n) => /\.identity$/.test(n))) pageNote('An earlier version of this page ran here after this one and made another identity. The one this browser had before is in use; the other was set aside, encrypted.');
+  if (s.aside.length) log(`${s.aside.length} record(s) that an earlier version of this page wrote after this one were set aside, not used: ${s.aside.join(', ')}`);
+}
+
+/** Whether the page may load itself again to put a change into effect: not where that would forget the identity. */
+function mayReload() {
+  if (storageKept) return true;
+  alert('That takes effect when the page loads again, and this window keeps nothing: your identity here would be gone. Export it first, and open DSIP in an ordinary window.');
+  if (identity && engine) renderSettings();
+  return false;
+}
+
+/** The page could not start. When what this browser keeps does not read, nothing is made in its place. */
+function cannotStart(e) {
+  if (e instanceof Unreadable) {
+    $('unreadable-text').textContent = `Record: ${e.message}.`;
+    show('unreadable');
+    log(`✗ what this browser keeps cannot be read: ${e.message}; nothing was changed`);
+  }
+  throw e;
 }
 
 function renderLinks() {
@@ -1304,6 +1354,7 @@ async function renewDelegation() {
 /** Make this identity a record-keeper: its device re-delegated with `dsip.record` (C§5, C§9). */
 async function becomeRecordKeeper() {
   if (!identity.controller_seed_hex) return notify('only a device holding the identity key can re-delegate itself (§7.4)');
+  if (!mayReload()) return;
   identity = JSON.parse(redelegate(JSON.stringify(identity), now(), 'dsip.record'));
   await store.set(key('identity'), identity);
   // C§5: a recorder is never in its identity's personal group, so its messaging starts afresh: no group made before
@@ -1542,12 +1593,15 @@ async function upgradeFrom1() {
   return null;
 }
 
-async function importFromText(text) {
+/** Enrol this browser from an identity file's text. `done` puts it into effect: the page loads again, or, where nothing
+ *  runs yet (the welcome screen), goes on. */
+async function importFromText(text, done = null) {
+  if (!done && !mayReload()) return;
   const pass = prompt('Passphrase of the identity file:');
   if (pass === null) return;
   try {
     await enrol(await importIdentity(text, pass));
-    location.reload();
+    if (done) done(); else location.reload();
   } catch (err) { alert(err.message); }
 }
 
@@ -1752,12 +1806,14 @@ function presenceRefused(reason, retryAfter, audience) {
 
 /** The user set an audience's state (`null` removes the audience: its record lapses at its expires_at). P§6. */
 async function audienceSet(name, state) {
+  // P§12.6: sealing holds the audiences named when the engine started; a new one starts it again, sealed too
+  const again = state && sealing?.sealed && !(name in (sealing.audiences || {}));
+  if (again && !mayReload()) return;
   const all = { ...(settings.presence_audiences || {}) };
   if (state) all[name] = state; else delete all[name];
   settings.presence_audiences = all;
   await saveSettings();
-  // P§12.6: sealing holds the audiences named when the engine started; a new one starts it again, sealed too
-  if (state && sealing?.sealed && !(name in (sealing.audiences || {}))) { location.reload(); return; }
+  if (again) { location.reload(); return; }
   presenceSend(engine.ep.presence_set_for(name, state || null, now()));
   if (!state) log(`presence audience ${name} removed: no more records for it; the last lapses at its expires_at`, 'P§6');
   renderAudiences();
@@ -1969,7 +2025,10 @@ function giveHeldGrants() {
 let messagingStart = null;   // a restart asked for twice in quick succession (relay and mailbox settings) starts once
 function startMessaging() {
   clearTimeout(messagingStart);
-  messagingStart = setTimeout(() => { messagingStart = null; startMessagingNow().catch((e) => log(`messaging: ${e.message || e}`, 'M§4')); }, 50);
+  messagingStart = setTimeout(() => { messagingStart = null; startMessagingNow().catch((e) => {
+    log(`messaging: ${e.message || e}`, 'M§4');
+    if (e instanceof Unreadable) pageNote(`Messages are off: what this browser keeps of them cannot be read (${e.message}). Nothing was changed or replaced.`);
+  }); }, 50);
 }
 
 async function startMessagingNow() {
@@ -1983,6 +2042,7 @@ async function startMessagingNow() {
   try {
     let m = new Messenger(JSON.stringify(identity), mb.did, mb.uri, saved ? JSON.stringify(saved) : undefined, now());
     if (!m.delegation_ok()) {
+      if (!storageKept) { log('messaging needs a delegation with dsip.messaging, and the page loaded again: this window keeps nothing', 'M§4.3'); renderMessages(); return; }
       if (!identity.controller_seed_hex) { log('messaging needs a delegation with dsip.messaging (M§4.3): enrol this device again from the identity file', 'M§4.3'); renderMessages(); return; }
       identity = JSON.parse(redelegate(JSON.stringify(identity), now()));
       await store.set(key('identity'), identity);
@@ -2892,8 +2952,9 @@ function renderMessages() {
   }
 }
 
-(async () => {
+async function boot() {
   await init();
+  await openStorage();
   settings = (await store.get(key('settings'))) || {};
   if (settings.tn_nodes && !settings.nodes) { settings.nodes = settings.tn_nodes; delete settings.tn_nodes; }   // stage 4's name
   try {
@@ -2927,9 +2988,13 @@ function renderMessages() {
         identity = JSON.parse(create_identity(null, null, $('welcome-name').value.trim(), now()));
         await store.set(key('identity'), identity); resolve();
       };
+      // an enrolled browser goes on as it would after loading again, with what the file brought
       $('welcome-import').onclick = () => $('import-file').click();
-      $('import-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await importFromText(await f.text()); };
+      $('import-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await importFromText(await f.text(), resolve); };
     });
+    identity = await store.get(key('identity'));
+    devices = (await store.get(key('devices'))) || [];
+    revoked = (await store.get(key('revoked'))) || [];
   }
 
   if (!devices.some((d) => d.device === identity.device)) { devices.unshift({ device: identity.device, enrolled: Math.floor(now()) }); await store.set(key('devices'), devices); }
@@ -2994,10 +3059,10 @@ function renderMessages() {
   $('btn-escalate').onclick = () => sendUpdate(true);
   $('btn-answer-update').onclick = answerUpdate;
   $('btn-reject-update').onclick = rejectUpdate;
-  $('set-name-save').onclick = async () => { identity.display_name = $('set-name').value.trim(); await store.set(key('identity'), identity); location.reload(); };
-  $('set-first-contact').onchange = async (e) => { settings.first_contact_required = e.target.checked; await saveSettings(); location.reload(); };
-  $('set-seal-presence').onchange = async (e) => { settings.seal_presence = e.target.checked; await saveSettings(); location.reload(); };
-  $('set-recording-accept').onchange = async (e) => { settings.recording_accept = e.target.value; await saveSettings(); location.reload(); };
+  $('set-name-save').onclick = async () => { if (!mayReload()) return; identity.display_name = $('set-name').value.trim(); await store.set(key('identity'), identity); location.reload(); };
+  $('set-first-contact').onchange = async (e) => { if (!mayReload()) return; settings.first_contact_required = e.target.checked; await saveSettings(); location.reload(); };
+  $('set-seal-presence').onchange = async (e) => { if (!mayReload()) return; settings.seal_presence = e.target.checked; await saveSettings(); location.reload(); };
+  $('set-recording-accept').onchange = async (e) => { if (!mayReload()) return; settings.recording_accept = e.target.value; await saveSettings(); location.reload(); };
   $('presence-select').onchange = async (e) => { settings.presence = e.target.value || null; await saveSettings(); presenceSet(settings.presence); };
   $('audience-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -3170,4 +3235,6 @@ function renderMessages() {
     releaseMailbox: () => mailboxRelease(true),
     releaseAt: () => messenger?.release_at() ?? null,
   };
-})();
+}
+
+boot().catch(cannotStart);

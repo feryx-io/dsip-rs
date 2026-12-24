@@ -60,10 +60,12 @@ export async function submit(page, id) {
 
 /** A fresh browser context (fresh storage, so a fresh identity) with a page at `url`, on the welcome screen. The page's
  *  Content-Security-Policy is off, since Playwright's `evaluate` needs the `eval` it refuses; with `policy` it is on, the
- *  test keeps to the DOM, and the page says on its console what the policy refused (headers.mjs). */
-export async function openPage(browser, name, url = URL, { policy = false } = {}) {
+ *  test keeps to the DOM, and the page says on its console what the policy refused (headers.mjs). `init` runs in the page
+ *  before its own scripts; `welcome: false` does not wait for the welcome screen. */
+export async function openPage(browser, name, url = URL, { policy = false, init = null, welcome = true } = {}) {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: !policy, permissions: which === 'chromium' ? ['camera', 'microphone'] : [] });
   if (policy) await ctx.addInitScript(() => document.addEventListener('securitypolicyviolation', (e) => console.warn(`policy refused ${e.effectiveDirective} ${e.blockedURI}`)));
+  if (init) await ctx.addInitScript(init);
   await ctx.addInitScript(heartbeat);
   await ctx.addInitScript(socketTap);
   const page = await ctx.newPage();
@@ -72,7 +74,7 @@ export async function openPage(browser, name, url = URL, { policy = false } = {}
   page.on('pageerror', (e) => console.log(`  [${name}] page error: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error') console.log(`  [${name}] console: ${m.text()}`); });
   await page.goto(url);
-  await page.waitForSelector('#view-welcome:not(.hidden)');
+  if (welcome) await page.waitForSelector('#view-welcome:not(.hidden)');
   return { ctx, page };
 }
 

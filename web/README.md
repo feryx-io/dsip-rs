@@ -217,7 +217,7 @@ app.js                  the screens' logic and the one current call; drives the 
 host/engine.js          the wasm Endpoint behind callbacks (send, received, emission, rejected, call, mediaRequest, resolve)
 host/relay.js           the WebSocket: hello first, the relay's hello verified by the engine, reconnect
 host/media.js           RTCPeerConnection per call: offers, answers, remote candidates, hold/resume (C§4)
-host/store.js           IndexedDB (localStorage fallback) for identity, contacts, engine state, settings
+host/store.js           what the browser keeps (identity, contacts, engine state, messages, settings): IndexedDB, encrypted
 host/identity-file.js   the identity export: PBKDF2 + AES-GCM under a passphrase, version 1
 ../crates/dsip-wasm/src/messaging.rs   the messaging device (stage 6): OpenMLS + the profile's client rules, driven by app.js
 test/engine.mjs         Node: two wasm endpoints run a call + first contact in memory (no browser)
@@ -289,6 +289,8 @@ test/relay-replaced.mjs one device in two tabs (§13.2, spec-gap 158): the secon
                         the relay says transport.replaced and the first tab says so and does not reconnect; both bind once
 test/headers.mjs        what the relay's answers tell the browser, and the page under it: first contact, a video call, text
                         and a voice message, with nothing refused
+test/storage.mjs        what the browser keeps, looked at from outside: nothing in clear, a store in clear from before moved whole,
+                        a reload, a write that fails, a record that does not decrypt, a window that cannot keep a key
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named
@@ -425,13 +427,50 @@ again in clear.
 
 ## Identity
 
-The identity key is made in the browser at first run and lives in its storage. Export (Settings) writes an
+The identity key is made in the browser at first run and lives in its storage, encrypted (below). Export (Settings) writes an
 `.dsip-identity` file: JSON with the identity seed encrypted under a passphrase (PBKDF2-SHA-256, 600,000
 iterations, AES-256-GCM), with the exporter's device list and the revocations it issued. Importing it on another
 browser enrols that browser as a device of the identity: a device key of its own, delegated by the identity key
 locally (§7.4). Importing it on the same browser replaces its device key the same way. Without the file, a lost
 browser profile is a lost identity; the client says so at first run. A lost device is revoked from another one
 (Settings): the revocation reaches the relay, not the world, which is what a `did:key` identity can do.
+
+## What the browser keeps
+
+Everything the client stores is in IndexedDB (database `dsip`), encrypted: the identity with its keys, the Messenger's
+state (groups, KeyPackages, archive keys, history), contacts, grants, contact links, settings. Each record is AES-256-GCM
+under one key that WebCrypto makes at first use and does not export, with a fresh IV at every write and the record's name
+as associated data (`host/store.js`). A state is stored before anything made from it is sent, and writes land in the order
+they were made; when a write fails the page says so, and what depends on it is not sent.
+
+**What this protects, and what not.** The records as they lie on the disk, in a backup of them, or read by something that
+gets at the database but not at the key, say only their names and sizes. It is not protection from:
+
+- *script running on this origin.* It cannot take the key out, but it can use it, as the page does, and read everything.
+- *a copy of the whole browser profile.* The key is in the profile too: "not extractable" is a rule the browser keeps
+  toward script, and depending on the browser the key's bytes can be read from its files. Disk encryption and the
+  operating system's account are what protect a profile.
+- *someone at the unlocked browser.* The client asks for no passphrase.
+- *what was there before.* The clear records of an earlier client are deleted, but a browser's database may keep deleted
+  bytes in its files until it compacts them, and backups keep what they have.
+
+**A browser that ran an earlier client** has its records in clear. They are read once, written encrypted in one
+transaction that also removes the clear ones, and copies in localStorage go after that; a page closed at any moment loses
+nothing, and the next one goes on. A tab with the earlier client still open holds this up: the page asks to close it.
+
+**Going back to an earlier client.** It cannot open the database (its version is higher) and starts at the welcome screen
+as if new. Do not make an identity there: the one this browser has is still stored, and is there again with this client.
+What the earlier client wrote meanwhile (in clear, in localStorage) is then set aside encrypted, as
+`set-aside.<time>.<name>`, not used and not lost. To use an identity in an earlier client, export it first.
+
+**A record that does not decrypt** is left as it is. The page says which one, and makes no identity in its place; when it
+is the Messenger's, the rest works and messages are off. The way out is to clear the site's data and enrol the browser
+again from the identity file or as a device.
+
+**A window that cannot keep a key** (no IndexedDB, or one that does not take a CryptoKey: some private windows) stores
+nothing: the page says so once, and the identity, contacts and messages last until it is closed or loaded again. Settings
+that need a reload are not taken there. Records in clear that an earlier client left are used and stay as they are, except
+the Messenger's state, which is removed once this page has moved past it: starting from it again would repeat keys.
 
 ## Numbers and did:web
 

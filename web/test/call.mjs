@@ -13,9 +13,8 @@ try {
   {
     const { ctx, page } = await openPage(browser, 'Undecided');
     const stored = await page.evaluate(() => new Promise((res) => {
-      const r = indexedDB.open('dsip', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('kv');
-      r.onsuccess = () => { const g = r.result.transaction('kv').objectStore('kv').get('identity'); g.onsuccess = () => res(g.result ?? null); g.onerror = () => res('error'); };
+      const r = indexedDB.open('dsip');
+      r.onsuccess = () => { const g = r.result.transaction('sealed').objectStore('sealed').get('identity'); g.onsuccess = () => res(g.result ?? null); g.onerror = () => res('error'); };
       r.onerror = () => res('error');
     }));
     check('welcome: no identity is made or stored before the person chooses', stored === null, JSON.stringify(stored)?.slice(0, 80));

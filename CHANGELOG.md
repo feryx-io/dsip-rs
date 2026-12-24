@@ -22,6 +22,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - New key `hsts_max_age` (`--hsts-max-age`, seconds; `configure --hsts-max-age` on one host): `Strict-Transport-Security`,
     off by default. See `docs/one-host.md` before turning it on.
   - `dsip-relay`: `www::Routes` has `hsts_max_age_s`; `www::BROWSER_POLICY`.
+- **The browser client keeps its records encrypted.** The identity with its keys, messages, contacts, links and settings
+  are stored in IndexedDB under AES-256-GCM, with a key the browser makes and does not hand to script. `web/README.md`,
+  "What the browser keeps", says what that protects and what it does not (script on the origin, a copy of the whole
+  profile).
+  - For someone using it: nothing to do. At the first load the records in clear are moved; other tabs with the earlier
+    client have to be closed, and the page says so. Export the identity (Settings) if you have not.
+  - A window that cannot keep a key (some private windows) now stores nothing and says so; before, the identity was
+    written to localStorage in clear.
+  - A record that cannot be read is reported and left as it is; no new identity takes its place. A write that fails is
+    reported, and what depends on it is not sent.
+  - For operators: going back to an earlier client is not a downgrade path for its users. The earlier page cannot open the
+    store and shows the welcome screen; the records stay, and are there again when this client is served.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.
