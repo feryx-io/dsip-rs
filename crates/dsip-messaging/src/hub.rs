@@ -109,6 +109,15 @@ impl Hub {
         }
     }
 
+    /// Set how long a member identity may acknowledge nothing, `mls_retention_s`. A host applies its configuration after
+    /// reloading saved state, which has the bound of the time it was saved; a member past a shorter one loses its queues
+    /// as time next passes.
+    ///
+    /// Spec: M§6.5 "How long a queue is kept", M§4.4 ("the hub's operator sets it"; for at most that long).
+    pub fn set_retention(&mut self, seconds: i64) {
+        self.retention = seconds;
+    }
+
     /// The hub's clock, seconds.
     pub fn now(&self) -> i64 {
         self.now
