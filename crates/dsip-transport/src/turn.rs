@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 
 /// One TURN server and its credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TurnServer {
     /// `turn:host:port` (or `turns:`), as the relay names it.
     pub uri: String,
@@ -22,6 +22,20 @@ pub struct TurnServer {
     /// The password.
     pub credential: String,
 }
+
+/// Without the password: a log line may hold this.
+impl std::fmt::Debug for TurnServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnServer").field("uri", &self.uri).field("username", &self.username).finish_non_exhaustive()
+    }
+}
+
+/// The most servers taken from one answer: each costs a call an allocation. Impl: enough for one server's `turn:` over
+/// UDP and TCP and its `turns:`, and one more.
+const MAX_SERVERS: usize = 4;
+
+/// The longest lifetime believed, seconds; a longer one is cut to it.
+const MAX_TTL_S: i64 = 86_400;
 
 /// What a relay's `/turn` gave: its servers, and when their credentials stop working.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,9 +105,10 @@ impl TurnClient {
     }
 }
 
-/// `{"iceServers": [{urls, username, credential}], "ttl": s}` at `now`; only `turn:`/`turns:` URIs are kept.
+/// `{"iceServers": [{urls, username, credential}], "ttl": s}` at `now`; only `turn:`/`turns:` URIs are kept, the first
+/// [`MAX_SERVERS`] of them, for [`MAX_TTL_S`] at most.
 fn parse(v: &Value, now: i64) -> Option<TurnCredentials> {
-    let ttl = v["ttl"].as_i64().filter(|t| *t > 0)?;
+    let ttl = v["ttl"].as_i64().filter(|t| *t > 0)?.min(MAX_TTL_S);
     let mut servers = vec![];
     for s in v["iceServers"].as_array()? {
         let (Some(username), Some(credential)) = (s["username"].as_str(), s["credential"].as_str()) else { continue };
@@ -106,6 +121,7 @@ fn parse(v: &Value, now: i64) -> Option<TurnCredentials> {
             servers.push(TurnServer { uri: uri.into(), username: username.into(), credential: credential.into() });
         }
     }
+    servers.truncate(MAX_SERVERS);
     (!servers.is_empty()).then_some(TurnCredentials { servers, expires_at: now + ttl })
 }
 
@@ -125,6 +141,15 @@ mod tests {
         assert!(c.fresh(4000, 300) && !c.fresh(4300, 300));
         // one URL as a string, as RTCIceServer allows
         assert_eq!(parse(&json!({"iceServers": [{"urls": "turn:h:3478", "username": "u", "credential": "p"}], "ttl": 60}), 0).unwrap().servers.len(), 1);
+    }
+
+    #[test]
+    fn an_answer_is_taken_within_bounds_and_its_password_is_not_printed() {
+        let urls: Vec<String> = (0..50).map(|n| format!("turn:h{n}:3478")).collect();
+        let c = parse(&json!({"iceServers": [{"urls": urls, "username": "u", "credential": "hunter2"}], "ttl": i64::MAX}), 1000).unwrap();
+        assert_eq!((c.servers.len(), c.expires_at), (MAX_SERVERS, 1000 + MAX_TTL_S));
+        assert_eq!(c.servers[0].uri, "turn:h0:3478");
+        assert!(!format!("{c:?}").contains("hunter2"));
     }
 
     #[test]

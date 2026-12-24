@@ -7,6 +7,7 @@
 #      without restarting either;
 #   2. packaging/one-host/compose with the images: the same checks, through ./init, and a restarted relay or node
 #      still reaching the other on loopback (the shared network namespace).
+#   coturn relays between its own clients, and to no private address, over UDP or TCP; both recipes give it one policy.
 # Run after packaging/build.sh --image dsip-relay dsip-mailbox dsip-web and crates/dsip-node/packaging/build.sh --image.
 #
 # Spec: none (infrastructure).
@@ -112,6 +113,15 @@ score=$(sd systemd-analyze security dsip-relay --no-pager | awk '/Overall exposu
 awk -v s="$score" 'BEGIN { exit !(s <= 2.0) }' || fail "dsip-relay's exposure with the 443 drop-in is $score"
 echo "debs: dsip-relay on 443, systemd-analyze security $score"
 sd grep -qi ':0D96 ' /proc/net/udp || fail "coturn is not listening on 3478/udp"
+# what coturn relays, with the credentials the relay mints: between two of its clients (-y) and nowhere private
+policy() { sed -n '/^allowed-peer-ip/,/^max-port/p' "$1"; }
+[ "$(policy packaging/one-host/configure)" = "$(policy packaging/one-host/compose/init)" ] || fail "configure and compose/init give coturn different policies"
+IFS=' ' read -r TU TC < <(get $SR /turn | json 'd["iceServers"][0]["username"], d["iceServers"][0]["credential"]')
+turn() { sd timeout 15 turnutils_uclient -u "$TU" -w "$TC" -m 1 -n 2 "$@" "$IP" 2>&1 || true; }
+turn -y -c >"$D/turn-ok.log"; grep -q 'tot_recv_msgs=[1-9]' "$D/turn-ok.log" || { tail "$D/turn-ok.log"; fail "coturn does not relay between its clients"; }
+turn -e 10.0.0.1 -r 9 >"$D/turn-private.log"; grep -q 'error 403' "$D/turn-private.log" || { tail "$D/turn-private.log"; fail "coturn relays to a private address"; }
+turn -T -y >"$D/turn-tcp.log"; grep -q 'error 442' "$D/turn-tcp.log" || { tail "$D/turn-tcp.log"; fail "coturn gives TCP relay addresses"; }
+echo "debs: coturn relays between its clients, not to a private address, not over TCP"
 pids() { for svc in dsip-relay dsip-mailbox dsip-node coturn; do sd systemctl show -p MainPID --value $svc; done | tr '\n' ' '; }
 before=$(pids)
 sd "${CONFIGURE[@]}" >"$D/configure-again.log" 2>&1 || { cat "$D/configure-again.log"; fail "configure (again) failed"; }

@@ -181,7 +181,7 @@ What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator woul
 5. **Check it:**
    ```bash
    curl https://<name>:8443/config.json      # the defaults
-   curl https://<name>:8443/turn             # {"iceServers":[{"urls":[…],"username":"<expiry>:dsip","credential":"…"}],"ttl":3600}
+   curl https://<name>:8443/turn             # {"iceServers":[{"urls":[…],"username":"<expiry>:dsip-<client tag>","credential":"…"}],"ttl":3600}
    curl https://<name>:8443/dsip/v1/node     # the node through the relay
    ```
    then open the page in two browsers on two networks: each publishes its hint on bind (the log says where and whether
