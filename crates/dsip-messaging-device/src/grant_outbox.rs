@@ -244,17 +244,17 @@ mod tests {
     fn what_was_not_answered_is_due_when_the_device_is_connected_again() {
         let mut o = GrantOutbox::default();
         for id in ["away", "full"] {
-            o.queue("did:dsip:a", &following(id, "i", 604_800), NOW);
+            o.queue("did:dsip:a", &following(id, id, 604_800), NOW);
         }
         let full = json!({"type": "error", "reason": "mailbox.quota-exceeded", "retry_after": 600});
-        o.answered(&following("full", "i", 604_800), Some(&full), NOW);
+        o.answered(&following("full", "full", 604_800), Some(&full), NOW);
         for _ in 0..12 {
-            o.answered(&following("away", "i", 604_800), None, NOW);
+            o.answered(&following("away", "away", 604_800), None, NOW);
         }
         assert!(o.due(NOW + 60).is_empty());
         o.connected(NOW + 60);
-        assert_eq!(o.due(NOW + 60).iter().map(|g| g.grant.clone()).collect::<Vec<_>>(), [following("away", "i", 604_800)]);
-        o.answered(&following("away", "i", 604_800), None, NOW + 60);
+        assert_eq!(o.due(NOW + 60).iter().map(|g| g.grant.clone()).collect::<Vec<_>>(), [following("away", "away", 604_800)]);
+        o.answered(&following("away", "away", 604_800), None, NOW + 60);
         assert_eq!(o.grants["away"].next_at, NOW + 60 + 3600, "the backoff goes on");
     }
 
