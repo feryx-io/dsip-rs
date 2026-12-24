@@ -31,8 +31,12 @@ struct Dev {
     conn: Connection,
 }
 
+fn dir_of(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("dsip-mailbox-bounds-{name}-{}", std::process::id()))
+}
+
 fn dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dsip-mailbox-bounds-{name}-{}", std::process::id()));
+    let dir = dir_of(name);
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -429,6 +433,30 @@ async fn the_hub_one_owner_registers_for_a_group_is_not_anothers() {
 }
 
 #[tokio::test]
+async fn a_welcome_does_not_say_where_the_hub_of_a_group_is_that_the_owner_has() {
+    let server = open("welcome-hub", 4, |_| {});
+    let (mut alice, mut mallory) = (dev(&server).await, dev(&server).await);
+    let hub = KeyPair::generate().did();
+    let config = json!({"subject": alice.identity.did(), "admit": "open",
+        "groups": [{"group": "R1JP", "state": "joined", "hub": hub, "hub_uri": "wss://127.0.0.1:1/dsip"}]});
+    assert_eq!(said(&ask(&mut alice, &server, "mailbox-config", config).await), "accepted");
+    // one names another hub, the next the same one somewhere else, and one a group she does not have yet
+    let elsewhere = KeyPair::generate().did();
+    for (n, (group, did)) in [("R1JP", &elsewhere), ("R1JP", &hub), ("TkVX", &hub)].into_iter().enumerate() {
+        let fields = json!({"recipient": alice.identity.did(), "mls": dsip_core::b64::encode(&[n as u8]),
+            "hub": {"did": did, "uri": "wss://nowhere.invalid/dsip"}});
+        let env = wire::deposit_delegated(&mallory.key, vec![mallory.delegation.clone()], server.did(), now_s(), group, "welcome", fields);
+        assert_eq!(said(&answer(&mut mallory, env).await), "accepted");
+    }
+    let path = dir_of("welcome-hub").join("mailbox.sqlite");
+    let refs: String = rusqlite::Connection::open(path).unwrap()
+        .query_row("SELECT value FROM parts WHERE key = ?1", [format!("hub_refs/{}", alice.identity.did())], |r| r.get(0)).unwrap();
+    let refs: Value = serde_json::from_str(&refs).unwrap();
+    assert_eq!(refs["R1JP"], json!({"did": hub, "uri": "wss://127.0.0.1:1/dsip"}));
+    assert_eq!(refs["TkVX"]["uri"], "wss://nowhere.invalid/dsip");
+}
+
+#[tokio::test]
 async fn an_identity_not_served_keeps_nothing_here() {
     let server = open("unserved", 1, |_| {});
     let (_alice, mut stranger) = (dev(&server).await, dev(&server).await);
@@ -560,4 +588,97 @@ async fn what_was_accepted_is_there_after_a_stop_with_no_warning() {
         .filter(|i| i["class"] == "archive").count(), 3);
     let own = ask(&mut again, &server, "key-package-fetch", json!({"target": alice.identity.did()})).await;
     assert_eq!(own["key_packages"], json!(["AAAA"]), "{own}");
+}
+
+/// A first-contact envelope of `d` for `to`.
+fn introduction(d: &Dev, to: &str) -> (String, String) {
+    let (now, id) = (now_s(), wire::new_id(now_s()));
+    let p = json!({"dsip": wire::version_block(), "type": "introduction", "id": id, "from": d.identity.did(), "to": to, "issued_at": now,
+        "expires_at": now + 86_400, "identity": {"display_name": "Someone"}, "purpose": "hello"});
+    let e = dsip_core::envelope::sign_bytes(&dsip_core::envelope::encode_payload(&p), &d.key, &d.key.kid(), vec![d.delegation.clone()]);
+    (id, format!("{}.{}.{}", e.protected, e.payload, e.signature))
+}
+
+#[tokio::test]
+async fn what_a_full_disk_does_not_take_is_refused_and_taken_when_it_is_said_again() {
+    let d = dir("full");
+    let cfg = |state: PathBuf| {
+        let mut c = MailboxConfig::new(state, "https://mailbox.invalid/blobs".into());
+        // a sender has one introduction an hour, and an inbox holds one
+        (c.serve_any, c.intro_limit, c.inbox_cap) = (Some(2), 1, 1);
+        c
+    };
+    let server = MailboxServer::open(cfg(d.clone())).unwrap();
+    let (bob_id, lost) = (KeyPair::generate(), KeyPair::generate());
+    let mut bob = try_dev(&server, &bob_id, KeyPair::generate(), 1 << 20).await.expect("bound");
+    let _lost = try_dev(&server, &bob_id, lost.clone(), 1 << 20).await.expect("bound");
+    let (mut first, mut second) = (dev(&server).await, dev(&server).await);
+    let me = bob_id.did();
+    let packages = |p: &str| json!({"subject": me, "key_packages": [p], "last_resort": format!("{p}{p}")});
+    assert_eq!(said(&ask(&mut bob, &server, "key-packages", packages("AAAA")).await), "accepted");
+    let (held, envelope) = introduction(&first, &me);
+    assert_eq!(said(&ask(&mut first, &server, "deposit", json!({"class": "introduction", "recipient": me, "envelope": envelope})).await), "accepted");
+
+    let disk = rusqlite::Connection::open(d.join("mailbox.sqlite")).unwrap();
+    disk.execute_batch("CREATE TRIGGER full_parts BEFORE INSERT ON parts BEGIN SELECT RAISE(FAIL, 'full'); END;
+                        CREATE TRIGGER full_items BEFORE INSERT ON items BEGIN SELECT RAISE(FAIL, 'full'); END;").unwrap();
+    let archive = |n: i64| json!({"group": "R1JP", "class": "archive", "akid": "01K0000000000000000000000A", "ref_group": "R1JP", "ref_seq": n, "archive": "AAAA"});
+    let rev = dsip_core::delegation::revocation_payload(json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []}),
+        &wire::new_id(now_s()), &me, &lost.did(), now_s() + 86_400, "device-lost", now_s());
+    let rev = sign(&rev, &bob_id, &bob_id.kid());
+    let config = json!({"subject": me, "groups": [{"group": "R1JP", "state": "joined", "hub": server.did()}],
+        "revoked_delegations": [format!("{}.{}.{}", rev.protected, rev.payload, rev.signature)]});
+    let (new, envelope) = introduction(&second, &me);
+    let asked = json!({"class": "introduction", "recipient": me, "envelope": envelope});
+    // one for somebody who is not served here is answered no other way, and takes nothing of her one an hour either
+    let nobody = KeyPair::generate().did();
+    let (_, other) = introduction(&second, &nobody);
+    let other = ask(&mut second, &server, "deposit", json!({"class": "introduction", "recipient": nobody, "envelope": other})).await;
+    assert_eq!(said(&other), "mailbox.quota-exceeded", "{other}");
+    for n in 0..2 {
+        for a in [
+            ask(&mut second, &server, "deposit", asked.clone()).await,
+            ask(&mut bob, &server, "deposit", archive(1)).await,
+            ask(&mut bob, &server, "key-packages", packages("BBBB")).await,
+            ask(&mut bob, &server, "mailbox-config", config.clone()).await,
+        ] {
+            assert_eq!(said(&a), "mailbox.quota-exceeded", "{n}: {a}");
+            assert!(a["retry_after"].as_i64().unwrap() > 0, "{a}");
+        }
+    }
+    let envelopes = |a: &Value| -> Vec<String> {
+        let of = |c: &str| {
+            let p: Value = serde_json::from_slice(&dsip_core::b64::decode(c.split('.').nth(1).unwrap()).unwrap()).unwrap();
+            p["id"].as_str().unwrap().to_string()
+        };
+        a["items"].as_array().unwrap().iter().map(|i| i["envelope"].as_str().map_or(i["class"].to_string(), of)).collect()
+    };
+    let all = json!({"since": null});
+    assert_eq!(envelopes(&ask(&mut bob, &server, "sync", all.clone()).await), [held], "what was held is, and whole");
+    // the revocation holds, whatever the disk says
+    assert!(try_dev(&server, &bob_id, lost.clone(), 1 << 20).await.is_err());
+
+    disk.execute_batch("DROP TRIGGER full_parts; DROP TRIGGER full_items;").unwrap();
+    for a in [
+        ask(&mut second, &server, "deposit", asked).await,
+        ask(&mut bob, &server, "deposit", archive(1)).await,
+        ask(&mut bob, &server, "key-packages", packages("BBBB")).await,
+        ask(&mut bob, &server, "mailbox-config", config).await,
+    ] {
+        assert_eq!(said(&a), "accepted", "{a}");
+    }
+    // and all of it is there after a stop with no warning
+    let copy = dir("full-copy");
+    std::fs::create_dir_all(copy.join("blobs")).unwrap();
+    for f in std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+    }
+    let again = MailboxServer::open(cfg(copy)).unwrap();
+    assert!(try_dev(&again, &bob_id, lost, 1 << 20).await.is_err());
+    let mut bob = try_dev(&again, &bob_id, KeyPair::generate(), 1 << 20).await.expect("bound");
+    assert_eq!(envelopes(&ask(&mut bob, &again, "sync", all).await), [new, "\"archive\"".into()]);
+    for (one, last) in [(json!(["AAAA"]), Value::Null), (json!(["BBBB"]), Value::Null), (json!([]), json!("BBBBBBBB"))] {
+        let served = ask(&mut bob, &again, "key-package-fetch", json!({"target": me})).await;
+        assert_eq!((&served["key_packages"], &served["last_resort"]), (&one, &last));
+    }
 }

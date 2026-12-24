@@ -137,6 +137,15 @@ impl Item {
 /// The number a device's last-resort KeyPackage is kept under; its one-time ones count from 0.
 const LAST_RESORT: i64 = -1;
 
+/// What an upload of KeyPackages added ([`Store::add_key_packages`]).
+#[derive(Debug)]
+pub struct Added {
+    /// The number of the first one-time KeyPackage.
+    from: i64,
+    /// With a new last-resort one, the one it took the place of.
+    last: Option<Option<String>>,
+}
+
 /// Cursor → item, plus the KeyPackage bytes the directory serves (M§5.5).
 #[derive(Debug, Default)]
 pub struct Store {
@@ -216,14 +225,24 @@ impl Store {
         self.key_packages.range((device.to_string(), LAST_RESORT)..=(device.to_string(), i64::MAX))
     }
 
-    /// Add uploaded KeyPackages for a device.
-    pub fn add_key_packages(&mut self, device: &str, packages: Vec<String>, last_resort: Option<String>) {
+    /// Add uploaded KeyPackages for a device. Returns what [`Store::take_back_key_packages`] needs.
+    pub fn add_key_packages(&mut self, device: &str, packages: Vec<String>, last_resort: Option<String>) -> Added {
         let next = self.of(device).next_back().map_or(0, |((_, n), _)| n + 1);
         for (n, bytes) in packages.into_iter().enumerate() {
             self.key_packages.insert((device.to_string(), next + n as i64), bytes);
         }
-        if let Some(lr) = last_resort {
-            self.key_packages.insert((device.to_string(), LAST_RESORT), lr);
+        let last = last_resort.map(|lr| self.key_packages.insert((device.to_string(), LAST_RESORT), lr));
+        Added { from: next, last }
+    }
+
+    /// The upload that `added` is of did not happen: the device has the KeyPackages it had.
+    pub fn take_back_key_packages(&mut self, device: &str, added: Added) {
+        self.key_packages.retain(|(d, n), _| d != device || *n < added.from);
+        let key = (device.to_string(), LAST_RESORT);
+        match added.last {
+            None => {}
+            Some(Some(before)) => drop(self.key_packages.insert(key, before)),
+            Some(None) => drop(self.key_packages.remove(&key)),
         }
     }
 
@@ -257,6 +276,15 @@ mod tests {
         assert_eq!(s.key_package_changes().filter(|(_, v)| v.is_none()).count(), 3);
         assert_eq!((s.take_key_package("d", "last-resort"), s.take_key_package("e", "last-resort")), (Some("last".into()), None));
         assert_eq!(s.key_package_bytes("d"), 4);
+        // an upload taken back leaves what was there
+        for (packages, last) in [(vec!["n".to_string()], Some("other".to_string())), (vec!["n".into()], None)] {
+            let added = s.add_key_packages("d", packages.clone(), last.clone());
+            s.take_back_key_packages("d", added);
+            let added = s.add_key_packages("f", packages, last);
+            s.take_back_key_packages("f", added);
+        }
+        assert_eq!((s.key_package_bytes("d"), s.key_package_bytes("f")), (4, 0));
+        assert_eq!(s.take_key_package("d", "last-resort"), Some("last".into()));
         s.drop_key_packages("d");
         assert_eq!((s.key_package_bytes("d"), s.key_package_bytes("e")), (0, 1));
     }

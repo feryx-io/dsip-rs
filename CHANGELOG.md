@@ -45,13 +45,19 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `max_devices_per_identity` (256), `send_queue_bytes` (32 MiB). TLS, the upgrade and the `hello` each have the time a
     `hello` has, and a write 90 s. A connection to another mailbox is closed after a minute with nothing on it.
   - A frame is saved as what it changed, not as the whole service, and frames are verified and blobs read and written with
-    the service unlocked. As before, a change is on disk before it is answered.
+    the service unlocked.
+  - A change is on disk before it is answered `accepted`. An introduction, a grant, a `mailbox-config` and KeyPackages were
+    accepted before even when the disk took nothing; they are refused then, as a deposit is, with `mailbox.quota-exceeded`
+    and `retry_after`. What the refused configuration said stays in force, a revocation too.
+  - A welcome for a group its recipient has already no longer changes where that group's hub is; a hub's new address comes
+    from the owner's devices.
   - `/status`: `limits`, `connections.open`, `refused`, `cut_off`, `waiting_bytes`, `storage.blob_disk_bytes`,
     `hubs.fanout_bytes`. `/metrics`: `dsip_mailbox_blob_disk_bytes`, `_fanout_bytes`, `_connections`, `_send_queue_bytes`,
     `_connections_refused_total`, `_cut_off_total`.
   - Library: `MailboxConfig` has the keys above; `Error::LimitReached`, `NotRead`, `NotAnswered`. `limits` and the held
     revocations moved from `dsip-relay` to `dsip-transport` (`dsip_relay::limits` is still there);
-    `Connection::connect_to`. `dsip-messaging`: `Hub::{checkpoint, roll_back, has_ordered, is_member}`.
+    `Connection::connect_to`. `dsip-messaging`: `Hub::{checkpoint, roll_back, has_ordered, is_member}`,
+    `Mailbox::uncount`.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.

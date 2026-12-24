@@ -2158,6 +2158,27 @@ impl Service {
         }
     }
 
+    /// The hub endpoint a welcome that `owner` accepted names: taken when the group is registered with that hub and none is
+    /// known for it.
+    ///
+    /// Spec: M§6.6, M§7.4. Impl: whoever may add the owner to a group can send a welcome for one it is in already, so a
+    /// welcome changes no endpoint. A new hub, or a new address of the same one, comes from the owner's devices, which have
+    /// it from the group itself (`mailbox-config`).
+    fn set_hub_ref_of_welcome(&mut self, owner: &str, group: &str, hub: &Value) {
+        let registered = self.owned.get(owner).and_then(|o| o.mailbox.hub_of(group));
+        let known = self.hub_refs.get(owner).and_then(|of| of.get(group)).and_then(|h| h["did"].as_str());
+        if registered.is_some() && hub["did"].as_str() == registered && known != registered {
+            self.set_hub_ref(owner, group, hub.clone());
+        }
+    }
+
+    /// `device`'s message `id` is refused, since what it changed could not be saved; it may be sent again (M§9.3).
+    fn not_saved(&self, device: &str, id: &str, now: i64) -> Out {
+        tracing::warn!("refusing {id} of {device}: what it changes could not be saved");
+        let fields = json!({"reason": "mailbox.quota-exceeded", "in_reply_to": id, "retry_after": SAVE_RETRY_AFTER_S});
+        Out::Device(device.to_string(), wire::message(&self.key, "error", device, now, wire::TTL_S, fields))
+    }
+
     /// The hub endpoints `owner` registered: `group`'s is `hub` from now on. Those of groups it left go.
     fn set_hub_ref(&mut self, owner: &str, group: &str, hub: Value) {
         let Some(o) = self.owned.get(owner) else { return };
@@ -2275,7 +2296,18 @@ async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, boun
     // §7.4 "Presented alongside" (2.0, spec-gap 232): what the frame's header presented, it was verified with
     st.keep_presented(&inb.verified.revocations, inb.identity(), now);
     st.stats.frame_in(inb.payload()["type"].as_str().unwrap_or(""));
-    let outs = dispatch(service, &mut st, &inb, &frame, sender, bound_identity, identity.clone(), &resolver, now);
+    let mut outs = dispatch(service, &mut st, &inb, &frame, sender, bound_identity, identity.clone(), &resolver, now);
+    if inb.msg_type() == "mailbox-config" && !st.persist() {
+        // Impl: what it said stays in force, a revocation above all, and is written with the next save that succeeds. Said
+        // again it changes nothing more, and is accepted once it is written
+        let id = inb.payload()["id"].as_str().unwrap_or("");
+        let accepts = |e: &Envelope| wire::payload_of(e).is_some_and(|p| p["type"] == "accepted" && p["in_reply_to"] == id);
+        for out in &mut outs {
+            if matches!(out, Out::Device(to, e) if *to == signer && accepts(e)) {
+                *out = st.not_saved(&signer, id, now);
+            }
+        }
+    }
     let sha = inb.payload()["ratchet_tree_blob"]["sha256"].as_str().filter(|s| is_sha256(s));
     if let Some(sha) = sha {
         st.trees.remove(sha); // one fetched for this deposit, if its dispatch did not come to use it
@@ -2439,6 +2471,7 @@ fn dispatch(
                     let fields = json!({"reason": "transport.rate-limited", "in_reply_to": id, "retry_after": wait});
                     return vec![Out::Device(device.clone(), wire::message(&st.key, "error", &device, now, wire::TTL_S, fields))];
                 }
+                let before = st.owned.get(&to).map(|o| Mailbox::clone(&o.mailbox));
                 let gate = if solicited { vec![] } else { st.count_first_contact(&event) };
                 let mut emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
@@ -2453,7 +2486,7 @@ fn dispatch(
                         _ => {}
                     }
                 }
-                st.absorb(&to, &emissions, item, answers);
+                emissions = st.commit_first_contact(&to, &sender, !solicited, before, emissions, item, answers);
                 // Spec: M§14.1 (2.0, spec-gap 240) — "the `accepted` that answers a first-contact deposit carries no
                 // `cursor`, whether or not the deposit is held: a cursor would tell the two apart, and counts what the
                 // owner receives". The machine's emission has one, for what is held.
@@ -2488,7 +2521,7 @@ fn dispatch(
                 }
                 let emissions = st.commit(&recipient, before, emissions, item);
                 if emissions.iter().any(|e| e.get("accepted").is_some()) {
-                    st.set_hub_ref(&recipient, &group, p["hub"].clone());
+                    st.set_hub_ref_of_welcome(&recipient, &group, &p["hub"]);
                 }
                 return st.mailbox_out(&recipient, emissions, now);
             }
@@ -2585,10 +2618,20 @@ fn dispatch(
             }
             let had = st.owned.get(&identity).map_or(0, |o| o.mailbox.one_time_key_packages(&device));
             let event = json!({"kp_upload": {"id": id, "device": device, "count": count, "last_resort": last.is_some()}});
+            let before = st.owned.get(&identity).map(|o| Mailbox::clone(&o.mailbox));
             let emissions = st.step(&identity, &event);
+            let mut added = None;
             if let Some(o) = st.owned.get_mut(&identity).filter(|_| emissions.iter().any(|e| e.get("accepted").is_some())) {
                 let counted = o.mailbox.one_time_key_packages(&device).saturating_sub(had);
-                o.store.add_key_packages(&device, packages.into_iter().take(counted).collect(), last);
+                added = Some(o.store.add_key_packages(&device, packages.into_iter().take(counted).collect(), last));
+            }
+            if let Some(added) = added.filter(|_| !st.persist()) {
+                // undone, not kept: the device sends the same ones again, and none of them may be handed out twice (M§5.5)
+                if let (Some(o), Some(before)) = (st.owned.get_mut(&identity), before) {
+                    *o.mailbox = before;
+                    o.store.take_back_key_packages(&device, added);
+                }
+                return vec![st.not_saved(&device, &id, now)];
             }
             st.mailbox_out(&identity, emissions, now)
         }

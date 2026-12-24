@@ -168,3 +168,31 @@ async fn a_copy_waits_on_while_the_certificates_cannot_be_read() {
     assert!((*attempt, *at > now_s()) == (2, true));
     assert_eq!(st.blobs.used("did:web:a.example"), 0);
 }
+
+#[tokio::test]
+async fn a_blob_its_other_holder_lets_go_of_during_an_upload_is_not_said_to_be_here() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let server = open("blob", |_| {});
+    let (d, bytes) = (Dev::new(), [7; 1_000]);
+    let (alice, sha) = (d.identity.did(), hex_sha256(&bytes));
+    {
+        let mut st = server.service.lock().await;
+        st.ensure_owner(&alice);
+        std::fs::write(st.blobs.path(&sha), bytes).unwrap();
+        st.blobs.hold(&sha, 1_000, "did:web:b.example");
+    }
+    let auth = d.message(&server, "blob-put", json!({"sha256": sha, "size": bytes.len()}));
+    let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+    let s = server.clone();
+    tokio::spawn(async move { s.accept(theirs).await.map_err(|e| e.to_string()) });
+    let head = format!("PUT /blobs/{sha} HTTP/1.1\r\nHost: m\r\nAuthorization: DSIP {}.{}.{}\r\nContent-Length: 1000\r\n\r\n",
+        auth.protected, auth.payload, auth.signature);
+    ours.write_all(head.as_bytes()).await.unwrap();
+    once(&server, |st| st.blobs.used(&alice) > 0, |st| assert!(st.blobs.let_go(&sha, "did:web:b.example"))).await;
+    ours.write_all(&bytes).await.unwrap();
+    let mut said = String::new();
+    let _ = ours.read_to_string(&mut said).await;
+    let st = server.service.lock().await;
+    assert_eq!((st.blobs.has(&sha), st.blobs.path(&sha).exists()), (false, false), "{said}");
+    assert!(said.starts_with("HTTP/1.1 507"), "{said}");
+}

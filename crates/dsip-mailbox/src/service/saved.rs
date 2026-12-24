@@ -47,6 +47,13 @@ fn text_of(e: &Envelope) -> String {
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
 
+/// What answers a deposit that was accepted, and undone since it could not be saved.
+fn undone(acc: &Value) -> Vec<Value> {
+    tracing::warn!("refusing deposit {}: its state could not be saved", acc["in_reply_to"]);
+    vec![json!({"error": {"to": acc["to"], "in_reply_to": acc["in_reply_to"], "reason": "mailbox.quota-exceeded",
+        "retry_after": SAVE_RETRY_AFTER_S}})]
+}
+
 impl Service {
     /// Save what changed (spec-gap 59). A failed write is logged, not fatal: the in-memory state is still correct, and
     /// what changed is written with the next change.
@@ -80,6 +87,7 @@ impl Service {
         if drop_box.changed() || (later && drop_box.unsaved()) {
             parts.push(("drop_box".into(), Some(drop_box.full_state())));
         }
+        let mut dropped_payloads = vec![];
         // each item is a row, written when stored and deleted when its machine drops it (queue-mode deletion, retention,
         // expiry), its payload with it; the owner's document keeps the rest of the machine
         for (id, o) in owned.iter_mut() {
@@ -92,7 +100,7 @@ impl Service {
             let (stored, dropped) = o.mailbox.changes();
             let (stored, dropped) = (stored.to_vec(), dropped.to_vec());
             for c in dropped {
-                o.store.remove(&c);
+                dropped_payloads.push((id.clone(), c.clone()));
                 save.rows.push(Row::Delete { owner: id.clone(), cursor: c });
             }
             for c in stored {
@@ -156,6 +164,12 @@ impl Service {
                     self.unsaved_seen = save.seen;
                     return false;
                 }
+            }
+        }
+        // not before: a deposit whose save fails is undone, and then what it displaced is held as it was
+        for (id, c) in dropped_payloads {
+            if let Some(o) = self.owned.get_mut(&id) {
+                o.store.remove(&c);
             }
         }
         if later {
@@ -227,9 +241,40 @@ impl Service {
                 o.store.remove(c);
             }
         }
-        tracing::warn!("refusing deposit {}: its state could not be saved", acc["in_reply_to"]);
-        vec![json!({"error": {"to": acc["to"], "in_reply_to": acc["in_reply_to"], "reason": "mailbox.quota-exceeded",
-            "retry_after": SAVE_RETRY_AFTER_S}})]
+        undone(&acc)
+    }
+
+    /// [`Service::commit`] for a first-contact deposit from `sender` for `owner`: held or not, it is answered `accepted` only
+    /// when what it changed is written, else undone. `counted`: against the sender's budget, which it then does not take.
+    ///
+    /// Spec: M§9; M§14.1 (2.0, spec-gap 240). Impl: one for an identity not served here is refused like the others when
+    /// its count cannot be written, so that a disk that takes nothing does not tell the two apart.
+    #[allow(clippy::too_many_arguments)] // the step, and what undoes it
+    pub(super) fn commit_first_contact(
+        &mut self,
+        owner: &str,
+        sender: &str,
+        counted: bool,
+        before: Option<Mailbox>,
+        emissions: Vec<Value>,
+        item: Item,
+        answers: bool,
+    ) -> Vec<Value> {
+        self.absorb(owner, &emissions, item, answers);
+        let Some(acc) = emissions.iter().find_map(|e| e.get("accepted")).cloned() else { return emissions };
+        if self.persist() {
+            return emissions;
+        }
+        if let (Some(o), Some(before)) = (self.owned.get_mut(owner), before) {
+            *o.mailbox = before;
+            if let Some(c) = acc["cursor"].as_str() {
+                o.store.remove(c);
+            }
+        }
+        if counted {
+            self.drop_box.uncount(sender);
+        }
+        undone(&acc)
     }
 
     /// Reload what [`Service::persist`] saved: the database, or on the first start after an upgrade the state file

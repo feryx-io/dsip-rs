@@ -982,6 +982,13 @@ impl Mailbox {
         self.intro_log.len()
     }
 
+    /// The latest first-contact deposit counted for `sender_identity` was not taken after all: the host could not save it.
+    pub fn uncount(&mut self, sender_identity: &str) {
+        if let Some(log) = self.intro_log.get_mut(&format!("sender:{}", issuer(sender_identity))) {
+            log.pop();
+        }
+    }
+
     fn config(&mut self, e: &Value) -> Vec<Value> {
         if let Some(mode) = e.get("mode") {
             let m = mode.as_str().unwrap_or("");

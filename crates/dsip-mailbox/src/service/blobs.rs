@@ -185,6 +185,12 @@ impl Blobs {
         }
     }
 
+    /// Have the file of `sha`: it is here, or `written` becomes it.
+    fn take(&self, sha: &str, written: Option<Partial>) -> bool {
+        let keep = |p: Partial| p.keep(&self.path(sha)).map_err(|e| tracing::warn!("keeping blob {sha}: {e}")).is_ok();
+        self.has(sha) || written.is_some_and(keep)
+    }
+
     /// `sha` is no longer held for `owner`; with the last hold goes the file. Whether it went.
     pub(super) fn let_go(&mut self, sha: &str, owner: &str) -> bool {
         let sha = sha.to_string();
@@ -258,14 +264,16 @@ impl Partial {
         Ok((Partial(path), file))
     }
 
-    /// Make it the blob at `to`, on the disk before this returns.
-    async fn keep(self, file: std::fs::File, to: PathBuf) -> std::io::Result<()> {
-        let done = tokio::task::spawn_blocking(move || {
-            file.sync_all()?;
-            std::fs::rename(&self.0, &to)?;
-            to.parent().map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
-        });
-        done.await.map_err(std::io::Error::other)?
+    /// It is whole: `file`, its contents, is on the disk before this returns.
+    async fn whole(self, file: std::fs::File) -> std::io::Result<Partial> {
+        tokio::task::spawn_blocking(move || file.sync_all().map(|()| self)).await.map_err(std::io::Error::other)?
+    }
+
+    /// Make it the blob at `to`, on the disk before this returns. Done with the service locked, in one step with saying whose
+    /// the blob is: until then another that lets go of the same blob would take the file away.
+    fn keep(self, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, to)?;
+        to.parent().map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
     }
 }
 
@@ -438,6 +446,7 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<S>, sha: 
     };
     let pre = ask(authorization["payload"]["size"].clone(), authorization["payload"]["sha256"].clone());
     let identity = authorization["identity"].as_str().unwrap_or("").to_string();
+    let mut written = None;
     let verdict = if pre["status"].as_i64().is_some_and(|s| s >= 400) {
         pre
     } else {
@@ -456,8 +465,7 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<S>, sha: 
         }
         let v = ask(json!(size), json!(hex(&hash.finalize())));
         if v["status"] == 201 {
-            partial.keep(file, dir.join(&sha)).await?;
-            tracing::info!("stored blob {sha} ({size} bytes) for {identity}");
+            written = Some(partial.whole(file).await?);
         }
         v
     };
@@ -468,7 +476,10 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<S>, sha: 
     if verdict.get("accepted").is_some() {
         // spec-gap 130: whose blob it is, so a release deletes it
         drop(room);
-        if st.serves(&identity) {
+        // Impl: not when the identity was released meanwhile, nor when the blob was here before the body came and has gone
+        // since: it is uploaded again
+        saved = st.serves(&identity) && st.blobs.take(&sha, written);
+        if saved {
             let size = authorization["payload"]["size"].as_i64().unwrap_or(0);
             let new = !st.blobs.has_for(&sha, &identity);
             st.blobs.hold(&sha, size, &identity);
@@ -477,11 +488,8 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<S>, sha: 
                 st.blobs.let_go(&sha, &identity);
             }
             st.requota(&identity);
-        } else {
-            // released meanwhile: nothing is kept for it
-            saved = false;
-            if !st.blobs.has(&sha) {
-                let _ = std::fs::remove_file(st.blobs.path(&sha));
+            if saved && verdict["status"] == 201 {
+                tracing::info!("stored blob {sha} ({size} bytes) for {identity}");
             }
         }
     }
@@ -576,25 +584,29 @@ pub(super) async fn replicate_blob(service: Arc<Mutex<Service>>, owner: String, 
         None => json!({"status": 0}),
     };
     let d = dsip_messaging::mailbox::blob_replicate(&json!({"entry": entry, "fetched": f, "attempt": attempt}));
-    let mut kept = false;
-    if let (Some("store"), Some(body)) = (d["action"].as_str(), &fetched) {
-        let written = Partial::new(&dir).and_then(|(p, mut file)| file.write_all(body).map(|()| (p, file)));
-        kept = match written {
-            Ok((p, file)) => p.keep(file, dir.join(&sha)).await.is_ok(),
-            Err(_) => false,
+    let store = d["action"] == "store";
+    let mut written = None;
+    if let Some(body) = fetched.as_ref().filter(|_| store) {
+        written = match Partial::new(&dir).and_then(|(p, mut file)| file.write_all(body).map(|()| (p, file))) {
+            Ok((p, file)) => p.whole(file).await.ok(),
+            Err(_) => None,
         };
     }
     let mut st = service.lock().await;
     st.blobs.copying.remove(&copy);
     st.replicate_later.remove(&copy);
     drop(room);
-    if kept {
+    if store {
         // spec-gap 130: replicated for this owner, deleted with it
-        if st.owned.get(&owner).is_some_and(|o| o.store.names_blob(&sha)) {
+        if !st.owned.get(&owner).is_some_and(|o| o.store.names_blob(&sha)) {
+            tracing::info!("not replicating {uri}: no item names it any more");
+        } else if st.blobs.take(&sha, written) {
             st.blobs.hold(&sha, size, &owner);
             tracing::info!("replicated blob {sha} ({size} bytes) from {uri}");
-        } else if !st.blobs.has(&sha) {
-            let _ = std::fs::remove_file(st.blobs.path(&sha)); // nobody's any more
+        } else {
+            // the disk did not take it: not the host's doing
+            st.copy_later(&owner, &entry, attempt, RETRY_MAX_S);
+            tracing::info!("not replicating {uri} now: it could not be written (again in {RETRY_MAX_S}s)");
         }
     } else if waited {
         // no place in time: not an attempt, the host was not asked
