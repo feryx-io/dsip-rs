@@ -266,13 +266,15 @@ async fn a_relay_judges_the_text_it_received() {
     let introduction = || {
         let id = Ulid::generate().to_string();
         let p = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "introduction", "id": id, "from": device.did(), "to": to,
-                       "purpose": "hello", "issued_at": now, "expires_at": now + 600});
+                       "identity": {"display_name": "Alice", "claims": []}, "purpose": "hello", "issued_at": now, "expires_at": now + 600});
         (id, sign_bytes(&serde_json::to_vec(&p).unwrap(), &device, &device.kid(), vec![delegation(7, 3_600)]))
     };
     let (_, env) = introduction();
     for twice in [format!(r#"{{"payload":"e30",{}"#, &env.frame()[1..]), format!(r#"{{"p\u0061yload":"e30",{}"#, &env.frame()[1..]),
                   format!(r#"{{"payload":"{}",{}"#, env.payload, &env.frame()[1..])] {
         alice.send(WsMessage::Text(twice.into())).await.unwrap();
+        let refused = next(&mut alice, SOON).await.unwrap();
+        assert_eq!((refused["type"].as_str(), refused["detail"].as_str()), (Some("error"), Some("envelope-shape")), "{refused}");
     }
     assert_eq!(next(&mut bob, A_WHILE).await, Err("nothing"));
 
@@ -280,6 +282,8 @@ async fn a_relay_judges_the_text_it_received() {
     let spaced = |env: &Envelope, size: usize| env.frame().replacen(',', &format!(",{}", " ".repeat(size - env.frame().len())), 1);
     let (_, over) = introduction();
     alice.send(WsMessage::Text(spaced(&over, cap + 1).into())).await.unwrap();
+    let refused = next(&mut alice, SOON).await.unwrap();
+    assert_eq!((refused["type"].as_str(), refused["detail"].as_str()), (Some("error"), Some("introduction-too-large")), "{refused}");
     assert_eq!(next(&mut bob, A_WHILE).await, Err("nothing"));
     let (id, at) = introduction();
     alice.send(WsMessage::Text(spaced(&at, cap).into())).await.unwrap();
