@@ -23,11 +23,13 @@ pub mod error;
 pub mod files;
 pub mod hints;
 pub mod identity;
+pub mod limits;
 pub mod liveness;
 #[cfg(feature = "cli")]
 pub mod logging;
 pub mod outbound;
 pub mod resolver;
+pub mod revocations;
 #[cfg(feature = "cli")]
 pub mod shutdown;
 pub mod status;
