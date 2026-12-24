@@ -260,6 +260,7 @@ impl RelayServer {
             }
         });
         let offline_retention = if kept.is_some() { cfg.offline_retention } else { 0 };
+        authority.offline_retention = offline_retention; // §9.3, §13.3: one window for the relay and its authority (spec-gap 249)
         let mut tracker = Relay::with_retention(now, offline_retention);
         let mut frames = HashMap::new();
         let (mut seen, mut intro_log, mut intro_inbox) = (SeenIds::starting_at(now), HashMap::new(), HashMap::new());
@@ -271,16 +272,18 @@ impl RelayServer {
             Some((store, held)) => {
                 let n: usize = held.inbox.values().map(Vec::len).sum();
                 tracing::info!("queue store: {n} envelopes held for {} recipients, {} recipients known", held.inbox.len(), held.known.len());
-                // §9.3 (spec-gap 149 (a)): a target the authority has seen stays one across a restart, as the
-                // recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
+                // §9.3 (2.0, spec-gap 249): a target the authority has seen stays one across a restart, for the window
+                // its recipient stays known (§13.3). Without this a watcher its grant admits (P§6) is refused
                 // `policy.blocked`, as for a target that does not exist, until a device of the target binds again.
-                for k in &held.known {
+                let known = ended_at_the_stop(held.known, held.running, now);
+                for k in &known {
                     if let Some(identity) = &k.identity {
                         authority.learn_identity(&k.who, identity);
                     }
                 }
-                last_seen = held.known.iter().filter(|k| k.identity.is_some()).map(|k| (k.who.clone(), now)).collect();
-                tracker.restore(held.inbox, ended_at_the_stop(held.known, held.running, now));
+                authority.restore_seen(known.iter().filter_map(|k| Some((k.identity.as_ref().unwrap_or(&k.who).clone(), k.last_bound?))));
+                last_seen = known.iter().filter(|k| k.identity.is_some()).map(|k| (k.who.clone(), now)).collect();
+                tracker.restore(held.inbox, known);
                 let mut held_frames = held.frames;
                 for q in tracker.inbox.values().flatten() {
                     if let Some((frame, _)) = held_frames.remove(&q.message.id) {
@@ -1477,9 +1480,8 @@ impl State {
     /// identity of a device that is not known here any more a day after it was last bound.
     ///
     /// Spec: none (infrastructure).
-    /// Impl: §9.3 asks whether a target is one the authority has seen, and leaves open for how long it remembers. After
-    /// that day a `subscribe` to either is answered as for one that never was (`policy.blocked`), as after a restart of a
-    /// relay that had forgotten it.
+    /// Impl: which targets the authority has seen, and for how long, is §9.3's (2.0, spec-gap 249) and the authority's own
+    /// to forget; the day here is only for whom a device acted for.
     fn forget(&mut self, now: i64) {
         let tracker = &self.tracker;
         self.revocations.forget_ended(now); // §12.9

@@ -484,7 +484,7 @@ async fn whom_a_device_acted_for_is_forgotten_a_day_after_the_relay_has() {
     let mut st = relay.state.lock().await;
     let (now, device) = (now_s(), bob.device.did());
     st.forget(now);
-    assert!(st.last_seen.contains_key(&device), "for a day it is a target this relay has seen (§9.3)");
+    assert!(st.last_seen.contains_key(&device), "for a day it is known whom it acted for");
     st.last_seen.insert(device.clone(), now - KEPT_AFTER_S - 1);
     st.tracker.devices.remove(&device);
     st.forget(now);
