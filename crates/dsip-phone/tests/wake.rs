@@ -2,7 +2,7 @@
 //! relay, asleep, then woken for a call with a hint it opens; a registration the relay refuses, one removed, and a
 //! relay that wakes no one.
 //!
-//! Spec: W§3, W§4.2, W§4.4, W§5.1, W§6.
+//! Spec: W§3, W§4.2, W§4.4, W§5.1, W§5.3 (`wake-revoke`), W§6.
 
 use std::time::Duration;
 
@@ -18,12 +18,17 @@ async fn phone(net: &Network, name: &str) -> Phone {
 
 /// Enrol `token` at the gateway and register `bob` with his relay; the relay's answer and the seal secret.
 async fn register(gw: &PushGateway, net: &Network, bob: &Phone, token: &str) -> (Answer, [u8; 32]) {
+    register_for(gw, net, bob, token, None).await
+}
+
+/// [`register`], to be woken for `callers` (W§4.2).
+async fn register_for(gw: &PushGateway, net: &Network, bob: &Phone, token: &str, callers: Option<&str>) -> (Answer, [u8; 32]) {
     let wake_key = KeyPair::generate();
     let handle = enrol(&gw.client, &gw.did, &wake_key, "fcm", push::APP, token, None).await.expect("enrolled");
     assert_eq!(bob.relay_did(), net.relay().did());
     let reg = dsip_wake::registration(&wake_key, bob.relay_did(), &gw.did, &handle, dsip_transport::now_s());
     let (secret, public) = dsip_wake::seal_keys();
-    (bob.wake_register(reg, Some(public), None).await.expect("an answer"), secret)
+    (bob.wake_register(reg, Some(public), None, callers.map(String::from)).await.expect("an answer"), secret)
 }
 
 /// The pushes, once there are `n`.
@@ -64,6 +69,45 @@ async fn a_registered_phone_asleep_is_woken_for_a_call_with_a_hint_it_opens() {
     assert_eq!(hint, json!({"from": alice.device(), "on_behalf_of": alice.identity()}));
 }
 
+/// W§5.1 "Whose call" (2.0, spec-gap 242), through the phones' own API: Alice's phone presents the grant it holds with
+/// every call it places, so Bob's, registered `callers: granted`, is woken for her and not for Carol.
+#[tokio::test]
+async fn a_phone_registered_for_granted_callers_sleeps_through_the_others() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    let alice = net.identity("Alice");
+    let alice_dir = alice.dir.clone();
+    let alice = Phone::builder().identity(alice).relay(net.url()).dialer(net.dialer()).build().await.expect("phone");
+    let (bob, carol) = (phone(&net, "Bob").await, phone(&net, "Carol").await);
+    let request = dsip_phone::GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(),
+        requester: alice.identity().into(),
+        scope: vec!["dsip.invite".into()],
+        valid_until: dsip_transport::now_s() + 86_400,
+        profile: None,
+    };
+    let grant = bob.grant_request(request).await.unwrap().expect("a grant");
+    assert!(alice.hold_grant(&grant).await.unwrap());
+    let (answer, _) = register_for(&gw, &net, &bob, "fcm-token-bob", Some(dsip_wake::CALLERS_GRANTED)).await;
+    assert_eq!(answer, Answer::Accepted { handle: None });
+    let bob_identity = bob.identity().to_string();
+    bob.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let hers = carol.call(&bob_identity).await.expect("placed");
+    let call = alice.call(&bob_identity).await.expect("placed");
+    pushes(&gw, 1).await;
+    // the same identity's phone, told to omit the signed grant: Bob sleeps through its call, which is held for him
+    alice.close().await.unwrap();
+    let alice = Phone::builder().identity(dsip_phone::Identity::load(&alice_dir).unwrap()).relay(net.url()).dialer(net.dialer())
+        .grant_claims(dsip_phone::GrantClaims::Omitted).build().await.expect("phone");
+    let quiet = alice.call(&bob_identity).await.expect("placed");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(quiet.state(), dsip_phone::CallState::Calling, "held, and its caller told nothing");
+    let woken: Vec<Value> = gw.recorder.pushes().iter().map(|p| p["data"]["dsip-wake"]["session"].clone()).collect();
+    assert_eq!(woken, vec![json!(call.session())], "Carol's is {}", hers.session());
+}
+
 #[tokio::test]
 async fn a_registration_naming_another_waker_is_refused() {
     let gw = PushGateway::start().await;
@@ -72,7 +116,7 @@ async fn a_registration_naming_another_waker_is_refused() {
     let wake_key = KeyPair::generate();
     let handle = enrol(&gw.client, &gw.did, &wake_key, "fcm", push::APP, "fcm-token", None).await.expect("enrolled");
     let reg = dsip_wake::registration(&wake_key, "did:web:another.relay.example", &gw.did, &handle, dsip_transport::now_s());
-    let answer = bob.wake_register(reg, None, None).await.expect("an answer");
+    let answer = bob.wake_register(reg, None, None, None).await.expect("an answer");
     assert!(matches!(&answer, Answer::Refused { reason, .. } if reason == "wake.waker-mismatch"), "{answer:?}");
 }
 
@@ -92,6 +136,36 @@ async fn a_removed_registration_wakes_nothing() {
     let _call = alice.call(&bob_identity).await.expect("placed");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
+}
+
+/// W§5.3 (2.0, spec-gap 243): a phone that stops being woken by its relay says so to the relay and to the gateway. With
+/// the relay out of reach the gateway is told all the same.
+#[tokio::test]
+async fn a_phone_that_stops_being_woken_by_its_relay_ends_it_at_the_gateway_too() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    let bob = phone(&net, "Bob").await;
+    let wake_key = KeyPair::generate();
+    let handle = enrol(&gw.client, &gw.did, &wake_key, "fcm", push::APP, "fcm-token-bob", None).await.expect("enrolled");
+    let register = || dsip_wake::registration(&wake_key, bob.relay_did(), &gw.did, &handle, dsip_transport::now_s());
+    assert_eq!(bob.wake_register(register(), None, None, None).await.unwrap(), Answer::Accepted { handle: None });
+    let stopped = bob.wake_stop(&gw.client, &gw.did, &wake_key, &handle).await;
+    assert_eq!(stopped.removed.unwrap(), Answer::Accepted { handle: None });
+    stopped.revoked.expect("the gateway holds it");
+    // the relay takes a registration of the same handle, and it wakes nothing
+    assert_eq!(bob.wake_register(register(), None, None, None).await.unwrap(), Answer::Accepted { handle: None });
+    let bob_identity = bob.identity().to_string();
+    bob.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alice = phone(&net, "Alice").await;
+    let _call = alice.call(&bob_identity).await.expect("placed");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
+
+    // no relay to send `remove` to: the phone is closed
+    let stopped = bob.wake_stop(&gw.client, &gw.did, &wake_key, &handle).await;
+    assert!(stopped.removed.is_err());
+    stopped.revoked.expect("the gateway holds it");
 }
 
 #[tokio::test]

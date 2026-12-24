@@ -108,16 +108,6 @@ pub fn reject(code: &str, reason: Option<&str>) -> Value {
     }
 }
 
-/// Whether any number in `v` is a float (§10.3).
-pub fn has_float(v: &Value) -> bool {
-    match v {
-        Value::Number(n) => n.is_f64(),
-        Value::Object(m) => m.values().any(has_float),
-        Value::Array(a) => a.iter().any(has_float),
-        _ => false,
-    }
-}
-
 /// Decoded length of unpadded base64url from its length alone (the alphabet is a schema check).
 ///
 /// Impl: computed arithmetically so that decoders differing on non-canonical trailing bits
@@ -208,8 +198,10 @@ fn check_deposit(p: &Value) -> Value {
 /// Spec: M§8.1 (sender is the MLS leaf identity, conversation matches, ULID consistency,
 /// unknown objects ignored), M§10, M§11.1, M§12.1, M§12.4, M§13.3.
 pub fn check_object(o: &Value, ctx: &Value) -> Value {
-    if has_float(o) {
-        return reject("payload-float", None); // §10.3 applies inside MLS plaintext too
+    if !dsip_core::wire::holds_only_integers(o) {
+        // §10.3 applies inside MLS plaintext too (M§8.1). `o` is parsed already: a device reads the plaintext with
+        // `dsip_core::wire::parse_payload`, which judges its numbers as written
+        return reject("payload-float", None);
     }
     let name = o["object"].as_str().unwrap_or("");
     // M§7.1 (2.0, spec-gap 225): nothing in a personal group is another identity's to send. Asked only when the

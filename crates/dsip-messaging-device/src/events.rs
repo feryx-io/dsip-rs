@@ -950,6 +950,24 @@ pub enum Ui {
         /// What.
         what: String,
     },
+    /// A release of this identity waits at its mailbox (M§4.1, M§4.3 `release_at`; 2.0, spec-gap 237): at `at` the mailbox
+    /// deletes everything it holds for the identity. The host tells the user and offers to cancel it
+    /// ([`crate::messenger::Messenger::cancel_release`]), the more so when it was not asked on this device: another device
+    /// of the identity asked, perhaps one that is not in the user's hands any more. Said once for each time that comes in.
+    ReleaseWaiting {
+        /// When it takes effect, seconds.
+        at: i64,
+        /// Whether this device asked for a release.
+        asked_here: bool,
+    },
+    /// No release waits any more: the mailbox's `hello` no longer names the one that did.
+    ReleaseOver {
+        /// When it was to take effect, seconds.
+        at: i64,
+        /// Whether that time has come: `true`, it took effect (or was cancelled while this device was away; a `hello` does
+        /// not tell the two apart); `false`, a device of the identity cancelled it, or the operator ended the enrolment.
+        due: bool,
+    },
     /// An item that could not be processed, committed as handled (spec-gap 138).
     Unprocessable {
         /// Its class.

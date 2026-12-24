@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dsip_core::did::StaticResolver;
 use dsip_core::keys::KeyPair;
 use dsip_push::providers::Recorder;
-use dsip_push::{Gateway, GatewayConfig, Limits, Provider};
+use dsip_push::{Gateway, GatewayConfig, Limits, Provider, Revocations};
 use dsip_transport::wake::WakeClient;
 use dsip_transport::waker::WakeConfig;
 
@@ -51,6 +51,7 @@ impl PushGateway {
             limits: Limits::default(),
             delegation_lifetime: Default::default(),
             ended: None,
+            revocations: Some(Arc::new(Revocations::open(&dir.0.join("revoked.redb")).expect("a revocation store"))),
         }));
         let mut docs = StaticResolver::default();
         docs.insert(gateway.document(&endpoint));

@@ -43,6 +43,9 @@ pub(crate) struct Runner {
     delegation: watch::Sender<dsip_core::envelope::Envelope>,
     /// The identity's key agreement key, for [`crate::Phone::key_agreement`].
     key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
+    /// The grants held, for [`crate::Phone::held_grants`], and the ids of those last said.
+    held: watch::Sender<Vec<(String, String)>>,
+    held_ids: Vec<String>,
     calls: HashMap<String, Track>,
     presence: Presence,
     /// Requests to our relay waiting on its answer, by id (W§4.2).
@@ -81,12 +84,13 @@ pub(crate) struct Followed {
     pub(crate) ended: mpsc::UnboundedSender<crate::ShareEnded>,
     pub(crate) delegation: watch::Sender<dsip_core::envelope::Envelope>,
     pub(crate) key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
+    pub(crate) held: watch::Sender<Vec<(String, String)>>,
 }
 
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      Followed { presence, ended, delegation, key_agreement }: Followed,
+                      Followed { presence, ended, delegation, key_agreement, held }: Followed,
                       (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -100,6 +104,8 @@ impl Runner {
             issued,
             delegation,
             key_agreement,
+            held,
+            held_ids: vec![],
             calls: HashMap::new(),
             presence: Presence::new(presence, ended),
             requests: HashMap::new(),
@@ -135,6 +141,7 @@ impl Runner {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
+            self.say_held_grants();
             if self.presence.active() {
                 self.presence.tick(&mut self.agent).await;
                 if self.ticker.is_none() {
@@ -174,6 +181,15 @@ impl Runner {
                     }
                 }
             }
+        }
+    }
+
+    /// Say which grants are held now, when that changed.
+    fn say_held_grants(&mut self) {
+        let held = &self.agent.endpoint().contacts.grants_held;
+        if !held.keys().eq(self.held_ids.iter()) {
+            self.held_ids = held.keys().cloned().collect();
+            self.held.send_replace(self.agent.held_grants());
         }
     }
 
@@ -342,9 +358,9 @@ impl Runner {
             Cmd::Wake { ask, reply } => {
                 let (device, relay, now) = (self.agent.device_did().to_string(), self.agent.relay().did.clone(), dsip_transport::now_s());
                 let payload = match ask {
-                    crate::WakeAsk::Register { registration, seal_key, kinds } => {
+                    crate::WakeAsk::Register { registration, seal_key, kinds, callers } => {
                         let kinds: Option<Vec<&str>> = kinds.as_ref().map(|k| k.iter().map(String::as_str).collect());
-                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_deref(), kinds.as_deref(), now)
+                        dsip_wake::register_message(&device, &relay, &registration, seal_key.as_deref(), kinds.as_deref(), callers.as_deref(), now)
                     }
                     crate::WakeAsk::Remove => dsip_wake::remove_message(&device, &relay, now),
                     crate::WakeAsk::Schedule { hints, replace, credentials } => {

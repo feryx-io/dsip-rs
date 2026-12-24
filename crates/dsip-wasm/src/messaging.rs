@@ -20,7 +20,7 @@ use dsip_messaging_device::messenger::{Error, Messenger as Inner};
 use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorded, Conversation, FetchDecision, Hub,
                             Introduction, RecordingAccepted, SealedBlob, SuccessorGrants, TreeFetch, TreeUpload};
 
-use crate::types::{ByIdentity, Events, Grants, Json, Outages, RelayHello};
+use crate::types::{ByIdentity, Events, Grants, HeldGrantFrames, Json, Outages, RelayHello};
 use crate::js;
 
 // Errors stay the strings this binding has always thrown; only values became objects (dsip-rs B3c).
@@ -143,6 +143,21 @@ impl Messenger {
     /// presented to the peer's mailbox (M§14.2), beside grants that arrive through this mailbox.
     pub fn set_grants(&mut self, grants: Ts<Grants>) {
         self.0.set_grants(&lenient(&grants).0)
+    }
+
+    /// Every grant the calling engine holds, `[identity, compact]` each, the oldest first (`grant_frames` of its contact
+    /// file). The device lists them at its mailbox, on its next `tick`, each once, so that the grants that follow them are
+    /// not counted there as first contact (M§5.7 `grants_held`, 2.0, spec-gap 241; M§14.1). Say them at start and whenever
+    /// they change; one said before costs nothing.
+    pub fn note_grants(&mut self, grants: Ts<HeldGrantFrames>) {
+        self.0.note_grants(&lenient(&grants).0)
+    }
+
+    /// The identities the user has dealt with on the calling side: those the engine issued a grant or sent an introduction
+    /// to. A grant that came through the mailbox unasked is listed there only once its issuer is one, or the user has
+    /// dealt with it through this device (M§5.7, 2.0, spec-gap 240). Say them at start and whenever they change.
+    pub fn dealt_with(&mut self, identities: Vec<String>) {
+        self.0.dealt_with(&identities)
     }
 
     /// M§10.5: disclose read watermarks to the conversation (`true`) or keep them in the personal group (`false`,
@@ -509,6 +524,37 @@ impl Messenger {
             Ok(h) => RelayHello::Ok { ok: true, did: h.did, capabilities: h.capabilities },
             Err(code) => RelayHello::Refused { ok: false, code: Value::String(code), detail: None },
         })
+    }
+
+    /// What this identity's mailbox said in its verified `hello` (`capabilities` of [`Messenger::relay_hello`]), at every
+    /// binding and for the answer to a `hello` said again: whether a release waits (M§4.3 `release_at`; 2.0, spec-gap 237).
+    /// Events, as `inbound` returns them: `release_waiting`, `release_over`.
+    pub fn mailbox_hello(&mut self, capabilities: Ts<Json>, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.mailbox_hello(&lenient(&capabilities).0, now)))
+    }
+
+    /// The `mailbox-config` asking the mailbox to release this identity in 604,800 s (M§4.1, M§5.7; 2.0, spec-gap 237):
+    /// everything it holds for all of the identity's devices is deleted then, unless one of them cancels. The host says
+    /// `hello` again after it, and [`Messenger::mailbox_hello`] says when.
+    pub fn release(&mut self, now: f64) -> String {
+        self.0.release(now)
+    }
+
+    /// The `mailbox-config` cancelling the release that waits, whichever device asked for it (M§5.7; 2.0, spec-gap 237).
+    /// The host says `hello` again after it.
+    pub fn cancel_release(&mut self, now: f64) -> String {
+        self.0.cancel_release(now)
+    }
+
+    /// When the release that waits takes effect, seconds, as the mailbox last said (M§4.3; 2.0, spec-gap 237).
+    pub fn release_at(&self) -> Option<f64> {
+        self.0.release_at().map(|at| at as f64)
+    }
+
+    /// Whether the release that waited is due: a connection the mailbox closes now is closed because the identity is
+    /// released, and one made after it would enrol the identity again (M§4.1; 2.0, spec-gap 237).
+    pub fn release_due(&self, now: f64) -> bool {
+        self.0.release_due(now)
     }
 
     /// A `sync` for this identity's mailbox (M§5.4): `since`/`ack_through` from the durable state, `live` once asked.

@@ -3,8 +3,9 @@
 //! Spec: M§4.4 (`sync` retains; `queue` deletes once every registered device has acknowledged),
 //! M§5.4 (cursors, pagination, live push), M§5.5 (single-use KeyPackages, last resort, per-device
 //! bound), M§5.7 (configuration and grant revocation; the introductions the owner sent, each answered by the
-//! identity it was sent to), M§6.6 (pending registration, bound, TTL,
-//! hub match), M§11.2 (ephemeral never stored), M§12.2 (archive first-wins, refused in `queue`),
+//! identity it was sent to; the grants the owner holds, each followed by the identity that issued it), M§14.1 with
+//! core §19.4 (first contact: the sender's limit answered, the inbox's bounds never, the oldest held giving way — 2.0,
+//! spec-gap 240), M§6.6 (pending registration, bound, TTL, hub match), M§11.2 (ephemeral never stored), M§12.2 (archive first-wins, refused in `queue`),
 //! M§14.2 (first-contact authorization, `origin` on hub-forwarded welcomes), M§15.5 (unknown recipients),
 //! M§5.2 (forwarding an owner device's deposit to its group's hub), M§5.6 and M§8.4 (the blob endpoint —
 //! [`blob_put`], [`blob_get`]), M§4.3 with §7.4 (2.0, spec-gap 234: a device's access lasts as long as the delegation
@@ -48,6 +49,16 @@ pub const ORIGIN_SKEW_S: i64 = 300;
 ///
 /// Spec: M§7.4 (RECOMMENDED 300 s). Impl (spec-gap 71): a mailbox's own choice, `handover_wait` in a vector context.
 pub const HANDOVER_WAIT_S: i64 = 300;
+
+/// How many held grants (`mailbox-config` `grants_held`) a mailbox keeps for its owner; past it the one listed longest
+/// ago is dropped.
+///
+/// Spec: M§5.7 (2.0, spec-gap 241) — a mailbox MAY bound them at no fewer than 256. Impl: 512, twice what one
+/// `mailbox-config` lists.
+pub const GRANTS_HELD_KEPT: usize = 512;
+
+/// The longest identity a held grant's entry keeps as it is ([`issuer`]).
+const ISSUER_MAX: usize = 128;
 
 /// The hub a group moved from (M§7.4, spec-gap 60) and how far its delivery got (spec-gap 71).
 #[derive(Serialize, Deserialize, Clone)]
@@ -93,6 +104,11 @@ struct Item {
     /// Bytes the deposit declared, counted against the owner's quota (spec-gap 99).
     #[serde(default)]
     size: i64,
+    /// Of a first-contact item: the recipient whose inbox it counts for (§19.4, spec-gap 240), empty for one outside the
+    /// counts (a solicited grant, an introduction with a valid token). `None` for any other item, and in a state saved
+    /// before this was kept ([`Mailbox::from_full_state`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -131,6 +147,9 @@ pub struct Mailbox {
     intro_window: i64,
     inbox_cap: usize,
     intro_log: HashMap<String, Vec<i64>>,
+    /// When the keys of `intro_log` with no time left in the window were last taken out ([`Mailbox::recent`]): not state.
+    #[serde(skip)]
+    intro_swept: Option<i64>,
     /// Introductions the owner sent and has no answer for yet (`mailbox-config` `introductions_sent`, spec-gap 81).
     #[serde(default)]
     introductions_sent: Vec<String>,
@@ -138,6 +157,10 @@ pub struct Mailbox {
     /// (`mailbox-config` `introductions`, M§5.7, spec-gap 239): id → that identity.
     #[serde(default)]
     introductions: BTreeMap<String, String>,
+    /// Grants the owner holds, `(id, the identity that issued it)`, the one listed longest ago first, at most
+    /// [`GRANTS_HELD_KEPT`] (`mailbox-config` `grants_held`, M§5.7, spec-gap 241). The identity is as [`issuer`] writes it.
+    #[serde(default)]
+    grants_held: Vec<(String, String)>,
     /// Owner device → the `expires_at` of the delegation it bound with (M§4.3, §7.4; spec-gap 234). A device not
     /// listed has no end. Kept across a restart.
     #[serde(default)]
@@ -179,19 +202,33 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
+/// What a held grant's entry keeps of the identity `did`: the identity, or the SHA-256 of one longer than
+/// [`ISSUER_MAX`]. Two are equal when the identities are the same string.
+///
+/// Impl: a DID has no length limit in the schemas (a composite `did:key` is over 2 KB), and an owner's state is written
+/// whole when it changes; this bounds an entry as [`GRANTS_HELD_KEPT`] bounds their number.
+fn issuer(did: &str) -> String {
+    use sha2::Digest as _;
+    if did.len() <= ISSUER_MAX {
+        return did.to_string();
+    }
+    let hex: String = sha2::Sha256::digest(did.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
 /// Cursor text for counter value `n`.
 pub fn cursor(n: i64) -> String {
     format!("c:{n:016x}")
 }
 
-/// Counter value of a cursor this mailbox format could have issued.
+/// Counter value of a cursor this mailbox format could have issued: exactly the text [`cursor`] gives an item, the first
+/// of which is 1. Another spelling of the number (upper case, a sign) was never issued, nor was 0.
+///
+/// Spec: M§5.4 (2.0, spec-gap 253) — "Cursors are compared as strings."
 pub fn cursor_num(c: &Value) -> Option<i64> {
     let c = c.as_str()?;
-    let hex = c.strip_prefix("c:")?;
-    if hex.len() != 16 {
-        return None;
-    }
-    i64::from_str_radix(hex, 16).ok()
+    let n = i64::from_str_radix(c.strip_prefix("c:")?, 16).ok()?;
+    (n > 0 && cursor(n) == c).then_some(n)
 }
 
 impl Mailbox {
@@ -250,8 +287,10 @@ impl Mailbox {
             intro_window: ctx["intro_window"].as_i64().unwrap_or(3600),
             inbox_cap: ctx["inbox_cap"].as_u64().unwrap_or(16) as usize,
             intro_log: HashMap::new(),
+            intro_swept: None,
             introductions_sent: Vec::new(),
             introductions: BTreeMap::new(),
+            grants_held: Vec::new(),
             link_until: ctx["delegation_until"]
                 .as_object()
                 .map(|m| m.iter().filter_map(|(d, t)| Some((d.clone(), t.as_i64()?))).collect())
@@ -270,8 +309,16 @@ impl Mailbox {
     }
 
     /// A mailbox restored from [`Mailbox::full_state`], with no live bindings; `None` if the value is not one.
+    ///
+    /// Impl (spec-gap 240): a state saved before items said whose inbox they count for has introductions, which all
+    /// were counted, and grants, of which it does not say which were solicited. Those introductions count for the owner;
+    /// those grants do not, so that a solicited one never gives way (§19.4, M§14.1).
     pub fn from_full_state(v: &Value) -> Option<Mailbox> {
-        serde_json::from_value(v.clone()).ok()
+        let mut m: Mailbox = serde_json::from_value(v.clone()).ok()?;
+        for it in m.items.iter_mut().filter(|it| it.class == "introduction" && it.counted.is_none()) {
+            it.counted = Some(m.owner.clone());
+        }
+        Some(m)
     }
 
     /// The owner's mailbox mode (M§4.4): `sync` or `queue`.
@@ -458,11 +505,65 @@ impl Mailbox {
         self.counter += 1;
         let c = cursor(self.counter);
         self.items.push(Item { cursor: c.clone(), n: self.counter, class: class.into(), group: group.into(), expires_at: None, seq: None,
-            digest: None, size: 0 });
+            digest: None, size: 0, counted: None });
         self.changes.stored.push(c.clone());
         let pushes =
             self.bound.iter().filter(|d| Some(d.as_str()) != depositor).map(|d| json!({"push": {"to": d, "cursor": c}})).collect();
         (c, pushes)
+    }
+
+    /// Whether a first-contact deposit (the `first_contact` event's object) is one the owner's lists admit whatever the
+    /// first-contact budgets have taken: a `grant` that answers an introduction it sent
+    /// ([`Mailbox::answers_introduction`]) or follows a grant it holds, or that is one of those deposited again. Nothing
+    /// is consumed here.
+    ///
+    /// Spec: M§5.7, M§14.1 (spec-gaps 81, 239, 241).
+    pub fn solicited(&self, e: &Value) -> bool {
+        self.answers_introduction(e) || self.follows_held(e) || self.deposited_again(e)
+    }
+
+    /// Whether a first-contact deposit is a `grant` whose own id is entered with its signer's identity: one deposited
+    /// again, whose first `accepted` was lost after it had taken the entry it names.
+    ///
+    /// Spec: M§5.7 (2.0, spec-gap 241). Impl: asked after the two rules that change an entry.
+    fn deposited_again(&self, e: &Value) -> bool {
+        let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("");
+        s(&e["kind"]) == "grant" && self.holds(id, e["sender_identity"].as_str().unwrap_or(""))
+    }
+
+    /// Whether grant `id` is entered with `from` as the identity that issued it, the two compared as strings.
+    fn holds(&self, id: &str, from: &str) -> bool {
+        self.grants_held.iter().any(|(held, by)| held == id && *by == issuer(from))
+    }
+
+    /// Whether a first-contact deposit is a `grant` that follows one the owner listed in `grants_held`: its `session`
+    /// names the entry, and its signer acts for the identity that issued it (the two compared as strings). An id that
+    /// has an introduction entry of either kind is an introduction's and is not looked for here.
+    ///
+    /// Spec: M§5.7, M§14.1 (2.0, spec-gap 241), core §19.4.
+    fn follows_held(&self, e: &Value) -> bool {
+        let session = e["session"].as_str().unwrap_or("");
+        s(&e["kind"]) == "grant"
+            && !self.introductions.contains_key(session)
+            && !self.introductions_sent.iter().any(|x| x == session)
+            && self.holds(session, e["sender_identity"].as_str().unwrap_or(""))
+    }
+
+    /// Enter grant `id`, issued by `from`, as the latest of those held. An id held already keeps one entry.
+    ///
+    /// Spec: M§5.7 (2.0, spec-gap 241). Impl: listing an id again makes it the latest, so the ones dropped at the bound
+    /// are those no device has listed for longest.
+    fn hold_grant(&mut self, id: String, from: &str) {
+        self.grants_held.retain(|(held, _)| *held != id);
+        self.grants_held.push((id, issuer(from)));
+        let over = self.grants_held.len().saturating_sub(GRANTS_HELD_KEPT);
+        self.grants_held.drain(..over);
+    }
+
+    /// Enter the grant a `first_contact` event carries, by its own id, with the identity its signer acts for.
+    fn enter(&mut self, e: &Value) {
+        let id = e["grant"].as_str().or(e["id"].as_str()).unwrap_or("").to_string();
+        self.hold_grant(id, e["sender_identity"].as_str().unwrap_or(""));
     }
 
     /// Whether a first-contact deposit (the `first_contact` event's object) is the answer to an introduction the owner
@@ -473,7 +574,7 @@ impl Mailbox {
     ///
     /// Spec: M§5.7, M§14.1 (spec-gaps 81, 239), core §19.4 (the answer to an introduction is the introduced
     /// identity's).
-    pub fn solicited(&self, e: &Value) -> bool {
+    pub fn answers_introduction(&self, e: &Value) -> bool {
         if s(&e["kind"]) != "grant" {
             return false;
         }
@@ -484,44 +585,105 @@ impl Mailbox {
         }
     }
 
-    /// Spec: core §19.4 carried to mailboxes. Impl (spec-gap 54): rate-limited per sender identity and per recipient
-    /// inbox; an unknown recipient or a full inbox is accepted without holding (indistinguishable from delivery); held
-    /// until the envelope expires.
+    /// The first-contact times under `key` that are still inside the window, at the mailbox's clock.
+    ///
+    /// Impl: a key with no time left in the window says nothing, and any number of senders passes through a mailbox. Such
+    /// keys are looked for once in an eighth of the window, not at every deposit, and are kept no longer than that.
+    fn recent(&mut self, key: &str) -> &mut Vec<i64> {
+        let (now, window) = (self.now, self.intro_window);
+        if self.intro_swept.is_none_or(|at| now - at > window / 8) {
+            self.intro_swept = Some(now);
+            self.intro_log.retain(|_, log| log.last().is_some_and(|t| *t > now - window));
+        }
+        let log = self.intro_log.entry(key.to_string()).or_default();
+        log.retain(|t| *t > now - window);
+        log
+    }
+
+    /// Spec: core §19.4 carried to mailboxes, M§14.1 (2.0, spec-gap 240). Only the sender's own limit is answered. The
+    /// recipient's inbox bounds what is held and never answers: at its limit, and at the hold bound, the oldest counted
+    /// item held gives way to the new one, silently. A solicited grant, and an introduction with `token` (it bears a
+    /// contact token the host found valid), are outside both counts and do not give way. An unknown recipient is accepted
+    /// without holding; what is held is held until the envelope expires (spec-gap 54).
+    ///
+    /// `grant` is the carried grant's own id, the one entered in `grants_held` (M§5.7): a trace gives one id, the
+    /// event's, for the deposit and for the grant in it; a host gives both.
     fn first_contact(&mut self, e: &Value) -> Vec<Value> {
-        let mut keys = vec![format!("sender:{}", s(&e["sender_identity"])), format!("inbox:{}", s(&e["recipient"]))];
+        let recipient = s(&e["recipient"]);
+        let kind = s(&e["kind"]);
+        let mut counted = !(kind == "introduction" && e["token"] == json!(true));
         // M§14.1 (spec-gap 81): a grant answering an introduction the owner sent is the reply it asked for — not
         // metered, and the entry is consumed: one introduction, one answer. Any other grant is an unsolicited write
         // into the mailbox and takes the introduction budget below.
-        if self.solicited(e) {
+        //
+        // M§4.4 (2.0, spec-gap 241): the inbox does not bound what an existing contact sends, so the quota does: a follower
+        // or one deposited again is counted, and refused past it with nothing changed, so its retry is solicited too
+        let answers = self.answers_introduction(e);
+        let contacts = !answers && (self.follows_held(e) || self.deposited_again(e));
+        if contacts && self.serves.contains(&s(&e["recipient"])) && self.over_quota(e) {
+            return Self::error(&e["from"], &e["id"], "mailbox.quota-exceeded");
+        }
+        if self.follows_held(e) {
+            // M§14.1 (2.0, spec-gap 241): what an existing contact sends. Its own id takes the entry's place, whether or
+            // not the deposit is then held, so the grant that follows it is solicited in turn
+            let session = e["session"].as_str().unwrap_or("");
+            self.grants_held.retain(|(id, _)| id != session);
+            self.enter(e);
+            counted = false;
+        } else if answers {
             // M§5.7 (spec-gap 239): an id listed both ways is one introduction, and its answer consumes both entries
             let session = e["session"].as_str().unwrap_or("");
-            self.introductions.remove(session);
+            let named = self.introductions.remove(session).is_some();
             self.introductions_sent.retain(|x| x != session);
-            keys.clear();
+            // M§5.7 (2.0, spec-gap 241): the answer of the identity the introduction was sent to is a grant held from
+            // here on, whether or not the deposit is then held. An entry of `introductions_sent` alone "does not say
+            // whose answer was expected": the device lists that one
+            if named {
+                self.enter(e);
+            }
+            counted = false;
+        } else if self.deposited_again(e) {
+            // M§5.7 (2.0, spec-gap 241): the entries stay as its first deposit left them, and it is stored as any other
+            counted = false;
         }
-        let (now, window) = (self.now, self.intro_window);
-        for k in &keys {
-            let log = self.intro_log.entry(k.clone()).or_default();
-            log.retain(|t| *t > now - window);
-            if log.len() >= self.intro_limit {
-                let retry = log[0] + window - now;
+        let (now, window, limit) = (self.now, self.intro_window, self.intro_limit);
+        if counted {
+            // §19.4: the sender's own limit, whoever it writes to, is the only one answered
+            let log = self.recent(&format!("sender:{}", issuer(e["sender_identity"].as_str().unwrap_or(""))));
+            if log.len() >= limit {
+                let retry = log.first().map_or(window, |t| t + window - now);
                 return vec![json!({"error": {"to": e["from"], "in_reply_to": e["id"], "reason": "policy.rate-limited", "retry_after": retry}})];
             }
-        }
-        for k in &keys {
-            self.intro_log.entry(k.clone()).or_default().push(now);
+            log.push(now);
         }
         let accepted = vec![json!({"accepted": {"to": e["from"], "in_reply_to": e["id"]}})];
-        if !self.serves.contains(&s(&e["recipient"])) {
+        if !self.serves.contains(&recipient) {
             return accepted;
         }
-        let kind = s(&e["kind"]);
-        if kind == "introduction" && self.items.iter().filter(|it| it.class == kind).count() >= self.inbox_cap {
-            return accepted;
+        if counted {
+            // §19.4 (2.0, spec-gap 240): the inbox is the recipient's. At its limit or the hold bound the oldest counted
+            // item held makes room; with none held the limit bounds nothing, and a hold bound of 0 holds nothing
+            let mut held = self.items.iter().filter(|it| it.counted.as_deref() == Some(recipient.as_str())).map(|it| it.n);
+            let (oldest, held) = (held.next(), held.count() + 1);
+            let recent = self.recent(&format!("inbox:{recipient}")).len();
+            match oldest {
+                Some(oldest) if recent >= limit || held >= self.inbox_cap => self.drop_items(|it| it.n != oldest),
+                None if self.inbox_cap == 0 => return accepted,
+                _ => {}
+            }
+            let log = self.recent(&format!("inbox:{recipient}"));
+            log.push(now);
+            // whether the inbox is at its limit is told by its latest `limit` times: the log grows no longer than that
+            log.drain(..log.len().saturating_sub(limit));
         }
         let (c, pushes) = self.store(&kind, "", None);
         if let Some(it) = self.items.last_mut() {
             it.expires_at = e["expires_at"].as_i64();
+            it.counted = Some(if counted { recipient } else { String::new() });
+            // M§4.4 (2.0, spec-gap 241): never both, so an item that gives way is never one the quota counts
+            if contacts {
+                it.size = e["size"].as_i64().unwrap_or(0);
+            }
         }
         let mut out = vec![json!({"accepted": {"to": e["from"], "in_reply_to": e["id"], "cursor": c}})];
         out.extend(pushes);
@@ -717,6 +879,8 @@ impl Mailbox {
                 _ => return Self::error(&e["device"], &e["id"], "mailbox.cursor-invalid"),
             }
         }
+        // M§5.4 (2.0, spec-gap 253): one never issued is refused as `since` is, with nothing acknowledged, deleted or bound;
+        // one issued is taken whether or not its item is still held, and a lower one takes nothing back
         if let Some(ack) = e.get("ack_through") {
             let Some(n) = cursor_num(ack).filter(|n| *n <= self.counter) else {
                 return Self::error(&e["device"], &e["id"], "mailbox.cursor-invalid");
@@ -770,6 +934,21 @@ impl Mailbox {
             }
         }
         self.revoked.extend(e["revoked_grants"].as_array().into_iter().flatten().map(s));
+        // M§5.7 (2.0, spec-gap 241): what the owner's lists held of an identity it no longer keeps as a contact goes, before
+        // this message's own lists are added; nothing is kept of the drop
+        for dropped in e["dropped_contacts"].as_array().into_iter().flatten().map(s) {
+            let by = issuer(&dropped);
+            self.grants_held.retain(|(_, from)| *from != by);
+            // an id listed both ways is one introduction: its entry of `introductions_sent` goes with it
+            let (introductions, sent) = (&mut self.introductions, &mut self.introductions_sent);
+            introductions.retain(|id, to| {
+                let stays = *to != dropped;
+                if !stays {
+                    sent.retain(|x| x != id);
+                }
+                stays
+            });
+        }
         for id in e["introductions_sent"].as_array().into_iter().flatten().map(s) {
             if !self.introductions_sent.contains(&id) {
                 self.introductions_sent.push(id);
@@ -778,6 +957,10 @@ impl Mailbox {
         // M§5.7 (spec-gap 239): added to what the mailbox holds, each id with the identity it was sent to
         for i in e["introductions"].as_array().into_iter().flatten() {
             self.introductions.insert(s(&i["id"]), s(&i["to"]));
+        }
+        // M§5.7 (2.0, spec-gap 241): likewise, each with the identity that issued it
+        for g in e["grants_held"].as_array().into_iter().flatten() {
+            self.hold_grant(s(&g["id"]), g["from"].as_str().unwrap_or(""));
         }
         let mut out = vec![json!({"accepted": {"to": e["device"], "in_reply_to": e["id"]}})];
         for d in e["revoked_devices"].as_array().into_iter().flatten().map(s) {
@@ -1048,4 +1231,242 @@ pub fn blob_put(inp: &Value) -> Value {
 pub fn blob_get(inp: &Value) -> Value {
     let stored = inp["stored"].as_array().is_some_and(|a| a.contains(&inp["path_sha256"]));
     json!({"status": if stored { 200 } else { 404 }})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "did:dsip:a";
+    const B: &str = "did:dsip:b";
+
+    fn mailbox() -> Mailbox {
+        Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 0}))
+    }
+
+    fn list(m: &mut Mailbox, from: &str, ids: std::ops::Range<usize>) {
+        let held: Vec<Value> = ids.map(|n| json!({"id": format!("g{n}"), "from": from})).collect();
+        m.step(&json!({"config": {"id": "c", "device": "d", "grants_held": held}}));
+    }
+
+    fn follow(session: &str, from: &str) -> Value {
+        json!({"kind": "grant", "id": "deposit", "grant": "next", "from": "x", "sender_identity": from, "recipient": B, "session": session,
+               "expires_at": 2000})
+    }
+
+    /// As [`follow`], a grant with an id of its own that was not deposited before.
+    fn another(session: &str, from: &str) -> Value {
+        let mut e = follow(session, from);
+        e["grant"] = json!("another");
+        e
+    }
+
+    #[test]
+    fn listing_again_and_again_keeps_a_bounded_list() {
+        let mut m = mailbox();
+        for _ in 0..5 {
+            list(&mut m, A, 0..256);
+        }
+        assert_eq!(m.grants_held.len(), 256, "an id is one entry");
+        list(&mut m, A, 256..GRANTS_HELD_KEPT + 1);
+        assert_eq!(m.grants_held.len(), GRANTS_HELD_KEPT);
+        assert!(!m.solicited(&follow("g0", A)), "the one listed longest ago went");
+        assert!(m.solicited(&follow("g1", A)));
+        // listed again, one is the latest
+        list(&mut m, A, 1..2);
+        list(&mut m, A, 1000..1001);
+        assert!(m.solicited(&follow("g1", A)) && !m.solicited(&follow("g2", A)));
+    }
+
+    #[test]
+    fn a_long_identity_takes_no_more_room_and_is_still_compared_whole() {
+        let mut m = mailbox();
+        let long = format!("did:key:z{}", "a".repeat(100_000));
+        list(&mut m, &long, 0..1);
+        assert!(m.full_state().to_string().len() < 2000);
+        assert!(m.solicited(&follow("g0", &long)));
+        assert!(!m.solicited(&follow("g0", &format!("{long}a"))));
+    }
+
+    #[test]
+    fn the_grants_own_id_takes_the_entrys_place() {
+        let mut m = mailbox();
+        list(&mut m, A, 0..1);
+        assert!(!m.solicited(&follow("g0", B)));
+        assert!(!m.answers_introduction(&follow("g0", A)), "it answers no introduction (W§5.1)");
+        let out = m.step(&json!({"first_contact": follow("g0", A)}));
+        assert!(out[0]["accepted"]["cursor"].is_string(), "{out:?}");
+        assert!(m.solicited(&another("next", A)) && !m.solicited(&another("deposit", A)) && !m.solicited(&another("g0", A)));
+    }
+
+    #[test]
+    fn the_answer_to_an_introduction_is_held_when_the_entry_says_whose_it_is() {
+        let mut m = mailbox();
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": A}], "introductions_sent": ["i", "j"]}}));
+        m.step(&json!({"first_contact": follow("i", A)}));
+        assert!(m.solicited(&another("next", A)) && !m.solicited(&another("next", B)) && !m.solicited(&another("deposit", A)));
+        let mut answer = follow("j", A);
+        answer["grant"] = json!("other");
+        m.step(&json!({"first_contact": answer}));
+        assert!(!m.solicited(&another("other", A)), "nobody was named");
+    }
+
+    #[test]
+    fn a_dropped_contacts_entries_go_however_long_its_identity() {
+        let mut m = mailbox();
+        let long = format!("did:key:z{}", "a".repeat(1000));
+        list(&mut m, &long, 0..2);
+        list(&mut m, A, 2..3);
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": long}, {"id": "j", "to": A}]}}));
+        // one listed in the same message is entered after the drop
+        m.step(&json!({"config": {"id": "c", "device": "d", "dropped_contacts": [long], "grants_held": [{"id": "g9", "from": long}]}}));
+        assert!(!m.solicited(&follow("g0", &long)) && !m.solicited(&follow("g1", &long)) && !m.solicited(&follow("i", &long)));
+        // an id listed both ways is one introduction, and goes with it; one listed by its id alone says nothing of whom
+        m.step(&json!({"config": {"id": "c", "device": "d", "introductions": [{"id": "i", "to": long}], "introductions_sent": ["i", "k"]}}));
+        m.step(&json!({"config": {"id": "c", "device": "d", "dropped_contacts": [long], "grants_held": [{"id": "g9", "from": long}]}}));
+        assert!(!m.solicited(&follow("i", &long)) && m.solicited(&follow("k", &long)));
+        assert!(m.solicited(&follow("g9", &long)) && m.solicited(&follow("g2", A)) && m.solicited(&follow("j", A)));
+    }
+
+    #[test]
+    fn a_grant_deposited_again_changes_no_entry() {
+        let mut m = mailbox();
+        list(&mut m, A, 0..1);
+        for _ in 0..3 {
+            let out = m.step(&json!({"first_contact": follow("g0", A)}));
+            assert!(out[0]["accepted"]["cursor"].is_string(), "{out:?}");
+            assert_eq!(m.grants_held, [("next".to_string(), A.to_string())]);
+        }
+        assert!(!m.solicited(&follow("g0", B)), "the same id from another identity is another grant");
+        assert!(!m.answers_introduction(&follow("g0", A)), "it wakes as a follower does (W§5.1)");
+    }
+
+    #[test]
+    fn grants_wait_seven_days_each_in_its_own_count() {
+        // core §19.4 (2.0, spec-gap 254); M§4.4 (what a contact sends is the quota's), §19.4 (the rest is the inbox's)
+        const WEEK: i64 = 604_800;
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 2, "inbox_cap": 2, "quota_bytes": 100}));
+        list(&mut m, A, 0..1);
+        let deposit = |m: &mut Mailbox, session: &str, grant: &str, from: &str| {
+            let mut e = follow(session, from);
+            (e["grant"], e["size"], e["expires_at"]) = (json!(grant), json!(60), json!(1000 + WEEK));
+            m.step(&json!({"first_contact": e})).remove(0)
+        };
+        assert!(deposit(&mut m, "g0", "next", A)["accepted"]["cursor"].is_string());
+        for n in 0..3 {
+            assert!(deposit(&mut m, "nothing", &format!("s{n}"), &format!("did:dsip:s{n}"))["accepted"].is_object());
+        }
+        // on day 6, after a restart: two of the strangers' (the oldest gave way), and the contact's, which has the room
+        m.step(&json!({"advance": 6 * 86_400}));
+        let mut m = Mailbox::from_full_state(&m.full_state()).unwrap();
+        assert_eq!((m.items.len(), m.used_bytes()), (3, 60));
+        assert_eq!(deposit(&mut m, "next", "third", A)["error"]["reason"], "mailbox.quota-exceeded");
+        assert!(m.solicited(&another("next", A)), "refused with nothing changed");
+        m.step(&json!({"advance": 86_399}));
+        assert_eq!(m.items.len(), 3);
+        // all three go at their `expires_at`, and the room with them
+        m.step(&json!({"advance": 1}));
+        assert_eq!((m.items.len(), m.used_bytes()), (0, 0));
+        assert!(m.solicited(&another("next", A)));
+    }
+
+    #[test]
+    fn a_state_from_before_the_list_loads() {
+        let mut v = mailbox().full_state();
+        v.as_object_mut().unwrap().remove("grants_held");
+        let mut m = Mailbox::from_full_state(&v).unwrap();
+        assert!(m.grants_held.is_empty());
+        list(&mut m, A, 0..1);
+        assert!(Mailbox::from_full_state(&m.full_state()).unwrap().solicited(&follow("g0", A)));
+    }
+
+    fn introduce(m: &mut Mailbox, id: &str, from: &str) -> Value {
+        m.step(&json!({"first_contact": {"id": id, "from": from, "sender_identity": from, "recipient": B, "kind": "introduction", "expires_at": 9000}}))[0].clone()
+    }
+
+    fn held(m: &Mailbox) -> Vec<i64> {
+        m.items.iter().map(|it| it.n).collect()
+    }
+
+    #[test]
+    fn what_an_earlier_state_holds_gives_way_unless_it_may_have_been_asked_for() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 9, "inbox_cap": 2}));
+        list(&mut m, A, 0..1);
+        m.step(&json!({"first_contact": follow("g0", A)}));
+        introduce(&mut m, "i1", "s1");
+        introduce(&mut m, "i2", "s2");
+        let mut v = m.full_state();
+        for it in v["items"].as_array_mut().unwrap() {
+            assert!(it.as_object_mut().unwrap().remove("counted").is_some());
+        }
+        let mut m = Mailbox::from_full_state(&v).unwrap();
+        introduce(&mut m, "i3", "s3");
+        assert_eq!(held(&m), [1, 3, 4], "the grant stays, the older introduction goes");
+    }
+
+    #[test]
+    fn the_counts_take_no_more_room_than_the_window_needs() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 2, "intro_window": 100, "inbox_cap": 4}));
+        for n in 0..50 {
+            assert!(introduce(&mut m, &format!("i{n}"), &format!("s{n}"))["accepted"]["cursor"].is_string());
+        }
+        assert_eq!(m.intro_log[&format!("inbox:{B}")].len(), 2);
+        assert_eq!(m.intro_log.len(), 51, "each sender's is inside the window");
+        m.step(&json!({"advance": 100}));
+        introduce(&mut m, "later", "s0");
+        assert_eq!(m.intro_log.len(), 2, "theirs went with the window");
+    }
+
+    #[test]
+    fn times_past_the_window_count_for_nothing_before_their_keys_go() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 1, "intro_window": 100, "inbox_cap": 4}));
+        let taken = |v: Value| v.get("accepted").is_some();
+        for n in 0..5 {
+            introduce(&mut m, &format!("i{n}"), &format!("s{n}"));
+        }
+        m.step(&json!({"advance": 95}));
+        assert!(!taken(introduce(&mut m, "again", "s0")) && taken(introduce(&mut m, "i5", "s5")));
+        m.step(&json!({"advance": 5}));
+        assert!(taken(introduce(&mut m, "after", "s0")));
+        assert_eq!(m.intro_log.len(), 7, "looked for a moment ago: s1 to s4 are still there");
+        m.step(&json!({"advance": 8}));
+        assert!(!taken(introduce(&mut m, "again", "s0")));
+        assert_eq!(m.intro_log.len(), 3, "the inbox, s0 and s5");
+    }
+
+    /// Spec: M§5.4 (2.0, spec-gap 253).
+    #[test]
+    fn a_cursor_is_the_string_that_was_issued() {
+        for n in [1, 10, 0xabcdef, i64::MAX] {
+            assert_eq!(cursor_num(&json!(cursor(n))), Some(n));
+        }
+        for c in ["c:000000000000000A", "c:+00000000000000a", "c:-00000000000000a", "c:0000000000000000", "c:a", "c:0000000000000000a", "c:",
+                  "c:ffffffffffffffff", "C:000000000000000a", " c:000000000000000a", "c:000000000000000g", "000000000000000a", "c:00000000000000é"] {
+            assert_eq!(cursor_num(&json!(c)), None, "{c}");
+        }
+        assert_eq!(cursor_num(&json!(10)), None);
+
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "devices": ["d"], "mode": "queue"}));
+        for n in 0..10 {
+            introduce(&mut m, &format!("i{n}"), &format!("s{n}"));
+        }
+        let before = m.full_state();
+        for (field, c) in [("since", "c:000000000000000A"), ("since", "c:0000000000000000"), ("ack_through", "c:000000000000000A"),
+                           ("ack_through", "c:0000000000000000"), ("ack_through", "c:000000000000000b")] {
+            let out = m.step(&json!({"sync": {"id": "x", "device": "d", field: c, "live": true}}));
+            assert_eq!(out[0]["error"]["reason"], "mailbox.cursor-invalid", "{field} {c}");
+            assert!(m.full_state() == before && m.bound.is_empty(), "{field} {c}");
+        }
+        // issued, then acknowledged and gone; a lower one after it
+        for c in ["c:000000000000000a", "c:000000000000000a", "c:0000000000000001"] {
+            assert!(m.step(&json!({"sync": {"id": "x", "device": "d", "since": c, "ack_through": c}}))[0].get("items").is_some());
+            assert_eq!((m.acks["d"], held(&m).len()), (10, 0));
+        }
+    }
+
+    #[test]
+    fn a_limit_of_none_is_answered_with_the_window() {
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 0, "intro_window": 100}));
+        assert_eq!(introduce(&mut m, "i", "s")["error"]["retry_after"], 100);
+    }
 }

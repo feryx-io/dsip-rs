@@ -29,6 +29,7 @@ macro_rules! schema {
 /// `(name, json text)` for every schema in the profile set.
 pub const SCHEMAS: &[(&str, &str)] = &[
     schema!("wake-enrol"),
+    schema!("wake-revoke"),
     schema!("wake-accepted"),
     schema!("wake-register"),
     schema!("wake"),

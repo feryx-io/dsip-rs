@@ -706,6 +706,9 @@ impl Console {
             Ui::Hold { class, seq } => println!("HOLD {class} seq={} (waiting for the gap to fill)", opt(seq)),
             Ui::TreeWanted { group, sha256 } => println!("TREE-WANTED group={group} sha256={sha256} (the welcome's ratchet tree is a blob, M§6.4)"),
             Ui::Released { class, seq } => println!("RELEASED {} seq={seq}", s(class)),
+            Ui::ReleaseWaiting { at, asked_here } => println!("RELEASE-WAITING at {at}{}: everything the mailbox holds for this identity is deleted then; release-cancel to keep it",
+                if *asked_here { "" } else { " (not asked on this device)" }),
+            Ui::ReleaseOver { at, due } => println!("RELEASE-OVER {} (it was to take effect at {at})", if *due { "due" } else { "cancelled" }),
             Ui::Unprocessable { class, cursor, why } => println!("?? unprocessable {class} {}: {why}", cursor.as_deref().unwrap_or("")),
             Ui::Dropped { why } => println!("DROP {why}"),
             Ui::Unauthenticated { what } => println!("UNAUTHENTICATED {what}"),
@@ -1121,7 +1124,7 @@ impl Client {
         let auth = self.mx.engine_mut().blob_put(&sha, sealed.len() as f64, now_f());
         let resp = self.mx.http().put(&uri).header("Authorization", format!("DSIP {auth}")).body(sealed.clone()).send().await?;
         let status = resp.status().as_u16();
-        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         anyhow::ensure!(matches!(status, 200 | 201) && answer["type"] == "accepted", "blob upload refused: {status} {}", answer["reason"]);
 
         let now = now_f();
@@ -1176,13 +1179,13 @@ impl Client {
                 Ok(self.mx.send_frame(&mut self.c, &frame).await?)
             }
             "release" => {
-                // M§4.1, M§5.7 (spec-gap 130): the mailbox closes the binding once it has released the identity; the
-                // device then stays offline instead of redialling, since the sync after a redial would enrol it again
+                // M§4.1, M§5.7 (2.0, spec-gap 237): it takes effect in 604,800 s; `release-cancel` on any device ends it
                 println!("RELEASE sent to {}", self.mx.config().mailbox.0);
-                let frame = self.mx.engine_mut().release(now);
-                self.mx.send_frame(&mut self.c, &frame).await?;
-                self.mx.hold_offline();
-                Ok(())
+                Ok(self.mx.release(&mut self.c).await?)
+            }
+            "release-cancel" => {
+                println!("RELEASE-CANCEL sent to {}", self.mx.config().mailbox.0);
+                Ok(self.mx.cancel_release(&mut self.c).await?)
             }
             "introduce" | "introduce-plain" => {
                 // introduce <did> <purpose…>: sealed to the recipient's key agreement key; introduce-plain: not sealed

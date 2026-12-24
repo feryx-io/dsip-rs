@@ -104,7 +104,7 @@ pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
     let Some(pt) = hpke_open(&d("enc"), sk, SEALED_INFO, &sealed_aad(p), &d("ct")) else {
         return reject("sealed-open-failed", None);
     };
-    // §10.3: UTF-8, a JSON object, no floats
+    // §10.3: UTF-8, a JSON object, no number but a wire-format integer
     let Ok(Value::Object(body)) = dsip_core::wire::parse_payload(&pt, false) else {
         return reject("sealed-plaintext-invalid", None);
     };

@@ -195,7 +195,7 @@ pub fn open_grant_profile(g: &Value, sk: &[u8; 32]) -> Result<Option<Value>, Car
     }
     let d = |k: &str| sealed[k].as_str().and_then(crate::b64::decode).unwrap_or_default();
     let pt = hpke_open(&d("enc"), sk, PROFILE_INFO, &grant_aad(g), &d("ct")).ok_or(CardIgnored::OpenFailed)?;
-    // §10.3: UTF-8, a JSON object, no floats
+    // §10.3: UTF-8, a JSON object, no number but a wire-format integer
     let Ok(Value::Object(body)) = crate::wire::parse_payload(&pt, false) else {
         return Err(CardIgnored::PlaintextInvalid);
     };

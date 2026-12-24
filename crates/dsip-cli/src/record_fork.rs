@@ -30,6 +30,8 @@ pub struct Fork {
     pub relay: String,
     /// CA for the relay's certificate.
     pub ca: Option<PathBuf>,
+    /// Whether the leg's invite presents the signed grants held (§19.4).
+    pub grant_claims: dsip_transport::GrantClaims,
     /// The declared recorder identity.
     pub recorder: String,
     /// The recorded session.
@@ -71,6 +73,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
         dialer: None,
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
+    agent.set_grant_claims(f.grant_claims);
     let backend = dsip_media::Backend::parse(&f.backend)?;
     let participants = json!([{"identity": f.me, "role": "self"}, {"identity": f.peer, "role": "peer"}]);
     let mut legs: HashMap<String, Leg> = HashMap::new();

@@ -29,6 +29,8 @@ pub struct ConsoleOpts {
     pub ca: Option<PathBuf>,
     /// Offer video.
     pub video: bool,
+    /// Whether invites present the signed grants held (§19.4).
+    pub grant_claims: dsip_transport::GrantClaims,
     /// Scripted commands (`;`-separated, `sleep N` allowed) instead of stdin.
     pub script: Option<String>,
     /// DID document files for the resolver.
@@ -518,6 +520,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         calls: Some(CallsConfig { media: media_enabled(&opts), answer, recording: accept_policy, one_call: false }),
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
+    agent.set_grant_claims(opts.grant_claims);
     if let Some(hint) = &hinted {
         // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
         // are taken from (§7.2, §7.3): what is sealed to the callee goes to that key
@@ -676,7 +679,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                                     let me = my_identity.clone();
                                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                                     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-                                    let f = crate::record_fork::Fork { device: dev, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
+                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
                                         of, me: me.clone(), peer: peer.clone(), backend: opts.media_backend.clone(),
                                         feeds: vec![(me, self_feed), (peer, peer_feed)] };
                                     fork = Some((stop_tx, pause_tx, tokio::spawn(crate::record_fork::run(f, stop_rx, pause_rx))));

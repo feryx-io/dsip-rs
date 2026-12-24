@@ -89,8 +89,10 @@ pub enum AgentEvent {
     },
     /// The identity's key agreement key is another from now on: this device replaced it ([`Agent::revoke_device`]) or
     /// took one that another device of the identity made ([`Agent::adopt_key_agreement`]). The presence keys changed
-    /// with it, and the grants that carry them were followed. The host publishes `delegation` in its hint again (and,
-    /// for a `did:web`, the key in the document), stores the state where it keeps its own copy, publishes its presence again, by the tags the audiences have now
+    /// with it, and the grants that carry them were followed. The host publishes `delegation` in its hint again (with a
+    /// hint schedule at a relay or a mailbox, W§4.4, the schedule too: its credential bundle names the key before; and,
+    /// for a `did:web`, the key in the document), stores the state where it keeps its own copy, publishes its presence
+    /// again, by the tags the audiences have now
     /// ([`Agent::audience_tag`], [`Agent::replaced_audience_tags`]), and gives the key to the identity's other devices.
     ///
     /// It is said too when the key stays and the rest of the state changes ([`Agent::key_agreement`]): a later delegation
@@ -346,6 +348,7 @@ impl Agent {
             pq_media: cfg.pq_media,
             resolve_on_demand: true,
             presence: cfg.presence.clone(),
+            grant_claims: Default::default(), // [`Agent::set_grant_claims`]
             // the identity's key agreement secrets, the delegated one first (P§12.1's `s`, §7.3), then the device's
             unseal_keys: id
                 .key_agreement_secrets()
@@ -754,6 +757,12 @@ impl Agent {
         Ok(held)
     }
 
+    /// The live grants held, `(the identity that issued it, the signed grant)` each, the oldest first, for the messaging
+    /// device to list at its mailbox ([`Core::held_grants`]). Spec: §19.4, M§5.7 (2.0, spec-gap 241).
+    pub fn held_grants(&self) -> Vec<(String, String)> {
+        self.core.held_grants(now_s())
+    }
+
     /// Hold key records (§7.2) as a hint's credential bundle carries them (DHT Hints Profile §5): how many were
     /// records. Hold them before the bundle's key agreement delegation, which they verify. Spec: §7.2, §7.3.
     pub fn hold_key_records(&mut self, records: &[String]) -> usize {
@@ -863,6 +872,14 @@ impl Agent {
     /// Whether `device` presented a delegation granting `capability` (Recording Profile C§6).
     pub fn peer_has_capability(&self, device: &str, capability: &str) -> bool {
         self.core.peer_has_capability(device, capability, crate::now_s())
+    }
+
+    /// Whether the invites from now on present the signed grants held in `claims`: presented, unless a host says
+    /// otherwise ([`dsip_endpoint::GrantClaims`]). [`Agent::presence_claims`] are not affected.
+    ///
+    /// Spec: §19.4, W§5.1 "Whose call" (2.0, spec-gap 242).
+    pub fn set_grant_claims(&mut self, claims: dsip_endpoint::GrantClaims) {
+        self.core.set_grant_claims(claims);
     }
 
     /// This side's recording declaration from now on (Recording Profile C§3).

@@ -131,7 +131,7 @@ pub fn status(st: &Service, now: i64, detail: bool) -> Value {
         "uptime_s": now - s.started,
         "enrolment": {
             "configured": st.configured.len(), "enrolled": enrolled, "serve_any": st.serve_any,
-            "free": st.serve_any.map(|n| n.saturating_sub(enrolled)), "release_idle": st.release_idle, "mls_retention_s": st.mls_retention,
+            "free": st.serve_any.map(|n| n.saturating_sub(enrolled)), "releases_waiting": st.enrolment.releases().len(), "release_idle": st.release_idle, "mls_retention_s": st.mls_retention,
         },
         "connections": {"devices_bound": st.bound.len(), "standby": st.standby.len(), "peer_mailboxes": st.peers.len()},
         "storage": {

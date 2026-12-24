@@ -11,6 +11,7 @@
  * What the owner of a connection listens for. Every handler is optional.
  * @typedef {object} RelayHandlers
  * @property {(r: Extract<RelayHello, {ok: true}>) => unknown} [bound]
+ * @property {(r: Extract<RelayHello, {ok: true}>) => unknown} [again] the answer to a hello said again
  * @property {(text: string) => unknown} [frame]
  * @property {(wasBound: boolean) => void} [closed]
  * @property {(r: Extract<RelayHello, {ok: false}>) => void} [refused]
@@ -66,7 +67,7 @@ export class Relay {
         // one that does not verify ends the connection, and the reconnect binds anew
         this.helloAgainSent = false;
         const r = this.engine.relay_hello(ev.data, this.now());
-        if (r.ok === false) { this.on.refused?.(r); ws.close(); }
+        if (r.ok === false) { this.on.refused?.(r); ws.close(); } else this.on.again?.(r);
         return;
       }
       await this.on.frame?.(ev.data);

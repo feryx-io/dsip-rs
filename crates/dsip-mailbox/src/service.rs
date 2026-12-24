@@ -140,7 +140,8 @@ struct Service {
     /// The served owners' state, by identity.
     owned: BTreeMap<String, Owned>,
     /// The mailbox machine that answers for recipients this service does not serve: first contact for them is
-    /// accepted and dropped exactly as a held one (§19.4 anti-enumeration), rate-limited the same way.
+    /// accepted and dropped exactly as a held one (§19.4 anti-enumeration), rate-limited the same way. It also counts
+    /// each sender's first contact over the whole service.
     drop_box: Mailbox,
     /// The `Mailbox::new` context every owner starts from (the operator's limits).
     mailbox_ctx: Value,
@@ -282,6 +283,7 @@ impl Service {
         let mut parts: Vec<(String, Value)> = vec![
             ("service".into(), json!(self.key.did())),
             ("enrolment".into(), json!(self.enrolment.entries())),
+            ("releases".into(), json!(self.enrolment.releases())), // M§4.1 (2.0, spec-gap 237): a waiting release outlasts a restart
             ("admission".into(), json!(self.enrolment.codes())),
             ("blob_owners".into(), json!(self.blob_owners)),
             ("trees_named".into(), json!(self.trees_named)),
@@ -340,7 +342,7 @@ impl Service {
             .find_map(|e| e.get("accepted"))
             .filter(|a| a["cursor"].is_string() && a["duplicate"] != json!(true))
             .cloned();
-        self.absorb(owner, &emissions, item);
+        self.absorb(owner, &emissions, item, false);
         let Some(acc) = stored else { return emissions };
         if self.persist() {
             return emissions;
@@ -414,6 +416,8 @@ impl Service {
                 None => v["enrolled"].as_array().into_iter().flatten().map(|e| (s_of(e), now_s())).collect(),
             };
             self.enrolment.restore_entries(entries);
+            // none in a state from before releases waited (2.0, spec-gap 237)
+            self.enrolment.restore_releases(serde_json::from_value(v["releases"].clone()).unwrap_or_default());
             if let Ok(codes) = serde_json::from_value(v["admission"].clone()) {
                 self.enrolment.restore_codes(codes);
             }
@@ -538,18 +542,39 @@ impl Service {
         if behind > 0 {
             self.drop_box.step(&json!({"advance": behind}));
         }
-        // M§4.1 (spec-gap 130): with --release-idle, an enrolled identity with no registered device is released
         let behind = now - self.enrolment.now();
         if behind > 0 {
-            for e in self.enrolment.advance(behind) {
-                if let Some(id) = e["released"]["identity"].as_str() {
-                    self.end_enrolment(id, "idle");
-                }
-            }
+            self.advance_enrolments(behind);
         }
         let Service { wakes, key, .. } = self;
         if let Some(w) = wakes.as_mut() {
             w.settle(now, key); // W§4.3: registrations at their expires_at
+        }
+    }
+
+    /// End the enrolments whose release has waited its time (M§4.1; 2.0, spec-gap 237) and, with `--release-idle`, those of
+    /// identities with no registered device (spec-gap 130).
+    fn advance_enrolments(&mut self, seconds: i64) {
+        for e in self.enrolment.advance(seconds) {
+            if let Some(id) = e["released"]["identity"].as_str() {
+                self.end_enrolment(id, e["released"]["cause"].as_str().unwrap_or_default());
+            }
+        }
+    }
+
+    /// End the connections of `identity`'s devices other than `device`: each binds again, and the `hello` it gets then
+    /// says whether a release waits.
+    ///
+    /// Spec: M§4.3, M§5.7 (2.0, spec-gap 237) — the mailbox's `hello` is how the identity's other devices learn of a release
+    /// in time to cancel it, and nothing else carries `release_at`.
+    /// Impl: a device can stay bound for longer than T-Release, and no `hello` would reach it before the deletion. So the
+    /// connections are ended when a release begins to wait, and when it is cancelled, or the others would go on showing
+    /// it. What was on its way is delivered again on the next binding (M§5.4, M§9.3).
+    fn rebind_siblings(&self, identity: &str, device: &str) {
+        for d in self.bound_as.iter().filter(|(d, of)| of.as_str() == identity && d.as_str() != device).map(|(d, _)| d) {
+            for tx in [self.bound.get(d), self.standby.get(d)].into_iter().flatten() {
+                let _ = tx.send(CLOSE_SENTINEL.to_string());
+            }
         }
     }
 
@@ -647,12 +672,16 @@ impl Service {
         }
     }
 
-    /// The capabilities this service's `hello` advertises (M§4.3, W§4.4).
-    fn hello_capabilities(&self) -> Value {
+    /// The capabilities this service's `hello` to a device of `identity` advertises (M§4.3, W§4.4).
+    fn hello_capabilities(&self, identity: &str) -> Value {
         let hub = true;
         let mut caps = wire::mailbox_capabilities(hub, &self.blob_endpoint, self.max_blob_bytes);
         // M§4.3 (spec-gap 185): how an identity not served comes to be
         caps["mailbox"]["enrolment"] = json!(self.enrolment_mode());
+        if let Some(at) = self.enrolment.release_at(identity) {
+            // M§4.3 (2.0, spec-gap 237): a release of this identity waits, and this is when it takes effect
+            caps["mailbox"]["release_at"] = json!(at);
+        }
         if self.wakes.is_some() {
             // W§4.4: the profile and the kinds this mailbox sends
             caps["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": WAKE_KINDS});
@@ -785,6 +814,19 @@ impl Service {
             Some(o) => &mut o.mailbox,
             None => &mut self.drop_box,
         }
+    }
+
+    /// Whose inbox first contact for `to` goes to: the served identity `to` is, or the one it is a registered device of
+    /// (M§4.4), so that both spellings are counted and held together. Anyone else is `to` itself.
+    ///
+    /// Spec: §19.4 "Rate limits", M§14.1 (2.0, spec-gap 240) — "first contact `to` a device registered here for a served
+    /// identity is held in that identity's inbox". A device this mailbox has not registered is nobody it serves: such a
+    /// deposit is accepted and not held.
+    fn inbox_of(&self, to: &str) -> String {
+        if self.serves(to) {
+            return to.to_string();
+        }
+        self.owned.iter().find(|(_, o)| o.mailbox.devices().iter().any(|d| d == to)).map_or(to, |(identity, _)| identity).to_string()
     }
 
     /// Send what is addressed to bound devices of our owner; nothing else arises outside a connection handler.
@@ -1060,8 +1102,9 @@ impl Service {
             .collect()
     }
 
-    /// Record the payload behind whatever cursor `owner`'s machine just assigned.
-    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item) {
+    /// Record the payload behind whatever cursor `owner`'s machine just assigned. `answers` says of a `grant` that it answers
+    /// an introduction the owner sent ([`Mailbox::answers_introduction`], asked before the machine consumed the entry).
+    fn absorb(&mut self, owner: &str, emissions: &[Value], item: Item, answers: bool) {
         for e in emissions {
             if let Some(c) = e.get("accepted").and_then(|a| a.get("cursor")).and_then(Value::as_str) {
                 if e["accepted"]["duplicate"] != json!(true) {
@@ -1080,7 +1123,12 @@ impl Service {
                     }
                     let Service { wakes, key, .. } = self;
                     if let Some(w) = wakes.as_mut() {
-                        w.store(now_s(), owner, &class, key); // W§5.1: `message`, coalesced, never for `ephemeral`
+                        // W§5.1: `message`, coalesced, never for `ephemeral`; "Whose call" (2.0, spec-gap 242): a
+                        // device that asks so sleeps through an introduction, and a grant "that answers no
+                        // introduction its owner sent".
+                        // Impl: a grant that follows a held grant, or is deposited again (M§5.7, spec-gap 241), answers
+                        // no introduction, so it wakes no such device either, though it is solicited (M§14.1)
+                        w.store(now_s(), owner, &class, answers, key);
                     }
                 }
                 return;
@@ -1209,10 +1257,21 @@ fn grant_payload(compact: &str, ctx: &Context) -> Option<Value> {
     crate::verify::grant_credential(compact, ctx)
 }
 
+/// What a first-contact deposit carries, verified.
+struct Carried {
+    /// The identity its signer acts for.
+    sender: String,
+    /// The identity it is for.
+    to: String,
+    /// The envelope's own `expires_at`.
+    expires_at: i64,
+    /// Of a grant: its own `id`, and the introduction or the grant its `session` names (§19.4).
+    grant: Option<(String, String)>,
+}
+
 /// Verify the signed envelope a first-contact deposit carries, fresh at deposit time (§19.4 pipeline: signature,
 /// delegation binding, introduction validity, expiry, ULID), and the profile's introduction rules (M§14.1).
-/// Returns `(sender identity, recipient, expires_at)`.
-fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::result::Result<(String, String, i64, Option<String>), String> {
+fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::result::Result<Carried, String> {
     let mut parts = compact.split('.');
     let mut next = || parts.next().unwrap_or("").to_string();
     let env = Envelope { protected: next(), payload: next(), signature: next() };
@@ -1227,9 +1286,17 @@ fn first_contact_envelope(kind: &str, compact: &str, ctx: &Context) -> std::resu
             return Err(v["code"].as_str().unwrap_or("introduction").to_string());
         }
     }
-    // a grant names the introduction it answers in `session` (§19.4): what makes it solicited (spec-gap 81)
-    let answers = (kind == "grant").then(|| p["session"].as_str().map(String::from)).flatten();
-    Ok((ver.identity.clone(), p["to"].as_str().unwrap_or("").to_string(), p["expires_at"].as_i64().unwrap_or(0), answers))
+    // a grant names the introduction it answers, or the grant it follows, in `session` (§19.4): what makes it solicited
+    // (spec-gaps 81, 241)
+    let grant = p["session"].as_str().filter(|_| kind == "grant").map(|session| (s_of(&p["id"]), session.to_string()));
+    // §7.4: a grant a calling engine issues names its device in `from`; whose it is, is the identity the delegation in
+    // its header binds that device to, as wherever a grant is checked (`dsip_core::grant`). The lists of M§5.7 name
+    // identities, and the budgets of §19.4 are per sender identity
+    let sender = match (kind, dsip_core::grant::credential(&env, ctx)) {
+        ("grant", Some(g)) => s_of(&g["from"]),
+        _ => ver.identity.clone(),
+    };
+    Ok(Carried { sender, to: s_of(&p["to"]), expires_at: p["expires_at"].as_i64().unwrap_or(0), grant })
 }
 
 /// How a mailbox service behaves. The defaults are the binary's.
@@ -1253,11 +1320,14 @@ pub struct MailboxConfig {
     pub ca: Option<PathBuf>,
     /// Admit policy (M§5.7): `grant` or `open`.
     pub admit: String,
-    /// Introductions (and grants) allowed per sender identity and per recipient inbox within `intro_window` (§19.4).
+    /// Introductions, and grants nobody asked for, within `intro_window` (§19.4). Per sender identity, over the whole
+    /// service: past it the sender is answered `policy.rate-limited`. Per recipient inbox: past it the oldest held gives
+    /// way to the new one, and nobody is told.
     pub intro_limit: usize,
     /// Rate-limit window for introductions, seconds (§19.4).
     pub intro_window: i64,
-    /// Introductions held per recipient inbox (§19.4).
+    /// Introductions, and grants nobody asked for, held per recipient inbox (§19.4): at it the oldest gives way to a new
+    /// one.
     pub inbox_cap: usize,
     /// Largest blob accepted, bytes (M§4.3 `max_blob_bytes`).
     pub max_blob_bytes: i64,
@@ -1529,6 +1599,7 @@ impl MailboxServer {
             let devices: usize = st.owned.values().map(|o| o.mailbox.devices().len()).sum();
             tracing::info!("restored state: {} owner(s), {items} items, {} hubbed groups, {devices} registered devices",
                 st.owned.len(), st.hubs.len());
+            st.advance_enrolments(0); // what came due while the service was down, before any device binds
         } else {
             for id in st.configured.clone() {
                 st.ensure_owner(&id);
@@ -1849,7 +1920,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         _ => return Err(Error::NoHello),
     };
     fetch_documents(&service, &first).await;
-    let (device, identity, hello_env, until) = {
+    let (device, identity, hello_env, until, release_at) = {
         let mut st = service.lock().await;
         let resolver = st.resolver();
         // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
@@ -1891,9 +1962,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
         st.keep_presented(&inb.verified.revocations, &identity, now_s());
         let id = inb.payload()["id"].as_str().unwrap_or("").to_string();
-        let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities());
+        st.catch_up(now_s()); // a release that is due takes effect before the hello, which then does not name it
+        let release_at = st.enrolment.release_at(&identity);
+        let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities(&identity));
         st.seen.insert(&id, now_s(), now_s());
-        (device, identity, env, inb.verified.link_until)
+        (device, identity, env, inb.verified.link_until, release_at)
     };
     ws.send(WsMessage::Text(hello_env.frame().into())).await?;
     tracing::info!("bound {device} (for {identity})");
@@ -1916,7 +1989,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         };
         st.bound_as.insert(device.clone(), identity.clone());
         if let Some(w) = st.wakes.as_mut() {
-            w.delegation(&device, until); // W§4.3: a registration follows the delegation presented now
+            w.delegation(&device, &identity, until); // W§4.3: a registration follows the delegation presented now
         }
         // A device may hold a second, short-lived connection beside its binding (a KeyPackage fetch at its own mailbox):
         // that connection gets its replies on itself and changes nothing about the binding, its live push included.
@@ -1941,6 +2014,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                 // The owner's registered devices are the ones that have bound (M§4.4), including before a restart.
                 st.register(&identity, &device);
             }
+        }
+        if st.enrolment.release_at(&identity) != release_at {
+            // M§4.3 (2.0, spec-gap 237): asked for, or cancelled, since the hello was made: the next one says so
+            let _ = tx.send(CLOSE_SENTINEL.to_string());
         }
         st.persist();
     }
@@ -2250,7 +2327,7 @@ fn dispatch(
             if here && matches!(class, "introduction" | "grant") {
                 // First contact (M§14.1, spec-gap 54): a signed introduction or grant for an identity, under §19.4's rules.
                 let ctx = ctx_of(resolver, &st.seen, &st.supported, &st.revocations, &st.delegation_lifetime);
-                let (sender, to, expires_at, answers) = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
+                let Carried { sender, to, expires_at, grant } = match first_contact_envelope(class, p["envelope"].as_str().unwrap_or(""), &ctx) {
                     Ok(v) => v,
                     Err(why) => {
                         tracing::info!("{class} refused: {why}");
@@ -2260,22 +2337,36 @@ fn dispatch(
                 if to != p["recipient"].as_str().unwrap_or("") {
                     return vec![Out::Device(device.clone(), wire::error(&st.key, &device, now, Some(&id), "policy.blocked", Some("recipient is not the envelope's to")))];
                 }
+                let to = st.inbox_of(&to);
                 item.expires_at = Some(expires_at);
+                // Impl (DSIP spec-gap 240): `token` is never set. An introduction with a `contact_token` its recipient
+                // issued is outside the inbox's bounds where the holder can tell that the token is valid (§19.4), and
+                // nothing tells this service: tokens are kept by the endpoint that issues them, and no `mailbox-config`
+                // member lists them. One that bears a token is counted like any other.
                 let mut event = json!({"first_contact": {"id": id, "from": device, "sender_identity": sender, "recipient": to,
-                    "kind": class, "expires_at": expires_at}});
-                if let Some(session) = answers {
+                    "kind": class, "expires_at": expires_at, "size": item.stored_bytes()}});
+                if let Some((grant, session)) = grant {
+                    // M§5.7 (2.0, spec-gap 241): the grant's own id, not the deposit's, is what the next grant names
+                    event["first_contact"]["grant"] = json!(grant);
                     event["first_contact"]["session"] = json!(session);
                 }
                 // §19.4: the sender's budget is the service's, whoever the recipient is (an introduction for an identity
-                // not served here costs the same as one held): the drop box counts every first-contact deposit and
-                // refuses `policy.rate-limited` first; the recipient's own machine then holds what it accepts.
+                // not served here costs the same as one held): the drop box counts every first-contact deposit by its
+                // sender and refuses `policy.rate-limited` first; the recipient's own machine then holds what it accepts.
+                // That budget is the sender's own limit, so it is answered, and says nothing of any recipient. Nothing
+                // is answered for the recipient's inbox, where the oldest held gives way (2.0, spec-gap 240): its row
+                // goes in the transaction that writes the new one's ([`Service::persist`]).
                 //
                 // M§14.1 (spec-gaps 81, 239): a grant that answers an introduction the recipient listed, from the
                 // identity it was sent to when the entry names one, is the reply the owner asked for: it is not
-                // counted and not limited, here or at the owner's machine, which consumes the entry.
-                let solicited = st.owned.get(&to).is_some_and(|o| o.mailbox.solicited(&event["first_contact"]));
+                // counted and not limited, here or at the owner's machine, which consumes the entry. So is a grant that
+                // follows one the recipient holds, from the identity that issued it (2.0, spec-gap 241): its own id
+                // takes the entry's place, in the owner's state, which is saved in one transaction with the item.
+                let (solicited, answers) = st.owned.get(&to).map_or((false, false), |o| {
+                    (o.mailbox.solicited(&event["first_contact"]), o.mailbox.answers_introduction(&event["first_contact"]))
+                });
                 let gate = if solicited { vec![] } else { st.drop_box.step(&event) };
-                let emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
+                let mut emissions = if gate.iter().any(|e| e.get("error").is_some()) || !st.serves(&to) {
                     gate
                 } else {
                     st.mailbox_for(&to).step(&event)
@@ -2288,7 +2379,13 @@ fn dispatch(
                         _ => {}
                     }
                 }
-                st.absorb(&to, &emissions, item);
+                st.absorb(&to, &emissions, item, answers);
+                // Spec: M§14.1 (2.0, spec-gap 240) — "the `accepted` that answers a first-contact deposit carries no
+                // `cursor`, whether or not the deposit is held: a cursor would tell the two apart, and counts what the
+                // owner receives". The machine's emission has one, for what is held.
+                for a in emissions.iter_mut().filter_map(|e| e.get_mut("accepted")).filter_map(Value::as_object_mut) {
+                    a.remove("cursor");
+                }
                 return st.mailbox_out(&to, emissions, now);
             }
             let recipient = s_of(&p["recipient"]);
@@ -2421,22 +2518,39 @@ fn dispatch(
             st.mailbox_out(&target, emissions, now)
         }
         "mailbox-config" => {
-            if p["release"] == json!(true) && identity != device {
-                // M§4.1, M§5.7 (spec-gap 130): accepted, then everything held for the identity is deleted; the other
-                // fields are not applied
+            // M§4.1, M§4.3 (2.0, spec-gaps 234, 237): a device whose delegation has ended asks nothing of the mailbox, a
+            // release or its cancelling included. The machine below refuses any configuration of its; these are decided
+            // before it is asked.
+            let ended = st.owned.get(&identity).and_then(|o| o.mailbox.delegation_until(&device)).is_some_and(|until| until <= now);
+            if p["release"] == json!(true) && identity != device && !ended {
+                // M§4.1, M§5.7 (2.0, spec-gap 237): accepted, and everything held for the identity is deleted T-Release
+                // later unless one of its devices cancels; the other fields are not applied
+                let waited = st.enrolment.release_at(&identity);
                 let emissions = st.enrolment.release(&identity, &device, &id);
-                let out = st.mailbox_out(&identity, emissions.clone(), now);
-                if emissions.iter().any(|e| e.get("released").is_some()) {
-                    st.end_enrolment(&identity, "owner");
+                match st.enrolment.release_at(&identity) {
+                    Some(at) if waited.is_none() => {
+                        tracing::info!("release of {identity} asked by {device}: takes effect at {at} unless cancelled (M§4.1)");
+                        st.rebind_siblings(&identity, &device);
+                    }
+                    Some(at) => tracing::info!("release of {identity} asked again by {device}: still takes effect at {at}"),
+                    None => {}
                 }
-                return out;
+                return st.mailbox_out(&identity, emissions, now);
+            }
+            if p["release"] == json!(false) && identity != device && !ended && st.enrolment.release_at(&identity).is_some() {
+                // M§5.7 (2.0, spec-gap 237): cancelled, by any device of the identity; the other fields are applied as
+                // usual, and the `accepted` is the one that answers them (a message with a field that is refused was
+                // refused whole, before it came here, and cancels nothing)
+                st.enrolment.cancel_release(&identity, &device, &id, None);
+                tracing::info!("release of {identity} cancelled by {device} (M§4.1)");
+                st.rebind_siblings(&identity, &device);
             }
             // M§5.7: the code is only looked at for an identity the mailbox does not serve yet (spec-gap 185)
             if let Some(refused) = st.owner_op(&identity, &device, &id, p["admission"].as_str(), now) {
                 return refused;
             }
             let mut e = json!({"id": id, "device": device});
-            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions"] {
+            for k in ["mode", "admit", "groups", "revoked_grants", "introductions_sent", "introductions", "grants_held", "dropped_contacts"] {
                 if let Some(v) = p.get(k) {
                     e[k] = v.clone();
                 }
@@ -2510,14 +2624,14 @@ fn dispatch(
                 None => st.hello_until.remove(&device),
             };
             if let Some(w) = st.wakes.as_mut() {
-                w.delegation(&device, inb.verified.link_until); // §7.4, W§4.3
+                w.delegation(&device, bound_identity, inb.verified.link_until); // §7.4, W§4.3
             }
             if st.serves(bound_identity) {
                 st.enrolment.hello(bound_identity);
                 st.register(bound_identity, &device);
             }
             tracing::info!("{device} said hello again (for {bound_identity})");
-            let env = wire::service_hello(&st.key, &id, now, st.hello_capabilities());
+            let env = wire::service_hello(&st.key, &id, now, st.hello_capabilities(bound_identity));
             vec![Out::Device(device, env)]
         }
         other => {
@@ -3291,7 +3405,7 @@ async fn peer_run(
             frame = conn.recv() => match frame? {
                 Some(text) => {
                     let Ok(env) = Envelope::from_frame(&text) else { continue };
-                    let Some(p) = wire::payload_of(&env) else { continue };
+                    let Some(p) = wire::read_payload(&env) else { continue };
                     if let Some(device) = p["in_reply_to"].as_str().and_then(|id| forwarded.remove(id)) {
                         // The hub's answer to a forwarded deposit, passed through to the device (M§5.2).
                         let st = service.lock().await;

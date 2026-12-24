@@ -278,3 +278,28 @@ fn a_host_s_copy_of_the_state_is_joined_with_the_device_s() {
     assert_eq!(held.withheld, [(x, NOW), (y, NOW)].into());
     assert!(held.due.is_empty());
 }
+
+#[test]
+fn the_expired_delegation_of_someone_dealt_with_is_kept_and_a_stranger_s_is_not() {
+    let net = Net::new();
+    let (alice, bob, carol) = (key("alice"), key("bob"), key("carol"));
+    let open = |saved: Option<String>, now: i64| {
+        let device = key("alice-phone");
+        let id = json!({"identity": alice.did(), "display_name": "Alice", "device_seed_hex": device.secret_hex(), "delegation": delegation(&alice, &device).frame()});
+        Messenger::new(&id.to_string(), &net.did(), "wss://mbx.example/dsip", saved, now as f64).unwrap()
+    };
+    let mut m = open(None, NOW);
+    for who in [&bob, &carol] {
+        assert!(m.hold_key_record(&who.record_b64()));
+        let ka = issue(None, &who.did(), who, &who.kid(), [5; 32], NOW).unwrap();
+        assert!(m.hold_key_agreement(&serde_json::to_value(&ka.delegation).unwrap(), NOW));
+    }
+    // the user has dealt with Bob on the calling side: nothing else is known of him here (M§5.7, spec-gap 240)
+    m.dealt_with(&[bob.did()]);
+    let year = NOW + 366 * 86_400;
+    let held = |m: &Messenger| m.state()["key_agreements"].as_array().unwrap().iter().filter_map(dsip_schema::key_agreement::subject_of).collect::<Vec<_>>();
+    let m = open(Some(m.save()), NOW + 60);
+    assert_eq!(held(&m).len(), 2, "both, until they expire");
+    let m = open(Some(m.save()), year);
+    assert_eq!(held(&m), [bob.did()], "core §7.3: kept for as long as anything else is");
+}

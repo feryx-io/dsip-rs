@@ -244,6 +244,10 @@ pub struct EndpointConfig {
     /// Whether an unknown caller must introduce themselves first (§19.4).
     #[tsify(optional)]
     pub first_contact_required: Option<bool>,
+    /// Whether an invite sent under a held grant presents the signed grant in `claims` (§19.4, W§5.1): `presented` when
+    /// left out or not one of these; `omitted` while callees or relays from before spec-gap 242 are in use.
+    #[tsify(optional, type = "\"presented\" | \"omitted\"")]
+    pub grant_claims: Option<String>,
     /// T-Establish, seconds (§12.9).
     #[tsify(optional)]
     pub t_establish: Option<i64>,
@@ -462,6 +466,11 @@ pub struct Outages(pub BTreeMap<String, dsip_messaging_device::Outage>);
 #[serde(transparent)]
 #[tsify(hashmap_as_object)]
 pub struct Grants(pub BTreeMap<String, String>);
+
+/// Grants held from others, `[identity, compact envelope]` each (§19.4).
+#[derive(Deserialize, Tsify, Default)]
+#[serde(transparent)]
+pub struct HeldGrantFrames(pub Vec<(String, String)>);
 
 /// JSON values by identity or id: `key-packages` answers, introductions.
 #[derive(Serialize, Deserialize, Tsify, Default)]

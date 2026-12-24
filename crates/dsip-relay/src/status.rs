@@ -170,7 +170,7 @@ pub fn status(st: &State, now: i64, detail: bool) -> Value {
         },
         "held": {
             "frames": st.frames.len(), "attempts": attempts, "invites": invites,
-            "reject_frames": st.reject_frames.len(), "intro_keys": st.intro_log.len(),
+            "reject_frames": st.reject_frames.len(), "intro_keys": st.intro_log.len() + st.intro_inbox.len(),
             "publications": st.records.len(), "revocations": st.revocations.len(),
         },
     });
@@ -233,7 +233,7 @@ pub fn metrics(st: &State, now: i64) -> String {
     }
     let (attempts, invites) = st.tracker.held();
     for (what, n) in [("frames", st.frames.len()), ("attempts", attempts), ("invites", invites),
-        ("reject_frames", st.reject_frames.len()), ("intro_keys", st.intro_log.len())] {
+        ("reject_frames", st.reject_frames.len()), ("intro_keys", st.intro_log.len() + st.intro_inbox.len())] {
         m.gauge("dsip_relay_held", "Entries held in memory, by table.", &[("table", what)], n as i64);
     }
     m.finish()

@@ -119,7 +119,7 @@ impl Hub {
                 }
             };
             let env = Envelope::from_frame(&frame).unwrap();
-            let p = wire::payload_of(&env).unwrap();
+            let p = wire::read_payload(&env).expect("a payload every receiver takes (§10.3)");
             let extra = if p["type"] == "deposit" && p["class"] != "archive" {
                 self.seq += 1;
                 json!({"seq": self.seq})
@@ -252,7 +252,7 @@ fn first_contact_and_any_object_sent() {
     assert!(m.introduce_with_card(&bob.did(), "lunch?", true, Some(&card), NOW as f64).is_err());
     assert!(m.introduce_with_card(&bob.did(), "lunch?", false, Some(&json!({"display_name": ""})), NOW as f64).is_err());
 
-    // a grant, and the release that is not kept pending (it would release the next binding too)
+    // a grant, and the release, not kept pending (the next binding would ask for it again)
     let grant = m.grant(&bob.did(), None, NOW as f64);
     assert_eq!(grant.split('.').count(), 3);
     assert!(m.accept_request("nope", NOW as f64).is_err());
@@ -282,6 +282,46 @@ fn first_contact_and_any_object_sent() {
     assert_eq!(m.send_card("did:key:z6MkStranger", &card, NOW as f64 + 2.0).unwrap(), None);
     // and a card a receiver would ignore is not sent
     assert!(m.send_card(&bob.did(), &json!({"display_name": ""}), NOW as f64 + 2.0).is_err());
+}
+
+/// §10.3 (2.0, spec-gap 247): a host's clock and sizes are JavaScript numbers here; nothing sent holds a fraction for it,
+/// and an object with a number no member takes is refused before it is sent.
+#[test]
+fn a_clock_with_a_fraction_leaves_none_in_what_is_sent() {
+    let now = NOW as f64 + 0.734;
+    let (alice, phone, bob, bob_phone) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"),
+                                          KeyPair::from_fixture_name("bob"), KeyPair::from_fixture_name("bob-phone"));
+    let mut hub = Hub::new();
+    let mut m = Messenger::open(&identity_json(&alice, &phone), &hub.did(), "wss://mbx.example/dsip", MemoryStore::default(), &Value::Null, now).unwrap();
+    m.hold_key_record(&bob.record_b64());
+    // `Hub::drive` reads every frame as a receiver does
+    let out = m.create_personal(now).unwrap();
+    hub.drive(&mut m, &out);
+    let out = m.create_direct(&bob.did(), &key_packages(&bob, &bob_phone, PLAIN), None, now).unwrap();
+    let ev = hub.drive(&mut m, &out);
+    let gid = ui(&ev, "committed")[0]["group"].as_str().unwrap().to_string();
+    let conversation = m.state()["convs"][&gid]["conversation"].clone();
+    m.set_receipt_policy(ReceiptPolicy { activity: true, ..ReceiptPolicy::default() }, now);
+    let out = events(m.activity(&gid, "typing", "active", now + 6.5));
+    hub.drive(&mut m, &out);
+    let blob = dsip_messaging_device::BlobRef { uri: "https://mbx.example/b".into(), sha256: "0".repeat(64), size: 1234, key: "A".repeat(43),
+                                                content_type: "audio/ogg; codecs=opus".into() };
+    let sent = m.send_audio(&gid, &blob, 1500.0, "voice-message", None, now).unwrap();
+    hub.drive(&mut m, json!([{"send": sent}]));
+    let intro = m.introduce(&bob.did(), "lunch?", false, now).unwrap();
+    let compact = |text: &str| Envelope::from_compact(text).unwrap();
+    let frame = |text: &str| Envelope::from_frame(text).unwrap();
+    for env in [compact(&m.blob_put(&"0".repeat(64), 1234.0, now)), compact(&m.grant(&bob.did(), None, now)), compact(&intro.envelope),
+                frame(&m.release(now)), frame(&m.key_packages_frame(1, now).unwrap())] {
+        assert!(wire::read_payload(&env).is_some());
+    }
+
+    for n in [json!(1.5), json!(9_007_199_254_740_992_i64), json!(1e3)] {
+        let obj = json!({"object": "content", "id": "01J0000000000000000000EVNT", "conversation": conversation, "sender": alice.did(),
+                         "sent_at": NOW, "kind": "event", "event": {"reading": n}});
+        assert!(m.send(&gid, &obj, now).unwrap_err().0.starts_with("payload-float"), "{n}");
+    }
+    assert!(m.thread(&gid).iter().all(|e| e["object"]["kind"] != "event"), "what was refused is not shown as sent");
 }
 
 #[test]
@@ -700,4 +740,73 @@ fn an_add_too_large_for_one_commit_is_made_over_several() {
     assert_eq!(deposits.iter().filter(|d| d["class"] == "handshake").count(), 1, "one commit: the rest is the identity's to add");
     assert!(a.state()["adds_waiting"].as_object().is_some_and(|w| w.is_empty()) && a.settled());
     assert!(a.conversations(NOW as f64).into_iter().find(|c| c.group == gid).unwrap().members.contains(&big.did()));
+}
+
+/// The grants `m` may list at its mailbox, of those it holds.
+fn listable(m: &Messenger) -> Vec<bool> {
+    m.state()["held_grants"]["grants"].as_object().unwrap().values().map(|g| g["solicited"] == json!(true)).collect()
+}
+
+/// Being added to a conversation is not the user's dealing; sending in it is. A state that does not say whom the user
+/// has dealt with says it by what was sent.
+///
+/// Spec: M§5.7 (2.0, spec-gap 240).
+#[test]
+fn a_grant_nobody_asked_for_is_listed_once_the_conversation_is_accepted() {
+    let mut hub = Hub::new();
+    let (mut alice, _, _) = member(&hub, "alice");
+    let (mut bob, bob_id, kps) = member(&hub, "bob");
+    let grant = alice.grant(&bob_id, None, NOW as f64);
+    let out = alice.create_direct(&bob_id, &kps, None, NOW as f64).unwrap();
+    let (deposits, _) = drive_uploading(&mut hub, &mut alice, out);
+    let commit = deposits.iter().find(|d| d["welcome"].is_string()).expect("the add");
+    let gid = commit["group"].as_str().unwrap().to_string();
+    let push = items(&hub, "bob", json!([{"cursor": "c1", "stored_at": NOW, "class": "grant", "envelope": grant},
+        {"cursor": "c2", "stored_at": NOW, "class": "welcome", "group": gid, "mls": commit["welcome"], "seq": commit["seq"]}]));
+    let ev = events(bob.inbound(&push, NOW as f64));
+    assert_eq!((ui(&ev, "granted").len(), ui(&ev, "joined").len()), (1, 1), "{ev:?}");
+    assert_eq!(listable(&bob), [false]);
+
+    bob.send_text(&gid, "hello", NOW as f64).unwrap();
+    assert_eq!(listable(&bob), [true]);
+
+    let mut saved: Value = serde_json::from_str(&bob.save()).unwrap();
+    saved["state"].as_object_mut().unwrap().remove("held_grants");
+    let id = identity_json(&KeyPair::from_fixture_name("bob"), &KeyPair::from_fixture_name("bob-phone"));
+    let old = Messenger::new(&id, &hub.did(), "wss://mbx.example/dsip", Some(saved.to_string()), NOW as f64).unwrap();
+    assert_eq!(listable(&old), [true]);
+    saved["state"]["messages"] = json!([]);
+    let old = Messenger::new(&id, &hub.did(), "wss://mbx.example/dsip", Some(saved.to_string()), NOW as f64).unwrap();
+    assert_eq!(listable(&old), [false]);
+}
+
+#[test]
+fn a_release_that_waits_is_told_once_kept_and_over_when_the_mailbox_says_so() {
+    // M§4.3, M§5.7 (2.0, spec-gap 237): only the mailbox's hello says whether a release waits, and until when
+    let ident = identity_json(&KeyPair::from_fixture_name("alice"), &KeyPair::from_fixture_name("alice-phone"));
+    let open = |saved: Option<String>, mailbox: &str| Messenger::new(&ident, mailbox, "wss://m.example/dsip", saved, NOW as f64).unwrap();
+    let hello = |at: Option<i64>| json!({"mailbox": at.map_or(json!({"hub": true}), |at| json!({"hub": true, "release_at": at}))});
+    let said = |ev: Vec<dsip_messaging_device::Event>| serde_json::to_value(ev).unwrap();
+    let at = NOW + 604_800;
+    let mut m = open(None, "did:web:m.example");
+    assert_eq!(said(m.mailbox_hello(&hello(None), NOW as f64)), json!([]));
+    // another device asked; the same hello again says nothing new, and a restart keeps it
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([{"ui": "release_waiting", "at": at, "asked_here": false}]));
+    let mut m = open(Some(m.save()), "did:web:m.example");
+    assert_eq!(m.release_at(), Some(at));
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([]));
+    assert!(!m.release_due(NOW as f64) && m.release_due(at as f64));
+    // cancelled
+    let cancel = wire::payload_of(&Envelope::from_frame(&m.cancel_release(NOW as f64)).unwrap()).unwrap();
+    assert_eq!((&cancel["type"], &cancel["release"]), (&json!("mailbox-config"), &json!(false)));
+    assert_eq!(m.release_at(), Some(at), "until the mailbox says so");
+    assert_eq!(said(m.mailbox_hello(&hello(None), NOW as f64)), json!([{"ui": "release_over", "at": at, "due": false}]));
+    // asked here, and due
+    m.release(NOW as f64);
+    assert_eq!(said(m.mailbox_hello(&hello(Some(at)), NOW as f64)), json!([{"ui": "release_waiting", "at": at, "asked_here": true}]));
+    // a mailbox the identity moved to has none of it
+    assert_eq!(open(Some(m.save()), "did:web:other.example").release_at(), None);
+    assert_eq!(said(m.mailbox_hello(&hello(None), at as f64)), json!([{"ui": "release_over", "at": at, "due": true}]));
+    // no time is not a time
+    assert_eq!(said(m.mailbox_hello(&json!({"mailbox": {"release_at": "soon"}}), NOW as f64)), json!([]));
 }

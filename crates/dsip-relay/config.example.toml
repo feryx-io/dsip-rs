@@ -29,12 +29,14 @@
 # did_web_ca = "/etc/dsip-relay/did-web-ca.pem"    # PEM roots trusted for did:web hosts, besides the public web PKI
 
 # --- store-and-forward (§13.3)
-# inbox_cap = 100                                  # queued envelopes per recipient
+# inbox_cap = 100                                  # queued envelopes per recipient; at it a new one takes the place of
+#                                                  #   the oldest introduction held, and is refused when none is
 # queue_budget_bytes = 67108864                    # across all recipients; beyond it, transport.routing-refused
 # offline_retention = 86400                        # seconds an envelope is held (advertised as offline_retention_s)
 
 # --- first contact (§19.4) and presence (P§6, P§8)
-# intro_limit = 5                                  # introductions per sender and per inbox within intro_window
+# intro_limit = 5                                  # introductions within intro_window: a sender past it is refused;
+#                                                  #   a recipient past it lets the oldest held give way, and tells nobody
 # intro_window = 3600
 # presence_grace = 60                              # seconds a presence record outlives its device's unbind (0–300)
 # presence_public = ["did:web:news.example.com"]   # identities whose presence anyone may watch

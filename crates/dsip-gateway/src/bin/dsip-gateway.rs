@@ -77,6 +77,10 @@ struct Opts {
     /// dsip-nodes (http://host:port, repeatable) to look dialled numbers up on (N§6 route 1).
     #[arg(long = "tn-node")]
     tn_nodes: Vec<String>,
+    /// Whether an invite sent under a held grant presents the signed grant (§19.4): `presented`, or `omitted` while
+    /// callees or relays from before spec-gap 242 are in use (they refuse such an invite).
+    #[arg(long, default_value_t)]
+    grant_claims: dsip_transport::GrantClaims,
 }
 
 #[tokio::main]
@@ -126,6 +130,7 @@ async fn main() -> Result<()> {
         dialer: None,
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
+    agent.set_grant_claims(opts.grant_claims);
     let my_did = agent.identity_did().to_string();
     println!("DSIP leg  on {}  relay {}   §13.2 hello bound", opts.relay, agent.relay().did);
     let trunk = opts.sip_peer.clone();

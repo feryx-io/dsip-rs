@@ -9,7 +9,7 @@
 //! rules, spec-gap 126; leaving, spec-gap 125), M§7.4 (the hub reference, spec-gap 60), M§7.5 (successor groups,
 //! spec-gap 61), M§8.1 (content objects checked before rendering), M§6.4 (the ratchet tree by blob, for a Welcome or a
 //! GroupInfo that would pass `MAX_MLS_BYTES` with it inline: the host uploads and fetches, spec-gap 209), M§8.4 (blobs), M§9.2–M§9.4 (the outbox and hub
-//! outages), M§10 (receipts), M§11.2 (activity), M§12 (history and archive records), M§13.3 (call events), M§14.1 (introductions and grants received), C§5
+//! outages), M§10 (receipts), M§11.2 (activity), M§12 (history and archive records), M§13.3 (call events), M§14.1 (introductions and grants received), M§5.7 (the grants held, listed at the mailbox, spec-gap 241), M§9.3 (the grants issued, until a mailbox has them), C§5
 //! (content from a recorder leaf; recorded conversations), C§9 (call records).
 
 #![deny(missing_docs)]
@@ -22,6 +22,8 @@ pub mod commits;
 pub mod deposits;
 pub mod events;
 pub mod first_contact;
+pub mod grant_outbox;
+pub mod held_grants;
 pub mod history;
 pub mod inbound;
 pub mod key_packages;

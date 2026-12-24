@@ -231,6 +231,56 @@ pub fn key_for(did: &str) -> Vec<u8> {
     out
 }
 
+/// Which record a [`Put`] puts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutKind {
+    /// The credential bundle a hint names.
+    Bundle,
+    /// The hint.
+    Hint,
+}
+
+/// One put on the overlay: a record is stored under `key` at the nodes closest to `near`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Put {
+    /// The record.
+    pub record: PutKind,
+    /// The key it is stored under.
+    pub key: Vec<u8>,
+    /// The key whose closest nodes store it.
+    pub near: Vec<u8>,
+}
+
+/// What putting a hint of `subject` that names the bundle `credentials` on the overlay puts, in order: the bundle at
+/// the nodes closest to its key; the hint, under its own key, at the nodes closest to that key, and at the nodes
+/// closest to the bundle's, so that a node that holds the bundle holds what names it. Without `credentials` (or with
+/// something that is no bundle's name, which no hint that verifies has): the hint, near its own key.
+///
+/// Spec: DHT Hints Profile §3 "Where a record is put" (2.0, spec-gap 252).
+pub fn puts(subject: &str, credentials: Option<&str>) -> Vec<Put> {
+    let of_subject = key_for(subject);
+    let hint = |near: &[u8]| Put { record: PutKind::Hint, key: of_subject.clone(), near: near.to_vec() };
+    match credentials.and_then(bundle_key_of_name) {
+        Some(of_bundle) => {
+            vec![Put { record: PutKind::Bundle, key: of_bundle.clone(), near: of_bundle.clone() }, hint(&of_subject), hint(&of_bundle)]
+        }
+        None => vec![hint(&of_subject)],
+    }
+}
+
+/// Run a conformance vector of kind `dht` with `check: "puts"`.
+///
+/// Spec: DHT Hints Profile §3 (2.0, spec-gap 252); vectors README, kind `dht`, "Where a record is put".
+pub fn run_puts_vector(v: &Value) -> Value {
+    let hint = &v["input"]["hint"];
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let puts: Vec<Value> = puts(hint["subject"].as_str().unwrap_or(""), hint["credentials"].as_str())
+        .iter()
+        .map(|p| json!({"record": if p.record == PutKind::Bundle { "bundle" } else { "hint" }, "key": hex(&p.key), "near": hex(&p.near)}))
+        .collect();
+    json!({"verdict": "accept", "puts": puts})
+}
+
 /// An advertised endpoint: a signaling relay (`service` absent, `DSIPSignaling`), or another DID service type the
 /// hint stands in for — `DSIPMailbox` carries that service entry's fields (`mailbox`, `profiles`, `priority`, …;
 /// Messaging Profile M§4.2), kept in `extra` exactly as published (profile §2).
