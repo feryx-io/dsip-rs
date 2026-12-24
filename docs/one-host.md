@@ -148,4 +148,5 @@ contacts and call; a call between two networks that block each other's media is 
 - **Backups:** the state directories `/var/lib/dsip-relay` (the relay's key and its queue), `/var/lib/dsip-mailbox`
   (the service key, `mailbox.sqlite` and blobs) and `/var/lib/dsip-node`, or the three volumes. The mailbox's service
   key is its DID: losing it means every enrolled identity enrols again.
-- **Ending an enrolment:** `dsip-mailbox admin ... release <did>` (M§4.1, spec-gap 164).
+- **Ending an enrolment:** `dsip-mailbox admin ... release <did>` (M§4.1, spec-gap 164), at once. One its owner asked
+  for waits 7 days, and any of the owner's devices cancels it; `admin ... enrolments` lists it (spec-gap 237).

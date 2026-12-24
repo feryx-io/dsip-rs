@@ -233,6 +233,16 @@ renewals are not counted there as first contact (M§5.7). It also gives `dealt_w
 or introduced themselves to on the phone: a grant that came through the mailbox unasked is listed only once its
 issuer is one of those, or the user dealt with it through the messenger.
 
+### Leaving a mailbox
+
+`Messenger::release` asks the mailbox to release the identity. Nothing is deleted yet: 604,800 s later the mailbox deletes
+everything it holds for the identity, for all of its devices, and until then it serves them as before (M§4.1, spec-gap
+237). Every device of the identity gets `Ui::ReleaseWaiting { at, asked_here }`, and `Engine::release_at` says it for as
+long as it waits. Show it with a way to call `Messenger::cancel_release`, above all where `asked_here` is false: another
+device asked, which may not be in the user's hands any more. The messenger does not cancel by itself. `Ui::ReleaseOver`
+says that nothing waits any more. Once the release has taken effect the messenger stays offline until `connect`, since
+the next sync would enrol the identity again. Release only once the identity's document names another mailbox (M§4.2).
+
 ### dsip-msg
 
 `crates/dsip-mailbox/src/bin/dsip-msg.rs` is a complete host. It is a console client with every command, an SQLite
@@ -265,7 +275,7 @@ The relay is the binary in a library. What the binary runs in production, the li
 let mut cfg = MailboxConfig::new(state_dir, "https://mailbox.example/blobs".into());
 cfg.owners = vec!["did:web:alice.example".into()];     // or cfg.serve_any = Some(n), as an operator
 let mailbox = MailboxServer::open(cfg)?;               // loads saved state
-mailbox.spawn_tasks();                                 // fan-out retries, idle release, blob replication
+mailbox.spawn_tasks();                                 // fan-out retries, releases that are due, blob replication
 mailbox.serve_tls(listener, acceptor).await?;
 ```
 

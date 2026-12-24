@@ -9,6 +9,31 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A mailbox release takes effect 604,800 s after it is asked for, and any device of the identity cancels it** (M§4.1,
+  M§4.3, M§5.7, DSIP spec-gap 237). `mailbox-config` `release: true` deleted everything the mailbox held for the identity
+  at once, on the word of one device. Now it is answered `accepted` and waits; the identity is served as before
+  meanwhile and keeps its place; `release: false` cancels; a second `release: true` does not move the time. The operator's
+  `dsip-mailbox admin release` still acts at once.
+  - `dsip-messaging`: `Enrolment::release` emits `accepted` alone, and `Enrolment::advance` the `released` that follows.
+    New: `Enrolment::cancel_release`, `release_at`, `releases`, `restore_releases`, `enrolment::T_RELEASE_S`,
+    `wire::release_at`.
+  - `dsip-mailbox`: a waiting release is saved with the state, and one that came due while the service was down takes
+    effect when it opens. The `hello` to a device of the identity says when (`capabilities.mailbox.release_at`). When a
+    release begins to wait or is cancelled, the connections of the identity's other devices are ended once, so that they
+    bind again and learn of it (Impl). A device whose delegation has ended is refused `policy.blocked` for a release too.
+    `admin enrolments` and `/status` (`releases_waiting`) show what waits.
+  - `dsip-messaging-device`: new `Messenger::mailbox_hello` (the host gives it what the mailbox's `hello` said, at every
+    binding), `cancel_release`, `release_at`, `release_due`; new events `Ui::ReleaseWaiting` and `Ui::ReleaseOver`. The
+    device tells its user and does not cancel by itself (Impl).
+  - `dsip-messenger`: new `Messenger::release` and `cancel_release`. **A host that sent `engine_mut().release()` and then
+    called `hold_offline()` calls `Messenger::release` instead**; it stays offline by itself once the release took effect.
+  - `dsip-transport`: `Connection::hello_answer` takes `&mut self`: a `hello` said again replaces what the first said.
+  - `dsip-msg`: `release` waits; new command `release-cancel`. Browser client: a waiting release is shown under Messages,
+    with a button that cancels it.
+  - Configuration: no new keys. Order of deployment: mailboxes before the clients that ask for a release: one on
+    `v2026.12.20` deletes at once and takes `release: false` for nothing. A state written by an earlier release loads with
+    no release waiting, and an earlier release that opens this one's state forgets those that wait.
+  - `spec/` moves to the DSIP commit with the spec-gap 237 vectors (3,216).
 - **A number in a payload is an integer from -(2^53-1) to 2^53-1, written with digits only** (§10.3, DSIP spec-gap 247):
   `0`, or an optional `-`, a digit from 1 to 9 and further digits. A fraction, an exponent, `-0` and anything outside the
   range are refused as written, whatever value a parser gives them, in a member nothing reads too. Before, 2^53, 2^64 - 1
