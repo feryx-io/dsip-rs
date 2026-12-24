@@ -13,7 +13,8 @@ local setup.
 **Stage 2:** first contact (§19.4). With "require first contact" on, a stranger's call is refused without ringing and
 the caller is told to introduce themselves; introductions carry a purpose and land under Requests (never a ring, with
 the introducer's basis), where they are granted or ignored; a contact's row shows the grant state; a contact link
-(Settings) carries a single-use token that grants the introduction at once; screening (§14.4) answers without sending
+(Settings) carries a single-use token that grants the introduction at once, and the page it opens asks first, showing the
+whole DID and the name only as the link's suggestion: nothing is sent or stored until the person agrees; screening (§14.4) answers without sending
 anything and can be escalated to a real answer; the relay's introduction rate limit is shown as what it is.
 
 **Stage 3:** two devices. Importing the identity file on another browser enrols it: a fresh device key is made there
@@ -321,7 +322,8 @@ and calls, the incoming screen shows the caller's basis and that the identity is
 sides are ACTIVE on one session and receive RTP, no frame is refused by the relay, hangup ends both, a second call is
 declined, a video call carries video both ways, the identity is exported and imported into a third browser, and a
 reload keeps identity and contacts. `first-contact.mjs`: a stranger's call is refused until introduced, the request
-shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link grants at once, an
+shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link asks before anything is sent or stored
+and then grants at once, an
 ignored introduction is reported, and a request survives a reload. `devices.mjs`: a second browser enrols from the
 identity file as a new device of the same identity, a call rings both devices and whichever answers wins while the
 other ends without a missed call (both ways round), the first device adds the second by DID and revokes it, the

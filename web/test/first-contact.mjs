@@ -1,6 +1,6 @@
 // Headless first-contact test (stage 2): a stranger's call is refused until introduced; introductions, requests with
 // their purpose, grants, screening with escalation, a contact link that grants at once, and an ignored introduction.
-import { launch, person, ready, until, state, logOf, addContact, rowButton, checker, dump, which, submit } from './lib.mjs';
+import { launch, person, ready, until, state, logOf, addContact, rowButton, checker, dump, which, submit, sleep, URL } from './lib.mjs';
 
 const check = checker();
 const browser = await launch();
@@ -82,11 +82,43 @@ try {
   await until(bob.page, () => window.dsip.links().length === 1);
   const link = (await bob.page.evaluate(() => window.dsip.links()))[0];
   check('Bob: the link names Bob and carries a token', link.includes(encodeURIComponent(bob.did)) && /token=[A-Za-z0-9_-]{20,}/.test(link));
-  const carol = await person(browser, 'Carol', link);
+  // opening it does nothing by itself: it asks, with the DID whole and the name as the link's suggestion
+  const carol = await person(browser, 'Carol', `${link}<b>x</b>`);
+  await carol.page.waitForSelector('#link-ask:not(.hidden)');
+  check('Carol: the link asks first, showing the whole DID and the name as a suggestion', (await carol.page.textContent('#link-did')) === bob.did && (await carol.page.inputValue('#link-name')) === 'Bob<b>x</b>'
+    && /nobody has checked it/.test(await carol.page.textContent('#link-suggested')), await carol.page.textContent('#link-ask'));
+  check('Carol: the link is out of the address bar', !/contact|token/.test(carol.page.url()), carol.page.url());
+  const quiet = async (p) => { await sleep(2000); return (await p.page.evaluate(async () => (await (await import('./host/store.js')).store.get('contacts')) || [])).length === 0
+    && !/→ introduction|introduction sent/.test(await logOf(p)) && (await bob.page.evaluate(() => window.dsip.requests().length + window.dsip.contacts().filter((d) => d === window.__asked).length)) === 0; };
+  await bob.page.evaluate((d) => { window.__asked = d; }, carol.did);
+  check('Carol: nothing is sent and nothing is stored before she agrees', await quiet(carol));
+  await carol.page.click('#link-no');
+  check('Carol: "Not now" leaves it at that', await quiet(carol) && !(await carol.page.isVisible('#link-ask')));
+  await carol.page.reload();
+  await ready(carol.page);
+  check('Carol: loaded again, the page does not ask again', !(await carol.page.isVisible('#link-ask')));
+  await addContact(carol, { name: 'My Bob', did: bob.did });
+  await carol.page.goto(link);
+  await ready(carol.page);
+  await carol.page.waitForSelector('#link-ask:not(.hidden)');
+  check('Carol: for a contact she has, no name is asked', /Already in your contacts as “My Bob”/.test(await carol.page.textContent('#link-known')) && !(await carol.page.isVisible('#link-name')));
+  await carol.page.click('#link-ask button[type=submit]');
   await until(bob.page, () => /used your contact link: granted/.test(document.getElementById('log').textContent));
   check('Bob: the token introduction was granted at once', (await bob.page.evaluate(() => window.dsip.requests())).length === 0 && (await bob.page.evaluate(() => window.dsip.contacts())).includes(carol.did));
   await until(carol.page, (did) => window.dsip.contactStatus(did) === 'they granted you', bob.did);
-  check('Carol: holds the grant, Bob in her contacts', true);
+  check('Carol: holds the grant, Bob in her contacts under the name she gave him', (await carol.page.locator('#contact-list li .name').allTextContents()).join() === 'My Bob', (await carol.page.locator('#contact-list li .name').allTextContents()).join());
+  // someone new agrees, with a name of their own
+  await bob.page.click('#btn-contact-link');
+  await until(bob.page, () => window.dsip.links().length === 2);
+  const finn = await person(browser, 'Finn', (await bob.page.evaluate(() => window.dsip.links()))[1]);
+  await finn.page.waitForSelector('#link-ask:not(.hidden)');
+  await finn.page.fill('#link-name', 'Bob from work');
+  await finn.page.click('#link-ask button[type=submit]');
+  await finn.page.waitForSelector('#contact-list code.did');
+  await until(finn.page, (did) => window.dsip.contactStatus(did) === 'they granted you', bob.did);
+  check('Finn: agreed, he is granted at once, and Bob has the name Finn chose', (await finn.page.textContent('#contact-list li .name')) === 'Bob from work');
+  const gail = await person(browser, 'Gail', `${URL}?contact=${encodeURIComponent(bob.did.slice(0, -1))}&token=abc`);
+  check('Gail: a link whose DID is none says so', /contact link does not work/.test(await gail.page.textContent('#page-note-text')) && !(await gail.page.isVisible('#link-ask')));
   await bob.page.click('nav button[data-view=settings]');
   check('Bob: the link shows as used', /used/.test(await bob.page.textContent('#contact-links')) && !/unused/.test(await bob.page.textContent('#contact-links')));
   await bob.page.click('nav button[data-view=contacts]');

@@ -81,7 +81,7 @@ let relayInfo = null;
 let purposes = {};    // introduction id → {purpose, basis}: what a request shows (the engine keeps only the ids)
 let grantAudiences = {};   // grant id we issued → its presence audience (P§6): the engine keeps scope and valid_until only
 let links = [];       // contact links issued here: {token, url, created}
-let onBound = null;   // one action deferred until the relay is bound (a contact link opened before connecting)
+let onBound = null;   // one action deferred until the relay is bound (a contact link agreed to before connecting)
 let peerKeys = {};    // {did: {keys, key_agreement}}: what verified hints said of a peer's keys (profile §5), kept across reloads
 let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:dsip)
 let revoked = [];     // {device, reason, at, frame}: revocations this identity issued here (§7.4)
@@ -1506,11 +1506,52 @@ function releasePeerRelay(r) {
 
 // ---------------------------------------------------------------- contacts
 
+/** Why `did` cannot be a contact, or null. */
+function notAContact(did) {
+  if (!/^did:(dsip|web):/.test(did)) return 'a DID starts with did:dsip: or did:web:';
+  if (did.startsWith('did:dsip:') && !DID_DSIP_SPELLING.test(did)) return 'a did:dsip is did:dsip: and 52 characters of a–z and 2–7 (§7.2)';
+  if (did === identity.identity) return 'that is you';
+  return null;
+}
+
+/** The contact link this page was opened with (§19.4), taken out of the address bar so that loading the page again, or
+ *  sharing its address, does not open it once more; null when there is none. */
+function takeContactLink() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has('contact')) return null;
+  history.replaceState(null, '', location.pathname + (slot ? `?as=${encodeURIComponent(slot)}` : ''));
+  if (!params.get('contact') || !params.get('token')) return null;
+  return { to: didFromInput(params.get('contact')), token: params.get('token'), name: (params.get('name') || '').trim().slice(0, 80) };
+}
+
+/** Ask before a contact link does anything. The DID is shown whole. The name is whoever made the link's word: it is
+ *  offered for a new contact, to be changed, and never replaces the name a contact has. Agreed, the contact is added and
+ *  our introduction goes out with the link's token, once the relay is bound. */
+function askContactLink({ to, token, name }) {
+  const problem = notAContact(to);
+  if (problem) { pageNote(`The contact link does not work: ${problem}.`); return; }
+  const known = contacts.find((c) => c.did === to);
+  $('link-did').textContent = to;
+  $('link-known').textContent = known ? `Already in your contacts as ${known.name ? `“${known.name}”` : 'a contact without a name'}; that stays as it is.` : '';
+  $('link-known').classList.toggle('hidden', !known);
+  $('link-name-row').classList.toggle('hidden', !!known);
+  $('link-name').value = name;
+  $('link-suggested').textContent = name ? 'the link suggests this name; nobody has checked it, change it to what you call them' : 'what you call them';
+  $('link-ask').classList.remove('hidden');
+  $('link-no').onclick = () => { $('link-ask').classList.add('hidden'); log('contact link not used: nothing sent, nothing stored', '§19.4'); };
+  $('link-ask').onsubmit = async (e) => {
+    e.preventDefault();
+    $('link-ask').classList.add('hidden');
+    await addContact(contacts.some((c) => c.did === to) ? '' : $('link-name').value, to);
+    const send = () => sendIntroduction(to, 'opened your contact link', token);
+    if (relay?.bound) await send(); else onBound = send;
+  };
+}
+
 async function addContact(name, did, number = '') {
   did = didFromInput(did);
-  if (!/^did:(dsip|web):/.test(did)) return notify('a DID starts with did:dsip: or did:web:');
-  if (did.startsWith('did:dsip:') && !DID_DSIP_SPELLING.test(did)) return notify('a did:dsip is did:dsip: and 52 characters of a–z and 2–7 (§7.2)');
-  if (did === identity.identity) return notify('that is you');
+  const problem = notAContact(did);
+  if (problem) return notify(problem);
   number = number.trim();
   if (number && !/^\+[1-9][0-9]{1,14}$/.test(number)) return notify('a number is E.164: +15551234567');
   const existing = contacts.find((c) => c.did === did);
@@ -3000,13 +3041,7 @@ async function boot() {
   if (!devices.some((d) => d.device === identity.device)) { devices.unshift({ device: identity.device, enrolled: Math.floor(now()) }); await store.set(key('devices'), devices); }
   renderHeader();
   renderSettings();
-  const params = new URLSearchParams(location.search);
-  if (params.get('contact') && params.get('token')) {
-    // a contact link: add them, and introduce ourselves with the single-use token once the relay is bound
-    const to = params.get('contact'), token = params.get('token'), name = params.get('name') || '';
-    history.replaceState(null, '', location.pathname + (slot ? `?as=${slot}` : ''));
-    onBound = async () => { await addContact(name, to); await sendIntroduction(to, `opened your contact link`, token); };
-  }
+  const link = takeContactLink();
   // §7.4 "Lifetime": a delegation due for renewal is renewed before this device binds anywhere, and hourly after
   await renewDelegation();
   setInterval(() => { renewDelegation().catch((e) => log(`delegation: ${e.message || e}`, '§7.4')); }, 3600 * 1000);
@@ -3014,6 +3049,7 @@ async function boot() {
   renderContacts();
   renderLinks();
   show('contacts');
+  if (link) askContactLink(link);
   log(`identity ${identity.identity}`, '§7.3');
   log(`device   ${identity.device} (delegated, §7.4)`);
 

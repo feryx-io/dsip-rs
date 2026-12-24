@@ -62,6 +62,17 @@
 
 <section id="view-contacts" class="view hidden">
   <h2>Contacts</h2>
+  <!-- a contact link was opened: nothing is sent or stored before the person agrees -->
+  <form id="link-ask" class="note hidden">
+    <div><strong>You opened a contact link.</strong> It asks you to introduce yourself to this identity:</div>
+    <div class="row"><code id="link-did" class="did"></code></div>
+    <div id="link-known" class="row hidden"></div>
+    <div id="link-name-row" class="row"><label>name</label><input id="link-name" maxlength="80"> <span id="link-suggested" class="muted small"></span></div>
+    <p class="muted small">If you agree, it is added to your contacts and gets a signed introduction from you: your identity, your
+    name, and the link's token, which grants you contact at once (§19.4). Agree only if you know who gave you the link.
+    Until then nothing is sent and nothing is stored.</p>
+    <div class="row"><button type="submit" class="primary">Add and introduce me</button> <button type="button" id="link-no">Not now</button></div>
+  </form>
   <form id="contact-add" class="row">
     <input id="contact-name" placeholder="name" maxlength="80">
     <input id="contact-did" placeholder="did:dsip:… or did:web:…" size="52">
