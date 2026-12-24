@@ -286,6 +286,23 @@ pub enum Ui {
         /// New here.
         fresh: bool,
     },
+    /// Another device of this identity passed on a key agreement key it made, in the personal group: the host takes the
+    /// state from [`crate::messenger::Messenger::key_agreement`] and keeps it with the identity, and gives it to its calling
+    /// engine, which changes the presence keys (core §7.3 "After a device is revoked", P§12.5; 2.0, spec-gap 236).
+    KeyAgreementKey {
+        /// The device that sent it.
+        from_device: String,
+        /// Whether it is the current key now; otherwise it only opens what was sealed to it.
+        current: bool,
+        /// Whether the current key was made without knowing of a device another one revoked: a host that holds the
+        /// identity key replaces it once more.
+        due: bool,
+    },
+    /// This device gave the identity's key agreement key to its other devices, in the personal group (as above).
+    KeyAgreementKeySent {
+        /// The personal group.
+        group: String,
+    },
     /// This device created an archive key (M§12.1, M§12.4).
     ArchiveKeyCreated {
         /// The personal group.

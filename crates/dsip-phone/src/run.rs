@@ -33,10 +33,6 @@ struct Track {
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
-/// Where the phone says what changed: the presence watched, the shares that ended, its delegation, the grants it holds.
-type Said = (watch::Sender<std::collections::BTreeMap<String, crate::Presence>>, mpsc::UnboundedSender<crate::ShareEnded>,
-             watch::Sender<dsip_core::envelope::Envelope>, watch::Sender<Vec<(String, String)>>);
-
 pub(crate) struct Runner {
     agent: Agent,
     cmds: mpsc::UnboundedReceiver<Cmd>,
@@ -45,6 +41,8 @@ pub(crate) struct Runner {
     issued: mpsc::UnboundedSender<IssuedGrant>,
     /// The delegation this device presents, for [`crate::Phone::delegation`].
     delegation: watch::Sender<dsip_core::envelope::Envelope>,
+    /// The identity's key agreement key, for [`crate::Phone::key_agreement`].
+    key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
     /// The grants held, for [`crate::Phone::held_grants`], and the ids of those last said.
     held: watch::Sender<Vec<(String, String)>>,
     held_ids: Vec<String>,
@@ -80,10 +78,19 @@ struct Batch {
     answered: VecDeque<String>,
 }
 
+/// Where the runner says what a host follows ([`crate::Phone`]'s receivers).
+pub(crate) struct Followed {
+    pub(crate) presence: watch::Sender<std::collections::BTreeMap<String, crate::Presence>>,
+    pub(crate) ended: mpsc::UnboundedSender<crate::ShareEnded>,
+    pub(crate) delegation: watch::Sender<dsip_core::envelope::Envelope>,
+    pub(crate) key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
+    pub(crate) held: watch::Sender<Vec<(String, String)>>,
+}
+
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      (presence, ended, delegation, held): Said,
+                      Followed { presence, ended, delegation, key_agreement, held }: Followed,
                       (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -96,6 +103,7 @@ impl Runner {
             incoming,
             issued,
             delegation,
+            key_agreement,
             held,
             held_ids: vec![],
             calls: HashMap::new(),
@@ -224,7 +232,21 @@ impl Runner {
                 let _ = reply.send(granted.map_err(Into::into));
             }
             Cmd::HoldGrant { grant, reply } => {
-                let _ = reply.send(self.agent.hold_grant(&grant).await.map_err(Into::into));
+                let held = self.agent.hold_grant(&grant).await;
+                self.presence.granted(&self.agent);
+                let _ = reply.send(held.map_err(Into::into));
+            }
+            Cmd::RevokeDevice { device, reason, reply } => {
+                let _ = reply.send(self.agent.revoke_device(&device, &reason).await.map_err(Into::into));
+            }
+            Cmd::GrantDelivered(grant) => {
+                let payload = grant.split('.').nth(1).and_then(dsip_core::b64::decode).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                if let Some(id) = payload.as_ref().and_then(|p| p["id"].as_str()) {
+                    self.agent.grant_delivered(id);
+                }
+            }
+            Cmd::AdoptKeyAgreement { key, reply } => {
+                let _ = reply.send(self.agent.adopt_key_agreement(*key).await.map_err(Into::into));
             }
             Cmd::HoldKeyRecords(records) => {
                 self.agent.hold_key_records(&records);
@@ -384,6 +406,11 @@ impl Runner {
                 AgentEvent::DelegationRenewed { delegation } => {
                     let _ = self.delegation.send(delegation);
                 }
+                // §7.3 "After a device is revoked": the host publishes and passes on the new key
+                // ([`crate::Phone::key_agreement`]); the presence keys changed with it ([`Emission::Keys`])
+                AgentEvent::KeyAgreementChanged { .. } => {
+                    let _ = self.key_agreement.send(self.agent.key_agreement().cloned());
+                }
                 AgentEvent::Reply { in_reply_to, frame } => {
                     if let Some(reply) = self.requests.remove(&in_reply_to) {
                         let _ = reply.send(self.agent.read_reply(&in_reply_to, &frame).map_err(Into::into));
@@ -392,6 +419,9 @@ impl Runner {
                 // §12.2: a message the engine refused says nothing about the call it names
                 AgentEvent::Received { refused: true, .. } => {}
                 AgentEvent::Received { message, identity, display_name, .. } => {
+                    if message.msg_type == "grant" {
+                        self.presence.granted(&self.agent);
+                    }
                     let sid = message.session_id().to_string();
                     if let Some(r) = &message.reason {
                         b.reasons.insert(sid.clone(), r.clone());

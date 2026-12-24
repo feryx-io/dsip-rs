@@ -297,6 +297,8 @@ pub async fn presence_publish(c: &Conn, state: &str, audiences: &[String], then:
     let presence = sealed.then(|| dsip_transport::PresenceSealing {
         // P§12.6: sealing is per audience; here every scope this device publishes
         sealed: std::iter::once("main".to_string()).chain(named.into_iter().flatten()).chain(plan.iter().filter_map(|(_, a, _)| a.clone())).collect(),
+        // P§12.5 (2.0, spec-gap 236): their labels, so that each follows a change of the identity's key agreement key
+        audiences: audiences.iter().map(String::as_str).chain(then.iter().filter_map(|t| Some(t.split_once(':')?.1))).filter_map(|a| Some(a.split_once('=')?.0.to_string())).collect(),
         t_rotate: None,
     });
     let mut agent = connect_with(c, presence).await?;

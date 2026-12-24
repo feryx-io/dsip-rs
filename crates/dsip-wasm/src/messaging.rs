@@ -98,6 +98,37 @@ impl Messenger {
         self.0.set_delegation(delegation).map_err(js_err)
     }
 
+    /// The identity's key agreement key is the one in `identity_json` from now on (`replace_key_agreement`,
+    /// `adopt_key_agreement`): introductions open with it, and one this identity's page made goes to its other devices
+    /// in the personal group, at once or when no device it is withheld from has a leaf there
+    /// ([`Messenger::devices_to_remove`]). Frames and events, as `inbound` returns them.
+    ///
+    /// Spec: core §7.3 "After a device is revoked", M§12.4 (2.0, spec-gap 236).
+    pub fn set_key_agreement(&mut self, identity_json: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        let id: Value = serde_json::from_str(identity_json).map_err(js)?;
+        let ka: Option<dsip_messaging_device::KeyAgreement> = serde_json::from_value(id["key_agreement"].clone()).map_err(js)?;
+        obj(&Events(ka.map(|k| self.0.set_key_agreement(k, now)).unwrap_or_default()))
+    }
+
+    /// The identity's key agreement key as this device holds it (JSON, private), or nothing: after
+    /// `{ui: "key_agreement_key"}` the page takes it into its identity with `adopt_key_agreement` (core §7.3; 2.0,
+    /// spec-gap 236).
+    pub fn key_agreement(&self) -> Option<String> {
+        self.0.key_agreement().and_then(|k| serde_json::to_string(k).ok())
+    }
+
+    /// The revoked devices of this identity that still have a leaf in one of its groups: the page removes each with
+    /// [`Messenger::remove_device`] (M§12.4; core §7.3; 2.0, spec-gap 236).
+    pub fn devices_to_remove(&self) -> Vec<String> {
+        self.0.devices_to_remove()
+    }
+
+    /// Remove a device of this identity from every group it is in, and make a new archive key once the personal group no
+    /// longer holds it (M§12.4). Frames and events, as `inbound` returns them; an error when no group holds it.
+    pub fn remove_device(&mut self, device: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.remove_device(device, now).map_err(js_err)?))
+    }
+
     /// The groups whose leaf of this device still carries another delegation than the one held (M§6.2 "Renewal").
     pub fn leaves_to_renew(&self) -> Vec<String> {
         self.0.leaves_to_renew()

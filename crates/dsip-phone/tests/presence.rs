@@ -623,3 +623,69 @@ async fn revoking_withdraws_every_grant_to_the_identity() {
     assert_eq!(bob.revoke_grants_to(alice.identity()).await.unwrap(), 2);
     assert_eq!(bob.granted().await.unwrap(), Vec::<String>::new(), "no grant to Alice is left");
 }
+
+#[tokio::test]
+async fn revoking_a_device_changes_the_keys_and_the_grantees_read_on() {
+    // §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236)
+    let net = Network::new();
+    let id = net.identity("Bob");
+    let lost = net.device_of(&id, "Bob's laptop").device.did();
+    let bob = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).seal_presence().build().await.unwrap();
+    let alice = phone(&net, "Alice").await;
+    grant(&bob, &alice).await;
+    bob.set_presence(Some("busy"));
+    alice.watch(bob.identity()).await;
+    until(&alice, bob.identity(), "Bob busy", |p| p.state == "busy" && p.source == "record").await;
+
+    let mut key = bob.key_agreement();
+    assert!(key.borrow_and_update().is_none(), "the key record's own key until now");
+    bob.revoke_device(&lost, "lost").await.unwrap();
+    tokio::time::timeout(dsip_testkit::TIMEOUT, key.changed()).await.expect("the host is told").unwrap();
+    assert_eq!(key.borrow().as_ref().unwrap().withheld.keys().cloned().collect::<Vec<_>>(), vec![lost]);
+    assert!(bob.revoke_device(bob.device(), "lost").await.is_err(), "not itself");
+
+    let issued = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.issued_grant()).await.expect("a re-grant").expect("the phone runs");
+    assert_eq!(issued.to, alice.identity());
+    alice.hold_grant(&issued.grant).await.unwrap();
+    bob.set_presence(Some("dnd"));
+    let p = until(&alice, bob.identity(), "Bob dnd, under the new key", |p| p.state == "dnd").await;
+    assert_eq!(p.unreadable, 0);
+}
+
+#[tokio::test]
+async fn a_watcher_follows_an_audience_to_its_new_tag() {
+    // P§12.5 (2.0, spec-gap 236): the audience's tag changes with the key; the grantee asks again presenting the grant
+    // that names the new one
+    let net = Network::new();
+    let mut cfg = net.config();
+    cfg.presence = Some(dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), audiences: ["work".to_string()].into(), t_rotate: None });
+    let id = net.identity("Bob");
+    let lost = net.device_of(&id, "Bob's laptop").device.did();
+    let mut bob = net.connect(id, cfg).await;
+    let alice = phone(&net, "Alice").await;
+    bob.agent.hold_key_records(&alice.key_records());
+    let old = bob.agent.audience_tag("work");
+    let grant = bob.agent.grant_request(&dsip_core::ulid::Ulid::generate().to_string(), alice.identity(), vec!["dsip.subscribe".into()],
+                                        dsip_transport::now_s() + 3600, Some(old.clone())).await.unwrap().expect("a grant");
+    alice.hold_grant(&grant).await.unwrap();
+    let mut publisher = dsip_broadcast::presence::Publisher::new(&bob.identity(), &bob.device(), &bob.agent.relay().did.clone(), 300);
+    let record = publisher.set_for(Some(&old), Some("away"), dsip_transport::now_s()).unwrap();
+    bob.agent.send_presence(record, 300).await.unwrap();
+    alice.watch(&bob.identity()).await;
+    until(&alice, &bob.identity(), "Bob away for work", |p| p.state == "away" && p.source == "record").await;
+
+    bob.agent.revoke_device(&lost, "compromised").await.unwrap();
+    let next = bob.expect("the grant that follows", |e| if let dsip_transport::agent::AgentEvent::GrantIssued { grant, .. } = e { Some(grant.clone()) } else { None }).await;
+    alice.hold_grant(&next).await.unwrap();
+    let new = bob.agent.audience_tag("work");
+    let now = dsip_transport::now_s();
+    publisher.rename(&bob.agent.replaced_audience_tags(), now);
+    let record = publisher.tick(now).expect("its record goes out again at once");
+    assert_eq!(record["audience"], new.as_str());
+    assert!(publisher.set_for(Some(&new), Some("busy"), now).is_none(), "then the interval applies");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let record = publisher.tick(dsip_transport::now_s()).unwrap();
+    bob.agent.send_presence(record, 300).await.unwrap();
+    let p = until(&alice, &bob.identity(), "Bob busy, under the new tag", |p| p.state == "busy").await;
+    assert_eq!(p.unreadable, 0);
+}

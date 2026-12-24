@@ -30,7 +30,7 @@ fn core_with(seed: u8, device_seed: u8, name: &str, sealing: bool, delegated: Op
     let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: name.into() };
     let cfg = CoreConfig {
         unseal_keys: delegated.into_iter().chain([controller.ka_seed()]).map(|sk| (controller.did(), sk)).collect(),
-        presence: sealing.then(|| PresenceSealing { sealed: BTreeSet::from(["main".to_string()]), t_rotate: None }),
+        presence: sealing.then(|| PresenceSealing { sealed: BTreeSet::from(["main".to_string()]), ..Default::default() }),
         ..Default::default()
     };
     Core::new(keys, cfg, StaticResolver::default(), NOW)
@@ -247,6 +247,155 @@ fn another_identity_secret_rotates_and_re_grants() {
     again.load_contacts(&old);
     let ev = again.tick(NOW + 40).unwrap();
     assert!(ev.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Keys { action: KeysAction::Rotated, epoch: 2, .. }))), "{ev:?}");
+}
+
+/// [`core_with`], sealing `main` and the audience labelled `work` too.
+fn core_work(seed: u8, device_seed: u8, delegated: Option<[u8; 32]>) -> Core {
+    let mut c = core_with(seed, device_seed, "Alice", true, delegated);
+    let cfg = CoreConfig {
+        unseal_keys: delegated.into_iter().chain([KeyPair::from_seed([seed; 32]).ka_seed()]).map(|sk| (id(&c), sk)).collect(),
+        presence: Some(PresenceSealing { sealed: BTreeSet::from(["main".to_string()]), audiences: BTreeSet::from(["work".to_string()]), t_rotate: None }),
+        ..Default::default()
+    };
+    let k = c.keys();
+    let keys = IdentityKeys { identity: k.identity.clone(), delegation: k.delegation.clone(), device: KeyPair::from_seed([device_seed; 32]), display_name: k.display_name.clone() };
+    c = Core::new(keys, cfg, StaticResolver::default(), NOW);
+    c
+}
+
+/// Alice grants Bob the audience labelled `work`; returns its tag at that time.
+fn grant_work(alice: &mut Core, bob: &mut Core) -> String {
+    let tag = alice.audience_tag("work").unwrap();
+    let ev = bob.local(LocalEvent::Introduce { id: ulid("NTR01"), to: id(alice), purpose: None, contact_token: None }, NOW).unwrap();
+    alice.inbound(&frames(&ev, "introduction")[0], NOW).unwrap();
+    let ev = LocalEvent::Grant { introduction: ulid("NTR01"), id: ulid("GRNT01"), scope: vec!["dsip.subscribe".into()], valid_until: NOW + 3600, presence_audience: Some(tag.clone()) };
+    let ev = alice.local(ev, NOW).unwrap();
+    bob.inbound(&frames(&ev, "grant")[0], NOW).unwrap();
+    tag
+}
+
+fn stored(c: &Core) -> ContactFile {
+    serde_json::from_str(&serde_json::to_string(&c.contacts()).unwrap()).unwrap()
+}
+
+/// P§12.5 "A new key agreement key" (spec-gap 236): every scope rotates at once, an audience goes on under its new
+/// tag, the grant that follows names that tag, and what is sealed afterwards does not open with the secret held before.
+#[test]
+fn a_new_key_agreement_key_renames_an_audience_and_re_grants_it() {
+    let (mut alice, mut bob) = (core_work(1, 101, None), core(2, 102, "Bob", false));
+    let old = grant_work(&mut alice, &mut bob);
+    // a device of Alice's that stays behind with the old secret
+    let left = core_work(1, 104, None);
+
+    let ev = alice.set_key_agreement([77; 32], NOW + 1).unwrap();
+    let new = alice.audience_tag("work").unwrap();
+    assert_ne!(old, new);
+    assert_eq!(alice.replaced_audience_tags().get(&old), Some(&new));
+    let rotated: Vec<(String, i64)> = ev.iter().filter_map(|e| match e { CoreEvent::Emission(Emission::Keys { scope, epoch, .. }) => Some((scope.clone(), *epoch)), _ => None }).collect();
+    assert_eq!(rotated, vec![("main".to_string(), 1), (new.clone(), 1)]);
+    let regrants = frames(&ev, "grant");
+    assert_eq!(regrants.len(), 1);
+    assert_eq!(payload(&regrants[0])["presence_audience"], new.as_str());
+    assert!(!sent_types(&ev).contains(&"grant-revocation".to_string()), "nothing is revoked");
+    bob.inbound(&regrants[0], NOW + 1).unwrap();
+
+    let mut p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["presence/0.1"], "extensions": [], "critical": []},
+                       "type": "presence", "to": RELAY, "subject": id(&alice), "device": alice.keys().device.did(), "state": "busy", "seq": NOW + 2});
+    p["audience"] = new.as_str().into();
+    let rec = alice.sign_presence(p, NOW + 2, 300).unwrap();
+    assert_eq!(payload(&rec)["kid"], format!("{new}.1"));
+    assert_eq!(read(&bob, &rec, NOW + 2), Ok("busy".into()));
+    assert_ne!(read(&left, &rec, NOW + 2), Ok("busy".into()), "the secret held before does not open it");
+
+    assert!(alice.set_key_agreement([77; 32], NOW + 3).unwrap().is_empty(), "the same key changes nothing");
+}
+
+/// A restart in the middle of the change: with the state as it was before, the change is made again with later epochs;
+/// with the state after it, nothing is.
+#[test]
+fn a_change_of_key_agreement_key_that_was_not_finished_is_made_again() {
+    let (mut alice, mut bob) = (core_work(1, 101, None), core(2, 102, "Bob", false));
+    grant_work(&mut alice, &mut bob);
+    let before = stored(&alice);
+    alice.set_key_agreement([77; 32], NOW + 1).unwrap();
+    let mut middle = stored(&alice); // the grants did not go out: the host kept the mark
+    middle.presence_secret = before.presence_secret.clone();
+
+    for (file, epoch) in [(before, 1), (middle, 2)] {
+        let mut again = core_work(1, 101, Some([77; 32]));
+        again.load_contacts(&file);
+        assert!(again.presence_change_waits());
+        assert_eq!(stored(&again).presence_secret, file.presence_secret, "not done until it went out");
+        let ev = again.tick(NOW).unwrap();
+        let g = payload(&frames(&ev, "grant")[0]);
+        let tag = again.audience_tag("work").unwrap();
+        assert_eq!(g["presence_audience"], tag.as_str());
+        assert!(ev.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Keys { scope, epoch: e, .. }) if *scope == tag && *e == epoch)), "{ev:?}");
+        let mut quiet = core_work(1, 101, Some([77; 32]));
+        quiet.load_contacts(&stored(&again));
+        assert!(!quiet.presence_change_waits());
+    }
+}
+
+/// §7.3 "A sender never goes back" (spec-gap 236): what is sealed to a contact goes to the latest key it delegated,
+/// also once that delegation has expired and after a restart; an earlier delegation does not come back.
+#[test]
+fn a_grant_that_was_lost_is_passed_over_by_the_next_one() {
+    let (mut alice, mut bob) = (core_work(1, 0xd1, Some([7; 32])), core_with(2, 0xd2, "Bob", false, None));
+    grant_work(&mut alice, &mut bob);
+    // the key changes twice; the grants of the first change are lost, across a restart too
+    let lost = frames(&alice.set_key_agreement([8; 32], NOW + 10).unwrap(), "grant");
+    assert_eq!((lost.len(), alice.unsent_grants().len()), (1, 1));
+    let file = stored(&alice);
+    let mut alice = core_work(1, 0xd1, Some([8; 32]));
+    alice.load_contacts(&file);
+    let ev = alice.tick(NOW + 20).unwrap();
+    let ev = if frames(&ev, "grant").is_empty() { alice.repeat_presence_change(NOW + 20).unwrap() } else { ev };
+    let again = frames(&ev, "grant");
+    assert_eq!(again.len(), 1);
+    assert_eq!(payload(&again[0])["session"], ulid("GRNT01").as_str(), "it follows the grant Bob holds");
+    let got = bob.inbound(&again[0], NOW + 21).unwrap();
+    assert!(got.iter().any(|e| matches!(e, CoreEvent::Emission(Emission::Ui(dsip_session::UiEvent::Granted { .. })))), "{got:?}");
+    let sent = payload(&again[0])["id"].as_str().unwrap().to_string();
+    alice.grant_sent(&sent);
+    assert!(alice.unsent_grants().is_empty() && stored(&alice).grants_unsent.is_empty());
+
+    // one that was sent is the one followed next
+    let next = frames(&alice.set_key_agreement([9; 32], NOW + 30).unwrap(), "grant");
+    assert_eq!(payload(&next[0])["session"], sent.as_str());
+}
+
+#[test]
+fn what_was_learned_of_a_contact_s_key_agreement_key_holds_after_it_expired_and_across_a_restart() {
+    let bob = KeyPair::from_seed([2; 32]);
+    let give = |secret: [u8; 32], issued_at: i64, expires_at: i64| {
+        let p = json!({"type": "KeyAgreementDelegation", "subject": bob.did(), "key": dsip_core::b64::encode(&dsip_core::hpke::xwing_public(&secret)),
+                       "issued_at": issued_at, "expires_at": expires_at});
+        let e = dsip_core::envelope::sign_presenting(&serde_json::to_vec(&p).unwrap(), &bob, &bob.kid(), vec![], vec![bob.record_b64()]);
+        json!({"protected": e.protected, "payload": e.payload, "signature": e.signature})
+    };
+    let (first, second) = (give([88; 32], NOW - 100, NOW + 1000), give([99; 32], NOW - 50, NOW + 10));
+    let mut alice = core(1, 101, "Alice", true);
+    let mut before = core_with(2, 102, "Bob", false, Some([88; 32]));
+    let mut after = core_with(2, 103, "Bob", false, Some([99; 32]));
+    grant(&mut alice, &mut before, &ulid("NTR01"), &ulid("GRNT01"), NOW);
+    after.load_contacts(&stored(&before));
+    assert!(alice.hold_key_agreement(&first, NOW) && alice.hold_key_agreement(&second, NOW));
+
+    let mut alice = {
+        let file = stored(&alice);
+        let mut c = core_with(1, 101, "Alice", true, Some([77; 32]));
+        c.load_contacts(&file);
+        c
+    };
+    let ev = alice.tick(NOW + 60).unwrap(); // the second delegation has expired; the change of Alice's own key re-grants
+    assert!(alice.hold_key_agreement(&first, NOW + 60));
+    let g = frames(&ev, "grant").pop().unwrap();
+    before.inbound(&g, NOW + 60).unwrap();
+    after.inbound(&g, NOW + 60).unwrap();
+    assert!(after.presence_key(&id(&alice), "main.1").is_some(), "sealed to the latest key");
+    assert!(before.presence_key(&id(&alice), "main.1").is_none(), "neither to the earlier one nor to `#ka`");
+    assert_eq!(stored(&alice).key_agreements, vec![second], "kept while the contact is");
 }
 
 /// A grantor that does not hold the grantee's key agreement delegation seals the keys to its key record's `#ka`

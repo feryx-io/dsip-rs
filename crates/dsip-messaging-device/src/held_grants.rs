@@ -140,6 +140,11 @@ impl HeldGrants {
         self.grants.values_mut().filter(|g| g.from == identity).for_each(|g| g.solicited = true);
     }
 
+    /// The identities these grants are from, and those the user has dealt with.
+    pub fn identities(&self) -> impl Iterator<Item = &String> {
+        self.grants.values().map(|g| &g.from).chain(self.dealt.iter().flatten())
+    }
+
     /// Whether the state these came from says whom the user has dealt with; asked once, when it is loaded.
     pub fn knows_dealings(&self) -> bool {
         self.dealt.is_some()

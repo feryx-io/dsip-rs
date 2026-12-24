@@ -513,7 +513,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         t_ring_local: opts.t_ring_local,
         first_contact_required: matches!(&mode, Mode::Answer { first_contact: true, .. }),
         pq_media: false,
-        presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), t_rotate: None }),
+        presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), ..Default::default() }),
         peer_dialer: None,
         dialer: None,
         did_resolver: None,
@@ -607,6 +607,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                         AgentEvent::GrantIssued { .. } => {}
                         // the console sends no request whose answer comes back as a reply
                         AgentEvent::Reply { .. } => {}
+                        AgentEvent::KeyAgreementChanged { .. } => println!("· the identity's key agreement key changed   §7.3"),
                         AgentEvent::Sent { msg_type, session, to } => {
                             println!("→ {msg_type:<8} to {}  session …{}", short(&to), sid8(&session));
                             print_state(&agent, &session);

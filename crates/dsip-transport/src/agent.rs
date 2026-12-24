@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::conn::{ConnectParams, Connection, DialFuture, Dialer};
 use crate::resolver::{DidResolver, DidWebResolver};
-use crate::identity::Identity;
+use crate::identity::{Adopted, Identity, KeyAgreement};
 use crate::verify::SeenIds;
 use crate::error::Result;
 use crate::{now_s, BACKOFF};
@@ -85,6 +85,18 @@ pub enum AgentEvent {
     /// (`dsip-messenger`'s `Messenger::set_delegation`, whose leaves and KeyPackages follow, M§6.2).
     DelegationRenewed {
         /// The delegation held now.
+        delegation: dsip_core::envelope::Envelope,
+    },
+    /// The identity's key agreement key is another from now on: this device replaced it ([`Agent::revoke_device`]) or
+    /// took one that another device of the identity made ([`Agent::adopt_key_agreement`]). The presence keys changed
+    /// with it, and the grants that carry them were followed. The host publishes `delegation` in its hint again (with a
+    /// hint schedule at a relay or a mailbox, W§4.4, the schedule too: its credential bundle names the key before; and,
+    /// for a `did:web`, the key in the document), publishes its presence again, by the tags the audiences have now
+    /// ([`Agent::audience_tag`], [`Agent::replaced_audience_tags`]), and gives the key to the identity's other devices.
+    ///
+    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    KeyAgreementChanged {
+        /// The `KeyAgreementDelegation` naming it.
         delegation: dsip_core::envelope::Envelope,
     },
     /// This device's delegation is past the time it was due for renewal and the agent cannot renew it: the device
@@ -268,6 +280,11 @@ pub struct Agent {
     saved: dsip_session::endpoint::Contacts,
     /// And the `delegation-revocation` records in it (§7.4).
     saved_revocations: Vec<dsip_core::envelope::Envelope>,
+    /// The key agreement delegations of contacts, and the presence key state, in it.
+    saved_keys: (Vec<serde_json::Value>, dsip_session::PresenceKeys),
+    /// The presence keys changed with the key agreement key and the grants that carry them have not all been sent:
+    /// what `contacts.json` keeps as [`ContactFile::presence_secret`], so that a start from it does the change again.
+    change_unsent: Option<Option<String>>,
     /// `seen.json`: the replay ids (§12.9).
     seen_file: crate::files::Kept,
 }
@@ -338,10 +355,17 @@ impl Agent {
         let (resolved_tx, resolved_rx) = mpsc::unbounded_channel();
         let calls = cfg.calls.map(Calls::new);
         let saved_revocations = core.revocations().to_vec();
+        let saved_keys = (core.key_agreements().to_vec(), core.endpoint().keys.clone());
+        // the key agreement key changed while the agent was away, or a change was not finished: the first step does it
+        let change_unsent = core.presence_change_waits().then(|| file.presence_secret.clone());
         let mut agent = Agent { id, cfg, supported, resolver, conn, core, calls, events, did_resolver, resolved_tx, resolved_rx, replaced: false, replaced_closed: false,
                    wake: Arc::new(tokio::sync::Notify::new()), stop: Arc::new(tokio::sync::watch::channel(false).0), hurry: Arc::new(tokio::sync::Notify::new()), redial: None, held: Default::default(), peers: Default::default(), hello_due: false, hello_sent: Default::default(), routes: Default::default(),
-                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None, saved, saved_revocations, seen_file };
+                   kept: Default::default(), awaiting: Default::default(), delegation_check_at: now_s() + 600, delegation_warned_at: None, saved, saved_revocations, saved_keys, change_unsent, seen_file };
         agent.revocations_again().await;
+        if agent.change_unsent.is_some() {
+            let out = agent.core.tick(now_s())?;
+            agent.dispatch(out).await?;
+        }
         Ok(agent)
     }
 
@@ -518,7 +542,11 @@ impl Agent {
     /// Persist first-contact state to the identity directory.
     pub fn save_contacts(&self) -> Result<()> {
         let path = self.id.dir.join("contacts.json");
-        crate::error::file(&path, crate::files::write_atomically(&path, serde_json::to_string_pretty(&self.core.contacts())?.as_bytes()))
+        let mut contacts = self.core.contacts();
+        if let Some(before) = &self.change_unsent {
+            contacts.presence_secret = before.clone();
+        }
+        crate::error::file(&path, crate::files::write_atomically(&path, serde_json::to_string_pretty(&contacts)?.as_bytes()))
     }
 
     /// Keep what must outlast a restart, when it changed: the first-contact state (grants, revocations of grants,
@@ -530,11 +558,13 @@ impl Agent {
         if self.core.replay_ids_changed() {
             self.seen_file.put(serde_json::to_vec(&self.core.replay_ids()).unwrap_or_default());
         }
-        if self.core.endpoint().contacts != self.saved || self.core.revocations() != self.saved_revocations {
+        let keys = (self.core.key_agreements(), &self.core.endpoint().keys);
+        if self.core.endpoint().contacts != self.saved || self.core.revocations() != self.saved_revocations || keys != (&self.saved_keys.0[..], &self.saved_keys.1) {
             match self.save_contacts() {
                 Ok(()) => {
                     self.saved = self.core.endpoint().contacts.clone();
                     self.saved_revocations = self.core.revocations().to_vec();
+                    self.saved_keys = (self.core.key_agreements().to_vec(), self.core.endpoint().keys.clone());
                 }
                 Err(e) => tracing::warn!("the first-contact state could not be written, and is written with the next step: {e}"),
             }
@@ -721,9 +751,96 @@ impl Agent {
     }
 
     /// Hold another identity's key agreement delegation (as its hint carries it): sealing to that identity uses its
-    /// key from now on. Whether it verified. Spec: §7.3 (spec-gap 179).
+    /// key from now on, unless a later one is held. Whether it verified. It is kept with the contacts.
+    ///
+    /// Spec: §7.3 (spec-gap 179), "A sender never goes back" (2.0, spec-gap 236).
     pub fn hold_key_agreement(&mut self, credential: &serde_json::Value) -> bool {
-        self.core.hold_key_agreement(credential, now_s())
+        let held = self.core.hold_key_agreement(credential, now_s());
+        self.keep();
+        held
+    }
+
+    /// Revoke `device`, one of our identity's, with `reason` (§7.4: `lost`, `compromised`, …): sign the
+    /// `delegation-revocation`, hold it, send it to our relay, and replace the identity's key agreement key with one
+    /// that device is not given ([`Identity::revoke_device`]). The presence keys change with it at once and the grants
+    /// that carry them are followed ([`AgentEvent::KeyAgreementChanged`] says what is the host's to do). Returns the
+    /// revocation, for the host to publish where else it does: its hint's bundle, its mailbox, a `did:web`'s document.
+    /// Only a device that holds the identity key can ([`crate::Error::NoIdentityKey`]).
+    ///
+    /// Spec: §7.4 "Revocation", §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    /// Impl (DSIP spec-gap 236): all is kept before anything is sent, so what a stop in the middle leaves undone is done
+    /// at the next start.
+    pub async fn revoke_device(&mut self, device: &str, reason: &str) -> Result<dsip_core::envelope::Envelope> {
+        let now = now_s();
+        let revocation = self.id.revoke_device(device, reason, now)?;
+        self.core.hold_revocation(revocation.clone());
+        self.keep();
+        self.send_home(&revocation).await?;
+        self.key_agreement_changed().await?;
+        Ok(revocation)
+    }
+
+    /// Replace the identity's key agreement key without revoking a device here: the revocation was made elsewhere.
+    /// `revoked` are the devices it is not given to, each with its `revoked_at` ([`Identity::replace_key_agreement`]).
+    ///
+    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub async fn replace_key_agreement(&mut self, revoked: &[(String, i64)]) -> Result<()> {
+        self.id.replace_key_agreement(revoked, now_s())?;
+        self.key_agreement_changed().await
+    }
+
+    /// Take `new`, a key agreement key another device of our identity made and passed on
+    /// ([`Identity::adopt_key_agreement`]). When it becomes the current one the presence keys change with it. When the
+    /// current one was made without knowing of a device another one revoked ([`KeyAgreement::due`]) and we hold the
+    /// identity key, it is replaced once more. Either way a change is said by [`AgentEvent::KeyAgreementChanged`].
+    ///
+    /// Spec: §7.3 (which one is current; "After a device is revoked"), P§12.5 (2.0, spec-gap 236).
+    pub async fn adopt_key_agreement(&mut self, new: KeyAgreement) -> Result<Adopted> {
+        let now = now_s();
+        let adopted = self.id.adopt_key_agreement(new, &self.resolver, now)?;
+        let due = self.id.controller.is_some() && self.id.key_agreement.as_ref().is_some_and(|k| !k.due.is_empty());
+        if due {
+            self.id.replace_key_agreement(&[], now)?;
+        }
+        self.core.hold_earlier_secrets(self.id.key_agreement.iter().flat_map(|k| k.retired.clone()));
+        if due || adopted == Adopted::Current {
+            self.key_agreement_changed().await?;
+        }
+        Ok(adopted)
+    }
+
+    /// The identity's key agreement key as this device holds it, for a host that gives it to another of the identity's
+    /// devices, over a channel none of [`KeyAgreement::withheld`] can read.
+    pub fn key_agreement(&self) -> Option<&KeyAgreement> {
+        self.id.key_agreement.as_ref()
+    }
+
+    /// The tag each sealed audience had under an earlier key agreement key → its tag now ([`Core::replaced_audience_tags`]).
+    /// Spec: P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub fn replaced_audience_tags(&self) -> std::collections::BTreeMap<String, String> {
+        self.core.replaced_audience_tags()
+    }
+
+    /// Give the key agreement key the identity directory holds now to the engine: the presence keys change with it.
+    async fn key_agreement_changed(&mut self) -> Result<()> {
+        let Some(ka) = self.id.key_agreement.clone() else { return Ok(()) };
+        // one still unsent keeps the state from before it
+        let before = self.change_unsent.clone().unwrap_or_else(|| self.core.contacts().presence_secret);
+        let out = self.core.set_key_agreement(ka.secret, now_s())?;
+        self.change_unsent = Some(before);
+        self.events.push(AgentEvent::KeyAgreementChanged { delegation: ka.delegation });
+        self.dispatch(out).await
+    }
+
+    /// The grants that follow a change of the presence keys have gone out: the state is kept as changed.
+    fn change_sent(&mut self) {
+        if !self.core.unsent_grants().is_empty() || self.change_unsent.is_none() || self.core.presence_change_waits() || self.redial.is_some() || !self.held.is_empty() {
+            return;
+        }
+        self.change_unsent = None;
+        if let Err(e) = self.save_contacts() {
+            tracing::warn!("the first-contact state could not be written: {e}");
+        }
     }
 
     /// The held grants from `target` to present when watching its presence (`subscribe` `claims`). Spec: P§6.
@@ -991,7 +1108,9 @@ impl Agent {
             Some(calls) => calls.observe(&mut self.core, out, now_s())?,
             None => out.into_iter().map(CallOut::Core).collect(),
         };
-        self.act(out).await
+        self.act(out).await?;
+        self.change_sent();
+        Ok(())
     }
 
     async fn act(&mut self, out: Vec<CallOut>) -> Result<()> {
@@ -1198,7 +1317,10 @@ impl Agent {
     async fn send_home(&mut self, env: &dsip_core::envelope::Envelope) -> Result<()> {
         if self.redial.is_none() {
             match self.conn.send(env).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.sent(env);
+                    return Ok(());
+                }
                 // §13.2: a connection the relay replaced is not reconnected
                 Err(e) if self.replaced => return Err(e),
                 Err(e) => {
@@ -1215,6 +1337,31 @@ impl Agent {
         Ok(())
     }
 
+    /// `env` has gone out: when it is a grant that carries the keys of a new key agreement key, that is kept (P§12.5).
+    fn sent(&mut self, env: &dsip_core::envelope::Envelope) {
+        if self.change_unsent.is_none() {
+            return;
+        }
+        let id = payload_of(env).filter(|p| p["type"] == "grant").and_then(|p| p["id"].as_str().map(String::from));
+        if let Some(id) = id {
+            self.grant_delivered(&id);
+        }
+    }
+
+    /// The grant `id` ([`AgentEvent::GrantIssued`]) reached its grantee, or the grantee's mailbox, by the host's hand:
+    /// the next grant to that grantee follows it, also when our relay was away and never took it.
+    ///
+    /// Spec: §19.4, P§12.5 (2.0, spec-gap 236).
+    pub fn grant_delivered(&mut self, id: &str) {
+        let before = self.core.unsent_grants().len();
+        self.core.grant_sent(id);
+        if self.core.unsent_grants().len() != before {
+            if let Err(e) = self.save_contacts() {
+                tracing::warn!("the first-contact state could not be written: {e}");
+            }
+        }
+    }
+
     /// The connection to our relay is lost: redial it, unless that is under way.
     fn lost(&mut self) {
         self.hello_sent.remove(&self.cfg.relay_url); // the redial's own hello binds anew
@@ -1228,7 +1375,8 @@ impl Agent {
     async fn send_held(&mut self) {
         let now = now_s();
         while let Some(env) = self.held.pop_front() {
-            if payload_of(&env).and_then(|p| p["expires_at"].as_i64()).is_some_and(|at| at <= now) {
+            let p = payload_of(&env).unwrap_or_default();
+            if p["expires_at"].as_i64().is_some_and(|at| at <= now) {
                 continue;
             }
             if let Err(e) = self.conn.send(&env).await {
@@ -1237,7 +1385,21 @@ impl Agent {
                 self.lost();
                 return;
             }
+            self.sent(&env);
         }
+        // P§12.5 (2.0, spec-gap 236): the grants that carry the keys of a new key agreement key waited too long: they
+        // are made again, with the next epoch
+        if self.change_unsent.is_some() && !self.core.unsent_grants().is_empty() {
+            match self.core.repeat_presence_change(now) {
+                Ok(out) => {
+                    if let Err(e) = Box::pin(self.dispatch(out)).await {
+                        tracing::warn!("following the grants again: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("following the grants again: {e}"),
+            }
+        }
+        self.change_sent();
     }
 
     /// The new connection and how many attempts it took, once the redial task has one; `None` when the task ended

@@ -209,6 +209,7 @@ async fn what_follows_the_answer_to_an_introduction_passes_with_nothing_listed()
 #[derive(Default)]
 struct Said {
     granted: usize,
+    delivered: Vec<String>,
     refused: Vec<String>,
 }
 
@@ -218,6 +219,7 @@ impl Host<MemoryStore> for Said {
             Output::Event(Event::Ui(Ui::Granted { .. })) => self.granted += 1,
             Output::Event(e @ (Event::Refused { .. } | Event::Error { .. } | Event::Drop { .. })) => self.refused.push(serde_json::to_string(&e).unwrap()),
             Output::Error(e) => self.refused.push(e),
+            Output::GrantDelivered { to, .. } => self.delivered.push(to),
             _ => {}
         }
     }
@@ -636,6 +638,7 @@ async fn a_contacts_grant_refused_at_the_quota_is_delivered_when_there_is_room()
     }
     assert_eq!(host.granted, 2);
     assert!(bobs.engine().grants_due(now_s() as f64 + 20.0).is_empty(), "accepted once, not deposited again");
+    assert_eq!(said.delivered, std::slice::from_ref(&me), "said of the one that was kept, for the engine that issued it (spec-gap 236)");
     assert!(host.refused.is_empty() && said.refused.is_empty(), "{:?} {:?}", host.refused, said.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }

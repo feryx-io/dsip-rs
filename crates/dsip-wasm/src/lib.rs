@@ -23,6 +23,7 @@ const DEVICE_CAPABILITIES: &[&str] = &["dsip.signaling", "dsip.media.interactive
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Context, Envelope};
 use dsip_core::keys::KeyPair;
+use dsip_schema::own_key_agreement::{self, KeyAgreement};
 use dsip_endpoint::hello::{client_hello_presenting, verify_relay_hello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::calls::AcceptPolicy;
@@ -120,6 +121,71 @@ pub fn revocation_frame(identity_json: &str, id: &str, device: &str, reason: &st
     Ok(sign(&p, &controller, &controller.kid()).frame())
 }
 
+/// The key agreement state an identity JSON keeps under `key_agreement`; none when the identity delegated none.
+fn key_agreement_of(id: &Value) -> Result<Option<KeyAgreement>, JsValue> {
+    match id.get("key_agreement") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(js),
+    }
+}
+
+/// The identity's own key and its `kid` (§7.2): `<did>#key-1` for a `did:web` identity.
+fn controller_of(id: &Value) -> Result<(KeyPair, String), JsValue> {
+    let controller = key_of(id, "controller_seed_hex")?;
+    let kid = match id["identity"].as_str() {
+        Some(did) if did.starts_with("did:web:") => format!("{did}#key-1"),
+        _ => controller.kid(),
+    };
+    Ok((controller, kid))
+}
+
+/// Replace the identity's key agreement key with a new random one, named by a delegation the identity key signs and
+/// issued later than every one before: the identity JSON with it (`key_agreement`; keep private). `revoked` is
+/// `{device: revoked_at}`, the devices whose revocation this answers: the key is withheld from them. The keys replaced
+/// stay, to open what was sealed to them. The host stores the JSON before anything else, then gives it to
+/// [`Endpoint::set_key_agreement`] and [`messaging::Messenger::set_key_agreement`], publishes the hint again
+/// ([`hint_frame`]), and for a `did:web` identity hosts [`did_document`] again.
+///
+/// Spec: §7.3 "A sender never goes back", "After a device is revoked" (2.0, spec-gap 236).
+/// Impl (DSIP spec-gap 236): the key is random and never derived from the identity key, which the revoked device may
+/// hold.
+#[wasm_bindgen]
+pub fn replace_key_agreement(identity_json: &str, revoked: Ts<Json>, now: f64) -> Result<String, JsValue> {
+    let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
+    let (controller, kid) = controller_of(&id)?;
+    let revoked: std::collections::BTreeMap<String, i64> = serde_json::from_value(revoked.to_rust().map_err(js)?.0).map_err(js)?;
+    let revoked: Vec<(String, i64)> = revoked.into_iter().collect();
+    let secret = KeyPair::generate().ka_seed();
+    let identity = id["identity"].as_str().unwrap_or("").to_string();
+    let ka = own_key_agreement::replace(key_agreement_of(&id)?.as_ref(), &identity, &controller, &kid, secret, &revoked, now as i64)
+        .ok_or_else(|| JsValue::from_str("the key agreement key could not be replaced"))?;
+    id["key_agreement"] = serde_json::to_value(ka).map_err(js)?;
+    Ok(id.to_string())
+}
+
+/// Hold `key_agreement` (JSON, as [`messaging::Messenger::key_agreement`] gives it), which another device of the
+/// identity passed on: the identity JSON with it. The later of the two keys is current and the other only opens what
+/// was sealed to it. An error when its delegation does not verify or is not this identity's. `document` is the
+/// identity's own DID document when it is a `did:web`.
+///
+/// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
+#[wasm_bindgen]
+pub fn adopt_key_agreement(identity_json: &str, key_agreement: &str, document: Ts<Json>, now: f64) -> Result<String, JsValue> {
+    let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
+    let new: KeyAgreement = serde_json::from_str(key_agreement).map_err(js)?;
+    let identity = id["identity"].as_str().unwrap_or("").to_string();
+    let mut resolver = StaticResolver::default();
+    if let Ok(doc) = serde_json::from_value::<dsip_core::did::DidDocument>(document.to_rust().map_err(js)?.0) {
+        resolver.insert(doc);
+    }
+    let delegation = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
+    let mut held = key_agreement_of(&id)?;
+    own_key_agreement::adopt(&mut held, new, &identity, &resolver, &own_key_agreement::presented_records(&delegation), now as i64)
+        .map_err(JsValue::from_str)?;
+    id["key_agreement"] = serde_json::to_value(held).map_err(js)?;
+    Ok(id.to_string())
+}
+
 /// Rehome an identity to `did:web` (§7.2, §8.4): the same keys, the identity named by the DID, the device delegation
 /// re-signed under `<did>#key-1`. Returns the identity JSON; [`did_document`] gives the document to host at the
 /// DID's URL (`https://<host>/.well-known/did.json`, or `/<path>/did.json`).
@@ -145,12 +211,20 @@ pub fn rehome(identity_json: &str, did_web: &str, now: f64) -> Result<String, Js
     );
     id["identity"] = json!(did_web);
     id["delegation"] = json!(delegation.frame());
+    // §7.3: a key agreement key is delegated by the identity it is of: the same key, named by the new identity
+    if let Some(mut ka) = key_agreement_of(&id)? {
+        let kid = format!("{did_web}#key-1");
+        let named = own_key_agreement::issue(None, did_web, &controller, &kid, ka.secret, now).ok_or_else(|| JsValue::from_str("the key agreement key could not be named"))?;
+        ka.delegation = named.delegation;
+        id["key_agreement"] = serde_json::to_value(ka).map_err(js)?;
+    }
     Ok(id.to_string())
 }
 
 /// The DID document of a `did:web` identity (§7.2; the shape `dsip identity init --did-web` writes): one `JsonWebKey`
 /// verification method for the identity key and one `keyAgreement` method for its X-Wing key, each an AKP JWK, and
-/// `alsoKnownAs` (`tel:+…` claims the number of a binding, N§3.3).
+/// `alsoKnownAs` (`tel:+…` claims the number of a binding, N§3.3). An identity that replaced its key agreement key names
+/// the new one (§7.3: the document is read first; 2.0, spec-gap 236), so the document is hosted again after a change.
 /// Returns the document's text, to host as it is.
 #[wasm_bindgen]
 pub fn did_document(identity_json: &str, also_known_as: Vec<String>) -> Result<String, JsValue> {
@@ -174,13 +248,16 @@ pub fn did_document(identity_json: &str, also_known_as: Vec<String>) -> Result<S
     if !aka.is_empty() {
         doc["alsoKnownAs"] = json!(aka);
     }
+    if let Some(ka) = key_agreement_of(&id)? {
+        dsip_core::did::set_key_agreement(&mut doc, &did, &ka.public());
+    }
     serde_json::to_string_pretty(&doc).map_err(js)
 }
 
-/// The X-Wing secrets sealed bodies addressed to this identity and this device open with (§10.4): the identity's
-/// when its key is on this device, and the device's.
+/// The X-Wing secrets sealed bodies addressed to this identity and this device open with (§10.4): the identity's key
+/// agreement key and those it replaced (§7.3), its own `#ka` when its key is on this device, and the device's.
 fn unseal_keys(id: &Value, keys: &IdentityKeys) -> Result<Vec<(String, [u8; 32])>, JsValue> {
-    let mut out = vec![];
+    let mut out: Vec<(String, [u8; 32])> = key_agreement_of(id)?.iter().flat_map(|k| k.secrets()).map(|s| (keys.identity.clone(), s)).collect();
     if id["controller_seed_hex"].as_str().is_some_and(|s| !s.is_empty()) {
         out.push((keys.identity.clone(), key_of(id, "controller_seed_hex")?.ka_seed()));
     }
@@ -247,24 +324,26 @@ pub fn hint_frame(identity_json: &str, id: &str, endpoints: Ts<HintEndpoints>, t
         })
         .collect::<Result<_, _>>()?;
     let revocations = presentable(subject, revocations, Some(now));
-    let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation, &revocations));
+    let credentials = dsip_dht::record::bundle_name(&credential_bundle(subject, &device, &delegation, key_agreement_of(&id_v)?.as_ref(), &revocations));
     let payload = dsip_dht::record::hint_payload_with_id(subject, subject, &endpoints, now as i64, ttl, Some(&credentials), id);
     Ok(dsip_dht::record::sign_hint(&payload, &device).frame())
 }
 
 /// The credential bundle of this device's hints (DHT Hints Profile §2.1): the identity's key record (a `did:dsip`
-/// identity's, which its delegation presents), the device's, and the delegation.
+/// identity's, which its delegation presents), the device's, the delegation, and the identity's key agreement
+/// delegation when it has one (§7.3, spec-gap 179).
 ///
 /// Impl: as `dsip_transport::hints::credentials` makes it, the delegation goes in as the device holds it.
 /// Spec: DHT Hints Profile §2.1 (2.0, spec-gap 232) — with the identity's `revocations`, newest first.
-fn credential_bundle(subject: &str, device: &KeyPair, delegation: &Envelope, revocations: &[Envelope]) -> Vec<u8> {
+fn credential_bundle(subject: &str, device: &KeyPair, delegation: &Envelope, key_agreement: Option<&KeyAgreement>, revocations: &[Envelope]) -> Vec<u8> {
     let presented = dsip_core::b64::decode(&delegation.protected)
         .and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok())
         .map(|h| h.key_records())
         .unwrap_or_default();
     let mut keys: Vec<String> = presented.get_b64(subject).into_iter().collect();
     keys.push(device.record_b64());
-    dsip_dht::record::bundle_bytes_with(subject, &keys, Some(delegation), None, revocations)
+    let key_agreement = key_agreement.and_then(|k| serde_json::to_value(&k.delegation).ok());
+    dsip_dht::record::bundle_bytes_with(subject, &keys, Some(delegation), key_agreement.as_ref(), revocations)
 }
 
 /// Of the revocation frames a host gives, those `subject` presents at `now` (all of its own, with no `now`), the
@@ -287,7 +366,7 @@ pub fn hint_credentials(identity_json: &str, revocations: Option<Vec<String>>, n
     let delegation = Envelope::from_frame(id_v["delegation"].as_str().unwrap_or("")).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
     let subject = id_v["identity"].as_str().unwrap_or("");
     let revocations = presentable(subject, revocations, now);
-    String::from_utf8(credential_bundle(subject, &device, &delegation, &revocations)).map_err(js)
+    String::from_utf8(credential_bundle(subject, &device, &delegation, key_agreement_of(&id_v)?.as_ref(), &revocations)).map_err(js)
 }
 
 /// Fold the hint frames a node (or several) returned for `did` down to the winner (§8.3: verified against the
@@ -392,6 +471,9 @@ pub struct Endpoint {
     watches: std::collections::BTreeMap<String, dsip_broadcast::presence::Watch>,
     /// The labels of the audiences sealed, to their wire tags (P§12.1: a label never leaves this device).
     audience_tags: std::collections::BTreeMap<String, String>,
+    /// [`ContactFile::presence_secret`] from before a change of the key agreement key whose grants the page has not
+    /// said it sent ([`Endpoint::presence_change_sent`]).
+    change_unsent: Option<Option<String>>,
 }
 
 #[wasm_bindgen]
@@ -400,7 +482,7 @@ impl Endpoint {
     /// identity or device open with their keys (§10.4); `did:web` signers whose documents are not held are asked for
     /// (`resolve` events, answered with [`Endpoint::resolved`]). `seal_presence` seals this device's presence records
     /// (P§12), those with no audience and those of each label in `presence_audiences` (a label goes on the wire as its
-    /// tag): it needs the identity's key agreement secret, so a device without the identity's key publishes in clear
+    /// tag): it needs the identity's key agreement secret, so a device that has none publishes in clear
     /// ([`Endpoint::presence_sealing`] says which).
     #[wasm_bindgen(constructor)]
     pub fn new(identity_json: &str, config: Ts<EndpointConfig>, now: f64) -> Result<Endpoint, JsValue> {
@@ -426,6 +508,7 @@ impl Endpoint {
                 Some(PresenceSealing {
                     sealed: std::iter::once(dsip_core::presence_seal::MAIN.to_string()).chain(audience_tags.values().cloned()).collect(),
                     t_rotate: cfgv.t_presence_rotate,
+                    audiences: cfgv.presence_audiences.iter().map(|l| l.to_string()).collect(),
                 })
             }
             _ => None,
@@ -471,7 +554,58 @@ impl Endpoint {
             presence_states: Default::default(),
             watches: Default::default(),
             audience_tags,
+            change_unsent: None,
         })
+    }
+
+    /// The identity's key agreement key is the one in `identity_json` from now on ([`replace_key_agreement`],
+    /// [`adopt_key_agreement`]). What was sealed to the keys before still opens. Every presence key changes, sealed
+    /// audiences go on under new tags ([`Endpoint::presence_sealing`]), and the grants that carry their keys are
+    /// followed: the events, driven like [`Endpoint::local`]'s, have them. Once they have gone to a bound relay the page
+    /// says [`Endpoint::presence_change_sent`]; until then [`Endpoint::contacts_json`] keeps the state in which the
+    /// change is made again. Nothing happens when the key is the current one.
+    ///
+    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub fn set_key_agreement(&mut self, identity_json: &str, now: f64) -> Result<Ts<CallOuts>, JsError> {
+        let id: Value = serde_json::from_str(identity_json)?;
+        let ka: Option<KeyAgreement> = serde_json::from_value(id["key_agreement"].clone())?;
+        let Some(ka) = ka else { return self.observe_ts(vec![], now) };
+        let before = self.change_unsent.clone().unwrap_or_else(|| self.core.contacts().presence_secret);
+        self.core.hold_earlier_secrets(ka.retired.iter().copied());
+        let out = self.core.set_key_agreement(ka.secret, now as i64)?;
+        self.change_unsent = Some(before);
+        self.audience_tags = self.core.sealed_audience_tags();
+        if let Some(p) = self.presence.as_mut() {
+            p.rename(&self.core.replaced_audience_tags(), now as i64);
+        }
+        self.observe_ts(out, now)
+    }
+
+    /// Whether the grants that follow a change of the key agreement key have not been sent, as far as the page said:
+    /// once its relay has bound it, it drives [`Endpoint::repeat_presence_change`]. Spec: P§12.5 (2.0, spec-gap 236).
+    pub fn presence_change_unsent(&self) -> bool {
+        self.change_unsent.is_some()
+    }
+
+    /// Make an unsent change of the presence keys again, with later epochs, or for the first time when the state loaded
+    /// was from before it. Spec: P§12.5 (2.0, spec-gap 236).
+    pub fn repeat_presence_change(&mut self, now: f64) -> Result<Ts<CallOuts>, JsError> {
+        let out = if self.core.presence_change_waits() { self.core.tick(now as i64)? } else { self.core.repeat_presence_change(now as i64)? };
+        self.observe_ts(out, now)
+    }
+
+    /// The grant `id` has gone out on a bound connection. The page says so of every grant it sends: the next one to its
+    /// grantee follows it, where one that was lost is passed over. Spec: §19.4, P§12.5 (2.0, spec-gap 236).
+    pub fn grant_sent(&mut self, id: &str) {
+        self.core.grant_sent(id);
+    }
+
+    /// The events of a change have been driven: with every grant of it sent ([`Endpoint::grant_sent`]) the contact file
+    /// is kept as changed, else the change stays unsent. Spec: P§12.5 (2.0, spec-gap 236).
+    pub fn presence_change_sent(&mut self) {
+        if self.core.unsent_grants().is_empty() && !self.core.presence_change_waits() {
+            self.change_unsent = None;
+        }
     }
 
     /// Bound to the relay `authority` (its DID, from its `hello`): our presence records go there, and ending or changing
@@ -525,9 +659,12 @@ impl Endpoint {
         self.audience_tags.get(label).cloned().unwrap_or_else(|| label.to_string())
     }
 
-    /// The label of a wire `audience`: the one whose tag it is, else the audience itself. Spec: P§12.1.
+    /// The label of a wire `audience`: the one whose tag it is, or was under an earlier key agreement key, else the
+    /// audience itself. Spec: P§12.1, P§12.5.
     pub fn presence_audience_label(&self, audience: &str) -> String {
-        self.audience_tags.iter().find(|(_, t)| *t == audience).map_or_else(|| audience.to_string(), |(l, _)| l.clone())
+        let tags = self.core.replaced_audience_tags();
+        let audience_now = tags.get(audience).map_or(audience, String::as_str);
+        self.audience_tags.iter().find(|(_, t)| *t == audience_now).map_or_else(|| audience.to_string(), |(l, _)| l.clone())
     }
 
     fn wire_audience(&self, label: Option<&str>) -> Option<String> {
@@ -827,13 +964,19 @@ impl Endpoint {
 
     /// Export persisted first-contact state (store it; reload with [`Endpoint::load_contacts`]).
     pub fn contacts_json(&self) -> String {
-        serde_json::to_string(&self.core.contacts()).unwrap_or_else(|_| "{}".into())
+        let mut file = self.core.contacts();
+        if let Some(before) = &self.change_unsent {
+            file.presence_secret = before.clone();
+        }
+        serde_json::to_string(&file).unwrap_or_else(|_| "{}".into())
     }
 
     /// Import persisted first-contact state.
     pub fn load_contacts(&mut self, json_text: &str) {
         if let Ok(f) = serde_json::from_str::<ContactFile>(json_text) {
             self.core.load_contacts(&f);
+            // P§12.5: the key agreement key changed after this was stored
+            self.change_unsent = self.core.presence_change_waits().then_some(f.presence_secret);
         }
     }
 

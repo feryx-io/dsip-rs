@@ -16,6 +16,7 @@
 
 pub mod embedded;
 pub mod key_agreement;
+pub mod own_key_agreement;
 pub mod sealed;
 pub mod semantic;
 pub mod validate;

@@ -43,6 +43,7 @@ use dsip_core::version::Supported;
 use dsip_messaging::wire;
 use dsip_messaging_device::events::SuccessorDue;
 use dsip_messaging_device::grant_outbox::Delivery;
+pub use dsip_messaging_device::KeyAgreement;
 use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
@@ -210,6 +211,15 @@ pub enum Output {
         of: String,
         /// The members added.
         members: Vec<String>,
+    },
+    /// A grant given to [`Messenger::deposit_grant`] and kept was accepted by the grantee's mailbox on a later deposit. A
+    /// host whose calling engine issued it says so there (`Phone::grant_delivered`), as when `deposit_grant` answers
+    /// `true`: the next grant to that identity follows this one (core §19.4, P§12.5; spec-gap 236).
+    GrantDelivered {
+        /// The grantee.
+        to: String,
+        /// The signed grant.
+        grant: String,
     },
     /// A grant given to [`Messenger::deposit_grant`] and kept is not going to be delivered: the grantee's mailbox refused
     /// it for good, or could not take it before its `expires_at`. The host issues another (M§9.3, spec-gap 241).
@@ -379,25 +389,26 @@ pub fn engine_identity(identity: &str, device: &KeyPair, controller: &KeyPair, d
     engine_identity_with(identity, device, Some(controller), delegation, display_name, None)
 }
 
-/// As [`engine_identity`], with the X-Wing seed of a key agreement key the identity delegated (core §7.3,
-/// spec-gap 179): sealed introductions open with it first. A device that joined without the identity key passes no
-/// `controller`, and opens with the key agreement key alone.
+/// As [`engine_identity`], with the key agreement key the identity delegated and those it replaced (core §7.3,
+/// spec-gaps 179, 236): sealed introductions open with them first. A device that joined without the identity key passes
+/// no `controller`, and opens with them alone. The engine keeps them too, and the later state counts, so what another
+/// device of the identity passed on is not lost with a host that stopped before it stored it
+/// ([`Engine::key_agreement`]).
 pub fn engine_identity_with(
     identity: &str,
     device: &KeyPair,
     controller: Option<&KeyPair>,
     delegation: &Envelope,
     display_name: &str,
-    key_agreement: Option<&[u8; 32]>,
+    key_agreement: Option<&KeyAgreement>,
 ) -> String {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut v = json!({"identity": identity, "device_seed_hex": device.secret_hex(), "delegation": delegation.frame(),
            "display_name": display_name});
     if let Some(c) = controller {
         v["controller_seed_hex"] = json!(c.secret_hex());
     }
-    if let Some(sk) = key_agreement {
-        v["key_agreement_secret_hex"] = json!(hex(sk));
+    if let Some(ka) = key_agreement {
+        v["key_agreement"] = json!(ka);
     }
     v.to_string()
 }
@@ -1326,7 +1337,8 @@ impl<S: Store> Messenger<S> {
     /// Deposit `grant`, a signed grant this identity issued to `to` (a renewal, a changed share or card), at `to`'s
     /// mailbox. `true` once accepted. `false` when the mailbox could not be reached or could not store it
     /// (`mailbox.quota-exceeded`): it is kept with the device's state and deposited again on [`Messenger::tick`], with the
-    /// §13.2 backoff (up to an hour), until its `expires_at`, up to 7 days; [`Output::GrantUndelivered`] says when that did not succeed. An error is
+    /// §13.2 backoff (up to an hour), until its `expires_at`, up to 7 days; [`Output::GrantDelivered`] says when that
+    /// succeeded and [`Output::GrantUndelivered`] when it did not. An error is
     /// final: a grant that ended, one to a blocked identity, or another refusal.
     ///
     /// A grant kept is not sent any more once another that follows it is given here, once the host says it was withdrawn
@@ -1375,13 +1387,19 @@ impl<S: Store> Messenger<S> {
         if over.is_empty() && due.is_empty() {
             return;
         }
+        let mut accepted = vec![];
         for g in due {
-            if let Delivery::Refused(reason) = self.try_grant(&g.to, &g.grant).await {
-                over.push((g.to, g.grant, reason));
+            match self.try_grant(&g.to, &g.grant).await {
+                Delivery::Accepted => accepted.push(g),
+                Delivery::Refused(reason) => over.push((g.to, g.grant, reason)),
+                Delivery::Kept => {}
             }
         }
         if let Err(e) = self.save(host) {
             host.output(&self.m, Output::Error(e.to_string())).await;
+        }
+        for g in accepted {
+            host.output(&self.m, Output::GrantDelivered { to: g.to, grant: g.grant }).await;
         }
         for (to, grant, error) in over {
             host.output(&self.m, Output::GrantUndelivered { to, grant, error }).await;

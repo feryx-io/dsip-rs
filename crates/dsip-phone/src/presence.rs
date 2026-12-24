@@ -14,7 +14,7 @@
 //! subscriber identity (spec-gap 177) lets only the last of an identity's devices to subscribe hold it, so a sibling's
 //! epoch reaches that device alone.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
@@ -46,6 +46,14 @@ struct Watched {
     shown: bool,
     /// The last `valid_until` among the grants the subscription presented (P§6); `None`: it presented none.
     presented_until: Option<i64>,
+    /// The presence audiences the grants it presented name (P§6).
+    presented: BTreeSet<String>,
+}
+
+/// The presence audiences the grants among `claims` name; one that names none counts as the empty name.
+fn audiences(claims: &[Value]) -> BTreeSet<String> {
+    let grants = claims.iter().filter_map(|c| serde_json::from_slice::<Value>(&dsip_core::b64::decode(c["grant"]["payload"].as_str()?)?).ok());
+    grants.map(|g| g["presence_audience"].as_str().unwrap_or("").to_string()).collect()
 }
 
 /// The last `valid_until` among `claims` (the `dsip-grant` claims of a subscribe, P§6).
@@ -100,7 +108,7 @@ impl Presence {
         if agent.presence_sealed(None) {
             // P§12.5: our own identity, admitted by P§6 rule 1, shows the epochs our siblings seal at
             let me = agent.identity_did().to_string();
-            self.watched.entry(me.clone()).or_insert_with(|| Watched { via: None, sub: None, watch: Watch::new(&me), due: 0, shown: false, presented_until: None });
+            self.watched.entry(me.clone()).or_insert_with(|| Watched { via: None, sub: None, watch: Watch::new(&me), due: 0, shown: false, presented_until: None, presented: BTreeSet::new() });
         }
         // a watch through another relay that holds no subscription lost it with the network, or was refused: it is
         // asked now, not at the end of its wait (once for each time we bind)
@@ -124,7 +132,7 @@ impl Presence {
         if let Some(url) = &via {
             agent.keep_peer(url, true);
         }
-        let old = self.watched.insert(target.clone(), Watched { via, sub: None, watch: Watch::new(&target), due: 0, shown: true, presented_until: None });
+        let old = self.watched.insert(target.clone(), Watched { via, sub: None, watch: Watch::new(&target), due: 0, shown: true, presented_until: None, presented: BTreeSet::new() });
         if let Some(url) = old.and_then(|o| o.via) {
             self.release(agent, &url);
         }
@@ -206,6 +214,7 @@ impl Presence {
         let claims = agent.presence_claims(target);
         let grants = claims.len();
         let presented_until = last_valid_until(&claims);
+        let presented = audiences(&claims);
         if grants > 0 {
             p["claims"] = Value::Array(claims);
         }
@@ -223,7 +232,21 @@ impl Presence {
             w.sub = Some(sub);
             w.watch = Watch::new(target);
             w.presented_until = presented_until;
+            w.presented = presented;
             w.due = now_s() + SUBSCRIBE_S - RENEW_EARLY_S;
+        }
+    }
+
+    /// A grant was taken: a watch whose granter's grants now name another audience than those its subscription
+    /// presented is asked again at once, presenting them, since the authority admits a watcher to the audience named.
+    ///
+    /// Spec: P§6, P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    pub(crate) fn granted(&mut self, agent: &Agent) {
+        for (target, w) in self.watched.iter_mut().filter(|(_, w)| w.shown) {
+            let held = audiences(&agent.presence_claims(target));
+            if !held.is_empty() && held != w.presented {
+                w.due = 0;
+            }
         }
     }
 

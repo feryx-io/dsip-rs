@@ -18,7 +18,7 @@
 // and M§8.1 (text in a direct conversation; every decision inside `Messenger`, spec-gap 44: its MLS and delivery state
 // stored together at each step, before what the step made is sent).
 
-import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
+import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, replace_key_agreement, adopt_key_agreement, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store } from './host/store.js';
 import { Engine } from './host/engine.js';
 import { Relay, FINAL_REJECTIONS } from './host/relay.js';
@@ -907,19 +907,28 @@ async function discover(did) {
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
   if (out.hint) log(`hint for ${short(did)}: ${out.hint.uri} seq ${out.hint.seq}, signed by ${out.hint.signer === did ? 'the subject' : 'delegated device ' + short(out.hint.signer)} — HINT-SOURCED, NOT AUTHORITATIVE (§8.1 rule 6)`, '§8.3');
   else if (frames.length) log(`hint for ${short(did)}: none of ${frames.length} verified`, '§8.3');
-  if (out.hint) { peerKeys[did] = { keys: out.hint.keys || [], key_agreement: out.hint.key_agreement || null }; store.set(key('peer-keys'), peerKeys); holdPeerKeys(peerKeys[did]); }
+  if (out.hint) {
+    // §7.3 "A sender never goes back" (2.0, spec-gap 236): a hint that names no key agreement key, or one replaced
+    // since, takes nothing back of what was learned
+    const was = peerKeys[did], keys = out.hint.keys || [], named = out.hint.key_agreement || null;
+    const taken = holdPeerKeys({ keys, key_agreement: named });
+    peerKeys[did] = { keys: keys.length ? keys : was?.keys || [], key_agreement: taken ? named : was?.key_agreement || null };
+    store.set(key('peer-keys'), peerKeys);
+  }
   return out.hint;
 }
 
 /** Hand the engine what a verified hint's credential bundle said of its subject (DHT Hints Profile §5): its key
  *  records (§7.2) and its key agreement delegation (§7.3). What is sealed to that identity goes to that key (§10.4
  *  rule 3). A record counts only for the DID it hashes to and a delegation only when it verifies, so this is not
- *  hint data taken as authority (§8.1). */
+ *  hint data taken as authority (§8.1). Returns whether the engine took the key agreement delegation: one it holds
+ *  a later one than is refused (§7.3). */
 function holdPeerKeys(p) {
-  if (!engine || !p) return;
+  if (!engine || !p) return false;
   if (p.keys?.length) engine.ep.hold_key_records(p.keys);
-  if (p.key_agreement) engine.ep.hold_key_agreement(p.key_agreement, now());
+  const taken = !!p.key_agreement && engine.ep.hold_key_agreement(p.key_agreement, now());
   holdPeerKeysForMessaging(p);
+  return taken;
 }
 
 /** The same for the messaging device: a sealed introduction it makes (M§7.5, M§14.1) goes to that key (§7.3). */
@@ -1549,6 +1558,8 @@ async function importFromText(text) {
 async function enrol(file) {
   let fresh = JSON.parse(create_identity(file.controller_seed_hex, null, file.display_name || '', now()));
   if (/^did:web:/.test(file.identity || '')) fresh = JSON.parse(rehome(JSON.stringify(fresh), file.identity, now()));   // §7.2: the file's did:web name, the same key
+  // §7.3: the identity's key agreement key, when it was replaced, and those before it: the identity key does not give them
+  if (file.key_agreement) fresh.key_agreement = file.key_agreement;
   const known = (file.devices || []).filter((d) => d.device !== fresh.device);
   if (file.device && !known.some((d) => d.device === file.device)) known.push({ device: file.device });
   known.push({ device: fresh.device, enrolled: Math.floor(now()) });
@@ -1561,22 +1572,73 @@ async function enrol(file) {
 
 /** Revoke another device of this identity (§7.4, v0.8): the record is signed by the identity key, not this device's,
  *  and covers delegations issued at or before now, so the device can be enrolled again later with a fresh delegation.
- *  It goes to the relay (the only distribution a did:dsip identity has here) and is held by this engine. */
+ *  It goes to the relay (the only distribution a did:dsip identity has here) and is held by this engine.
+ *
+ *  The identity's key agreement key is replaced with it (§7.3 "After a device is revoked"; 2.0, spec-gap 236): what is
+ *  sealed to the identity afterwards does not open for that device, nor does its presence. All of it is stored before
+ *  anything is sent; what a reload cuts short is done when the relay and the mailbox bind again. */
 async function revoke(device) {
   const reason = (prompt('Why? lost, compromised, retired or policy (the §7.4 registry)', 'lost') || '').trim();
   if (!reason) return;
   if (!['lost', 'compromised', 'retired', 'policy'].includes(reason)) return alert('the reason must be lost, compromised, retired or policy');
   const at = Math.floor(now());
   const frame = revocation_frame(JSON.stringify(identity), engine.newId(), device, reason, now());
+  // Impl (DSIP spec-gap 236): replaced whatever the reason. It MUST be for `lost` and `compromised`, SHOULD be for others
+  identity = JSON.parse(replace_key_agreement(JSON.stringify(identity), { [device]: at }, now()));
+  revoked.push({ device, reason, at, frame });
+  devices = devices.filter((d) => d.device !== device);
+  await store.set(key('identity'), identity);
+  await store.set(key('revoked'), revoked);
+  await store.set(key('devices'), devices);
   engine.ep.hold_revocation(frame);
   relay.send(frame);
   log(`→ delegation-revocation of ${short(device)} (${reason}) to the relay; held here`, '§7.4');
   notify(`device ${short(device)} revoked: the relay ends its binding and refuses its next hello`);
-  revoked.push({ device, reason, at, frame });
-  devices = devices.filter((d) => d.device !== device);
-  await store.set(key('devices'), devices);
-  await store.set(key('revoked'), revoked);
   renderDevices();
+  await keyAgreementChanged();
+}
+
+/** The identity (stored already) has another key agreement key: the engine changes every presence key and the grants
+ *  that carry them follow (P§12.5), our hint names the new key, and the messaging device passes it to this identity's
+ *  other devices once the revoked ones have no leaf (M§12.4). Spec: §7.3 (2.0, spec-gap 236). */
+async function keyAgreementChanged() {
+  const text = JSON.stringify(identity);
+  await engine.drive(engine.ep.set_key_agreement(text, now()));
+  engine.ep.presence_change_sent();   // unless a grant was not sent: made again when our relay binds us
+  await persist();
+  sealing = engine.ep.presence_sealing();
+  renderSealing();
+  presenceDrain();   // the audiences' records, under their new tags
+  log('the identity has a new key agreement key: presence keys changed, the grants that carry them follow', '§7.3 · P§12.5');
+  if (identity.identity.startsWith('did:web:')) notify('Your identity has a new key: download your DID document and host it again (Settings).');
+  publishReachability().catch(() => {});
+  if (!messenger) return;
+  await driveMailbox(messenger.set_key_agreement(text, now()));
+  await removeRevoked();
+}
+
+/** M§12.4: every revoked device that still has a leaf in a group of ours is removed from it; the archive key and the
+ *  key agreement key follow when the personal group is rid of it. */
+async function removeRevoked() {
+  const m = messenger;
+  if (!m || !mailboxInfo) return;
+  for (const d of m.devices_to_remove()) {
+    if (m !== messenger) return;
+    try { await driveMailbox(m.remove_device(d, now())); log(`removing the revoked device ${short(d)} from our groups`, 'M§12.4'); }
+    catch (e) { log(`removing the revoked device ${short(d)}: ${e.message || e}; tried again when the mailbox binds us`, 'M§12.4'); }
+  }
+}
+
+/** Another device of ours passed on a key agreement key it made (`key_agreement_key`): the identity takes it. When two
+ *  devices revoked at the same time neither key accounts for both, and it is replaced once more (§7.3). */
+async function takeKeyAgreement() {
+  const theirs = messenger?.key_agreement();
+  if (!theirs) return;
+  let next = JSON.parse(adopt_key_agreement(JSON.stringify(identity), theirs, ownDocument(), now()));
+  if (Object.keys(next.key_agreement.due || {}).length && identity.controller_seed_hex) next = JSON.parse(replace_key_agreement(JSON.stringify(next), {}, now()));
+  identity = next;
+  await store.set(key('identity'), identity);
+  await keyAgreementChanged();
 }
 
 async function setRecordKeeper(did) {
@@ -1660,6 +1722,11 @@ function presenceBound(authority) {
   presenceSend(engine.ep.presence_bound(authority, now()));
   // §12.9 (2.0, spec-gap 235): the grants this device withdrew are withdrawn at this relay too, whatever it held before
   for (const f of engine.ep.grant_revocations_again(now())) relay.send(f);
+  // P§12.5 (2.0, spec-gap 236): a change of the presence keys whose grants did not all go out is made again
+  if (engine.ep.presence_change_unsent()) {
+    engine.drive(engine.ep.repeat_presence_change(now())).then(() => { engine.ep.presence_change_sent(); persist(); })
+      .catch((e) => log(`presence keys: ${e.message || e}`, 'P§12.5'));
+  }
   for (const s of presenceSubs.values()) if (s.relay === relay) s.renewAt = 0;
   ownWatch = null;   // P§12.5: our own watch, at our relay, opened again
   clearInterval(presenceTimer);
@@ -1843,8 +1910,10 @@ async function startEngine() {
       // a session placed through the peer's own relay stays there, an introduction through the relay their hint
       // named (keyed by their DID); everything else goes through ours
       const via = callRelays.get(meta.session) || callRelays.get(meta.to);
+      const bound = (via || relay)?.bound;
       (via || relay).send(frame);
       const p = payloadOf(frame);
+      if (meta.type === 'grant' && bound) engine.ep.grant_sent(p.id);   // §19.4: the next grant to them follows this one
       // P§7, P§12.5: the engine revokes a share's grants at our relay, the authority, before what changes it
       if (meta.type === 'grant-revocation') log(`→ grant-revocation of our grant …${p.grant.slice(-8)} to ${short(p.grantee)} to our relay`, 'P§7 · §19.4');
       else log(`→ ${meta.type.padEnd(12)} to ${short(meta.to)}${via ? ` via ${via.url}` : ''}${p.sealed ? ' · sealed (§10.4)' : ''}${p.presence_keys ? ' · with presence keys (P§12.3)' : ''}`, '§12.4');
@@ -1961,6 +2030,8 @@ async function startMessagingNow() {
           externalJoinTimer = setTimeout(() => { if (mine() && !messenger.personal()) joinAvailable(); }, EXTERNAL_JOIN_WAIT_S * 1000);
         }
       }
+      await removeRevoked();                                               // M§12.4: a removal cut short, or refused
+      if (!mine() || !messenger) return;
       publishReachability();                                               // the hint now names the mailbox too (M§4.2)
       flushRecords();                                                      // C§9: records held while the conversation did not exist
       renderMessages();
@@ -2169,6 +2240,7 @@ function onMessagingUi(e) {
     // without this member (after a reload too, when the engine's last `successor_due` is no longer held)
     for (const dead of messenger.successors_waiting_on(e.by)) setTimeout(() => successorDue(successorDues.get(dead) || { group: dead, peers: [] }), 0);
   }
+  if (e.ui === 'key_agreement_key') setTimeout(() => takeKeyAgreement().catch((x) => log(`the key agreement key of another device: ${x.message || x}`, '§7.3')), 0);
   if (e.ui === 'successor_vouched') setTimeout(() => depositVouch(e), 0);
 }
 
@@ -3009,6 +3081,9 @@ function renderMessages() {
     setPresence: async (state) => { settings.presence = state || null; $('presence-select').value = state || ''; await saveSettings(); presenceSet(settings.presence); },
     setAudience: (name, state) => audienceSet(name, state || null),
     audiences: () => ({ ...(settings.presence_audiences || {}) }),
+    // §7.3 (2.0, spec-gap 236): the key agreement key this device holds, by its delegation; null while it is the identity's own
+    keyAgreement: () => { const k = identity.key_agreement; return k ? { key: payloadOf(k.delegation).key, withheld: Object.keys(k.withheld || {}), due: Object.keys(k.due || {}) } : null; },
+    peerKeyAgreement: (did) => { const c = peerKeys[did]?.key_agreement; return c ? payloadOf(typeof c === 'string' ? c : JSON.stringify(c)).key : null; },
     sealing: () => sealing,                                   // P§12: {sealed, audiences: {label: tag}, reason?}
     setSealPresence: async (on) => { settings.seal_presence = !!on; await saveSettings(); },   // applies at the next load
     contactStatus: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.status').textContent || null,

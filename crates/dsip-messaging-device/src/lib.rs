@@ -49,3 +49,4 @@ pub use receipts::Receipts;
 pub use store::{MemoryStore, Store};
 pub use successors::Successors;
 pub use types::*;
+pub use dsip_schema::own_key_agreement::KeyAgreement;

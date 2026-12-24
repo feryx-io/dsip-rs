@@ -102,7 +102,8 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   - what the phone issues (`Phone::issued_grant`, a renewal, a changed card): `mx.deposit_grant(&host, &to, &grant)`. `false`
     is not a failure: the grantee's mailbox was full or away, and the messenger deposits it again on its clock until the
     grant's `expires_at`, up to 7 days after it was signed (core §19.4, spec-gap 254). A contact away for that long still
-    gets it. `Output::GrantUndelivered` says it did not succeed: issue it again. The next grant to that contact, given to
+    gets it. After `true`, and on `Output::GrantDelivered`, tell the phone: `phone.grant_delivered(&grant)`, so that the
+    next grant follows this one (spec-gap 236). `Output::GrantUndelivered` says it did not succeed: issue it again. The next grant to that contact, given to
     `deposit_grant`, takes the place of the one it follows;
   - withdrawing: after `Phone::revoke_grants_to(&did)`, `mx.withdraw_grants_to(&host, &did)`, or a grant still on its way
     is deposited after all;

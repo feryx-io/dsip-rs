@@ -13,6 +13,10 @@
 //! names it) is queued for the same grantee, when the owner withdraws it, and when its grantee is blocked. The one that
 //! follows a grant that never arrived names one the grantee does not hold: its mailbox takes it as first contact, and
 //! the grantee holds it all the same.
+//!
+//! Impl (DSIP spec-gap 236): of two grants to one grantee that follow the same message, only the later is sent. When the
+//! identity's key agreement key changes while a grant is still here, the one that follows it carries other keys and
+//! another audience tag (P§12.5), and names the grant the grantee holds, not the one here.
 
 use std::collections::BTreeMap;
 
@@ -83,6 +87,8 @@ impl GrantOutbox {
         if let Some(followed) = p["session"].as_str().filter(|s| *s != id && self.grants.get(*s).is_some_and(|g| g.to == to)) {
             self.grants.remove(followed);
         }
+        let same = |k: &String, g: &Outgoing| g.to == to && k.as_str() < id && p["session"].is_string() && payload(&g.grant).is_some_and(|q| q["session"] == p["session"]);
+        self.grants.retain(|k, g| !same(k, g)); // a grant's id is a ULID: the lesser is the earlier
         self.grants.entry(id.to_string()).or_insert(Outgoing { to: to.to_string(), grant: grant.to_string(), until, attempts: 0, next_at: now, unanswered: false });
         if self.grants.values().filter(|g| now < g.until).count() > GRANTS_KEPT {
             // given up like one that expired: the next `undelivered` says so
@@ -104,6 +110,11 @@ impl GrantOutbox {
         let before = self.grants.len();
         self.grants.retain(|_, g| g.to != to);
         before - self.grants.len()
+    }
+
+    /// The grantees of the grants kept.
+    pub fn grantees(&self) -> impl Iterator<Item = &String> {
+        self.grants.values().map(|g| &g.to)
     }
 
     /// This device is connected again: what its last deposit got no answer for may have failed for want of its own
@@ -167,7 +178,7 @@ mod tests {
     }
 
     fn grant(id: &str) -> String {
-        following(id, "an introduction", 30)
+        following(id, &format!("introduction {id}"), 30)
     }
 
     #[test]
@@ -233,17 +244,17 @@ mod tests {
     fn what_was_not_answered_is_due_when_the_device_is_connected_again() {
         let mut o = GrantOutbox::default();
         for id in ["away", "full"] {
-            o.queue("did:dsip:a", &following(id, "i", 604_800), NOW);
+            o.queue("did:dsip:a", &following(id, id, 604_800), NOW);
         }
         let full = json!({"type": "error", "reason": "mailbox.quota-exceeded", "retry_after": 600});
-        o.answered(&following("full", "i", 604_800), Some(&full), NOW);
+        o.answered(&following("full", "full", 604_800), Some(&full), NOW);
         for _ in 0..12 {
-            o.answered(&following("away", "i", 604_800), None, NOW);
+            o.answered(&following("away", "away", 604_800), None, NOW);
         }
         assert!(o.due(NOW + 60).is_empty());
         o.connected(NOW + 60);
-        assert_eq!(o.due(NOW + 60).iter().map(|g| g.grant.clone()).collect::<Vec<_>>(), [following("away", "i", 604_800)]);
-        o.answered(&following("away", "i", 604_800), None, NOW + 60);
+        assert_eq!(o.due(NOW + 60).iter().map(|g| g.grant.clone()).collect::<Vec<_>>(), [following("away", "away", 604_800)]);
+        o.answered(&following("away", "away", 604_800), None, NOW + 60);
         assert_eq!(o.grants["away"].next_at, NOW + 60 + 3600, "the backoff goes on");
     }
 
@@ -267,11 +278,23 @@ mod tests {
     }
 
     #[test]
+    fn of_two_grants_that_follow_the_same_one_the_later_is_sent() {
+        let mut o = GrantOutbox::default();
+        // the key agreement key changed twice before the first of the two was delivered: both follow the grant held
+        o.queue("did:dsip:a", &following("1", "held", 30), NOW);
+        o.queue("did:dsip:b", &following("0", "held", 30), NOW);
+        o.queue("did:dsip:a", &following("2", "held", 30), NOW);
+        assert_eq!(o.grants.keys().collect::<Vec<_>>(), ["0", "2"], "another grantee's stays");
+        o.queue("did:dsip:a", &following("2", "held", 30), NOW);
+        assert_eq!(o.grants.len(), 2, "said again it is the same");
+    }
+
+    #[test]
     fn past_the_bound_the_one_that_expires_first_gives_way() {
         let mut o = GrantOutbox::default();
         o.queue("did:dsip:short", &following("short", "i", 60), NOW);
         for n in 0..GRANTS_KEPT {
-            assert!(o.queue("did:dsip:a", &following(&format!("g{n}"), "i", 604_800), NOW));
+            assert!(o.queue("did:dsip:a", &following(&format!("g{n}"), &format!("i{n}"), 604_800), NOW));
         }
         assert_eq!(o.undelivered(NOW).iter().map(|g| g.to.as_str()).collect::<Vec<_>>(), ["did:dsip:short"]);
         assert_eq!((o.grants.len(), o.due(NOW).len()), (GRANTS_KEPT, DUE_AT_ONCE));

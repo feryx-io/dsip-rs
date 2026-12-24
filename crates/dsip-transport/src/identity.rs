@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use dsip_core::delegation::{issue, longest_expiry, renewal_due_at, MESSAGING_CAPABILITY};
 use dsip_core::envelope::{encode_payload, sign_presenting, Envelope};
 use dsip_core::keys::KeyPair;
+use dsip_schema::own_key_agreement;
+pub use dsip_schema::own_key_agreement::{Adopted, KeyAgreement};
 
 use crate::error::{file, Error, Result};
 
@@ -47,33 +49,6 @@ pub struct Identity {
     /// identity opens with it, and a device holding it needs no identity key to open anything.
     pub key_agreement: Option<KeyAgreement>,
 }
-
-/// An X-Wing key agreement key other than the identity's own and the identity's credential naming it (§7.3,
-/// spec-gap 179).
-#[derive(Clone)]
-pub struct KeyAgreement {
-    /// The X-Wing seed: the decapsulation key (§10.4).
-    pub secret: [u8; 32],
-    /// The `KeyAgreementDelegation`, signed by the identity.
-    pub delegation: Envelope,
-}
-
-impl KeyAgreement {
-    /// The X-Wing encapsulation key, 1,216 bytes.
-    pub fn public(&self) -> Vec<u8> {
-        dsip_core::hpke::xwing_public(&self.secret)
-    }
-}
-
-/// What `key-agreement.json` holds.
-#[derive(Serialize, Deserialize)]
-struct KeyAgreementFile {
-    secret: String,
-    delegation: String,
-}
-
-/// The longest key agreement delegation (§7.3).
-const KEY_AGREEMENT_LIFETIME_S: i64 = 31_536_000;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -283,14 +258,8 @@ impl Identity {
 
     /// Keep `ka` in `key-agreement.json` (its owner's alone), and hold it.
     fn keep_key_agreement(&mut self, ka: KeyAgreement) -> Result<()> {
-        let f = KeyAgreementFile { secret: hex(&ka.secret), delegation: ka.delegation.frame() };
         let path = self.dir.join("key-agreement.json");
-        write(&path, serde_json::to_string_pretty(&f)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file(&path, std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)))?;
-        }
+        file(&path, crate::files::write_atomically_private(&path, serde_json::to_string_pretty(&ka)?.as_bytes()))?;
         self.key_agreement = Some(ka);
         Ok(())
     }
@@ -376,9 +345,7 @@ impl Identity {
         let meta: IdentityMeta = serde_json::from_str(&read("identity.json")?)?;
         let key_agreement = match std::fs::read_to_string(dir.join("key-agreement.json")) {
             Ok(text) => {
-                let f: KeyAgreementFile = serde_json::from_str(&text)?;
-                let secret = unhex(&f.secret).ok_or_else(|| Error::BadKey(dir.join("key-agreement.json")))?;
-                Some(KeyAgreement { secret, delegation: Envelope::from_frame(&f.delegation)? })
+                Some(serde_json::from_str(&text)?)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::File { path: dir.join("key-agreement.json"), source: e }),
@@ -413,20 +380,88 @@ impl Identity {
 
     /// Sign the identity's delegation naming the X-Wing key of the seed `secret` (a year, the longest, §7.3), and keep
     /// both in `key-agreement.json` (its owner's alone): what is sealed to the identity from then on opens with it. A
-    /// key held already is replaced (a newer delegation is current).
+    /// key held already is replaced: its secret is kept to open what was sealed to it, the new delegation's `issued_at`
+    /// is later than the one before, and a key that was replaced is not named again ([`Error::KeyAgreementReplaced`]).
+    ///
+    /// Spec: §7.3 "A sender never goes back" (2.0, spec-gap 236).
     ///
     /// Spec: §7.3 (spec-gap 179). Impl: the credential's own header presents no key record: it travels in a
     /// credential bundle, whose `keys` serve it (DHT Hints Profile §2.1), and a verifier that is given it elsewhere
     /// holds the identity's record already.
     pub fn issue_key_agreement(&mut self, secret: [u8; 32], now: i64) -> Result<()> {
-        let public = dsip_core::hpke::xwing_public(&secret);
-        let issued_at = now - 60;
-        let payload = serde_json::json!({
-            "type": "KeyAgreementDelegation", "subject": self.meta.identity, "key": dsip_core::b64::encode(&public),
-            "issued_at": issued_at, "expires_at": issued_at + KEY_AGREEMENT_LIFETIME_S,
-        });
-        let delegation = sign_presenting(&encode_payload(&payload), self.identity_key()?, &self.identity_kid(), vec![], vec![]);
-        self.keep_key_agreement(KeyAgreement { secret, delegation })
+        let made = own_key_agreement::issue(self.key_agreement.as_ref(), &self.meta.identity, self.identity_key()?, &self.identity_kid(), secret, now);
+        self.keep_key_agreement(made.ok_or(Error::KeyAgreementReplaced)?)
+    }
+    /// Replace the identity's key agreement key with a new one, made at random, that none of `revoked` (device →
+    /// `revoked_at`) is given: what is sealed to the identity from now on opens with it alone, and what was sealed
+    /// before still opens with the keys kept. Kept in `key-agreement.json` before it returns.
+    ///
+    /// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
+    /// Impl (DSIP spec-gap 236): random, not derived from the identity key as [`Identity::derived_key_agreement_secret`]
+    /// is: a revoked device may hold the identity key, and would derive it. So a restore of the identity key alone does
+    /// not bring it back; this file, or another device of the identity, does.
+    pub fn replace_key_agreement(&mut self, revoked: &[(String, i64)], now: i64) -> Result<()> {
+        let secret: [u8; 32] = rand::random();
+        let made = own_key_agreement::replace(self.key_agreement.as_ref(), &self.meta.identity, self.identity_key()?, &self.identity_kid(), secret, revoked, now);
+        self.keep_key_agreement(made.ok_or(Error::KeyAgreementReplaced)?)
+    }
+
+    /// Revoke `device`, one of this identity's: the signed `delegation-revocation` with `reason`, and a new key
+    /// agreement key ([`Identity::replace_key_agreement`]) that is not given to it. The host publishes both, the new
+    /// key's delegation in its hint and, for a `did:web`, in the document ([`Identity::publish_in`]).
+    ///
+    /// Spec: §7.4 "Revocation", §7.3 "After a device is revoked" (2.0, spec-gap 236).
+    /// Impl (DSIP spec-gap 236): the key is replaced whatever the reason. After `lost` and `compromised` it MUST be
+    /// ([`dsip_schema::key_agreement::must_replace_after`]) and after any other it SHOULD.
+    pub fn revoke_device(&mut self, device: &str, reason: &str, now: i64) -> Result<Envelope> {
+        if device == self.device.did() {
+            return Err(Error::OwnDevice);
+        }
+        let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
+        let id = dsip_core::ulid::Ulid::generate_at(now as u64 * 1000).to_string();
+        let p = dsip_core::delegation::revocation_payload(dsip, &id, &self.meta.identity, device, now, reason, now);
+        let revocation = sign_presenting(&encode_payload(&p), self.identity_key()?, &self.identity_kid(), vec![], self.identity_records());
+        self.replace_key_agreement(&[(device.to_string(), now)], now)?;
+        Ok(revocation)
+    }
+
+    /// The identity's key record, when it is a `did:dsip` whose key this device holds (§7.2).
+    fn identity_records(&self) -> Vec<String> {
+        self.controller.iter().filter(|c| c.did() == self.meta.identity).map(|c| c.record_b64()).collect()
+    }
+
+    /// Hold `new`, a key agreement key another device of this identity made and passed on: it becomes the current one
+    /// when its delegation is the later, and otherwise is kept to open what was sealed to it
+    /// ([`dsip_schema::own_key_agreement::adopt`]). On [`Adopted::Current`] the host gives it to its engine
+    /// (`Agent::adopt_key_agreement` does both). When the current key was then made without knowing of a device another
+    /// one revoked, [`KeyAgreement::due`] says so, and a device that holds the identity key replaces it once more
+    /// ([`Identity::replace_key_agreement`]).
+    ///
+    /// Spec: §7.3 (which one is current; "After a device is revoked"; 2.0, spec-gap 236).
+    pub fn adopt_key_agreement(&mut self, new: KeyAgreement, resolver: &dyn dsip_core::did::Resolver, now: i64) -> Result<Adopted> {
+        // the identity's key record: its own key's, or the one its delegation of this device presents
+        let mut carried = own_key_agreement::presented_records(&self.delegation);
+        for r in self.identity_records() {
+            carried.insert_b64(&r);
+        }
+        let mut held = self.key_agreement.clone();
+        let adopted = own_key_agreement::adopt(&mut held, new, &self.meta.identity, resolver, &carried, now).map_err(Error::KeyAgreementDelegation)?;
+        if let Some(ka) = held {
+            self.keep_key_agreement(ka)?;
+        }
+        Ok(adopted)
+    }
+
+    /// Put `revocation` and the identity's current key agreement key in `doc`, the document its `did:web` serves: for
+    /// such an identity the document is where both are published, and everything else in it stays.
+    ///
+    /// Spec: §7.4, §7.3 "After a device is revoked" (2.0, spec-gap 236), §8.1.
+    pub fn publish_in(&self, doc: &mut serde_json::Value, revocation: Option<&Envelope>) {
+        let Some(secret) = self.key_agreement_secret() else { return };
+        dsip_core::did::set_key_agreement(doc, &self.meta.identity, &dsip_core::hpke::xwing_public(&secret));
+        if let Some(r) = revocation {
+            dsip_core::did::add_revocation(doc, r);
+        }
     }
 
     /// The identity's X-Wing key agreement secret (§7.3), a 32-byte seed: its delegated key's, else the identity
@@ -439,12 +474,13 @@ impl Identity {
         }
     }
 
-    /// Every X-Wing secret what is sealed to the identity may open with: the delegated key's first, then the key
-    /// record's own `#ka`, which a sender that has not seen the delegation still seals to (only a device holding the
-    /// identity key opens that).
+    /// Every X-Wing secret what is sealed to the identity may open with: the delegated key's first, then those of the
+    /// keys it replaced (what was sealed to them still opens; §7.3 "After a device is revoked"), then the key record's
+    /// own `#ka`, which a sender that has not seen the delegation still seals to (only a device holding the identity
+    /// key opens that).
     pub fn key_agreement_secrets(&self) -> Vec<[u8; 32]> {
         let own = self.controller.as_ref().map(|c| c.ka_seed());
-        self.key_agreement.as_ref().map(|k| k.secret).into_iter().chain(own).collect()
+        self.key_agreement.iter().flat_map(KeyAgreement::secrets).chain(own).collect()
     }
 }
 
