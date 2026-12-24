@@ -49,6 +49,7 @@ impl PushGateway {
             resolver: StaticResolver::default(),
             web: None,
             limits: Limits::default(),
+            wakers: None,
             delegation_lifetime: Default::default(),
             ended: None,
             revocations: Some(Arc::new(Revocations::open(&dir.0.join("revoked.redb")).expect("a revocation store"))),

@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dsip_core::keys::KeyPair;
 use dsip_push::providers::{Apns, Fcm, Recorder};
+use dsip_push::server::Bounds;
 use dsip_push::{Gateway, GatewayConfig, Limits, Provider, Revocations};
 use dsip_transport::logging::LogTo;
 use dsip_transport::tls;
@@ -67,6 +68,26 @@ struct Args {
     /// Wakes per waker per minute.
     #[arg(long, default_value_t = Limits::default().per_waker)]
     per_waker: usize,
+    /// Wakes per platform token per minute, whichever of its handles they name.
+    #[arg(long, default_value_t = Limits::default().per_token)]
+    per_token: usize,
+    /// Requests of any kind from one public address per minute (an IPv6 address counts as its /64). A request over a
+    /// loopback connection, from a proxy on this host, counts as the last address in its `X-Forwarded-For`.
+    #[arg(long, default_value_t = Limits::default().per_address)]
+    per_address: usize,
+    /// Of those, enrolments and revocations by devices.
+    #[arg(long, default_value_t = Limits::default().enrolments_per_address)]
+    enrolments_per_address: usize,
+    /// A waker (the DID of a relay or a mailbox) this gateway pushes for (repeatable); the others' wakes are refused
+    /// `wake.not-authorized`. None given: any waker a device registered with.
+    #[arg(long = "waker")]
+    wakers: Vec<String>,
+    /// Connections open at once; 0: no limit.
+    #[arg(long, default_value_t = Bounds::default().connections)]
+    max_connections: usize,
+    /// Of those, the ones from one public address; 0: no limit.
+    #[arg(long, default_value_t = Bounds::default().per_address)]
+    max_connections_per_address: usize,
     /// DID document JSON files of did:web wakers (repeatable), used before fetching.
     #[arg(long)]
     did_document: Vec<PathBuf>,
@@ -76,6 +97,10 @@ struct Args {
     /// PEM roots trusted, besides the public web PKI, for fetching did:web documents.
     #[arg(long)]
     did_web_ca: Option<PathBuf>,
+    /// Whether the hosts of did:web wakers may have private or loopback addresses: `allow` on a private network, `refuse`
+    /// otherwise. Unset: `allow` when `--did-web-ca` is given, `refuse` when not.
+    #[arg(long, value_enum)]
+    private_addresses: Option<dsip_transport::outbound::PrivateAddresses>,
     /// Whether a device delegation that lasts longer than 30 days is refused (§7.4 "Lifetime"): `required`, or
     /// `optional` while clients that issued longer ones are still in use (gateways are upgraded before clients, DSIP
     /// spec-gap 231): such a delegation is then judged as before the rule, and counted in the log.
@@ -168,14 +193,18 @@ async fn main() -> Result<ExitCode> {
     }
 
     let resolver = dsip_transport::resolver::build_resolver(&args.did_document, &[]).await?;
-    let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref())?;
-    let limits = Limits { per_handle: args.per_handle, per_waker: args.per_waker, ..Limits::default() };
+    let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref(),
+        dsip_transport::Addresses::of_service(args.private_addresses, args.did_web_ca.is_some()))?;
+    let limits = Limits { per_handle: args.per_handle, per_token: args.per_token, per_waker: args.per_waker, per_address: args.per_address,
+                          enrolments_per_address: args.enrolments_per_address, ..Limits::default() };
+    let wakers = (!args.wakers.is_empty()).then(|| args.wakers.clone());
+    tracing::info!("pushing for {}", wakers.as_ref().map_or("any waker a device registers with".to_string(), |w| w.join(", ")));
     // W§5.3 `wake-revoke`, §12.9 (2.0, spec-gap 243): what devices ended stays ended; a file that cannot be read stops
     // the start
     let revoked_path = args.state.join("revoked.redb");
     let revocations = Revocations::open(&revoked_path).with_context(|| format!("opening {}", revoked_path.display()))?;
     tracing::info!("{} revocations held", revocations.held()?);
-    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, delegation_lifetime: args.delegation_lifetime,
+    let gateway = Arc::new(Gateway::new(GatewayConfig { key, did: args.did.clone(), handle_key, apps, providers, resolver, web, limits, wakers, delegation_lifetime: args.delegation_lifetime,
                                                     ended: Some(args.state.join("ended.json")), revocations: Some(Arc::new(revocations)) }));
 
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
@@ -189,6 +218,8 @@ async fn main() -> Result<ExitCode> {
     dsip_transport::shutdown::exit_on_terminate()?;
     let tcp = TcpListener::bind(args.listen).await.with_context(|| format!("binding {}", args.listen))?;
     tracing::info!("push gateway {} at {endpoint} (listening on {}, certificate {})", args.did, args.listen, cert.display());
-    dsip_push::server::serve(gateway, &endpoint, tcp, certs.acceptor()).await?;
+    let or_none = |n: usize| if n == 0 { tokio::sync::Semaphore::MAX_PERMITS } else { n };
+    let bounds = Bounds { connections: or_none(args.max_connections), per_address: or_none(args.max_connections_per_address), ..Bounds::default() };
+    dsip_push::server::serve_within(bounds, gateway, &endpoint, tcp, certs.acceptor()).await?;
     Ok(ExitCode::SUCCESS)
 }

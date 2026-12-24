@@ -13,6 +13,7 @@ use std::time::Duration;
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{self, Context, Envelope};
 
+use crate::outbound::{Addresses, Client, Places};
 use crate::resolver::DidResolver;
 
 /// What a gateway answered.
@@ -68,31 +69,83 @@ pub enum WakeError {
 }
 
 /// A client for push gateways, resolving each gateway's document with `resolver`.
+///
+/// Impl: a device's registration names the gateway, and the gateway's document its endpoint, so a service asks as it does
+/// for the documents ([`crate::outbound`]): `https`, no user information, no redirect, only the addresses it is told to,
+/// an answer of at most [`WakeClient::MAX_ANSWER_BYTES`], and so many requests at once ([`WakeClient::CONCURRENT`],
+/// [`WakeClient::PER_HOST`]). Clones share these places.
 #[derive(Clone)]
 pub struct WakeClient {
-    http: reqwest::Client,
+    /// `None` when no HTTPS client could be made: then nothing is sent.
+    http: Option<Client>,
+    addresses: Addresses,
+    roots: Vec<reqwest::Certificate>,
     resolver: Arc<dyn DidResolver>,
+    places: Arc<Places>,
 }
 
 impl WakeClient {
     /// Seconds a request may take.
     pub const TIMEOUT_S: u64 = 10;
+    /// The longest answer read. Impl: a signed `wake-accepted` or `error` with its signer's key record is under 12 KB.
+    pub const MAX_ANSWER_BYTES: usize = 65_536;
+    /// Requests under way at once.
+    pub const CONCURRENT: usize = 128;
+    /// Of those, the ones to one gateway: one that answers slowly does not hold up the others' wakes.
+    pub const PER_HOST: usize = 16;
+    /// Requests waiting for a place at once; past it one is not sent.
+    pub const WAITING: usize = 1024;
 
-    /// A client resolving gateway documents with `resolver`.
+    /// A client resolving gateway documents with `resolver`, asking any address (a service narrows it with
+    /// [`WakeClient::with_addresses`]).
     pub fn new(resolver: Arc<dyn DidResolver>) -> WakeClient {
-        let http = crate::tls::https().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S)).build().unwrap_or_default();
-        WakeClient { http, resolver }
+        let (addresses, places) = (Addresses::default(), Places::new(Self::CONCURRENT, Self::PER_HOST, Self::WAITING));
+        WakeClient { http: Self::client(addresses, &[]).ok(), addresses, roots: vec![], resolver, places: Arc::new(places) }
+    }
+
+    /// The client of a service that wakes devices through `gateways` (`None`: any its devices name): a gateway's document is
+    /// one of `files`, or with `fetch` its `did:web` document; `ca` (PEM) is trusted besides the public web PKI.
+    ///
+    /// Impl: gateways the operator lists are the operator's own choice and may be on a private network, so `addresses`
+    /// holds only for those that devices name (a [`crate::waker::Wakes`] with a list uses no other).
+    pub fn of_service(files: StaticResolver, fetch: bool, ca: Option<&std::path::Path>, gateways: Option<&[String]>, addresses: Addresses) -> crate::Result<WakeClient> {
+        let addresses = if gateways.is_some() { Addresses::Any } else { addresses };
+        let pem = ca.map(|ca| crate::error::file(ca, std::fs::read(ca))).transpose()?;
+        let files: Arc<dyn DidResolver> = Arc::new(files);
+        let documents = if fetch {
+            let mut web = crate::DidWebResolver::new().with_addresses(addresses)?;
+            if let Some(pem) = &pem {
+                web = web.with_ca(pem)?;
+            }
+            Arc::new(crate::Chain(files, Arc::new(web)))
+        } else {
+            files
+        };
+        let mut client = WakeClient::new(documents);
+        client.addresses = addresses;
+        client.roots = pem.map(|pem| reqwest::Certificate::from_pem_bundle(&pem)).transpose().map_err(crate::Error::FetchClient)?.unwrap_or_default();
+        client.http = Some(Self::client(addresses, &client.roots).map_err(crate::Error::FetchClient)?);
+        Ok(client)
     }
 
     /// This client, also trusting the certificates in `pem` for gateway hosts (a private CA, a test's self-signed one).
     pub fn with_ca(mut self, pem: &[u8]) -> Result<WakeClient, WakeError> {
         let bad = |e: reqwest::Error| WakeError::Http { url: String::new(), detail: e.to_string() };
-        let mut builder = crate::tls::https().https_only(true).timeout(Duration::from_secs(Self::TIMEOUT_S));
-        for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(bad)? {
-            builder = builder.add_root_certificate(cert);
-        }
-        self.http = builder.build().map_err(bad)?;
+        self.roots = reqwest::Certificate::from_pem_bundle(pem).map_err(bad)?;
+        self.http = Some(Self::client(self.addresses, &self.roots).map_err(bad)?);
         Ok(self)
+    }
+
+    /// This client, asking only gateways at `addresses`. Their documents are the resolver's: it has its own
+    /// ([`crate::DidWebResolver::with_addresses`]).
+    pub fn with_addresses(mut self, addresses: Addresses) -> Result<WakeClient, WakeError> {
+        self.http = Some(Self::client(addresses, &self.roots).map_err(|e| WakeError::Http { url: String::new(), detail: e.to_string() })?);
+        self.addresses = addresses;
+        Ok(self)
+    }
+
+    fn client(addresses: Addresses, roots: &[reqwest::Certificate]) -> Result<Client, reqwest::Error> {
+        Client::new(addresses, Duration::from_secs(Self::TIMEOUT_S), roots)
     }
 
     /// Send the signed `request` (its `to` is `gateway`) and read the gateway's signed answer.
@@ -100,21 +153,19 @@ impl WakeClient {
     /// Spec: W§2.1. The answer is verified against the gateway's document (§8.1): signed by a key of `gateway`,
     /// addressed in reply to `request`'s id.
     pub async fn send(&self, gateway: &str, request: &Envelope) -> Result<Answer, WakeError> {
+        self.send_within(gateway, request, Duration::from_secs(Self::TIMEOUT_S)).await
+    }
+
+    /// [`WakeClient::send`], waiting no longer than `wait` for a place among the requests under way.
+    pub async fn send_within(&self, gateway: &str, request: &Envelope, wait: Duration) -> Result<Answer, WakeError> {
         let doc = self.resolver.resolve(gateway).await.map_err(|e| WakeError::Resolve { did: gateway.to_string(), detail: e.to_string() })?;
         let url = dsip_wake::wake_endpoint(&doc).ok_or_else(|| WakeError::NoEndpoint(gateway.to_string()))?;
         let http = |detail: String| WakeError::Http { url: url.clone(), detail };
-        let resp = self
-            .http
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/dsip+json")
-            .body(request.frame())
-            .send()
-            .await
-            .map_err(|e| http(e.to_string()))?;
-        if resp.status() != reqwest::StatusCode::OK {
-            return Err(http(format!("status {}", resp.status())));
-        }
-        let body = resp.text().await.map_err(|e| http(e.to_string()))?;
+        let client = self.http.as_ref().ok_or_else(|| http("no HTTPS client".into()))?;
+        client.url(&url).map_err(|e| http(e.to_string()))?;
+        let _place = self.places.take(&crate::outbound::destination(&url), wait).await.ok_or_else(|| http("not sent: too many requests are under way".into()))?;
+        let body = client.post(&url, "application/dsip+json", request.frame(), Self::MAX_ANSWER_BYTES).await.map_err(|e| http(e.to_string()))?;
+        let body = String::from_utf8(body).map_err(|_| http("the answer is not text".into()))?;
         let request_id = dsip_core::b64::decode(&request.payload)
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|p| p["id"].as_str().map(String::from))
@@ -211,4 +262,98 @@ pub struct Stopped<E> {
     pub removed: Result<Answer, E>,
     /// Whether the gateway holds the revocation ([`revoke`]).
     pub revoked: Result<(), WakeError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::testing::{ok, Server};
+    use dsip_core::did::DidDocument;
+    use dsip_core::keys::KeyPair;
+
+    const GATEWAY: &str = "did:web:push.example";
+
+    fn document(key: &KeyPair, endpoint: &str) -> StaticResolver {
+        let mut doc = serde_json::to_value(DidDocument::minimal_web(GATEWAY, key.public(), None)).unwrap();
+        doc["service"] = serde_json::json!([{"id": format!("{GATEWAY}#wake"), "type": "DSIPWake", "serviceEndpoint": endpoint}]);
+        let mut r = StaticResolver::default();
+        r.insert(serde_json::from_value(doc).unwrap());
+        r
+    }
+
+    /// A gateway that answers each request `wake-accepted` after `slow`; on `/long` with an answer that does not end.
+    async fn gateway(slow: Duration, key: KeyPair) -> Server {
+        Server::start(slow, move |path, body| {
+            let request = Envelope::from_frame(body).unwrap();
+            let id = serde_json::from_slice::<serde_json::Value>(&dsip_core::b64::decode(&request.payload).unwrap()).unwrap()["id"].clone();
+            let accepted = dsip_wake::accepted_message(GATEWAY, "did:dsip:any", id.as_str().unwrap(), Some("h"), crate::now_s());
+            let mut frame = envelope::sign(&accepted, &key, &format!("{GATEWAY}#key-1")).frame();
+            if path == "/long" {
+                frame.push_str(&" ".repeat(WakeClient::MAX_ANSWER_BYTES));
+            }
+            ok(frame.as_bytes())
+        })
+        .await
+    }
+
+    fn request() -> Envelope {
+        let key = KeyPair::generate();
+        envelope::sign(&dsip_wake::enrol_message(&key.did(), GATEWAY, "fcm", "app", "token", None, crate::now_s()), &key, &key.kid())
+    }
+
+    #[tokio::test]
+    async fn a_gateway_is_asked_at_the_endpoint_its_document_names_and_nowhere_else() {
+        let key = KeyPair::generate();
+        let s = gateway(Duration::ZERO, KeyPair::from_hex(&key.secret_hex()).unwrap()).await;
+        let at = |url: String| WakeClient::new(Arc::new(document(&key, &url))).with_ca(&s.ca).unwrap();
+        let here = format!("https://localhost:{}", s.port);
+        assert_eq!(at(format!("{here}/wake")).send(GATEWAY, &request()).await.unwrap(), Answer::Accepted { handle: Some("h".into()) });
+        let refused = |r: Result<Answer, WakeError>, why: &str| match r {
+            Err(WakeError::Http { detail, .. }) => assert!(detail.contains(why), "{detail}"),
+            other => panic!("{other:?}"),
+        };
+        refused(at(format!("{here}/long")).send(GATEWAY, &request()).await, "over 65536 bytes");
+        let asked = s.asked();
+        refused(at(format!("https://user:pass@localhost:{}/wake", s.port)).send(GATEWAY, &request()).await, "user information");
+        for host in ["localhost", "127.0.0.1"] {
+            let public = at(format!("https://{host}:{}/wake", s.port)).with_addresses(Addresses::Public).unwrap();
+            refused(public.send(GATEWAY, &request()).await, "public address");
+        }
+        assert_eq!(s.asked(), asked);
+    }
+
+    #[tokio::test]
+    async fn a_service_asks_the_gateways_its_operator_lists_wherever_they_are() {
+        let dir = std::env::temp_dir().join(format!("dsip-wake-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = KeyPair::generate();
+        let s = gateway(Duration::ZERO, KeyPair::from_hex(&key.secret_hex()).unwrap()).await;
+        std::fs::write(dir.join("ca.pem"), &s.ca).unwrap();
+        let files = || document(&key, &format!("https://localhost:{}/wake", s.port));
+        let listed = [GATEWAY.to_string()];
+        let of = |gateways: Option<&[String]>| WakeClient::of_service(files(), true, Some(&dir.join("ca.pem")), gateways, Addresses::Public).unwrap();
+        assert!(of(Some(&listed)).send(GATEWAY, &request()).await.is_ok());
+        assert!(of(None).send(GATEWAY, &request()).await.is_err());
+        assert_eq!(s.asked(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_gateway_has_so_many_requests_at_once() {
+        let key = KeyPair::generate();
+        let s = gateway(Duration::from_millis(200), KeyPair::from_hex(&key.secret_hex()).unwrap()).await;
+        let client = WakeClient::new(Arc::new(document(&key, &format!("https://localhost:{}/wake", s.port)))).with_ca(&s.ca).unwrap();
+        let requests: Vec<Envelope> = (0..WakeClient::PER_HOST + 8).map(|_| request()).collect();
+        let sent = futures_util::future::join_all(requests.iter().map(|r| client.clone().send_owned(r))).await;
+        assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+        assert!(s.busiest.load(std::sync::atomic::Ordering::SeqCst) <= WakeClient::PER_HOST);
+    }
+
+    impl WakeClient {
+        /// [`WakeClient::send`] by a clone, as a service's tasks have it.
+        async fn send_owned(self, request: &Envelope) -> Result<Answer, WakeError> {
+            self.send(GATEWAY, request).await
+        }
+    }
 }

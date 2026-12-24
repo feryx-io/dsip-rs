@@ -466,6 +466,11 @@ impl StaticResolver {
     pub fn insert(&mut self, doc: DidDocument) {
         self.docs.insert(doc.id.clone(), doc);
     }
+
+    /// Hold `did`'s document no longer.
+    pub fn remove(&mut self, did: &str) -> Option<DidDocument> {
+        self.docs.remove(did)
+    }
 }
 
 impl Resolver for StaticResolver {
@@ -517,28 +522,111 @@ pub enum ResolveError {
     },
 }
 
-/// The DIDs a frame needs documents for and `resolver` does not hold: the signer of the envelope and the signer of
-/// each delegation in its header, `did:web` only (`did:dsip` needs no document). Empty when the frame or its
-/// header does not parse; a delegation whose header does not adds none.
+/// The longest `did:web` a document is fetched for. Impl: longer than any host name with a port and a path in use; what is
+/// remembered per DID (a document, a failure) is bounded with it.
+pub const DID_WEB_MAX_CHARS: usize = 1024;
+
+/// The HTTPS URL a `did:web`'s document is served at; `None` when the DID is not one that maps to a URL.
 ///
-/// Spec: §10.2 (the verifier resolves `kid`), §7.4 (a delegation is verified against its issuer's key).
-pub fn missing_web_dids(frame: &str, resolver: &dyn Resolver) -> Vec<String> {
-    let Ok(env) = crate::envelope::Envelope::from_frame(frame) else { return vec![] };
-    let header = |e: &crate::envelope::Envelope| -> Option<crate::envelope::ProtectedHeader> {
-        crate::envelope::ProtectedHeader::parse(&crate::b64::decode(&e.protected)?).ok()
-    };
-    let Some(h) = header(&env) else { return vec![] };
-    let mut kids = vec![h.kid.clone()];
-    kids.extend(h.delegation_envelopes().iter().filter_map(|d| header(d).map(|h| h.kid)));
-    let mut out: Vec<String> = vec![];
-    for kid in kids {
-        if let Some((did, _)) = split_did_url(&kid) {
-            if did.starts_with("did:web:") && resolver.resolve(did).is_none() && !out.iter().any(|d| d == did) {
-                out.push(did.to_string());
-            }
+/// `did:web:example.com` → `https://example.com/.well-known/did.json`;
+/// `did:web:example.com:users:bob` → `https://example.com/users/bob/did.json`; `%3A` in the first part separates a port.
+///
+/// Spec: §7.2, §8.4 (`did:web`; the method's own specification maps the DID to the URL).
+/// Impl: the parts are read strictly, so that the URL names the host the DID names and nothing else. The host is a DNS
+/// name of letters, digits and hyphens whose last label is no number: an IP address is none (the method excludes them).
+/// The port is 1–65535, written without leading zeros. A path segment is not empty and is no dot segment, and an escape
+/// in it is of a printable character other than `.`, `/` and `\`. Nothing but the port's `%3A` is decoded.
+pub fn did_web_url(did: &str) -> Option<String> {
+    let mut parts = did.strip_prefix("did:web:").filter(|_| did.len() <= DID_WEB_MAX_CHARS)?.split(':');
+    let authority = parts.next()?;
+    let (host, port) = authority.split_once("%3A").map_or((authority, None), |(h, p)| (h, Some(p)));
+    if !is_dns_name(host) {
+        return None;
+    }
+    let mut url = format!("https://{}", host.to_ascii_lowercase());
+    if let Some(port) = port {
+        let n = port.parse::<u16>().ok().filter(|n| *n > 0 && n.to_string() == port)?;
+        if n != 443 {
+            url.push_str(&format!(":{n}"));
         }
     }
-    out
+    let path: Vec<&str> = parts.collect();
+    if !path.iter().all(|s| is_path_segment(s)) {
+        return None;
+    }
+    for segment in if path.is_empty() { &[".well-known"][..] } else { &path } {
+        url.push('/');
+        url.push_str(segment);
+    }
+    Some(url + "/did.json")
+}
+
+/// Whether `host` is a DNS host name, and not a form a URL reads as an IPv4 address (one whose last label is a number).
+fn is_dns_name(host: &str) -> bool {
+    let label = |l: &str| {
+        (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let last = host.rsplit('.').next().unwrap_or("");
+    let hex = last.strip_prefix("0x").or(last.strip_prefix("0X"));
+    let number = last.bytes().all(|b| b.is_ascii_digit()) || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    host.len() <= 253 && host.split('.').all(label) && !number
+}
+
+fn is_path_segment(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        let ok = if b == b'%' {
+            let mut digit = || bytes.next().and_then(|c| (c as char).to_digit(16));
+            match (digit(), digit()) {
+                (Some(a), Some(b)) => !matches!((a * 16 + b) as u8, 0..=0x20 | 0x7f | b'.' | b'/' | b'\\'),
+                _ => false,
+            }
+        } else {
+            b.is_ascii_alphanumeric() || b"._-".contains(&b)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    !s.is_empty() && s != "." && s != ".."
+}
+
+/// The DIDs a frame needs documents for and `resolver` does not hold, `did:web` only (`did:dsip` needs no document):
+/// the signer of the envelope, and the subject of each delegation in its header that names that signer as its device and
+/// is signed under its subject's DID; one that maps to no URL ([`did_web_url`]) has no document to miss. Empty when the
+/// frame does not parse, and when no document could make it verify: its signer's key is known without
+/// one and the signature does not hold.
+///
+/// Spec: §10.2 (the verifier resolves `kid`), §7.4 (a delegation is verified against its subject's key, and links only
+/// the device it names).
+/// Impl: a document costs a fetch from a host the frame names, so what can be judged without it is judged first. Only the
+/// signature is: the later stages (expiry, replay) depend on what the frame is presented as, and are the caller's.
+pub fn missing_web_dids(frame: &str, resolver: &dyn Resolver) -> Vec<String> {
+    let Ok(env) = crate::envelope::Envelope::from_frame(frame) else { return vec![] };
+    let header = |e: &crate::envelope::Envelope| crate::envelope::ProtectedHeader::parse(&crate::b64::decode(&e.protected)?).ok();
+    let Some(h) = header(&env) else { return vec![] };
+    let Some((signer, _)) = split_did_url(&h.kid) else { return vec![] };
+    let missing = |did: &str| did_web_url(did).is_some() && resolver.resolve(did).is_none();
+    let mut out: Vec<String> = vec![];
+    if missing(signer) {
+        out.push(signer.to_string());
+    }
+    for d in h.delegation_envelopes() {
+        let Some((subject, device)) = crate::delegation::names(&d) else { continue };
+        if device != signer || !missing(&subject) || out.contains(&subject) {
+            continue;
+        }
+        if header(&d).is_some_and(|dh| split_did_url(&dh.kid).is_some_and(|(did, _)| did == subject)) {
+            out.push(subject);
+        }
+    }
+    if out.is_empty() || missing(signer) {
+        return out;
+    }
+    let holds = resolve_kid(&h.kid, resolver, &h.key_records()).zip(crate::b64::decode(&env.signature)).is_some_and(|(key, signature)| {
+        crate::keys::verify(&key, format!("{}.{}", env.protected, env.payload).as_bytes(), &signature)
+    });
+    if holds { out } else { vec![] }
 }
 
 /// The X-Wing key agreement key of a `did:dsip` (`#ka`), from a key record in `records` or one `resolver` holds.
@@ -595,6 +683,60 @@ mod tests {
         assert_eq!(resolve_kid(&format!("{did}#ka"), &none, &records), None);
         assert_eq!(resolve_kid(&k.kid(), &none, &KeyRecords::new()), None);
         assert_eq!(records.ka_public(&did), Some(k.ka_public()));
+    }
+
+    #[test]
+    fn a_did_web_maps_to_one_url() {
+        let url = |rest: &str| did_web_url(&format!("did:web:{rest}"));
+        for (rest, want) in [
+            ("example.com", "https://example.com/.well-known/did.json"),
+            ("Example.COM", "https://example.com/.well-known/did.json"),
+            ("example.com:users:bob", "https://example.com/users/bob/did.json"),
+            ("localhost%3A8443", "https://localhost:8443/.well-known/did.json"),
+            ("example.com%3A443:bob", "https://example.com/bob/did.json"),
+            ("xn--bcher-kva.example:%C3%BC:a.b_c-d:%7Ebob", "https://xn--bcher-kva.example/%C3%BC/a.b_c-d/%7Ebob/did.json"),
+        ] {
+            assert_eq!(url(rest).as_deref(), Some(want), "{rest}");
+        }
+        for rest in ["", ":bob", "example.com:", "example.com::bob", "-a.example", "a-.example", "a..example", "example.com.", "a_b.example", "user@example.com",
+                     "example.com/x", "example.com?x", "example.com#x", "example.com%2Fx", "example.com%40other.example", "192.0.2.1", "192.0.2.1%3A8443", "127.1",
+                     "2130706433", "0x7f.1", "example.0x7f", "example.0x", "[::1]", "example.com%3A", "example.com%3A0", "example.com%3A08443", "example.com%3A65536",
+                     "example.com%3A+80", "example.com%3A80%3A81", "example.com%3a80", "example.com:.", "example.com:..", "example.com:%2E%2e", "example.com:a%2Fb",
+                     "example.com:a%5Cb", "example.com:a%00", "example.com:a%2", "example.com:a%zz", "example.com:a%", "example.com:a/b", "example.com:a?b", "example.com:a#b"] {
+            assert_eq!(url(rest), None, "{rest}");
+        }
+        assert_eq!(url(&format!("{}.example", "a".repeat(64))), None);
+        assert_eq!(url(&format!("example.com:{}", "a".repeat(DID_WEB_MAX_CHARS))), None);
+        assert_eq!(did_web_url("did:dsip:example.com"), None);
+    }
+
+    #[test]
+    fn a_document_is_missing_only_when_it_could_make_the_frame_verify() {
+        let (identity, device, other) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([2; 32]), KeyPair::from_seed([3; 32]));
+        let web = "did:web:alice.example";
+        let delegation = |subject: &str, kid_of: &str, device: &KeyPair| {
+            crate::delegation::issue(&identity, &format!("{kid_of}#key-1"), subject, &device.did(), &["dsip.signaling"], None, 100, 200)
+        };
+        let frame = |delegations: Vec<crate::envelope::Envelope>| {
+            crate::envelope::sign_bytes(br#"{"type":"hello"}"#, &device, &device.kid(), delegations)
+        };
+        let mut held = StaticResolver::default();
+        let missing = |e: &crate::envelope::Envelope, r: &StaticResolver| missing_web_dids(&e.frame(), r);
+
+        assert_eq!(missing(&frame(vec![delegation(web, web, &device)]), &held), [web]);
+        assert!(missing(&frame(vec![]), &held).is_empty(), "a did:dsip needs no document");
+        assert!(missing(&frame(vec![delegation(web, web, &other)]), &held).is_empty(), "a delegation of another device links nothing here");
+        assert!(missing(&frame(vec![delegation(web, "did:web:other.example", &device)]), &held).is_empty(), "nor does one its subject did not sign");
+        let mut unsigned = frame(vec![delegation(web, web, &device)]);
+        unsigned.signature = frame(vec![]).signature;
+        assert!(missing(&unsigned, &held).is_empty(), "no document makes this signature hold");
+        // a signer that is a did:web itself: its key is in the document
+        let own = crate::envelope::sign(&serde_json::json!({"type": "hello"}), &identity, &format!("{web}#key-1"));
+        assert_eq!(missing(&own, &held), [web]);
+        held.insert(DidDocument::minimal_web(web, identity.public(), None));
+        assert!(missing(&own, &held).is_empty());
+        assert!(held.remove(web).is_some());
+        assert_eq!(missing(&own, &held), [web]);
     }
 
     #[test]
