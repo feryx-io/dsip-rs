@@ -123,6 +123,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
   - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
+- **A mailbox takes a cursor only as it issued it** (M§5.4, DSIP spec-gap 253). `since` and `ack_through` are compared as
+  text: another spelling of an issued cursor's number (upper case, a sign), and the number 0, are refused
+  `mailbox.cursor-invalid`, with nothing acknowledged, deleted or bound. Before, they were taken for the cursor. An
+  `ack_through` beyond every cursor issued was refused already, and a lower one took nothing back. A device that sends
+  back the cursor it was given sees no difference; on the refusal it syncs from `null`, without `ack_through`, as before.
+  - `dsip-messaging`: `mailbox::cursor_num` is `None` for what `mailbox::cursor` does not produce.
 - **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
   state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
   hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
