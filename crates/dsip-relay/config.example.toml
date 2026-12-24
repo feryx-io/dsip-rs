@@ -32,7 +32,22 @@
 # inbox_cap = 100                                  # queued envelopes per recipient; at it a new one takes the place of
 #                                                  #   the oldest introduction held, and is refused when none is
 # queue_budget_bytes = 67108864                    # across all recipients; beyond it, transport.routing-refused
+# queue_sender_bytes = 8388608                     # how much of it one sender identity may take; unset: an eighth, at
+#                                                  #   least 1 MiB; 0: all of it
 # offline_retention = 86400                        # seconds an envelope is held (advertised as offline_retention_s)
+
+# --- how much one device, identity or address may take (§13.2); 0 turns a limit off
+# envelopes_per_minute = 600                       # from one device, a minute's worth at once; advertised in the hello;
+#                                                  #   beyond it, transport.rate-limited
+# invites_per_minute = 30                          # likewise; raise it for a busy gateway, which is one device
+# identity_rate_factor = 4                         # how many devices' worth an identity's devices may send together
+# send_queue_bytes = 33554432                      # waiting to be written to one device; beyond it its connection is
+#                                                  #   closed and envelopes for it are held (§13.3)
+# max_connections = 20000                          # in all; keep it below the process's open files (LimitNOFILE)
+# max_unbound_per_address = 256                    # from one IPv4 address or IPv6 /64, before a hello or for files;
+#                                                  #   loopback, private and shared addresses are not counted
+# max_bound_per_address = 2000                     # likewise, bound; many people share a carrier NAT's address
+# max_devices_per_identity = 256                   # bound at once
 
 # --- first contact (§19.4) and presence (P§6, P§8)
 # intro_limit = 5                                  # introductions within intro_window: a sender past it is refused;
