@@ -39,6 +39,7 @@ pub struct Stats {
     binds: u64,
     unbinds: u64,
     tls_failed: u64,
+    cut_off: u64,
     sessions: BTreeMap<String, Session>,
     sessions_started: u64,
     sessions_answered: u64,
@@ -75,6 +76,11 @@ impl Stats {
     /// A TLS handshake failed.
     pub fn tls_failed(&mut self) {
         self.tls_failed += 1;
+    }
+
+    /// A connection was closed because more waited for its device than may.
+    pub fn cut_off(&mut self) {
+        self.cut_off += 1;
     }
 
     /// A session message this relay is about to route: follow the session's state.
@@ -146,20 +152,30 @@ pub fn status(st: &State, now: i64, detail: bool) -> Value {
     let s = &st.stats;
     let queued: usize = st.tracker.inbox.values().map(Vec::len).sum();
     let (attempts, invites) = st.tracker.held();
+    let (open, not_admitted) = st.connections.count();
+    let (most, rates) = (st.connections.limits(), st.rates.limits());
     let mut v = json!({
         "relay": st.key.did(),
         "version": env!("CARGO_PKG_VERSION"),
         "now": now,
         "uptime_s": now - s.started,
         "scope": match &st.served { Some(set) => json!({"private": set.len()}), None => json!("open") },
-        "connections": {"devices_bound": st.devices.len(), "identities_bound": st.identities.values().filter(|d| !d.is_empty()).count()},
+        "connections": {"devices_bound": st.devices.len(), "identities_bound": st.identities.values().filter(|d| !d.is_empty()).count(),
+            "open": open, "refused": not_admitted, "cut_off": s.cut_off, "waiting_bytes": st.devices.values().map(|o| o.waiting()).sum::<usize>()},
+        // 0: no limit
+        "limits": {
+            "envelopes_per_minute": rates.envelopes_per_minute, "invites_per_minute": rates.invites_per_minute, "identity_rate_factor": rates.identity_factor,
+            "max_connections": most.total, "max_unbound_per_address": most.unbound_per_address, "max_bound_per_address": most.bound_per_address,
+            "max_devices_per_identity": most.devices_per_identity, "send_queue_bytes": st.send_queue_bytes,
+        },
         "sessions": {
             "ringing": count(st, "ringing"), "answered": count(st, "answered"),
             "started_total": s.sessions_started, "answered_total": s.sessions_answered, "ended_total": s.sessions_ended,
         },
         "queues": {
             "recipients": st.tracker.inbox.values().filter(|q| !q.is_empty()).count(), "envelopes": queued,
-            "bytes": st.queued_bytes(), "budget_bytes": st.queue_budget_bytes,
+            "bytes": st.queued_bytes(None), "budget_bytes": st.queue_budget_bytes, "sender_bytes": st.sender_bytes,
+            "attempt_bytes": st.attempt_bytes(None),
             "inbox_cap": st.inbox_cap, "offline_retention_s": st.offline_retention,
         },
         "introductions": {"limit": st.intro_limit, "window_s": st.intro_window},
@@ -220,11 +236,17 @@ pub fn metrics(st: &State, now: i64) -> String {
     }
     let queued: usize = st.tracker.inbox.values().map(Vec::len).sum();
     m.gauge("dsip_relay_queued_envelopes", "Envelopes held for offline recipients (§13.3).", &[], queued as i64);
-    m.gauge("dsip_relay_queued_bytes", "Bytes held for offline recipients.", &[], st.queued_bytes() as i64);
+    m.gauge("dsip_relay_queued_bytes", "Bytes held for offline recipients.", &[], st.queued_bytes(None) as i64);
     m.gauge("dsip_relay_queue_budget_bytes", "The store-and-forward budget (--queue-budget-bytes).", &[], st.queue_budget_bytes as i64);
     m.counter("dsip_relay_binds_total", "Devices bound since start.", &[], s.binds);
     m.counter("dsip_relay_unbinds_total", "Device connections ended since start.", &[], s.unbinds);
     m.counter("dsip_relay_tls_failed_total", "TLS handshakes that failed.", &[], s.tls_failed);
+    let (open, not_admitted) = st.connections.count();
+    m.gauge("dsip_relay_connections", "Connections open now, bound or not.", &[], open as i64);
+    for (limit, n) in &not_admitted {
+        m.counter("dsip_relay_connections_refused_total", "Connections refused, by the limit that was reached.", &[("limit", limit)], *n);
+    }
+    m.counter("dsip_relay_cut_off_total", "Connections closed because more waited for them than may (--send-queue-bytes).", &[], s.cut_off);
     for (t, n) in &s.frames_in {
         m.counter("dsip_relay_frames_in_total", "Verified frames from bound devices, by type.", &[("type", t)], *n);
     }

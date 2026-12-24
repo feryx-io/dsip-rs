@@ -20,6 +20,7 @@ use dsip_core::envelope::{sign, sign_bytes, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
+use dsip_relay::limits::ConnectionLimits;
 use dsip_relay::{RelayConfig, RelayServer};
 use dsip_transport::now_s;
 
@@ -44,7 +45,11 @@ fn delegation(seed: u8, left: i64) -> Envelope {
 }
 
 fn relay() -> RelayServer {
-    let cfg = RelayConfig { serve_uris: vec![HERE.to_string()], ..RelayConfig::default() };
+    relay_with(ConnectionLimits::default())
+}
+
+fn relay_with(connections: ConnectionLimits) -> RelayServer {
+    let cfg = RelayConfig { serve_uris: vec![HERE.to_string()], connections, ..RelayConfig::default() };
     let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
     relay.spawn_clock();
     relay
@@ -211,6 +216,30 @@ async fn a_hello_said_again_for_another_identity_moves_the_binding() {
     tokio::time::sleep(A_WHILE).await;
     let id = note(&mut alice, 7, &five).await;
     assert_eq!(next(&mut alice, SOON).await.unwrap()["in_reply_to"], id);
+}
+
+#[tokio::test]
+async fn a_hello_said_again_for_another_identity_counts_against_that_identitys_devices() {
+    let relay = relay_with(ConnectionLimits { devices_per_identity: 1, ..ConnectionLimits::default() });
+    let (four, five) = (controller(4).did(), controller(5).did());
+    let mut alice = bind(&relay, 7, 3_600).await;
+    let theirs = bind(&relay, 5, 3_600).await;
+    let mut ws = bind(&relay, 4, 3_600).await;
+    // identity 5 has the one device it may have: the binding stays as it was
+    let (id, frame) = hello(4, &five, &delegation_of(5, 4));
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+    let answer = next(&mut ws, SOON).await.expect("an answer");
+    assert_eq!((answer["reason"].as_str(), answer["in_reply_to"].as_str()), (Some("transport.rate-limited"), Some(id.as_str())), "{answer}");
+    assert!(answer["retry_after"].as_i64().is_some_and(|s| s > 0), "{answer}");
+    let id = note(&mut alice, 7, &four).await;
+    assert_eq!(next(&mut ws, SOON).await.unwrap()["id"], id);
+    // once that one has gone there is room
+    drop(theirs);
+    tokio::time::sleep(A_WHILE).await;
+    let (id, frame) = hello(4, &five, &delegation_of(5, 4));
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+    let answer = next(&mut ws, SOON).await.expect("an answer");
+    assert_eq!((answer["type"].as_str(), answer["in_reply_to"].as_str()), (Some("hello"), Some(id.as_str())), "{answer}");
 }
 
 #[tokio::test]

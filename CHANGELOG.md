@@ -173,6 +173,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     page's clock with a fraction (`Date.now() / 1000`) stays fine: times are cut to seconds before they are written.
   - Configuration: no new keys. Order of deployment: none is needed; nothing released writes such a number of its own.
   - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,216).
+- **The one-host recipe's coturn relays to public addresses and its own clients only** (`packaging/one-host`, both
+  `configure` and the compose's `init`). Private, shared, link-local, loopback and multicast peers are refused, and
+  there are no TCP relay addresses. One client address may hold 24 allocations, of 8 Mbit/s each way.
+  - **Open 49160–49999/udp in the firewall before running `configure` or `./init` again**: the relayed ports were
+    49160–49200. A TURN server set up by hand needs the same settings (docs/one-host.md §4).
+  - `dsip-relay`: the username minted at `/turn` is `<expiry>:dsip-<tag>` and no longer `<expiry>:dsip`, with a keyed
+    tag of the client's address, by which coturn counts `user-quota`. `Routes::turn_credentials` takes that address.
+  - `dsip-transport`: a device takes at most four servers from a relay's `/turn`, for at most a day. `TurnServer` and
+    `dsip-media`'s `TurnConfig` print without their password.
 - **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
   A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
   30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
@@ -247,6 +256,47 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `DEFAULT_MAX_RECORDS` are gone, for `DEFAULT_MAX_BYTES`. `NodeConfig`: new `max_store_bytes`,
     `accept_per_peer_bytes`; `max_records` is an `Option`. New `Error::NoRoom`, `PublishOutcome::held`. `dsip-node`: new
     `Limits::accepted_per_ip`.
+- **A relay bounds what one device, sender, identity or address takes of it** (§13.2, §13.3). Nothing on the wire is new.
+  `dsip-relay`; each key is a flag too, and `0` turns a limit off.
+  - The `rate_limit` in the relay's `hello` is enforced, and says what is configured: `envelopes_per_minute` (600) and
+    `invites_per_minute` (30) for a device, a minute's worth at once and the rate after that, and `identity_rate_factor`
+    (4) times as much for an identity's devices together. Every frame counts before it is verified, a `hello` too; an
+    `invite` counts again once it is. Each one refused is answered `transport.rate-limited` with `retry_after`; past a
+    quarter as many refusals in a minute the connection is closed. Before, the numbers were advertised and not applied.
+    **A gateway is one device: raise `invites_per_minute` on the relay of a busy one.**
+  - `send_queue_bytes` (32 MiB): when more waits to be written to a device, its connection is closed, and what comes for
+    it is held as for any device that is offline (§13.3). What a device gets from the queue when it binds does not count,
+    however much it is. Every write has 90 s, and a write that is stuck does not keep the relay from seeing that the
+    connection is silent.
+  - An envelope that was held, and that a connection ended without delivering, is held on in its old place. Before, it was
+    gone once the device had bound. An `answer`, `progress` or `reject` for a caller that is away for the moment, and a
+    `cancel` for a callee that is, are held for the device too (or refused, by a relay that holds nothing).
+  - `queue_sender_bytes` (an eighth of `queue_budget_bytes`, at least 1 MiB): one sender identity's share of the
+    store-and-forward budget. Past it that sender is refused `transport.routing-refused`, and an introduction is dropped
+    silently (§19.4). Attempts under way and publications have each a budget of the same size, with the same share.
+  - A frame is kept in memory only while its envelope is queued or its invite may still go to a device that binds.
+    Before, every frame was kept until it expired.
+  - `max_connections` (20,000), and for one public IPv4 address or IPv6 /64 `max_unbound_per_address` (256) and
+    `max_bound_per_address` (2,000). Loopback, private, shared (100.64.0.0/10) and link-local addresses count in the
+    total only: a proxy may be behind them. `max_devices_per_identity` (256). A `hello` past one of them is refused
+    `transport.rate-limited`.
+  - The authority takes at most 256 publications of one publisher, 16 statements about a publication, 128 presence records
+    and 1,000 subscriptions of one device, and 200,000 revoked grants in all (Impl; `transport.routing-refused` beyond).
+    A publication that is over is forgotten a day after its record expired, and so is the identity of a device the relay
+    does not know any more.
+  - The proxy to the hints node (`node_proxy`) forwards the requests a node serves and no other (404, 405), with a body no
+    larger than the node takes (413) and of one clear length (400, 411), and gives up on a client or a node that does not
+    go on. `/metrics` of the node is not reachable through it, as before. Files are read off the async workers.
+  - `/status`: `limits`, `connections.open`, `refused`, `cut_off` and `waiting_bytes`, `queues.sender_bytes` and
+    `attempt_bytes`. `/metrics`: `dsip_relay_connections`, `dsip_relay_connections_refused_total`,
+    `dsip_relay_cut_off_total`.
+  - The status port (relay and mailbox) answers a request only when its `Host` is `localhost`, a loopback address or an
+    address of the port, or absent from an HTTP/1.0 request, else 403; and it outlives a connection it could not accept.
+    **A scraper that reaches it by a name must use the address.**
+  - Library: `RelayConfig::rates`, `connections`, `send_queue_bytes`, `queue_sender_bytes`; new module `limits`; new
+    `Error::LimitReached`, `TooFast`, `NotRead`. `dsip-session` (`Relay`): `hold`, `may_add_legs`,
+    `outcome_may_come_from`, `undecided`. `dsip-broadcast` (`Authority`): `forget_identity`, `forget_publications`,
+    `revocations_held`, `record_ids`, `audiences_of`.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other
@@ -293,6 +343,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   `ack_through` beyond every cursor issued was refused already, and a lower one took nothing back. A device that sends
   back the cursor it was given sees no difference; on the refusal it syncs from `null`, without `ack_through`, as before.
   - `dsip-messaging`: `mailbox::cursor_num` is `None` for what `mailbox::cursor` does not produce.
+- **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
+  state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
+  hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
+  after it. Now the configuration holds for every owner, configured or enrolled, for the first contact of those not served
+  here, and for every hub, a state of an earlier release included.
+  - A lowered first-contact limit removes nothing by itself: what is held stays until the next introduction needs the
+    room, and then the oldest go until the bound is kept to. With `inbox_cap` 0 nothing new is held, and what is held
+    stays for its owner. A shorter `mls_retention` counts for what a hub has queued already, as M§6.5 has it: a member
+    that has acknowledged nothing for longer loses its queues when the hub's clock next runs.
+  - `admit` is as it was: the owner's, set with `mailbox-config` (M§5.7), and the configured one is what a new owner
+    starts with. An owner served before a change of the configured one keeps what it had (Impl: a state does not say
+    whether the owner chose it).
+  - `retry_after` of a sender over a limit that was lowered says when there is room for it again.
+  - **Before updating, check these settings**: one changed since the mailbox first ran takes effect with this release.
+  - `dsip-messaging`: `Mailbox::set_limits`, `Hub::set_retention`.
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
