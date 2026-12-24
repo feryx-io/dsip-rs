@@ -71,6 +71,8 @@ try {
   const alice = await person(browser, 'Alice'), bob = await person(browser, 'Bob');
   people.push(alice, bob);
   await bound(alice); await bound(bob);
+  // his mailbox has KeyPackages to give once they are uploaded, after his personal group is made (M§5.5)
+  await until(bob.page, () => /◇ key_packages_uploaded/.test(document.getElementById('log').textContent), null, 30000);
   await addContact(alice, { name: 'Bob of the contact list', did: bob.did });
   await rowButton(alice, bob, 'Introduce');
   await submit(alice.page, 'introduce-form');
