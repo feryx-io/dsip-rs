@@ -490,6 +490,21 @@ impl Mailbox {
         self.quota = quota;
     }
 
+    /// Go by the operator's limits in `ctx`, a context as [`Mailbox::new`] takes it: `intro_limit`, `intro_window` and
+    /// `inbox_cap` (§19.4), and `handover_wait` (M§7.4). One it does not name stays. A host applies its configuration
+    /// after reloading saved state, which has those of the time it was saved. What is held stays until a new item needs
+    /// the room.
+    ///
+    /// Spec: §19.4, M§7.4. Impl: `admit` is not among them: the owner sets it with `mailbox-config` (M§5.7), the operator's
+    /// is what a new mailbox starts with, and a saved state does not say which of the two its value is.
+    pub fn set_limits(&mut self, ctx: &Value) {
+        let count = |k: &str, now: usize| ctx[k].as_u64().map_or(now, |n| n as usize);
+        self.intro_limit = count("intro_limit", self.intro_limit);
+        self.inbox_cap = count("inbox_cap", self.inbox_cap);
+        self.intro_window = ctx["intro_window"].as_i64().unwrap_or(self.intro_window);
+        self.handover_wait = ctx["handover_wait"].as_i64().unwrap_or(self.handover_wait);
+    }
+
     /// Record the declared size on the item just stored.
     fn size_last(&mut self, e: &Value) {
         if let Some(it) = self.items.last_mut() {
@@ -651,7 +666,8 @@ impl Mailbox {
             // §19.4: the sender's own limit, whoever it writes to, is the only one answered
             let log = self.recent(&format!("sender:{}", issuer(e["sender_identity"].as_str().unwrap_or(""))));
             if log.len() >= limit {
-                let retry = log.first().map_or(window, |t| t + window - now);
+                // the one whose end leaves room: not the first, when the limit was higher before (`Mailbox::set_limits`)
+                let retry = log.get(log.len() - limit).map_or(window, |t| t + window - now);
                 return vec![json!({"error": {"to": e["from"], "in_reply_to": e["id"], "reason": "policy.rate-limited", "retry_after": retry}})];
             }
             log.push(now);
@@ -663,13 +679,15 @@ impl Mailbox {
         if counted {
             // §19.4 (2.0, spec-gap 240): the inbox is the recipient's. At its limit or the hold bound the oldest counted
             // item held makes room; with none held the limit bounds nothing, and a hold bound of 0 holds nothing
-            let mut held = self.items.iter().filter(|it| it.counted.as_deref() == Some(recipient.as_str())).map(|it| it.n);
-            let (oldest, held) = (held.next(), held.count() + 1);
-            let recent = self.recent(&format!("inbox:{recipient}")).len();
-            match oldest {
-                Some(oldest) if recent >= limit || held >= self.inbox_cap => self.drop_items(|it| it.n != oldest),
-                None if self.inbox_cap == 0 => return accepted,
-                _ => {}
+            if self.inbox_cap == 0 {
+                return accepted;
+            }
+            let held: Vec<i64> = self.items.iter().filter(|it| it.counted.as_deref() == Some(recipient.as_str())).map(|it| it.n).collect();
+            let at_limit = self.recent(&format!("inbox:{recipient}")).len() >= limit;
+            // more than one goes only where the hold bound was higher before (`Mailbox::set_limits`)
+            let go = (held.len() + 1).saturating_sub(self.inbox_cap).max(usize::from(at_limit)).min(held.len());
+            if go > 0 {
+                self.drop_items(|it| !held[..go].contains(&it.n));
             }
             let log = self.recent(&format!("inbox:{recipient}"));
             log.push(now);
@@ -1462,6 +1480,28 @@ mod tests {
             assert!(m.step(&json!({"sync": {"id": "x", "device": "d", "since": c, "ack_through": c}}))[0].get("items").is_some());
             assert_eq!((m.acks["d"], held(&m).len()), (10, 0));
         }
+    }
+
+    #[test]
+    fn a_limit_lowered_since_the_state_was_saved_is_kept_to_from_the_next_deposit() {
+        let ctx = |limit: u64, cap: u64| json!({"now": 1000, "owner": B, "intro_limit": limit, "intro_window": 100, "inbox_cap": cap});
+        let mut m = Mailbox::new(&ctx(9, 9));
+        for n in 0..5 {
+            introduce(&mut m, &format!("i{n}"), "s");
+            m.step(&json!({"advance": 10}));
+        }
+        let mut m = Mailbox::from_full_state(&m.full_state()).unwrap();
+        m.set_limits(&ctx(2, 3));
+        assert_eq!(held(&m), [1, 2, 3, 4, 5]);
+        // the sender's five were at 1000 to 1040: the fourth's end leaves room for one
+        assert_eq!(introduce(&mut m, "over", "s")["error"]["retry_after"], 1030 + 100 - 1050);
+        assert_eq!(held(&m), [1, 2, 3, 4, 5], "what is refused displaces nothing");
+        introduce(&mut m, "i5", "t");
+        assert_eq!(held(&m), [4, 5, 6]);
+        // a bound of none holds nothing new, and lets what is held be delivered
+        m.set_limits(&json!({"inbox_cap": 0}));
+        assert!(introduce(&mut m, "i6", "u")["accepted"].get("cursor").is_none());
+        assert_eq!(held(&m), [4, 5, 6]);
     }
 
     #[test]
