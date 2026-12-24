@@ -489,6 +489,20 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// Whether a sync has caught this device up with its mailbox since it last bound: until then the groups it holds
     /// may be behind, and it proposes no removal of a lapsed leaf. Not saved.
     caught_up: bool,
+    /// When the release of this identity waiting at its mailbox takes effect, as the mailbox's last `hello` said it
+    /// (M§4.3 `release_at`; 2.0, spec-gap 237).
+    release_at: Option<i64>,
+    /// This device asked for a release that no `hello` has said is over.
+    release_asked: bool,
+}
+
+/// How far this device's clock may be behind its mailbox's when it judges whether a release is due.
+///
+/// Impl: the skew the replay window allows (§12.9).
+const RELEASE_SKEW_S: i64 = 300;
+
+fn is_due(at: i64, now: f64) -> bool {
+    at - RELEASE_SKEW_S <= now as i64
 }
 
 impl Messenger<MemoryStore> {
@@ -629,6 +643,9 @@ impl<S: Store> Messenger<S> {
             key_packages_due: false,
             expiring_said: None,
             caught_up: false,
+            // another mailbox's release is not this one's
+            release_at: st["release_at"].as_i64().filter(|_| st["mailbox"] == mailbox_did),
+            release_asked: st["release_asked"] == json!(true) && st["mailbox"] == mailbox_did,
         };
         if let Some(t) = st["hub_timeout"].as_i64() {
             m.outbox.hub_timeout = t;
@@ -718,6 +735,9 @@ impl<S: Store> Messenger<S> {
         st["successor_left_out"] = json!(self.successor_left_out);
         st["held_grants"] = json!(self.held);
         st["grant_outbox"] = json!(self.grant_outbox);
+        // M§4.3 (2.0, spec-gap 237)
+        st["release_at"] = json!(self.release_at);
+        st["release_asked"] = json!(self.release_asked);
         // M§6.2 (2.0, spec-gap 228): the keys verified for the identities of this device's groups
         st["verified_keys"] = self.verified.snapshot(&self.group_identities());
         // §12.9 (2.0, spec-gap 235): the ids tracked for the replay window
@@ -4353,14 +4373,75 @@ impl<S: Store> Messenger<S> {
         self.requests.remove(id).is_some()
     }
 
-    /// A `mailbox-config` releasing this device's binding (M§4.1): the mailbox stops pushing to it. The frame; not
-    /// kept pending, so the next binding does not release it again. What the mailbox held goes with it, the grants listed
-    /// there among it (M§5.7): they are listed again should this device enrol there again.
+    /// A `mailbox-config` asking this identity's mailbox to release it: 604,800 s later the mailbox deletes everything it
+    /// holds for the identity, for all of its devices, and closes their bindings. Until then it serves them as before, and
+    /// any of them cancels ([`Messenger::cancel_release`]). The frame; not kept pending, so that a later binding does not
+    /// ask again. The host says `hello` again after it (§13.2) and gives the answer to [`Messenger::mailbox_hello`], which
+    /// says when the release takes effect: the mailbox's `accepted` does not.
+    ///
+    /// Spec: M§4.1 "Release", M§5.7 (2.0, spec-gap 237). A device SHOULD release only once its identity no longer
+    /// advertises this mailbox (M§4.2).
     pub fn release(&mut self, now: f64) -> String {
-        self.held.forgotten();
-        self.caught_up = false;
+        self.release_asked = true;
+        self.release_frame(true, now)
+    }
+
+    /// A `mailbox-config` cancelling the release that waits for this identity, whichever device asked for it. The frame;
+    /// not kept pending: while the mailbox's `hello` names a release ([`Messenger::release_at`]) it was not cancelled, and
+    /// the user is asked again. The host says `hello` again after it, as after [`Messenger::release`].
+    ///
+    /// Spec: M§4.1, M§5.7 (2.0, spec-gap 237).
+    pub fn cancel_release(&mut self, now: f64) -> String {
+        self.release_frame(false, now)
+    }
+
+    fn release_frame(&self, release: bool, now: f64) -> String {
         wire::message(&self.keys.device, "mailbox-config", &self.mailbox.0, now as i64, wire::TTL_S,
-            json!({"subject": self.keys.identity, "release": true})).frame()
+            json!({"subject": self.keys.identity, "release": release})).frame()
+    }
+
+    /// What this identity's mailbox said in its verified `hello` (`capabilities`): whether a release waits, and until when.
+    /// The host calls it at every binding, and for the answer to a `hello` said again. The events to show:
+    /// [`Ui::ReleaseWaiting`] when a release waits that was not known, [`Ui::ReleaseOver`] when the one known waits no more.
+    ///
+    /// Spec: M§4.3 `release_at`, M§5.7 (2.0, spec-gap 237) — a device that sees a release it did not ask for SHOULD tell its
+    /// user and cancel.
+    /// Impl: it tells the user, and cancels when the user says so. The release may be the same user's, asked on another
+    /// device, which nothing here can tell; devices that cancelled by themselves would let no identity with two devices
+    /// ever be released.
+    pub fn mailbox_hello(&mut self, capabilities: &Value, now: f64) -> Vec<Event> {
+        let said = wire::release_at(capabilities);
+        let known = std::mem::replace(&mut self.release_at, said);
+        match (known, said) {
+            (_, Some(at)) if known != said => vec![Ui::ReleaseWaiting { at, asked_here: self.release_asked }.into()],
+            (_, Some(_)) => vec![],
+            (known, None) => {
+                let due = known.is_some_and(|at| is_due(at, now));
+                if due || (known.is_none() && self.release_asked) {
+                    // what the mailbox held went with it, the grants listed there among it (M§5.7): they are listed again.
+                    // So they are when a mailbox from before releases waited, which says no time, may have released at once
+                    self.held.forgotten();
+                }
+                self.release_asked = false;
+                known.map(|at| Ui::ReleaseOver { at, due }.into()).into_iter().collect()
+            }
+        }
+    }
+
+    /// When the release of this identity waiting at its mailbox takes effect, seconds, as the mailbox last said; `None`
+    /// when none waits. Kept across a restart.
+    ///
+    /// Spec: M§4.3 (2.0, spec-gap 237).
+    pub fn release_at(&self) -> Option<i64> {
+        self.release_at
+    }
+
+    /// Whether the release that waited is due: a connection the mailbox closes now is closed because the identity is
+    /// released, and an owner operation on another one would enrol it afresh.
+    ///
+    /// Spec: M§4.1 (2.0, spec-gap 237).
+    pub fn release_due(&self, now: f64) -> bool {
+        self.release_at.is_some_and(|at| is_due(at, now))
     }
 
     fn sign_delegated(&self, p: &Value) -> Envelope {

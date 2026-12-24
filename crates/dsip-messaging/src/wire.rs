@@ -115,6 +115,14 @@ pub fn mailbox_capabilities(hub: bool, blob_endpoint: &str, max_blob_bytes: i64)
     })
 }
 
+/// The time a release waiting for the client's identity takes effect, as the mailbox's `hello` says it in its
+/// `capabilities` (`mailbox.release_at`): `None` when no release waits.
+///
+/// Spec: M§4.3 (2.0, spec-gap 237) — integer seconds.
+pub fn release_at(capabilities: &Value) -> Option<i64> {
+    capabilities["mailbox"]["release_at"].as_i64()
+}
+
 /// A `deposit` (M§5.2).
 pub fn deposit(key: &KeyPair, to: &str, now: i64, group: &str, class: &str, fields: Value) -> Envelope {
     deposit_delegated(key, vec![], to, now, group, class, fields)

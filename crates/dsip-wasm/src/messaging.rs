@@ -495,6 +495,37 @@ impl Messenger {
         })
     }
 
+    /// What this identity's mailbox said in its verified `hello` (`capabilities` of [`Messenger::relay_hello`]), at every
+    /// binding and for the answer to a `hello` said again: whether a release waits (M§4.3 `release_at`; 2.0, spec-gap 237).
+    /// Events, as `inbound` returns them: `release_waiting`, `release_over`.
+    pub fn mailbox_hello(&mut self, capabilities: Ts<Json>, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.mailbox_hello(&lenient(&capabilities).0, now)))
+    }
+
+    /// The `mailbox-config` asking the mailbox to release this identity in 604,800 s (M§4.1, M§5.7; 2.0, spec-gap 237):
+    /// everything it holds for all of the identity's devices is deleted then, unless one of them cancels. The host says
+    /// `hello` again after it, and [`Messenger::mailbox_hello`] says when.
+    pub fn release(&mut self, now: f64) -> String {
+        self.0.release(now)
+    }
+
+    /// The `mailbox-config` cancelling the release that waits, whichever device asked for it (M§5.7; 2.0, spec-gap 237).
+    /// The host says `hello` again after it.
+    pub fn cancel_release(&mut self, now: f64) -> String {
+        self.0.cancel_release(now)
+    }
+
+    /// When the release that waits takes effect, seconds, as the mailbox last said (M§4.3; 2.0, spec-gap 237).
+    pub fn release_at(&self) -> Option<f64> {
+        self.0.release_at().map(|at| at as f64)
+    }
+
+    /// Whether the release that waited is due: a connection the mailbox closes now is closed because the identity is
+    /// released, and one made after it would enrol the identity again (M§4.1; 2.0, spec-gap 237).
+    pub fn release_due(&self, now: f64) -> bool {
+        self.0.release_due(now)
+    }
+
     /// A `sync` for this identity's mailbox (M§5.4): `since`/`ack_through` from the durable state, `live` once asked.
     pub fn sync_frame(&mut self, live: bool, now: f64) -> String {
         self.0.sync_frame(live, now)

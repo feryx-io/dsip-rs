@@ -288,6 +288,8 @@ pub struct Messenger<S: Store> {
     hello_due: bool,
     /// The id of the `hello` said again on the connection and not answered yet.
     hello_sent: Option<String>,
+    /// The id of the release sent on this connection, until it is refused or the mailbox's `hello` after it comes.
+    release_sent: Option<String>,
     seen: SeenIds,
     /// Answers awaited by request id, taken off the connection before the engine sees them.
     replies: HashMap<String, Option<(Value, String)>>,
@@ -433,7 +435,7 @@ impl<S: Store> Messenger<S> {
     pub fn new(engine: Engine<S>, cfg: Config, pending_blobs: Vec<Value>) -> Result<Messenger<S>> {
         let tls = dsip_transport::tls::client_config(cfg.ca.as_deref())?;
         let http = http_client(cfg.ca.as_deref())?;
-        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None,
+        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
@@ -717,13 +719,19 @@ impl<S: Store> Messenger<S> {
         host.output(&self.m, Output::Connected { identity: self.cfg.identity.clone(), mailbox: self.cfg.mailbox.0.clone() }).await;
         // M§4.3: where this identity's blobs go, a ratchet tree among them (M§6.4)
         self.m.set_blob_endpoint(conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from));
+        // M§4.3 (2.0, spec-gap 237): whether a release of this identity waits there
+        let said = self.m.mailbox_hello(&conn.relay.capabilities, Self::now());
         self.conn = Some(conn);
+        self.release_sent = None;
         // this binding was made under the delegation held now
         self.hello_due = false;
         self.hello_sent = None;
         self.held_offline = false;
         self.reconnect_at = None;
         self.reconnect_ceiling = 1;
+        for e in said {
+            host.output(&self.m, Output::Event(e)).await;
+        }
         self.m.grants_reconnected(Self::now());
         let frames = self.m.rebind(Self::now());
         Box::pin(self.upload_trees(host)).await;
@@ -742,14 +750,52 @@ impl<S: Store> Messenger<S> {
         self.held_offline = true;
     }
 
-    /// Stay offline once the connection ends, without dropping it now (a `release` the mailbox closes the binding for).
+    /// Stay offline once the connection ends, without dropping it now. Not for a release: the mailbox serves this device
+    /// until it takes effect, and [`Messenger::release`] sees to what follows.
     pub fn hold_offline(&mut self) {
         self.held_offline = true;
     }
 
-    /// The connection dropped without being asked to: schedule a redial (§13.2).
+    /// Ask our mailbox to release this identity, connecting first if need be: 604,800 s later it deletes everything it holds
+    /// for the identity and closes the bindings of all its devices. Until then nothing changes for them, and any of them
+    /// cancels it ([`Messenger::cancel_release`]). [`Ui::ReleaseWaiting`] says when it takes effect, here and on the
+    /// identity's other devices ([`Engine::release_at`] keeps saying it); a refusal comes as [`Event::Error`]
+    /// (`mailbox.not-enrolled`: the identity is configured there, and its operator ends it).
+    ///
+    /// Once it has taken effect the messenger stays offline until [`Messenger::connect`]: the sync after a redial would
+    /// enrol the identity again.
+    ///
+    /// Spec: M§4.1 "Release", M§5.7 (2.0, spec-gap 237).
+    /// Impl: `hello` is said again right after the request, since only the mailbox's `hello` says the time. A mailbox from
+    /// before releases waited deletes at once and closes the connection before it answers; a connection that ends between
+    /// the two is taken for that, and this device stays offline, as it did.
+    pub async fn release(&mut self, host: &mut impl Host<S>) -> Result<()> {
+        let frame = self.m.release(Self::now());
+        self.send_frame(host, &frame).await?;
+        self.release_sent = Some(frame_id(&frame));
+        self.hello_again().await;
+        self.save(host)
+    }
+
+    /// Cancel the release that waits for this identity at our mailbox, whichever of its devices asked for it, connecting
+    /// first if need be. [`Ui::ReleaseOver`] says it is cancelled; [`Ui::ReleaseWaiting`] on a later binding, that it is not.
+    ///
+    /// Spec: M§4.1, M§5.7 (2.0, spec-gap 237).
+    pub async fn cancel_release(&mut self, host: &mut impl Host<S>) -> Result<()> {
+        let frame = self.m.cancel_release(Self::now());
+        self.send_frame(host, &frame).await?;
+        self.hello_again().await;
+        Ok(())
+    }
+
+    /// The connection dropped without being asked to: schedule a redial (§13.2). None when it ended because the mailbox
+    /// released this identity: the device stays offline until [`Messenger::connect`] (M§4.1; 2.0, spec-gap 237).
     pub fn lost_connection(&mut self) {
         self.conn = None;
+        if self.release_sent.take().is_some() || self.m.release_due(Self::now()) {
+            self.held_offline = true;
+            return;
+        }
         self.schedule_reconnect();
     }
 
@@ -971,11 +1017,27 @@ impl<S: Store> Messenger<S> {
             // not verify, or a refusal, and the binding is made anew
             let sent = self.hello_sent.take().unwrap_or_default();
             let r = resolver(&self.cfg.resolver_files);
-            if !self.conn.as_ref().is_some_and(|c| c.hello_answer(frame, &sent, &r, &Supported::all_known())) {
+            self.release_sent = None; // it did not end the connection
+            if !self.conn.as_mut().is_some_and(|c| c.hello_answer(frame, &sent, &r, &Supported::all_known())) {
                 host.output(&self.m, Output::Disconnected).await;
                 self.lost_connection();
+                return;
+            }
+            // M§4.3 (2.0, spec-gap 237): whether a release waits, as this hello says it
+            let said = self.conn.as_ref().map(|c| c.relay.capabilities.clone()).unwrap_or_default();
+            let out = self.m.mailbox_hello(&said, Self::now());
+            if !out.is_empty() {
+                for e in out {
+                    host.output(&self.m, Output::Event(e)).await;
+                }
+                if let Err(e) = self.save(host) {
+                    host.output(&self.m, Output::Error(e.to_string())).await;
+                }
             }
             return;
+        }
+        if p["type"] == "error" && self.release_sent.is_some() && p["in_reply_to"].as_str() == self.release_sent.as_deref() {
+            self.release_sent = None; // refused: nothing ends
         }
         if let Some(slot) = p["in_reply_to"].as_str().and_then(|id| self.replies.get_mut(id)) {
             if slot.is_none() && p["type"] != "items" {

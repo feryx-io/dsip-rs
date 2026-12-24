@@ -283,6 +283,7 @@ impl Service {
         let mut parts: Vec<(String, Value)> = vec![
             ("service".into(), json!(self.key.did())),
             ("enrolment".into(), json!(self.enrolment.entries())),
+            ("releases".into(), json!(self.enrolment.releases())), // M§4.1 (2.0, spec-gap 237): a waiting release outlasts a restart
             ("admission".into(), json!(self.enrolment.codes())),
             ("blob_owners".into(), json!(self.blob_owners)),
             ("trees_named".into(), json!(self.trees_named)),
@@ -415,6 +416,8 @@ impl Service {
                 None => v["enrolled"].as_array().into_iter().flatten().map(|e| (s_of(e), now_s())).collect(),
             };
             self.enrolment.restore_entries(entries);
+            // none in a state from before releases waited (2.0, spec-gap 237)
+            self.enrolment.restore_releases(serde_json::from_value(v["releases"].clone()).unwrap_or_default());
             if let Ok(codes) = serde_json::from_value(v["admission"].clone()) {
                 self.enrolment.restore_codes(codes);
             }
@@ -543,18 +546,39 @@ impl Service {
         if behind > 0 {
             self.drop_box.step(&json!({"advance": behind}));
         }
-        // M§4.1 (spec-gap 130): with --release-idle, an enrolled identity with no registered device is released
         let behind = now - self.enrolment.now();
         if behind > 0 {
-            for e in self.enrolment.advance(behind) {
-                if let Some(id) = e["released"]["identity"].as_str() {
-                    self.end_enrolment(id, "idle");
-                }
-            }
+            self.advance_enrolments(behind);
         }
         let Service { wakes, key, .. } = self;
         if let Some(w) = wakes.as_mut() {
             w.settle(now, key); // W§4.3: registrations at their expires_at
+        }
+    }
+
+    /// End the enrolments whose release has waited its time (M§4.1; 2.0, spec-gap 237) and, with `--release-idle`, those of
+    /// identities with no registered device (spec-gap 130).
+    fn advance_enrolments(&mut self, seconds: i64) {
+        for e in self.enrolment.advance(seconds) {
+            if let Some(id) = e["released"]["identity"].as_str() {
+                self.end_enrolment(id, e["released"]["cause"].as_str().unwrap_or_default());
+            }
+        }
+    }
+
+    /// End the connections of `identity`'s devices other than `device`: each binds again, and the `hello` it gets then
+    /// says whether a release waits.
+    ///
+    /// Spec: M§4.3, M§5.7 (2.0, spec-gap 237) — the mailbox's `hello` is how the identity's other devices learn of a release
+    /// in time to cancel it, and nothing else carries `release_at`.
+    /// Impl: a device can stay bound for longer than T-Release, and no `hello` would reach it before the deletion. So the
+    /// connections are ended when a release begins to wait, and when it is cancelled, or the others would go on showing
+    /// it. What was on its way is delivered again on the next binding (M§5.4, M§9.3).
+    fn rebind_siblings(&self, identity: &str, device: &str) {
+        for d in self.bound_as.iter().filter(|(d, of)| of.as_str() == identity && d.as_str() != device).map(|(d, _)| d) {
+            for tx in [self.bound.get(d), self.standby.get(d)].into_iter().flatten() {
+                let _ = tx.send(CLOSE_SENTINEL.to_string());
+            }
         }
     }
 
@@ -652,12 +676,16 @@ impl Service {
         }
     }
 
-    /// The capabilities this service's `hello` advertises (M§4.3, W§4.4).
-    fn hello_capabilities(&self) -> Value {
+    /// The capabilities this service's `hello` to a device of `identity` advertises (M§4.3, W§4.4).
+    fn hello_capabilities(&self, identity: &str) -> Value {
         let hub = true;
         let mut caps = wire::mailbox_capabilities(hub, &self.blob_endpoint, self.max_blob_bytes);
         // M§4.3 (spec-gap 185): how an identity not served comes to be
         caps["mailbox"]["enrolment"] = json!(self.enrolment_mode());
+        if let Some(at) = self.enrolment.release_at(identity) {
+            // M§4.3 (2.0, spec-gap 237): a release of this identity waits, and this is when it takes effect
+            caps["mailbox"]["release_at"] = json!(at);
+        }
         if self.wakes.is_some() {
             // W§4.4: the profile and the kinds this mailbox sends
             caps["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": WAKE_KINDS});
@@ -1575,6 +1603,7 @@ impl MailboxServer {
             let devices: usize = st.owned.values().map(|o| o.mailbox.devices().len()).sum();
             tracing::info!("restored state: {} owner(s), {items} items, {} hubbed groups, {devices} registered devices",
                 st.owned.len(), st.hubs.len());
+            st.advance_enrolments(0); // what came due while the service was down, before any device binds
         } else {
             for id in st.configured.clone() {
                 st.ensure_owner(&id);
@@ -1895,7 +1924,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         _ => return Err(Error::NoHello),
     };
     fetch_documents(&service, &first, &mut Fetches::of_hello()).await;
-    let (device, identity, hello_env, until) = {
+    let (device, identity, hello_env, until, release_at) = {
         let mut st = service.lock().await;
         let resolver = st.resolver();
         // §13.2 (spec-gap 219): a hello that names a server in `to` names this one (stage 7b), and it is for a URI this
@@ -1937,9 +1966,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
         st.keep_presented(&inb.verified.revocations, &identity, now_s());
         let id = inb.payload()["id"].as_str().unwrap_or("").to_string();
-        let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities());
+        st.catch_up(now_s()); // a release that is due takes effect before the hello, which then does not name it
+        let release_at = st.enrolment.release_at(&identity);
+        let env = wire::service_hello(&st.key, &id, now_s(), st.hello_capabilities(&identity));
         st.seen.insert(&id, now_s(), now_s());
-        (device, identity, env, inb.verified.link_until)
+        (device, identity, env, inb.verified.link_until, release_at)
     };
     ws.send(WsMessage::Text(hello_env.frame().into())).await?;
     tracing::info!("bound {device} (for {identity})");
@@ -1987,6 +2018,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                 // The owner's registered devices are the ones that have bound (M§4.4), including before a restart.
                 st.register(&identity, &device);
             }
+        }
+        if st.enrolment.release_at(&identity) != release_at {
+            // M§4.3 (2.0, spec-gap 237): asked for, or cancelled, since the hello was made: the next one says so
+            let _ = tx.send(CLOSE_SENTINEL.to_string());
         }
         st.persist();
     }
@@ -2488,15 +2523,32 @@ fn dispatch(
             st.mailbox_out(&target, emissions, now)
         }
         "mailbox-config" => {
-            if p["release"] == json!(true) && identity != device {
-                // M§4.1, M§5.7 (spec-gap 130): accepted, then everything held for the identity is deleted; the other
-                // fields are not applied
+            // M§4.1, M§4.3 (2.0, spec-gaps 234, 237): a device whose delegation has ended asks nothing of the mailbox, a
+            // release or its cancelling included. The machine below refuses any configuration of its; these are decided
+            // before it is asked.
+            let ended = st.owned.get(&identity).and_then(|o| o.mailbox.delegation_until(&device)).is_some_and(|until| until <= now);
+            if p["release"] == json!(true) && identity != device && !ended {
+                // M§4.1, M§5.7 (2.0, spec-gap 237): accepted, and everything held for the identity is deleted T-Release
+                // later unless one of its devices cancels; the other fields are not applied
+                let waited = st.enrolment.release_at(&identity);
                 let emissions = st.enrolment.release(&identity, &device, &id);
-                let out = st.mailbox_out(&identity, emissions.clone(), now);
-                if emissions.iter().any(|e| e.get("released").is_some()) {
-                    st.end_enrolment(&identity, "owner");
+                match st.enrolment.release_at(&identity) {
+                    Some(at) if waited.is_none() => {
+                        tracing::info!("release of {identity} asked by {device}: takes effect at {at} unless cancelled (M§4.1)");
+                        st.rebind_siblings(&identity, &device);
+                    }
+                    Some(at) => tracing::info!("release of {identity} asked again by {device}: still takes effect at {at}"),
+                    None => {}
                 }
-                return out;
+                return st.mailbox_out(&identity, emissions, now);
+            }
+            if p["release"] == json!(false) && identity != device && !ended && st.enrolment.release_at(&identity).is_some() {
+                // M§5.7 (2.0, spec-gap 237): cancelled, by any device of the identity; the other fields are applied as
+                // usual, and the `accepted` is the one that answers them (a message with a field that is refused was
+                // refused whole, before it came here, and cancels nothing)
+                st.enrolment.cancel_release(&identity, &device, &id, None);
+                tracing::info!("release of {identity} cancelled by {device} (M§4.1)");
+                st.rebind_siblings(&identity, &device);
             }
             // M§5.7: the code is only looked at for an identity the mailbox does not serve yet (spec-gap 185)
             if let Some(refused) = st.owner_op(&identity, &device, &id, p["admission"].as_str(), now) {
@@ -2584,7 +2636,7 @@ fn dispatch(
                 st.register(bound_identity, &device);
             }
             tracing::info!("{device} said hello again (for {bound_identity})");
-            let env = wire::service_hello(&st.key, &id, now, st.hello_capabilities());
+            let env = wire::service_hello(&st.key, &id, now, st.hello_capabilities(bound_identity));
             vec![Out::Device(device, env)]
         }
         other => {

@@ -23,7 +23,7 @@ pub const COMMANDS: &[dsip_transport::admin::Command] = &[
     },
     dsip_transport::admin::Command {
         name: "release",
-        about: "End an enrolment: delete everything held for the identity, close its bindings, free its place",
+        about: "End an enrolment at once: delete everything held for the identity, close its bindings, free its place",
         arg: Some(("identity", "DID")),
         write: true,
         show: show_released,
@@ -161,6 +161,9 @@ fn enrolments(st: &Service, now: i64) -> Value {
         .map(|(identity, seen)| {
             let mut v = row(identity);
             v["last_hello_s"] = json!(now - seen);
+            // M§4.1 (2.0, spec-gap 237): asked by one of its devices, and waiting
+            v["release_at"] = json!(st.enrolment.release_at(identity));
+            v["release_waiting_s"] = json!(st.enrolment.release_at(identity).map(|at| at - now));
             v["released_in_s"] = json!(st.release_idle.then(|| st.mls_retention - (now - seen)));
             v
         })
@@ -199,6 +202,9 @@ fn show_enrolments(v: &Value) -> String {
         let mut extra = format!(", last hello {} ago", ago(r["last_hello_s"].as_i64().unwrap_or(0)));
         if let Some(n) = r["released_in_s"].as_i64() {
             extra += &format!(", released in {}", ago(n.max(0)));
+        }
+        if let Some(n) = r["release_waiting_s"].as_i64() {
+            extra += &format!(", release asked by its owner: ends in {} unless cancelled", ago(n.max(0)));
         }
         out += &line(r, extra);
     }
