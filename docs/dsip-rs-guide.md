@@ -257,6 +257,9 @@ relay.serve_tls(listener, dsip_transport::tls::acceptor(&cert, &key)?, Arc::new(
 ```
 
 - `RelayConfig` holds what the `dsip-relay` binary's flags set: introduction limits (a sender past its own is refused; a recipient's inbox past its own lets the oldest introduction held give way and tells nobody, §19.4), presence, queue budgets, which identities it serves and offline retention.
+- `RelayConfig::rates`, `connections`, `send_queue_bytes` and `queue_sender_bytes` bound what one device, identity or
+  address takes of the relay; the defaults are the binary's. A connection given to `accept` has no address, so of
+  `connections` only the total and the devices of an identity count for it.
 - `RelayConfig::queue_store` (`QueueStore::open(path)`) is what outlasts a restart (§13.3, §12.9): the envelopes held,
   the recipients known and what the relay refuses by. Without it, as in the lines above, the relay holds nothing for an
   offline device: it advertises `offline_retention_s: 0` and refuses such an envelope at once.

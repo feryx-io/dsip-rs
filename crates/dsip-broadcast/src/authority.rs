@@ -364,6 +364,51 @@ impl Authority {
         self.identities.insert(device.into(), identity.into());
     }
 
+    /// Forget that `device` acted for an identity: from then on it does not make that identity a target this authority has
+    /// seen. For a host, which knows how long ago the device was bound.
+    ///
+    /// Spec: §9.3 (spec-gap 149 (a)), §13.3 "What a relay forgets".
+    pub fn forget_identity(&mut self, device: &str) {
+        self.identities.remove(device);
+    }
+
+    /// Forget the publications that are over (`ended`, `withdrawn` or `expired`) and whose record expired before `before`.
+    /// For a host: an authority left alone keeps them.
+    ///
+    /// Spec: §8.3 (an expired record is invalid). Impl: a new subscriber is told the state of a stream that is over for
+    /// as long as the host keeps it, and after that the stream is one this authority has not seen, as after a restart.
+    pub fn forget_publications(&mut self, before: i64) {
+        let touched = &mut self.touched;
+        self.publications.retain(|stream, p| {
+            let keep = matches!(p.state.as_str(), "live" | "scheduled") || p.expires_at >= before;
+            if let (false, Some(t)) = (keep, touched.as_mut()) {
+                t.insert(KeptKey::Publication(stream.clone()));
+            }
+            keep
+        });
+    }
+
+    /// How many grant revocations are held, of every identity together.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn revocations_held(&self) -> usize {
+        self.revoked.len()
+    }
+
+    /// The ids of the presence records held.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn record_ids(&self) -> impl Iterator<Item = &str> {
+        self.records.values().map(|r| r.id.as_str())
+    }
+
+    /// The audiences `device` has a presence record held for (`""`: the record with none).
+    ///
+    /// Spec: P§6.
+    pub fn audiences_of<'a>(&'a self, device: &'a str) -> impl Iterator<Item = &'a str> {
+        self.records.keys().filter(move |(_, d, _)| d == device).map(|(_, _, a)| a.as_str())
+    }
+
     /// Whether this authority holds `identity`'s revocation of `grant`: it admits nothing more, neither a subscription
     /// nor an invite where the relay judges one by its grant.
     ///
@@ -508,6 +553,9 @@ impl Authority {
             AuthorityEvent::Relay(Binding::Unbind { device, identity }) => {
                 if let Some(b) = self.bound.get_mut(identity) {
                     b.remove(device);
+                    if b.is_empty() {
+                        self.bound.remove(identity);
+                    }
                 }
                 self.start_grace(identity, device);
                 // P§3, P§6: a binding change notifies only the subscriptions whose body it changes
