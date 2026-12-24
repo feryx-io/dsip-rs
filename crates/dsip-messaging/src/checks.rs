@@ -48,7 +48,8 @@ pub const MESSAGE_SCHEMAS: &[&str] =
     &["deposit", "accepted", "sync", "items", "key-packages", "key-package-fetch", "blob-put", "mailbox-config", "welcome-origin"];
 /// Content object types with schemas.
 pub const OBJECT_SCHEMAS: &[&str] =
-    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card", "group-record"];
+    &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card", "group-record",
+      "key-agreement-key"];
 
 /// Registry `dsip-deposit-class` (M§17).
 pub const DEPOSIT_CLASSES: &[&str] = &["handshake", "application", "welcome", "group-info", "ephemeral", "archive", "introduction", "grant"];
@@ -195,7 +196,7 @@ fn check_deposit(p: &Value) -> Value {
 /// Schema plus stateless rules for a decrypted content object in its group context.
 ///
 /// Spec: M§8.1 (sender is the MLS leaf identity, conversation matches, ULID consistency,
-/// unknown objects ignored), M§10, M§11.1, M§12.1, M§13.3.
+/// unknown objects ignored), M§10, M§11.1, M§12.1, M§12.4, M§13.3.
 pub fn check_object(o: &Value, ctx: &Value) -> Value {
     if !dsip_core::wire::holds_only_integers(o) {
         // §10.3 applies inside MLS plaintext too (M§8.1). `o` is parsed already: a device reads the plaintext with
@@ -235,8 +236,8 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
             return reject("ulid-sent-at-mismatch", None);
         }
     }
-    if matches!(name, "archive-key" | "call-event" | "recording-acceptance" | "group-record") && ctx["conversation_kind"].as_str() != Some("personal") {
-        return reject("personal-group-only", None); // M§12.1, M§13.3, Recording Profile C§5, M§6.8 (spec-gap 220)
+    if matches!(name, "archive-key" | "key-agreement-key" | "call-event" | "recording-acceptance" | "group-record") && ctx["conversation_kind"].as_str() != Some("personal") {
+        return reject("personal-group-only", None); // M§12.1, M§12.4 (spec-gap 251), M§13.3, Recording Profile C§5, M§6.8 (spec-gap 220)
     }
     match name {
         "call-record" => check_call_record(o, ctx),

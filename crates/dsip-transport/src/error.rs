@@ -102,6 +102,9 @@ pub enum Error {
     /// A key agreement delegation that is not this identity's, does not verify, or does not name the key given with it.
     #[error("not this identity's delegation of that key agreement key: {0}")]
     KeyAgreementDelegation(&'static str),
+    /// What was to be revoked is not the DID of a device (§7.2, §7.4): nothing was stored or sent.
+    #[error("not the DID of a device: {0:?}")]
+    NotADevice(String),
     /// This device was asked to revoke itself: the device that stays revokes the one that goes.
     #[error("a device does not revoke itself")]
     OwnDevice,

@@ -258,6 +258,14 @@ pub fn did_dsip_spelling_holds(did: &str) -> bool {
         && parts.all(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b".%_-".contains(&b)))
 }
 
+/// Whether `s` is a DID as the schemas' `did` rule has it: the syntax of one ([`is_did`]), a `did:dsip` in its one
+/// spelling ([`did_dsip_spelling_holds`]).
+///
+/// Spec: §7.2 (spec-gap 246).
+pub fn is_schema_did(s: &str) -> bool {
+    is_did(s) && did_dsip_spelling_holds(s)
+}
+
 /// Split a DID URL `did#fragment` into (did, fragment). `None` unless both halves are valid and non-empty, and a
 /// `did:dsip` is in its one spelling.
 ///
@@ -265,7 +273,7 @@ pub fn did_dsip_spelling_holds(did: &str) -> bool {
 /// DID begins `did:dsip:` in another spelling is `kid-invalid`. The fragment is not part of the spelling.
 pub fn split_did_url(kid: &str) -> Option<(&str, &str)> {
     let (did, frag) = kid.split_once('#')?;
-    if is_did(did) && did_dsip_spelling_holds(did) && !frag.is_empty() {
+    if is_schema_did(did) && !frag.is_empty() {
         Some((did, frag))
     } else {
         None

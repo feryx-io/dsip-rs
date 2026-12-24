@@ -92,6 +92,14 @@ try {
     await alice.page.waitForFunction(async ([d, k]) => { await window.dsip.discover(d); return window.dsip.peerKeyAgreement(d) === k; }, [bob.did, now1.key], { timeout: 30000, polling: 2000 }).then(() => true, () => false),
     String(await alice.page.evaluate((d) => window.dsip.peerKeyAgreement(d), bob.did)));
 
+  // M§12.4 (2.0, spec-gap 251): the second browser's page stopped before its identity took what its messaging device held
+  await bob2.page.evaluate(() => window.dsip.saved());
+  await bob2.page.evaluate(() => window.dsip.changeStoredIdentity((id) => { delete id.key_agreement; }));
+  await bob2.page.reload();
+  await ready(bob2.page);
+  check('a key the page had not taken when it stopped is taken at the next start (M§12.4)',
+    await bob2.page.waitForFunction((k) => window.dsip.keyAgreement()?.key === k, now1.key, { timeout: 30000 }).then(() => true, () => false), JSON.stringify(await key(bob2)));
+
   // a change made while no relay is reached: the page is loaded again before it is, and finishes it then
   const relayUrl = process.env.URL.replace(/^https/, 'wss') + 'dsip';
   await bob.page.evaluate(() => window.dsip.setNetwork({ relay: 'wss://127.0.0.1:1/dsip' }));
@@ -110,6 +118,23 @@ try {
   check('and Alice, sent the keys once the relay bound again, reads Bob (P§12.5)', await reads(alice, bob.did, 'dnd', 60000),
     JSON.stringify(await alice.page.evaluate((d) => window.dsip.presence(d), bob.did)));
   check('no record of Bob\'s was refused', !/our presence record[^\n]* was refused/.test(await logOf(bob)));
+
+  // M§12.4: a page that stopped between taking a key and replacing it once more: an unaccounted device in what is stored.
+  // The relay may put off a record of a page loaded again this soon (P§9 `policy.rate-limited`); the page sends it later
+  const other = await device(alice);
+  await bob.page.evaluate(() => window.dsip.saved());
+  await bob.page.evaluate((d) => window.dsip.changeStoredIdentity((id) => { id.key_agreement.due = { [d]: Math.floor(Date.now() / 1000) }; }), other);
+  await bob.page.reload();
+  await ready(bob.page);
+  await bob.page.waitForFunction((k) => window.dsip.keyAgreement().key !== k, now2.key, { timeout: 30000 }).catch(() => {});
+  const now3 = await key(bob);
+  check('a key left due to be replaced is replaced at the next start, and accounts for the device',
+    now3.key !== now2.key && now3.withheld.includes(other) && now3.withheld.includes(lost) && now3.due.length === 0, JSON.stringify(now3));
+  await bob.page.evaluate(() => window.dsip.saved());
+  await bob.page.reload();
+  await ready(bob.page);
+  await until(bob.page, () => !!window.dsip.mailbox());
+  check('and once', (await key(bob)).key === now3.key);
 } catch (e) {
   check.fail(e.message);
   await dump(...[alice, bob, bob2, bob3].filter(Boolean));

@@ -110,11 +110,15 @@ pub fn delegation_status(identity_json: &str, now: f64) -> Result<String, JsValu
 
 /// Sign a `delegation-revocation` for `device` with the identity key in `identity_json` (§7.4, v0.8; spec-gap 57):
 /// `id` a fresh ULID, `reason` a `dsip-revocation-reason` token. Returns the frame: hand it to the relay (which ends
-/// the device's binding and refuses its next `hello`) and hold it ([`Endpoint::hold_revocation`]).
+/// the device's binding and refuses its next `hello`) and hold it ([`Endpoint::hold_revocation`]). An error when `device`
+/// is not a DID.
 #[wasm_bindgen]
 pub fn revocation_frame(identity_json: &str, id: &str, device: &str, reason: &str, now: f64) -> Result<String, JsValue> {
     let idj: Value = serde_json::from_str(identity_json).map_err(js)?;
     let controller = key_of(&idj, "controller_seed_hex")?;
+    if !dsip_core::did::is_schema_did(device) {
+        return Err(JsValue::from_str(&format!("not the DID of a device: {device:?}")));
+    }
     let now = now as i64;
     let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
     let p = dsip_core::delegation::revocation_payload(dsip, id, &controller.did(), device, now, reason, now);
@@ -141,7 +145,8 @@ fn controller_of(id: &Value) -> Result<(KeyPair, String), JsValue> {
 
 /// Replace the identity's key agreement key with a new random one, named by a delegation the identity key signs and
 /// issued later than every one before: the identity JSON with it (`key_agreement`; keep private). `revoked` is
-/// `{device: revoked_at}`, the devices whose revocation this answers: the key is withheld from them. The keys replaced
+/// `{device: revoked_at}`, the devices whose revocation this answers: the key is withheld from them, and an error when
+/// one is not a DID. The keys replaced
 /// stay, to open what was sealed to them. The host stores the JSON before anything else, then gives it to
 /// [`Endpoint::set_key_agreement`] and [`messaging::Messenger::set_key_agreement`], publishes the hint again
 /// ([`hint_frame`]), and for a `did:web` identity hosts [`did_document`] again.
@@ -158,17 +163,28 @@ pub fn replace_key_agreement(identity_json: &str, revoked: Ts<Json>, now: f64) -
     let secret = KeyPair::generate().ka_seed();
     let identity = id["identity"].as_str().unwrap_or("").to_string();
     let ka = own_key_agreement::replace(key_agreement_of(&id)?.as_ref(), &identity, &controller, &kid, secret, &revoked, now as i64)
-        .ok_or_else(|| JsValue::from_str("the key agreement key could not be replaced"))?;
+        .map_err(js)?;
     id["key_agreement"] = serde_json::to_value(ka).map_err(js)?;
     Ok(id.to_string())
 }
 
+/// Whether the page replaces the identity's key agreement key once more ([`replace_key_agreement`], with no device): the
+/// identity JSON holds the identity key, and its `key_agreement` does not account for a device another one revoked.
+/// Asked after [`adopt_key_agreement`] and at the start, for a page that stopped before it did.
+///
+/// Spec: M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251).
+#[wasm_bindgen]
+pub fn key_agreement_due(identity_json: &str, now: f64) -> Result<bool, JsValue> {
+    let id: Value = serde_json::from_str(identity_json).map_err(js)?;
+    Ok(controller_of(&id).is_ok() && key_agreement_of(&id)?.is_some_and(|k| k.is_due(now as i64)))
+}
+
 /// Hold `key_agreement` (JSON, as [`messaging::Messenger::key_agreement`] gives it), which another device of the
 /// identity passed on: the identity JSON with it. The later of the two keys is current and the other only opens what
-/// was sealed to it. An error when its delegation does not verify or is not this identity's. `document` is the
+/// was sealed to it; when [`key_agreement_due`] then says so, the page replaces it once more. An error when its delegation does not verify or is not this identity's. `document` is the
 /// identity's own DID document when it is a `did:web`.
 ///
-/// Spec: §7.3 "After a device is revoked" (2.0, spec-gap 236).
+/// Spec: M§12.4 "Receiving", "Two devices that revoke at once" (2.0, spec-gap 251).
 #[wasm_bindgen]
 pub fn adopt_key_agreement(identity_json: &str, key_agreement: &str, document: Ts<Json>, now: f64) -> Result<String, JsValue> {
     let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;

@@ -91,10 +91,15 @@ pub enum AgentEvent {
     /// took one that another device of the identity made ([`Agent::adopt_key_agreement`]). The presence keys changed
     /// with it, and the grants that carry them were followed. The host publishes `delegation` in its hint again (with a
     /// hint schedule at a relay or a mailbox, W§4.4, the schedule too: its credential bundle names the key before; and,
-    /// for a `did:web`, the key in the document), publishes its presence again, by the tags the audiences have now
+    /// for a `did:web`, the key in the document), stores the state where it keeps its own copy, publishes its presence
+    /// again, by the tags the audiences have now
     /// ([`Agent::audience_tag`], [`Agent::replaced_audience_tags`]), and gives the key to the identity's other devices.
     ///
-    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236).
+    /// It is said too when the key stays and the rest of the state changes ([`Agent::key_agreement`]): a later delegation
+    /// of the same key, another device it excludes, an older key to keep. The presence keys and the tags stay then.
+    ///
+    /// Spec: §7.3 "After a device is revoked", P§12.5 "A new key agreement key" (2.0, spec-gap 236), M§12.4 "Receiving"
+    /// (2.0, spec-gap 251).
     KeyAgreementChanged {
         /// The `KeyAgreementDelegation` naming it.
         delegation: dsip_core::envelope::Envelope,
@@ -295,6 +300,10 @@ impl Agent {
     /// A delegation that is due for renewal is renewed first, when this device holds its identity's key (§7.4
     /// "Lifetime"; 2.0, spec-gap 231): the `hello` then carries the new one, and the first [`Agent::next`] says so
     /// ([`AgentEvent::DelegationRenewed`]). One issued for longer than D-Delegation, before the bound, is due.
+    ///
+    /// A key agreement key that is due to be replaced once more ([`KeyAgreement::is_due`]) is, when this device holds the
+    /// identity key, as [`Agent::adopt_key_agreement`] does ([`AgentEvent::KeyAgreementChanged`]; M§12.4 "Two devices that
+    /// revoke at once"; 2.0, spec-gap 251).
     pub async fn connect(mut id: Identity, cfg: AgentConfig, resolver: StaticResolver) -> Result<Agent> {
         let supported = Supported::all_known();
         let mut seen = SeenIds::default();
@@ -314,6 +323,16 @@ impl Agent {
         let file: ContactFile = kept(&id.dir.join("contacts.json")).unwrap_or_default();
         let revocations = file.presented_revocations(&id.meta.identity, now_s());
         let conn = Connection::dial(cfg.dialer.as_deref(), &Self::params(&id, &cfg, &supported, revocations), &resolver, &mut seen).await?;
+        // M§12.4 "Two devices that revoke at once" (2.0, spec-gap 251): a stop between taking a key and replacing it once
+        // more, or an identity key that came to this device since, leaves it to do here. Once we are bound, so that the
+        // change of the presence keys, which the core finds below, goes out with it
+        let now = now_s();
+        if id.controller.is_some() && id.key_agreement.as_ref().is_some_and(|k| k.is_due(now)) {
+            match id.replace_key_agreement(&[], now) {
+                Ok(()) => events.extend(id.key_agreement.iter().map(|k| AgentEvent::KeyAgreementChanged { delegation: k.delegation.clone() })),
+                Err(e) => tracing::warn!("the key agreement key is due to be replaced and could not be: {e}"),
+            }
+        }
         let keys = IdentityKeys {
             identity: id.meta.identity.clone(),
             device: id.device.clone(),
@@ -791,20 +810,22 @@ impl Agent {
 
     /// Take `new`, a key agreement key another device of our identity made and passed on
     /// ([`Identity::adopt_key_agreement`]). When it becomes the current one the presence keys change with it. When the
-    /// current one was made without knowing of a device another one revoked ([`KeyAgreement::due`]) and we hold the
+    /// current one was made without knowing of a device another one revoked ([`KeyAgreement::is_due`]) and we hold the
     /// identity key, it is replaced once more. Either way a change is said by [`AgentEvent::KeyAgreementChanged`].
     ///
-    /// Spec: §7.3 (which one is current; "After a device is revoked"), P§12.5 (2.0, spec-gap 236).
+    /// Spec: M§12.4 "Receiving", "Two devices that revoke at once" (2.0, spec-gap 251); P§12.5 (2.0, spec-gap 236).
     pub async fn adopt_key_agreement(&mut self, new: KeyAgreement) -> Result<Adopted> {
-        let now = now_s();
+        let (now, before) = (now_s(), self.id.key_agreement.clone());
         let adopted = self.id.adopt_key_agreement(new, &self.resolver, now)?;
-        let due = self.id.controller.is_some() && self.id.key_agreement.as_ref().is_some_and(|k| !k.due.is_empty());
+        let due = self.id.controller.is_some() && self.id.key_agreement.as_ref().is_some_and(|k| k.is_due(now));
         if due {
             self.id.replace_key_agreement(&[], now)?;
         }
         self.core.hold_earlier_secrets(self.id.key_agreement.iter().flat_map(|k| k.retired.clone()));
         if due || adopted == Adopted::Current {
             self.key_agreement_changed().await?;
+        } else if let Some(ka) = self.id.key_agreement.as_ref().filter(|k| before.as_ref() != Some(k)) {
+            self.events.push(AgentEvent::KeyAgreementChanged { delegation: ka.delegation.clone() });
         }
         Ok(adopted)
     }
