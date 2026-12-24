@@ -9,6 +9,80 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
+  A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
+  30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
+  the delivery: a grant received in time is held until its `valid_until`, as before.
+  - `dsip-core`: envelope stage 9 takes a `grant` of any age until its `expires_at`, and no more than 300 s in the future;
+    `expires_at - issued_at` over `GRANT_MAX_VALIDITY_S` (new, 604,800) is `RejectCode::GrantValidity`
+    (`grant-validity`).
+  - `dsip-endpoint` (`verify_frame`), and with it every endpoint and the relay: a grant's id is tracked until its
+    `expires_at`, across a restart where ids are kept. A relay with no store keeps none: it may pass a grant on a second
+    time, and the endpoint refuses it (§12.9). A mailbox tracks the ids of deposits, not of what they carry: a grant
+    deposited again is accepted (M§14.1), and the device ignores the copy.
+  - `dsip-endpoint` (`Core`) and `dsip-messaging-device` (`Messenger::grant`, and the grant a device gives a successor's
+    creator) sign the longer `expires_at`: answers, renewals, changed shares and cards, re-grants for a rotated key.
+  - `dsip-messenger`: `Messenger::deposit_grant` keeps trying for as long. The wait between two deposits doubles to an
+    hour, past the 60 s it stopped at; after the messenger has connected again, what had no answer is tried at once. A
+    refusal `policy.rate-limited` with `retry_after` is waited out, no longer final. At most 256 grants are kept, the one
+    that expires first giving way (`Output::GrantUndelivered`), and 8 are deposited a tick (all Impl).
+  - A grant kept is not deposited any more once a grant that follows it is given to `deposit_grant`, once its grantee is
+    blocked (`set_blocked`; `deposit_grant` to a blocked identity is an error), or once the host says it was withdrawn.
+    **A host that revokes a grant says so**: new `dsip_messenger::Messenger::withdraw_grant` and `withdraw_grants_to`
+    (`dsip-messaging-device`: the same, and `grants_reconnected`).
+  - A relay holds a queued grant for `offline_retention_s` (a day by default) or until its `expires_at`, whichever comes
+    first. It counts in the queue's bounds as an envelope of any other type, and does not give way.
+  - Configuration: no new keys. Order of deployment: none is needed. An endpoint on `v2026.12.20` refuses a grant older
+    than 300 s that a relay delivers (`replay-window`), and takes one of any age from its mailbox. A mailbox on it holds
+    a grant until its `expires_at` once it has it, but refuses the deposit of one older than 300 s: the messenger then
+    says `Output::GrantUndelivered`. A grant signed for 30 s by such an endpoint is taken as before.
+  - `spec/` moves to the DSIP commit with the spec-gap 254 vectors (3,197).
+- **A hint is also put beside the credential bundle it names** (DHT Hints Profile §3, §4, DSIP spec-gap 252). In an
+  overlay of more than 20 nodes the nodes closest to a hint's key and those closest to its bundle's differ. The
+  bundle's nodes held no hint that names it and dropped it after 300 s, and a reader then found the hint and nothing to
+  verify it with. Now whoever puts a hint puts the bundle first, and then the hint at the nodes closest to its own key
+  and at those closest to the bundle's: a node that a client publishes through, and every node for what it holds.
+  Measured with 80 nodes in one process, for 20 identities a run: 48 to 88 of 160 lookups found a hint that verifies
+  301 s after it was put; now 160 of 160.
+  - `dsip-dht`: a put that fails, in part or whole, does not stop the others. The bundle's puts have ended before the
+    hint's begin; they ran at once before. A hint that a newer one overtakes meanwhile is not put:
+    `Handle::publish` returns `Error::Superseded` (HTTP: 409).
+  - `dsip-dht`: `PublishOutcome::acknowledged` (HTTP: `acknowledged`) counts the nodes of both places, each once: up to
+    40, 20 before. In an overlay of 20 nodes or fewer nothing changes: each node is sent a hint once.
+  - `dsip-dht`: a node stores a record however many nodes it knows to be nearer to its key. libp2p's record lifetime,
+    which made it acknowledge and drop such a record, is off: a hint carries its own.
+  - `dsip-dht`: the paced pass goes round a store of a few records in one `republish_interval`; one of two records took
+    half as long again. At most `node::MAX_PUTTING_AGAIN` (1,024) hints are put again at a time (Impl). A
+    `republish_interval` over `node::MAX_REPUBLISH_S` (1,200 s) is used, with a warning at start.
+  - `dsip-dht`: new `record::puts`, `Put`, `PutKind` and `run_puts_vector`; `dsip vectors run` runs `check: "puts"`.
+  - Cost, in an overlay of more than 20 nodes: a hint takes two lookups, as before, and 60 requests in place of 40; up
+    to 40 nodes hold it with its bundle and put it again, 20 before. A reader asks for nothing more.
+  - Configuration: no new keys; keep `[overlay] republish_secs` at 1200 or less. Order of deployment: none is needed.
+    A node on `v2026.12.20` drops some of the hints put beside a bundle, so the gain is whole once the nodes are upgraded.
+- **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
+  245). The store is bounded in bytes. At the bound the hint farthest from the node's own id goes, with the bundle it
+  names; it is as far as the nearer of its own key and its bundle's (spec-gap 252). A new hint is dropped only when it is
+  the farthest itself. Before, a store at its bound refused every
+  new key, so that whoever came first kept everyone else out.
+  - `dsip-node`: new `[overlay] max_store_mb` / `--max-store-mb`, default 4096: about 100,000 hints with their bundles.
+    `max_records` has no default any more. A config that sets it still starts, and is bounded by it too: the store sheds
+    at whichever bound it comes to first. A store written by an earlier release is measured once when it is opened (30 s
+    for 100,000 records, before the node serves); one that is over the bound comes down by about 250 hints a second.
+  - Hints and the bundles they name have fifteen sixteenths of the store, bundles that no held hint names the last one,
+    so that these never take a hint's place (Impl). What is past its time goes first.
+  - `POST /dsip/v1/hints` at a node that has no place for the hint: `202` with the new field `held: false` when a peer
+    took it, `503` with `Retry-After` when none did. `POST /dsip/v1/credentials`: `503` when there is no place. `held` is
+    `true` otherwise.
+  - A node limits what it accepts in 1200 s (Impl): from one overlay peer four times `max_store_mb` and at least 16 GiB
+    (`[limits] accept_per_peer_mb`; what is put again unchanged does not count), and from one HTTP client 20,000 records
+    (`[limits] http_accepted_per_ip`, `429` beyond). `0` turns either off.
+  - `/dsip/v1/node` and `/metrics`: `bytes`, `max_bytes`, `shed`, `no_room`. The store is flushed after every 64 MB
+    written besides once a minute, so that the file does not grow far past what it holds.
+  - `dsip-dht`: new module `room` (`Bounds`); `DiskStore::open` takes the node's id as an `Option` and `Bounds`; new
+    `DiskStore::place`, `Placed`, `bytes`, `bounds`, `shed`, `has_place`, `keep_books`, `trim`; `max_records` and
+    `DEFAULT_MAX_RECORDS` are gone, for `DEFAULT_MAX_BYTES`. `NodeConfig`: new `max_store_bytes`,
+    `accept_per_peer_bytes`; `max_records` is an `Option`. New `Error::NoRoom`, `PublishOutcome::held`. `dsip-node`: new
+    `Limits::accepted_per_ip`.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other

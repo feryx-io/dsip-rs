@@ -44,12 +44,25 @@ a key (`dsip-node --help`), and a misspelt key is an error.
   list for you, reading each peer's PeerId from its `/dsip/v1/node` (`tools/wan/README.md`, "Hints nodes").
 - **Find your node's PeerId:** `curl localhost:8080/dsip/v1/node`, or look in the log at start.
 - **Size the record store:** overlay records live in `overlay-records.redb` in the state directory. A browser's
-  device-signed hint takes about 2.9 KB on disk, so the default `[overlay] max_records = 1000000` needs about 3 GB.
-  Memory is the store's page cache, `store_cache_mb` (default 256), however many records it holds. Past
-  `max_records` new keys are refused. `/dsip/v1/node` shows `records` against `max_records`, plus `replicated` and
-  `pruned` from the paced pass that re-announces the store once per `republish_secs` (default 1200). A node upgraded
-  from an `overlay-records.jsonl` imports it once, then renames it `.imported`. Measured with
+  device-signed hint takes about 41 KB on disk with its credential bundle, so the default `[overlay] max_store_mb =
+  4096` holds about 100,000. The file takes up to some 200 MB more on disk; `ls` shows up to twice as much, since it
+  grows by doubling and what is not written yet takes no disk. Memory is the store's page cache, `store_cache_mb`
+  (default 256), however many records it holds. `/dsip/v1/node` shows `records`, and `bytes` against `max_bytes`, plus
+  `replicated` and `pruned` from the paced pass that re-announces the store once per `republish_secs` (default 1200, and
+  at most that: DHT Hints Profile §3). In an overlay of more than 20 nodes a hint and its bundle are held by up to 40 of
+  them, the 20 closest to each one's key, so a node holds up to twice the hints its share of the subjects is. A node
+  upgraded from an `overlay-records.jsonl` imports it once, then renames it `.imported`. Measured with
   `cargo run --release -p dsip-dht --example store_stress -- --records 1000000 --dir <disk path>`.
+- **A full store** (DHT Hints Profile §4) sheds and does not refuse: the hint farthest from the node's own id goes, by
+  the nearer of its own key and its bundle's, and its bundle with it: nodes nearer to it hold them too. A hint farther
+  than all it holds is not taken: `shed` and `no_room` count them, and the log says it at most once an hour. A publisher
+  whose hint has no place here still gets it onto the overlay (`202` with `"held": false`), and `503` with `Retry-After`
+  when no peer took it either. A sixteenth of the store is for bundles whose hint is still to come. `max_records` bounds the number of
+  records too, if it is set.
+- **What one peer or client may have it accept** in 1200 s: `[limits] accept_per_peer_mb` for an overlay peer (what it
+  puts again unchanged does not count; past it `puts_rejected` counts `accept-limit`, and the peer is not banned) and
+  `http_accepted_per_ip` for an HTTP client (`429` beyond). Set `trust_x_forwarded_for` behind a proxy, or it applies to
+  nobody: requests from loopback that name no client are not limited so.
 - **Behind a reverse proxy on the same host** (dsip-relay's `--node-proxy`, or a TLS proxy): set `[limits]
   trust_x_forwarded_for = true`, so rate limits apply per client, not per proxy. The header is honoured only on
   loopback connections; anything else is limited by its own address.
@@ -70,7 +83,7 @@ a key (`dsip-node --help`), and a misspelt key is an error.
     70%, but it refuses honest peers behind the same NAT as well.
   - Closing a flooder's connection by PeerId was measured to cost **more**: it redials, and each refusal costs a
     handshake.
-- **HTTP:** 120 requests per client IP per minute (429 beyond); `/metrics` is never limited.
+- **HTTP:** 120 requests per client IP per minute, and 20,000 accepted records in 1200 s (429 beyond); `/metrics` is never limited.
 
 ## Operate
 

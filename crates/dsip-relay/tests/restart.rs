@@ -269,6 +269,49 @@ async fn an_envelope_from_before_the_restart_is_refused_a_second_time_and_one_no
 }
 
 #[tokio::test]
+async fn a_grant_issued_days_ago_waits_through_a_restart_and_is_taken_once() {
+    // §19.4 "Validity of a grant's delivery", §13.3, §12.9 (2.0, spec-gap 254)
+    let dir = Dir::new("grant");
+    let (alice, bob) = (keys(1, "Alice"), keys(2, "Bob"));
+    let first = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut b = first.bind(&bob).await;
+    let intro = b.introduction(&alice.identity);
+    let state = b.core.contacts();
+    drop(b); // known, then away
+    let mut a = first.bind(&alice).await;
+    let issued = now_s() - 2 * 86_400;
+    let asked = payload(&intro)["id"].as_str().unwrap().to_string();
+    let id = a.core.new_id(issued);
+    let (g, _) = a.core.grant_request(&asked, &bob.identity, id.clone(), vec!["dsip.invite".into()], issued + 86_400 * 365, None, issued).unwrap();
+    let g = g.expect("a grant");
+    let mut parts = g.split('.').map(String::from);
+    let mut next = || parts.next().unwrap();
+    let grant = Envelope { protected: next(), payload: next(), signature: next() }.frame();
+    assert_eq!(payload(&grant)["expires_at"], issued + 604_800);
+    a.send(&grant).await;
+    assert!(a.settled().await.is_empty(), "held, not refused");
+    first.kill().await;
+    // its id is kept until its `expires_at`
+    assert!(open(&dir).load().unwrap().seen.contains(&(id.clone(), issued + 604_800)));
+
+    let second = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut b = second.bind(&bob).await;
+    b.core.load_contacts(&state);
+    let frame = tokio::time::timeout(Duration::from_secs(10), b.conn.recv()).await.unwrap().unwrap().expect("open");
+    assert_eq!(payload(&frame)["id"], id);
+    b.core.inbound(&frame, now_s()).unwrap();
+    assert!(b.core.endpoint().contacts.grants_held.contains_key(&id), "the requester holds it");
+    second.kill().await;
+
+    let third = Process::start(Some(&dir.store()), RelayConfig::default());
+    let mut a = third.bind(&alice).await;
+    a.send(&grant).await;
+    let refused = a.next("refusal", |p| p["type"] == "error").await;
+    assert_eq!(refused["detail"], "duplicate-id", "{refused}");
+    third.kill().await;
+}
+
+#[tokio::test]
 async fn the_introduction_window_outlasts_a_restart() {
     let dir = Dir::new("intro");
     let cfg = || RelayConfig { intro_limit: 2, ..RelayConfig::default() };

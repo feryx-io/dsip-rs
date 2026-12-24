@@ -27,8 +27,14 @@ pub mod control;
 pub mod error;
 #[cfg(feature = "node")]
 pub mod node;
+#[cfg(all(test, feature = "node"))]
+mod overlay_tests;
+#[cfg(feature = "node")]
+mod puts;
 #[cfg(feature = "node")]
 pub mod store;
+#[cfg(feature = "node")]
+pub mod room;
 pub mod record;
 
 /// Kademlia protocol name for the DSIP hints overlay.

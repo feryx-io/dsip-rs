@@ -724,6 +724,7 @@ impl<S: Store> Messenger<S> {
         self.held_offline = false;
         self.reconnect_at = None;
         self.reconnect_ceiling = 1;
+        self.m.grants_reconnected(Self::now());
         let frames = self.m.rebind(Self::now());
         Box::pin(self.upload_trees(host)).await;
         for f in &frames {
@@ -1263,10 +1264,13 @@ impl<S: Store> Messenger<S> {
     /// Deposit `grant`, a signed grant this identity issued to `to` (a renewal, a changed share or card), at `to`'s
     /// mailbox. `true` once accepted. `false` when the mailbox could not be reached or could not store it
     /// (`mailbox.quota-exceeded`): it is kept with the device's state and deposited again on [`Messenger::tick`], with the
-    /// §13.2 backoff, until its `expires_at`; [`Output::GrantUndelivered`] says when that did not succeed. An error is
-    /// final: a grant that ended, or another refusal.
+    /// §13.2 backoff (up to an hour), until its `expires_at`, up to 7 days; [`Output::GrantUndelivered`] says when that did not succeed. An error is
+    /// final: a grant that ended, one to a blocked identity, or another refusal.
     ///
-    /// Spec: M§14.1, M§9.3, M§4.4 (2.0, spec-gap 241).
+    /// A grant kept is not sent any more once another that follows it is given here, once the host says it was withdrawn
+    /// ([`Messenger::withdraw_grant`], [`Messenger::withdraw_grants_to`]), or once its grantee is blocked.
+    ///
+    /// Spec: M§14.1, M§9.3, M§4.4 (2.0, spec-gap 241), core §19.4 "Validity of a grant's delivery" (spec-gap 254).
     pub async fn deposit_grant(&mut self, host: &impl Host<S>, to: &str, grant: &str) -> Result<bool> {
         if !self.m.queue_grant(to, grant, Self::now()) {
             return Err(Error::Refused("not a grant that can still be deposited".into()));
@@ -1281,6 +1285,20 @@ impl<S: Store> Messenger<S> {
         }
     }
 
+    /// The owner withdrew grant `id`: it is not deposited any more, if it was kept. Whether it was. The host says so for
+    /// each grant it revokes. Spec: core §19.4.
+    pub fn withdraw_grant(&mut self, host: &impl Host<S>, id: &str) -> Result<bool> {
+        let kept = self.m.withdraw_grant(id);
+        self.save(host).map(|()| kept)
+    }
+
+    /// The owner withdrew every grant to `identity`: none kept is deposited any more. How many there were.
+    /// Spec: core §19.4.
+    pub fn withdraw_grants_to(&mut self, host: &impl Host<S>, identity: &str) -> Result<usize> {
+        let kept = self.m.withdraw_grants_to(identity);
+        self.save(host).map(|()| kept)
+    }
+
     /// One deposit of a queued grant, and what its answer made of it.
     async fn try_grant(&mut self, to: &str, grant: &str) -> Delivery {
         let answer = self.first_contact_answer(to, "grant", grant).await; // no mailbox found, or no answer: kept
@@ -1290,7 +1308,7 @@ impl<S: Store> Messenger<S> {
     /// Deposit the queued grants that are due again, and say which will not be delivered.
     async fn retry_grants(&mut self, host: &mut impl Host<S>) {
         let mut over: Vec<(String, String, String)> = self.m.grants_undelivered(Self::now()).into_iter()
-            .map(|g| (g.to, g.grant, "its mailbox did not take it before it expired".to_string())).collect();
+            .map(|g| (g.to, g.grant, "not taken before it expired, or before newer ones needed its place".to_string())).collect();
         let due = self.m.grants_due(Self::now());
         if over.is_empty() && due.is_empty() {
             return;

@@ -1992,6 +1992,10 @@ impl Core {
                 ttl = 604_800;
             }
             "grant" => {
+                // §19.4 "Validity of a grant's delivery" (2.0, spec-gap 254): the grantee may be offline for days, so as
+                // long as an introduction, but not past what the grant permits
+                // Impl: a grant that permits nothing any more still has an `expires_at` after its `issued_at`
+                ttl = (p["valid_until"].as_i64().unwrap_or(i64::MAX).saturating_sub(now)).clamp(1, dsip_core::GRANT_MAX_VALIDITY_S);
                 // P§12.3: the engine names the keys by id; they are sealed to the grantee identity's key agreement key
                 // Impl (spec-gap 162): without our secret or the grantee's key the grant goes without them
                 if let Some(kids) = p.as_object_mut().and_then(|o| o.remove("presence_keys")) {
