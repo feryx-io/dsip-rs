@@ -139,11 +139,14 @@ pub struct PresenceSealing {
 pub const RESOLVE_WAIT_S: i64 = 10;
 /// Seconds after a failed fetch before the core asks for the same DID again.
 pub const RESOLVE_RETRY_S: i64 = 60;
-/// Frames held at once, and DIDs asked for at once. A frame is held before its signature can be checked, so any
-/// sender can cause a fetch (§8.4); past these bounds a frame is verified at once, as without on-demand resolution.
+/// Frames held at once, and DIDs asked for at once. A frame is held before the delegation it carries can be checked, so
+/// a sender can cause a fetch (§8.4); past these bounds a frame is verified at once, as without on-demand resolution.
 pub const RESOLVE_MAX_HELD: usize = 64;
 /// See [`RESOLVE_MAX_HELD`].
 pub const RESOLVE_MAX_PENDING: usize = 16;
+/// Documents fetched on demand that are held at once: at the bound the one fetched first gives way, and is asked for again
+/// when a frame needs it. Documents the host gave are not counted. Failures remembered are bounded by the same number.
+pub const RESOLVE_MAX_DOCUMENTS: usize = 512;
 /// How many of our own `subscribe` ids the core remembers to recognise their refusals (§9.3).
 /// Impl: a host renews each watch with a fresh `subscribe` (a renewal replaces, §9.3), so only recent ids matter.
 const SUBSCRIPTIONS_KEPT: usize = 64;
@@ -508,6 +511,8 @@ pub struct Core {
     resolving: std::collections::HashSet<String>,
     /// DIDs whose fetch failed, until when the core does not ask again.
     failed: HashMap<String, i64>,
+    /// The DIDs whose documents were fetched, in the order they came ([`RESOLVE_MAX_DOCUMENTS`]).
+    fetched: std::collections::VecDeque<String>,
     /// The clock the engine's grant id mint reads: the `now` of the call being handled.
     clock: Arc<AtomicI64>,
     /// Presence keys held, grantor identity → `kid` → key, for the epochs the engine keeps (P§12.4).
@@ -611,6 +616,7 @@ impl Core {
             held: vec![],
             resolving: Default::default(),
             failed: HashMap::new(),
+            fetched: Default::default(),
             clock,
             held_keys: BTreeMap::new(),
             authority: None,
@@ -1133,7 +1139,7 @@ impl Core {
         for h in late {
             for did in &h.dids {
                 if self.resolving.remove(did) {
-                    self.failed.insert(did.clone(), now + RESOLVE_RETRY_S);
+                    self.resolve_failed(did, now);
                 }
             }
             out.extend(self.verify_inbound(&h.frame, now, false)?);
@@ -1150,6 +1156,42 @@ impl Core {
         }
     }
 
+    /// `did` is not asked for again within [`RESOLVE_RETRY_S`].
+    fn resolve_failed(&mut self, did: &str, now: i64) {
+        if self.failed.len() >= RESOLVE_MAX_DOCUMENTS {
+            self.failed.retain(|_, until| *until > now);
+            if self.failed.len() >= RESOLVE_MAX_DOCUMENTS {
+                if let Some(first) = self.failed.iter().min_by_key(|(_, until)| **until).map(|(d, _)| d.clone()) {
+                    self.failed.remove(&first);
+                }
+            }
+        }
+        self.failed.insert(did.to_string(), now + RESOLVE_RETRY_S);
+    }
+
+    /// The documents to ask the host for before `frame` is verified; none when they could not change what comes of it.
+    ///
+    /// Spec: §8.1, §8.4 (a fetch tells the host of the document where this endpoint is), §10.2, §19.4.
+    /// Impl: beyond what [`dsip_core::did::missing_web_dids`] asks, a frame must be addressed to this endpoint and not have
+    /// expired. An `invite` is refused `policy.first-contact-required` whether or not its caller's document is held, unless the
+    /// identity it claims is one this endpoint admits, so nothing is fetched for one it does not. An `introduction` is
+    /// how such an identity makes itself known: its document is fetched, whoever it is.
+    fn documents_wanted(&self, frame: &str, now: i64) -> Vec<String> {
+        let Ok(env) = Envelope::from_frame(frame) else { return vec![] };
+        let Some(p) = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return vec![] };
+        let elsewhere = p["to"].as_str().is_some_and(|to| to != self.keys.identity && to != self.keys.device.did());
+        if elsewhere || p["expires_at"].as_i64().is_some_and(|at| at <= now) {
+            return vec![];
+        }
+        let mut dids = dsip_core::did::missing_web_dids(frame, &self.resolver);
+        dids.retain(|d| self.failed.get(d).is_none_or(|until| now >= *until));
+        if p["type"] == "invite" && self.cfg.first_contact_required {
+            let contacts = &self.ep.contacts;
+            dids.retain(|d| contacts.allow.contains(d) || contacts.admits(d, now));
+        }
+        dids
+    }
+
     /// The outcome of a [`CoreEvent::Resolve`]: the document is held from now on (§8.1), and every frame that was
     /// waiting only for documents now held or failed is verified again.
     pub fn resolved(&mut self, did: &str, result: std::result::Result<dsip_core::did::DidDocument, dsip_core::did::ResolveError>, now: i64) -> Result<Vec<CoreEvent>> {
@@ -1158,10 +1200,15 @@ impl Core {
             Ok(doc) if doc.id == did => {
                 self.failed.remove(did);
                 self.resolver.insert(doc);
+                self.fetched.retain(|d| d != did);
+                self.fetched.push_back(did.to_string());
+                if self.fetched.len() > RESOLVE_MAX_DOCUMENTS {
+                    if let Some(first) = self.fetched.pop_front() {
+                        self.resolver.remove(&first);
+                    }
+                }
             }
-            _ => {
-                self.failed.insert(did.to_string(), now + RESOLVE_RETRY_S);
-            }
+            _ => self.resolve_failed(did, now),
         }
         let mut out = self.tick(now)?;
         let (ready, waiting): (Vec<Held>, Vec<Held>) =
@@ -1702,10 +1749,7 @@ impl Core {
         // it is verified with the documents it names. Without them a did:web signer fails `kid-unresolvable`, and a
         // did:web delegation is not learned (the frame then counts as from the bare device).
         if may_hold && self.cfg.resolve_on_demand {
-            let dids: Vec<String> = dsip_core::did::missing_web_dids(frame, &self.resolver)
-                .into_iter()
-                .filter(|d| self.failed.get(d).is_none_or(|until| now >= *until))
-                .collect();
+            let dids = self.documents_wanted(frame, now);
             let new = dids.iter().filter(|d| !self.resolving.contains(*d)).count();
             if !dids.is_empty() && self.held.len() < RESOLVE_MAX_HELD && self.resolving.len() + new <= RESOLVE_MAX_PENDING {
                 for did in &dids {

@@ -1614,6 +1614,7 @@ dependencies = [
  "dsip-session",
  "dsip-transport",
  "dsip-wake",
+ "hyper-util",
  "rand 0.8.7",
  "redb",
  "reqwest",

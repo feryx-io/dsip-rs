@@ -184,6 +184,10 @@ impl Apns {
 impl Provider for Apns {
     fn push<'a>(&'a self, h: &'a Handle, forward: &'a Value) -> PushFuture<'a> {
         Box::pin(async move {
+            // Impl: a device token is hex, and part of the request's path; one that is not is no token APNs issued
+            if h.token.is_empty() || !h.token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Outcome::Unregistered;
+            }
             let Some(bearer) = self.bearer(dsip_transport::now_s()) else { return Outcome::Failed("signing the APNs token".into()) };
             let (url, headers, body) = self.request(h, forward);
             let mut req = self.http.post(&url).bearer_auth(bearer).json(&body);
@@ -287,6 +291,14 @@ impl Fcm {
     }
 }
 
+/// Whether FCM's error says the token is no token of the app: `UNREGISTERED` (W§5.3), or, Impl, that `message.token` is not a
+/// valid one, which no later wake changes.
+fn token_unknown(v: &Value) -> bool {
+    v["error"]["details"].as_array().into_iter().flatten().any(|d| {
+        d["errorCode"] == "UNREGISTERED" || d["fieldViolations"].as_array().into_iter().flatten().any(|f| f["field"] == "message.token")
+    })
+}
+
 impl Provider for Fcm {
     fn push<'a>(&'a self, h: &'a Handle, forward: &'a Value) -> PushFuture<'a> {
         Box::pin(async move {
@@ -301,8 +313,7 @@ impl Provider for Fcm {
                 Ok(r) => {
                     let status = r.status();
                     let v: Value = r.json().await.unwrap_or_default();
-                    let unregistered = v["error"]["details"].as_array().into_iter().flatten().any(|d| d["errorCode"] == "UNREGISTERED");
-                    if unregistered || status == reqwest::StatusCode::NOT_FOUND {
+                    if token_unknown(&v) || status == reqwest::StatusCode::NOT_FOUND {
                         Outcome::Unregistered
                     } else {
                         Outcome::Failed(format!("FCM {status} {}", v["error"]["status"].as_str().unwrap_or("")))
@@ -385,5 +396,19 @@ mod tests {
         assert_eq!(claims["exp"], 1_790_003_600);
         let public = ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, ring::signature::KeyPair::public_key(&f.key).as_ref().to_vec());
         public.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &dsip_core::b64::decode(parts[2]).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_that_is_none_of_the_providers_is_unknown() {
+        let (a, _) = apns();
+        let h = |token: &str| Handle { key: "k".into(), provider: "apns".into(), app: "org.dsip.app".into(), token: token.into(), environment: None };
+        for token in ["", "../x", "ab12?x=1", "xyz"] {
+            assert!(matches!(a.push(&h(token), &forward("message", "message")).await, Outcome::Unregistered), "{token}");
+        }
+        let error = |detail: Value| json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "details": [detail]}});
+        assert!(token_unknown(&error(json!({"errorCode": "UNREGISTERED"}))));
+        assert!(token_unknown(&error(json!({"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [{"field": "message.token", "description": "Invalid registration token"}]}))));
+        assert!(!token_unknown(&error(json!({"fieldViolations": [{"field": "message.android.ttl"}]}))));
+        assert!(!token_unknown(&json!({"error": {"code": 503, "status": "UNAVAILABLE"}})));
     }
 }

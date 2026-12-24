@@ -26,6 +26,8 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 axum.workspace = true
+# the connections under axum's router, whose own `serve` has no bound on how long a request takes
+hyper-util.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 rand.workspace = true
