@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use dsip_core::keys::KeyPair;
+use dsip_relay::limits::{ConnectionLimits, RateLimits};
 use dsip_relay::store::QueueStore;
 use dsip_relay::{www, RelayConfig, RelayServer};
 use dsip_transport::logging::LogTo;
@@ -73,6 +74,40 @@ struct Args {
     /// Beyond it new envelopes for offline recipients are refused `transport.routing-refused` (§13.3).
     #[arg(long, default_value_t = 67_108_864)]
     queue_budget_bytes: usize,
+    /// How much of --queue-budget-bytes may be from one sender identity (and of what is held for attempts under way and
+    /// for publications, which may each take as much again): past it that sender is refused and others are not. Unset:
+    /// an eighth of the budget, at least 1 MiB. 0: no such bound.
+    #[arg(long)]
+    queue_sender_bytes: Option<usize>,
+    /// Bytes that may wait to be written to one bound device: past them its connection is closed, and what comes for the
+    /// device is held as for any that is offline. What a device gets from the queue when it binds does not count. 0: no
+    /// bound.
+    #[arg(long, default_value_t = RelayConfig::default().send_queue_bytes)]
+    send_queue_bytes: usize,
+    /// Envelopes a minute one device may send (§13.2), a minute's worth at once; advertised in the relay's `hello`.
+    /// Past it each is refused `transport.rate-limited`, and a device that goes on far beyond it is closed. 0: no limit.
+    #[arg(long, default_value_t = RateLimits::default().envelopes_per_minute)]
+    envelopes_per_minute: u32,
+    /// Invites a minute one device may send, likewise. A gateway is one device: raise it for a busy one. 0: no limit.
+    #[arg(long, default_value_t = RateLimits::default().invites_per_minute)]
+    invites_per_minute: u32,
+    /// How many devices' worth of both limits the devices of one identity may send together. 0: no such limit.
+    #[arg(long, default_value_t = RateLimits::default().identity_factor)]
+    identity_rate_factor: u32,
+    /// Connections open at once, of any kind. Keep it below the process's limit on open files. 0: no limit.
+    #[arg(long, default_value_t = ConnectionLimits::default().total)]
+    max_connections: usize,
+    /// Connections from one address (IPv4, or IPv6 /64) that have bound no device: in the TLS handshake, before their
+    /// `hello`, or asking for a file. Loopback, private, shared (100.64.0.0/10) and link-local addresses are not
+    /// counted one by one: a proxy may be behind them. 0: no limit.
+    #[arg(long, default_value_t = ConnectionLimits::default().unbound_per_address)]
+    max_unbound_per_address: usize,
+    /// Bound connections from one address, likewise. Many people share the address of a carrier's NAT. 0: no limit.
+    #[arg(long, default_value_t = ConnectionLimits::default().bound_per_address)]
+    max_bound_per_address: usize,
+    /// Devices bound at once for one identity. 0: no limit.
+    #[arg(long, default_value_t = ConnectionLimits::default().devices_per_identity)]
+    max_devices_per_identity: usize,
     /// Serve only these identities (repeatable): a *private* relay (§13.6). Any verified device may still bind, so
     /// outside parties can reach the served identities, but only traffic to or from a served identity is routed,
     /// envelopes are held only for served identities, and only they may publish here. Unset: an *open* relay that
@@ -246,6 +281,19 @@ async fn main() -> Result<ExitCode> {
         presence_public: args.presence_public.clone(),
         inbox_cap: args.inbox_cap,
         queue_budget_bytes: args.queue_budget_bytes,
+        queue_sender_bytes: args.queue_sender_bytes,
+        send_queue_bytes: args.send_queue_bytes,
+        rates: RateLimits {
+            envelopes_per_minute: args.envelopes_per_minute,
+            invites_per_minute: args.invites_per_minute,
+            identity_factor: args.identity_rate_factor,
+        },
+        connections: ConnectionLimits {
+            total: args.max_connections,
+            unbound_per_address: args.max_unbound_per_address,
+            bound_per_address: args.max_bound_per_address,
+            devices_per_identity: args.max_devices_per_identity,
+        },
         served,
         offline_retention: args.offline_retention,
         did_web: dsip_transport::resolver::web_documents(!args.no_fetch_did_web, args.did_web_ttl, args.did_web_ca.as_deref())?,
