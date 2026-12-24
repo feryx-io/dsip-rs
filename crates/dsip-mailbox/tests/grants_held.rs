@@ -638,7 +638,7 @@ async fn a_contacts_grant_refused_at_the_quota_is_delivered_when_there_is_room()
     }
     assert_eq!(host.granted, 2);
     assert!(bobs.engine().grants_due(now_s() as f64 + 20.0).is_empty(), "accepted once, not deposited again");
-    assert_eq!(said.delivered, [me.clone()], "said of the one that was kept, for the engine that issued it (spec-gap 236)");
+    assert_eq!(said.delivered, std::slice::from_ref(&me), "said of the one that was kept, for the engine that issued it (spec-gap 236)");
     assert!(host.refused.is_empty() && said.refused.is_empty(), "{:?} {:?}", host.refused, said.refused);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
