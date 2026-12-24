@@ -1989,7 +1989,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         };
         st.bound_as.insert(device.clone(), identity.clone());
         if let Some(w) = st.wakes.as_mut() {
-            w.delegation(&device, until); // W§4.3: a registration follows the delegation presented now
+            w.delegation(&device, &identity, until); // W§4.3: a registration follows the delegation presented now
         }
         // A device may hold a second, short-lived connection beside its binding (a KeyPackage fetch at its own mailbox):
         // that connection gets its replies on itself and changes nothing about the binding, its live push included.
@@ -2624,7 +2624,7 @@ fn dispatch(
                 None => st.hello_until.remove(&device),
             };
             if let Some(w) = st.wakes.as_mut() {
-                w.delegation(&device, inb.verified.link_until); // §7.4, W§4.3
+                w.delegation(&device, bound_identity, inb.verified.link_until); // §7.4, W§4.3
             }
             if st.serves(bound_identity) {
                 st.enrolment.hello(bound_identity);

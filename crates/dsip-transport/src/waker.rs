@@ -357,13 +357,15 @@ impl Wakes {
         self.act(emits, key, now);
     }
 
-    /// `device` said `hello` under a delegation that ends at `until` (`None`: it acts for itself): the registration it
-    /// holds, if any, now lasts as long as that delegation, and no longer than its own `expires_at`.
+    /// `device` said `hello` for `identity` under a delegation that ends at `until` (`None`: it acts for itself): the
+    /// registration it holds for that identity, if any, now lasts as long as that delegation, and no longer than its own
+    /// `expires_at`. One it made for another identity keeps the end it had.
     ///
     /// Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234: a device renews by
-    /// sending `hello` again with its new delegation); W§4.3.
-    pub fn delegation(&mut self, device: &str, until: Option<i64>) {
-        if let Some(r) = self.records.get_mut(device).filter(|r| r.delegation_until != until) {
+    /// sending `hello` again with its new delegation); W§4.3; §13.2 (2.0, spec-gap 250: a device may bind for another
+    /// identity).
+    pub fn delegation(&mut self, device: &str, identity: &str, until: Option<i64>) {
+        if let Some(r) = self.records.get_mut(device).filter(|r| r.identity == identity && r.delegation_until != until) {
             r.delegation_until = until;
             self.persist();
         }
@@ -528,7 +530,9 @@ mod tests {
         let (waker, d) = (key.did(), device.did());
         let mut w = wakes(None, now);
         w.register(&register(&device, &waker, now), &d, "did:web:alice.example", &waker, Some(now + 100), now).unwrap();
-        w.delegation(&d, Some(now + 5_000));
+        w.delegation(&d, "did:web:alice.example", Some(now + 5_000));
+        // §13.2 (spec-gap 250): it binds for another identity, whose delegation is not the one the registration was made under
+        w.delegation(&d, "did:web:carol.example", Some(now + 9_000));
         w.settle(now + 100, &key);
         assert_eq!(w.registrations(), vec![d.clone()]);
         w.settle(now + 5_000, &key);

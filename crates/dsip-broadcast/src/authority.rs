@@ -322,8 +322,11 @@ pub struct Authority {
     last_bound: BTreeMap<String, i64>,
     /// (subject, device, audience) → the device's current record for that audience (P§3, P§6).
     records: BTreeMap<RecordKey, PresenceRecord>,
-    /// device → when its records are dropped, after an unbind (P§3).
-    grace_until: BTreeMap<String, i64>,
+    /// bound device → the identity it is bound for: one (§13.2; 2.0, spec-gap 250).
+    bound_for: BTreeMap<String, String>,
+    /// (subject, device) → when the device's records for that subject are dropped, after an unbind (P§3; per identity
+    /// and device: 2.0, spec-gap 250).
+    grace_until: BTreeMap<(String, String), i64>,
     /// (device, audience) → when its last record was accepted (P§8, per audience P§6).
     last_accepted: HashMap<(String, String), i64>,
     /// (granting identity, grant id) → the grant's `valid_until`, until which the revocation is kept (P§7).
@@ -354,6 +357,7 @@ impl Authority {
             bound: BTreeMap::new(),
             last_bound: BTreeMap::new(),
             records: BTreeMap::new(),
+            bound_for: BTreeMap::new(),
             grace_until: BTreeMap::new(),
             last_accepted: HashMap::new(),
             revoked: HashMap::new(),
@@ -378,7 +382,9 @@ impl Authority {
         a
     }
 
-    /// Record that `device` acts for `identity`. It does not make `identity` a target this authority has seen: a
+    /// Record that `device` acts for `identity`: what it sends is that identity's. A host says so before it gives a message
+    /// ([`Authority::recv_value`]); a [`Binding`] does not (spec-gap 250: a device may send for one identity while it is
+    /// bound for another). It does not make `identity` a target this authority has seen: a
     /// binding does (§9.3; 2.0, spec-gap 249).
     pub fn learn_identity(&mut self, device: &str, identity: &str) {
         self.identities.insert(device.into(), identity.into());
@@ -408,10 +414,10 @@ impl Authority {
         }
     }
 
-    /// Every record of `device` changed: its grace began or ended.
-    fn touch_records(&mut self, device: &str) {
+    /// Every record `device` has for `subject` changed: its grace began or ended.
+    fn touch_records(&mut self, subject: &str, device: &str) {
         if let Some(t) = &mut self.touched {
-            t.extend(self.records.keys().filter(|(_, d, _)| d == device).map(|(s, d, a)| KeptKey::Record(s.clone(), d.clone(), a.clone())));
+            t.extend(self.records.keys().filter(|(s, d, _)| s == subject && d == device).map(|(s, d, a)| KeptKey::Record(s.clone(), d.clone(), a.clone())));
         }
     }
 
@@ -443,7 +449,7 @@ impl Authority {
             }
             KeptKey::Record(subject, device, audience) => {
                 let record = self.records.get(&(subject.clone(), device.clone(), audience.clone()))?.clone();
-                Kept::Record { subject: subject.clone(), record, grace_until: self.grace_until.get(device).copied() }
+                Kept::Record { subject: subject.clone(), record, grace_until: self.grace_until.get(&(subject.clone(), device.clone())).copied() }
             }
             KeptKey::Publication(stream) => Kept::Publication { stream: stream.clone(), publication: self.publications.get(stream)?.clone() },
         })
@@ -466,7 +472,7 @@ impl Authority {
                 }
                 Kept::Record { subject, record, grace_until } => {
                     if let Some(g) = grace_until {
-                        self.grace_until.insert(record.device.clone(), g);
+                        self.grace_until.insert((subject.clone(), record.device.clone()), g);
                     }
                     self.records.insert((subject, record.device.clone(), record.audience.clone().unwrap_or_default()), record);
                 }
@@ -500,26 +506,42 @@ impl Authority {
         self.bound.get(identity).is_some_and(|d| !d.is_empty())
     }
 
-    /// `device`'s binding for `identity` ended: with the identity's last, its retention window begins (§13.3).
+    /// `device`'s binding for `identity` ended: with the identity's last, its retention window begins (§13.3). The grace
+    /// of the records it holds for that identity begins, and the subscriptions whose body this changes are notified.
+    ///
+    /// Spec: P§3, P§6 (a binding change notifies only the subscriptions whose body it changes); §13.2 (2.0, spec-gap
+    /// 250) — for a device bound for another identity now, nothing: that binding ended when the newer one began. One with
+    /// no binding at all begins the grace, and no window.
     fn end_binding(&mut self, device: &str, identity: &str) {
-        let Some(devices) = self.bound.get_mut(identity) else { return };
-        if devices.remove(device) && devices.is_empty() {
-            self.bound.remove(identity);
-            self.last_bound.insert(identity.to_string(), self.now);
+        match self.bound_for.get(device) {
+            Some(i) if i != identity => return,
+            Some(_) => {
+                self.bound_for.remove(device);
+                let devices = self.bound.entry(identity.to_string()).or_default();
+                devices.remove(device);
+                if devices.is_empty() {
+                    self.bound.remove(identity);
+                    self.last_bound.insert(identity.to_string(), self.now);
+                }
+            }
+            None => {}
         }
+        self.start_grace(identity, device);
+        self.presence_changed(identity);
     }
 
     /// P§3: `device` unbound, or the authority restarted. Its records outlive the binding by T-Presence-Grace, from the
     /// first unbind; 0 drops them now.
     fn start_grace(&mut self, subject: &str, device: &str) {
-        if !self.holds_record(subject, device) || self.grace_until.contains_key(device) {
+        let key = (subject.to_string(), device.to_string());
+        if !self.holds_record(subject, device) || self.grace_until.contains_key(&key) {
             return;
         }
         if self.presence_grace == 0 {
             self.drop_device(subject, device);
         } else {
-            self.grace_until.insert(device.to_string(), self.now + self.presence_grace);
-            self.touch_records(device);
+            self.grace_until.insert(key, self.now + self.presence_grace);
+            self.touch_records(subject, device);
         }
     }
 
@@ -546,25 +568,27 @@ impl Authority {
             }
             AuthorityEvent::Local(LocalPolicy::IssueCapability { token, target }) => self.issue_capability(token, target),
             AuthorityEvent::Relay(Binding::Bind { device, identity }) => {
-                self.learn_identity(device, identity);
+                // §13.2 (2.0, spec-gap 250): a newer binding for another identity ends the older one, its notifies first
+                if let Some(was) = self.bound_for.get(device).filter(|was| *was != identity).cloned() {
+                    self.end_binding(device, &was);
+                }
+                self.bound_for.insert(device.clone(), identity.clone());
                 self.bound.entry(identity.clone()).or_default().insert(device.clone());
                 self.last_bound.remove(identity);
-                if self.grace_until.remove(device).is_some() {
-                    self.touch_records(device); // P§3: back within the grace, the record stays
+                if self.grace_until.remove(&(identity.clone(), device.clone())).is_some() {
+                    self.touch_records(identity, device); // P§3: back within the grace, the record stays
                 }
                 self.presence_changed(identity);
             }
             AuthorityEvent::Relay(Binding::Unbind { device, identity }) => {
                 self.end_binding(device, identity);
-                self.start_grace(identity, device);
-                // P§3, P§6: a binding change notifies only the subscriptions whose body it changes
-                self.presence_changed(identity);
             }
             AuthorityEvent::Restart { .. } => {
                 // §12.9 (2.0, spec-gap 235): subscriptions and bindings end with the process, silently; what the
                 // authority holds to refuse, and what it answers from, is kept. For a device's records it is an unbind,
                 // and for a target bound now the window it stays seen runs from here (§9.3; 2.0, spec-gap 249)
                 self.subscriptions.clear();
+                self.bound_for.clear();
                 for (identity, devices) in std::mem::take(&mut self.bound) {
                     for device in devices {
                         self.start_grace(&identity, &device);
@@ -739,9 +763,9 @@ impl Authority {
 
     /// P§3: a device whose grace ran out loses every record, and their seqs are forgotten.
     fn drop_device(&mut self, subject: &str, device: &str) {
-        self.touch_records(device);
+        self.touch_records(subject, device);
         self.records.retain(|(s, d, _), _| !(s == subject && d == device));
-        self.grace_until.remove(device);
+        self.grace_until.remove(&(subject.to_string(), device.to_string()));
     }
 
     /// P§3, P§6: over the records `sub` sees, the assertion for the subject's bound devices that hold none of them, and
@@ -1025,11 +1049,11 @@ impl Authority {
         // P§3: records past expires_at, and every record of a device whose grace ran out, are dropped; one notify per
         // subscription whose body changed, subjects in order
         let mut changed = BTreeSet::new();
-        let graced: Vec<String> = self.grace_until.iter().filter(|(_, g)| **g <= self.now).map(|(d, _)| d.clone()).collect();
+        let graced: BTreeSet<(String, String)> = self.grace_until.iter().filter(|(_, g)| **g <= self.now).map(|(k, _)| k.clone()).collect();
         let now = self.now;
         let touched = &mut self.touched;
         self.records.retain(|(subject, device, audience), r| {
-            let keep = r.expires_at > now && !graced.contains(device);
+            let keep = r.expires_at > now && !graced.contains(&(subject.clone(), device.clone()));
             if !keep {
                 if let Some(t) = touched.as_mut() {
                     t.insert(KeptKey::Record(subject.clone(), device.clone(), audience.clone()));
@@ -1057,7 +1081,7 @@ impl Authority {
                 (None, Some(kid)) => snap["kid"] = json!(kid),
                 (None, None) => {}
             }
-            if let Some(g) = self.grace_until.get(device) {
+            if let Some(g) = self.grace_until.get(&(subject.clone(), device.clone())) {
                 snap["grace_until"] = json!(g);
             }
             let key = if audience.is_empty() { device.clone() } else { format!("{device}/{audience}") };

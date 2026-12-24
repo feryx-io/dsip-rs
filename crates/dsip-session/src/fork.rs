@@ -556,6 +556,11 @@ impl Relay {
                 self.attempts.insert(session.clone(), att);
             }
             RelayAction::Bind { device, identity, until } => {
+                // §13.2 (2.0, spec-gap 250): a device has one binding; a newer one for another identity ends it, as its
+                // unbind now would. It stays a leg of the attempts it was forked to (§12.7)
+                if let Some(was) = self.devices.get(device).filter(|was| *was != identity).cloned() {
+                    self.unbind(device, &was);
+                }
                 self.bindings.entry(identity.clone()).or_default().insert(device.clone());
                 self.devices.insert(device.clone(), identity.clone());
                 // §13.2: a `hello` replaces the prior binding, and with it the end the prior delegation gave it
@@ -604,9 +609,11 @@ impl Relay {
         }
     }
 
+    /// Spec: §13.2 (2.0, spec-gap 250) — nothing happens for an identity `device` is not bound for: that binding ended
+    /// when a newer one replaced it, and it is the older connection that closes now.
     fn unbind(&mut self, device: &str, identity: &str) {
-        if let Some(set) = self.bindings.get_mut(identity) {
-            set.remove(device);
+        if !self.bindings.get_mut(identity).is_some_and(|b| b.remove(device)) {
+            return;
         }
         self.until.remove(device); // the end goes with the binding
         self.last_bound.insert(device.to_string(), self.now);

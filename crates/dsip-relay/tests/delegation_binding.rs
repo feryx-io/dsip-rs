@@ -3,8 +3,9 @@
 //! longer, stays bound.
 //!
 //! Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234); §13.2 (the relay routes
-//! for an identity until the delegation ends; a `hello` on an established connection replaces the prior binding).
-//! Impl (DSIP spec-gap 234): a `hello` on a bound connection is taken for the same device and identity only.
+//! for an identity until the delegation ends; a `hello` on an established connection replaces the prior binding), and
+//! "Connection model" (2.0, spec-gap 250): a device has one binding at a relay, its newest, whatever the identity.
+//! Impl (DSIP spec-gap 234): a `hello` on a bound connection is taken for the same device only.
 
 use std::time::Duration;
 
@@ -129,22 +130,87 @@ async fn a_hello_said_again_replaces_the_binding_and_its_end() {
 }
 
 #[tokio::test]
-async fn a_hello_said_again_is_for_the_same_device_and_identity() {
+async fn a_hello_said_again_is_for_the_same_device() {
     let relay = relay();
     let mut ws = bind(&relay, 4, 3).await;
-    // the device of identity 4 holds a delegation of identity 5 too, and says hello for that one: refused, and the
-    // binding it has stays, with the end it had
-    let other = {
-        let now = now_s();
-        let (controller, device) = (controller(5), device_key(4));
-        let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 3_600, &["dsip.signaling"], None);
-        sign(&payload, &controller, &controller.kid())
-    };
-    let (id, frame) = hello(4, &controller(5).did(), &other);
+    // another device's hello: refused, and the binding stays, with the end it had
+    let (id, frame) = hello(5, &controller(5).did(), &delegation(5, 3_600));
     ws.send(WsMessage::Text(frame.into())).await.unwrap();
     let answer = next(&mut ws, Duration::from_secs(10)).await.expect("an answer");
     assert_eq!((answer["type"].as_str(), answer["reason"].as_str(), answer["in_reply_to"].as_str()), (Some("error"), Some("transport.hello-rejected"), Some(id.as_str())));
     assert_eq!(next(&mut ws, Duration::from_secs(8)).await, Err("closed"), "the refused hello moved the binding's end");
+}
+
+/// The delegation the identity of `seed` issues the device of `device`, for an hour.
+fn delegation_of(seed: u8, device: u8) -> Envelope {
+    let (now, controller) = (now_s(), controller(seed));
+    let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device_key(device).did(), now - 60, now + 3_600, &["dsip.signaling"], None);
+    sign(&payload, &controller, &controller.kid())
+}
+
+/// An `error` about a session from the device of `seed` to `to`, the smallest message a relay routes: its id, once sent.
+async fn note(ws: &mut Ws, seed: u8, to: &str) -> Value {
+    let (now, device) = (now_s(), device_key(seed));
+    let id = Ulid::generate().to_string();
+    let p = json!({"dsip": version_block(&Supported::all_known(), &[]), "type": "error", "id": id, "from": device.did(), "to": to,
+                   "session": Ulid::generate().as_str(), "reason": "session.unknown", "issued_at": now, "expires_at": now + 300});
+    let frame = sign_bytes(&serde_json::to_vec(&p).unwrap(), &device, &device.kid(), vec![delegation(seed, 3_600)]).frame();
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+    json!(id)
+}
+
+const SOON: Duration = Duration::from_secs(10);
+const A_WHILE: Duration = Duration::from_millis(500);
+
+#[tokio::test]
+async fn a_newer_connection_for_another_identity_replaces_the_older_one() {
+    let relay = relay();
+    let (four, five) = (controller(4).did(), controller(5).did());
+    let mut alice = bind(&relay, 7, 3_600).await;
+    let mut old = bind(&relay, 4, 3_600).await;
+    // the same device binds for identity 5, on another connection
+    let mut new = connect(&relay).await;
+    let (_, frame) = hello(4, &five, &delegation_of(5, 4));
+    new.send(WsMessage::Text(frame.into())).await.unwrap();
+    assert_eq!(next(&mut new, SOON).await.unwrap()["type"], "hello");
+    assert_eq!(next(&mut old, SOON).await.unwrap()["reason"], "transport.replaced");
+    assert_eq!(next(&mut old, SOON).await, Err("closed"));
+
+    // identity 4 has no device here now: what comes for it is refused as for any recipient that is away (this relay has
+    // no store), and does not reach the device on its new connection
+    let id = note(&mut alice, 7, &four).await;
+    let refused = next(&mut alice, SOON).await.unwrap();
+    assert_eq!((&refused["in_reply_to"], refused["type"].as_str()), (&id, Some("error")), "{refused}");
+    // the old connection has closed since, and the new binding stands
+    for to in [&five, &device_key(4).did()] {
+        let id = note(&mut alice, 7, to).await;
+        assert_eq!(next(&mut new, SOON).await.unwrap()["id"], id);
+    }
+    assert_eq!(next(&mut new, A_WHILE).await, Err("nothing"));
+}
+
+#[tokio::test]
+async fn a_hello_said_again_for_another_identity_moves_the_binding() {
+    let relay = relay();
+    let (four, five) = (controller(4).did(), controller(5).did());
+    let mut alice = bind(&relay, 7, 3_600).await;
+    let mut ws = bind(&relay, 4, 3).await;
+    let (id, frame) = hello(4, &five, &delegation_of(5, 4));
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+    let answer = next(&mut ws, SOON).await.expect("an answer");
+    assert_eq!((answer["type"].as_str(), answer["in_reply_to"].as_str()), (Some("hello"), Some(id.as_str())));
+
+    let id = note(&mut alice, 7, &four).await;
+    assert_eq!(next(&mut alice, SOON).await.unwrap()["in_reply_to"], id, "refused: identity 4 is away");
+    let id = note(&mut alice, 7, &five).await;
+    assert_eq!(next(&mut ws, SOON).await.unwrap()["id"], id);
+    // it lasts as long as the delegation of identity 5, not as that of identity 4 did
+    assert_eq!(next(&mut ws, Duration::from_secs(6)).await, Err("nothing"));
+    // and the connection's end ends it
+    drop(ws);
+    tokio::time::sleep(A_WHILE).await;
+    let id = note(&mut alice, 7, &five).await;
+    assert_eq!(next(&mut alice, SOON).await.unwrap()["in_reply_to"], id);
 }
 
 #[tokio::test]

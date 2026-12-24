@@ -884,34 +884,69 @@ impl State {
     /// `hello` like the first. This is how a device renews before its old delegation ends.
     ///
     /// Spec: §13.2 (a `hello` on an established connection replaces the prior binding), §7.4 (2.0, spec-gap 234).
-    /// Impl (DSIP spec-gap 234): the connection stays the same device's for the same identity. A `hello` that
-    /// verifies for another device or another identity is refused `transport.hello-rejected` and the binding stays
-    /// as it was: §13.2 does not say that a connection may change whom it is bound for, and every table here (the
-    /// device's queue, its legs, its presence) is keyed by the device that bound.
-    fn hello_again(&mut self, device: &str, identity: &str, inb: &Inbound, peer: &str) {
+    /// One that names another identity ends the binding for the earlier one, as if its connection had closed (2.0,
+    /// spec-gap 250); then what is returned is the identity this connection is bound for from now on.
+    /// Impl (DSIP spec-gap 234): the connection stays the same device's. A `hello` that verifies for another device is
+    /// refused `transport.hello-rejected` and the binding stays as it was: every table here (the device's queue, its
+    /// legs, its presence) is keyed by the device that bound.
+    fn hello_again(&mut self, device: &str, identity: &str, inb: &Inbound, peer: &str) -> Option<String> {
         let id = inb.verified.payload["id"].as_str().unwrap_or("").to_string();
         if inb.verified.payload.get("in_reply_to").is_some() {
             // the server's form: this relay said hello to nobody on this connection
             let f = self.error_frame(device, "transport.routing-refused", Some(&id), None, Some("a hello that answers none"));
             self.deliver(device, &f);
-            return;
+            return None;
         }
-        if inb.verified.signer_did != device || inb.verified.identity != identity {
-            let f = self.error_frame(device, "transport.hello-rejected", Some(&id), None, Some("this connection is bound for another device or identity"));
+        if inb.verified.signer_did != device {
+            let f = self.error_frame(device, "transport.hello-rejected", Some(&id), None, Some("this connection is bound for another device"));
             self.deliver(device, &f);
-            return;
+            return None;
         }
+        let other = (inb.verified.identity != identity).then(|| inb.verified.identity.clone());
+        let identity = other.as_deref().unwrap_or(identity);
         let until = inb.verified.link_until;
         tracing::info!("{peer}: {device} said hello again: its binding now lasts until {}", until.map_or("it closes".to_string(), |t| t.to_string()));
         let hello = self.hello_frame(&id);
         self.deliver(device, &hello);
         self.advance();
+        if other.is_some() {
+            self.bound_for(device, identity, peer);
+            self.known_touched = true;
+        }
         let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.to_string(), identity: identity.to_string(), until }));
         self.unsaved.touched.insert(identity.to_string());
         self.unsaved.touched.insert(device.to_string());
         self.apply(em, None, None, "");
         if let Some(w) = self.wakes.as_mut() {
-            w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+            w.delegation(device, identity, until); // §7.4, W§4.3: a registration follows the delegation presented now
+        }
+        if other.is_some() {
+            let em = self.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.to_string(), identity: identity.to_string() }));
+            self.apply_authority(em);
+        }
+        other
+    }
+
+    /// `device` is bound for `identity` from now on, on the connection from `peer`, and for no other identity: what this
+    /// relay lists of its bindings. The tracker and the authority end an earlier binding themselves.
+    ///
+    /// Spec: §13.2 "Connection model" (2.0, spec-gap 250).
+    fn bound_for(&mut self, device: &str, identity: &str, peer: &str) {
+        let was = self.bound_at.insert(device.to_string(), (identity.to_string(), peer.to_string(), now_s()));
+        if let Some((was, ..)) = was.filter(|(was, ..)| was != identity) {
+            tracing::info!("{peer}: {device} was bound for {was}, and is for {identity} now");
+            self.left(device, &was);
+        }
+        self.identities.entry(identity.to_string()).or_default().insert(device.to_string());
+    }
+
+    /// `device` is not listed as bound for `identity` any more.
+    fn left(&mut self, device: &str, identity: &str) {
+        if let Some(set) = self.identities.get_mut(identity) {
+            set.remove(device);
+            if set.is_empty() {
+                self.identities.remove(identity);
+            }
         }
     }
 
@@ -948,7 +983,7 @@ impl State {
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235) — a service keeps the revocations of the identities
     /// it serves or has bound, not every record handed to it.
     fn keeps_revocations_of(&self, subject: &str, sender: &str) -> bool {
-        subject == sender || self.tracker.devices.values().any(|i| i == subject) || self.served.as_ref().is_some_and(|s| s.contains(subject))
+        subject == sender || self.tracker.bindings.contains_key(subject) || self.served.as_ref().is_some_and(|s| s.contains(subject))
     }
 
     /// Keep the revocations a verified envelope presented in its header (`Verified::revocations`, each verified as
@@ -1666,7 +1701,7 @@ impl RelayServer {
             }
         };
         self.fetch_documents(&first).await;
-        let (device, identity, hello_id, until) = {
+        let (device, mut identity, hello_id, until) = {
             let mut st = state.lock().await;
             let sem = st.hello_context();
             let State { resolver, web, seen, revocations, .. } = &mut *st;
@@ -1715,9 +1750,7 @@ impl RelayServer {
                 let f = st.error_frame(&device, "transport.replaced", None, None, Some("this device bound here on another connection"));
                 let _ = old.send(f);
             }
-            st.identities.entry(identity.clone()).or_default().insert(device.clone());
-            let now = now_s();
-            st.bound_at.insert(device.clone(), (identity.clone(), peer.to_string(), now));
+            st.bound_for(&device, &identity, peer);
             let hello = st.hello_frame(&hello_id);
             ws.send(WsMessage::Text(hello.into())).await?;
             tracing::info!("{peer}: bound device {device} for identity {identity}");
@@ -1732,7 +1765,7 @@ impl RelayServer {
             st.apply(em, None, None, "");
             if let Some(w) = st.wakes.as_mut() {
                 w.bound(&device, true);
-                w.delegation(&device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+                w.delegation(&device, &identity, until); // §7.4, W§4.3: a registration follows the delegation presented now
             }
             let em = st.authority.advance_to(now_s());
             st.apply_authority(em);
@@ -1797,7 +1830,9 @@ impl RelayServer {
                                     // §7.4 "Presented alongside" (2.0, spec-gap 232): what the header presented counts
                                     st.keep_presented(&inb);
                                     if inb.verified.msg_type() == "hello" {
-                                        st.hello_again(&device, &identity, &inb, peer);
+                                        if let Some(now_for) = st.hello_again(&device, &identity, &inb, peer) {
+                                            identity = now_for;
+                                        }
                                     } else if inb.verified.msg_type() == "delegation-revocation" {
                                         // signed by the identity key, not the bound device: handled before the signer check
                                         st.revoke(&device, &inb);
@@ -1873,12 +1908,7 @@ impl RelayServer {
         }
         st.devices.remove(&device);
         st.bound_at.remove(&device);
-        if let Some(set) = st.identities.get_mut(&identity) {
-            set.remove(&device);
-            if set.is_empty() {
-                st.identities.remove(&identity);
-            }
-        }
+        st.left(&device, &identity);
         let _ = st.tracker.step(&RelayEvent::Relay(RelayAction::Unbind { device: device.clone(), identity: identity.clone() }));
         if let Some(w) = st.wakes.as_mut() {
             w.bound(&device, false);
