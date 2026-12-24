@@ -428,7 +428,9 @@ fn verify_expect(frame: &str, ctx: Value) -> Value {
     };
     match dsip_core::envelope::verify(&env, &c, Some(frame)) {
         Ok(ver) => {
-            let sem = dsip_schema::check_payload(&ver.payload, &dsip_schema::SemanticContext::from_vector(&ctx));
+            // §19.4: an introduction's cap is of the text received (2.0, spec-gap 255)
+            let sem_ctx = dsip_schema::SemanticContext { encoded_size: Some(frame.len()), ..dsip_schema::SemanticContext::from_vector(&ctx) };
+            let sem = dsip_schema::check_payload(&ver.payload, &sem_ctx);
             if !sem.ok() {
                 return sem.to_expect();
             }

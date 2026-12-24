@@ -107,6 +107,21 @@ fn history_as_types() {
 }
 
 #[test]
+fn an_old_archive_record_is_not_refused_for_its_numbers() {
+    // M§12.2 "An old record is read as it is" (2.0, spec-gap 255): numbers that core §10.3 has bounded since
+    let (key, group) = ([7u8; 32], dsip_core::b64::encode(b"group-1"));
+    let mut old = content("c5", "did:web:bob.example");
+    old["x"] = json!([1.5, 9_007_199_254_740_992i64, u64::MAX, -0.0, 1e300]);
+    let at = Received { conversation: CONV, group: &group, seq: 5, sender: "did:web:bob.example", sender_device: "did:key:z6Mk", received_at: NOW };
+    let fields = archive::seal_record(&key, &[1; 12], "ak1", &archive::record(&at, &old)).unwrap();
+    let item = json!({"cursor": "cur1", "akid": "ak1", "group": group, "seq": 5, "archive": fields["archive"]});
+    let opened = archive::open_item(&key, &item).unwrap();
+    assert_eq!(opened.record["payload"], old);
+    let mut h = History::new([("ak1", NOW)], [("g", 3)]);
+    assert_eq!(h.opened(&item, &opened, "k5"), vec![Decision::Show("k5".into())]);
+}
+
+#[test]
 fn restored_history_waits_for_its_conversation() {
     let mut r = Restored::default();
     r.push(4, &content("c4", "did:web:bob.example"));

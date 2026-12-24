@@ -86,7 +86,10 @@ pub enum OpenError {
     NotJson,
 }
 
-/// Open an archive item under its key.
+/// Open an archive item under its key. A record is read as it is: not refused for a number outside those of core §10.3,
+/// which one made before that rule may hold.
+///
+/// Spec: M§12.2 "An old record is read as it is" (2.0, spec-gap 255).
 pub fn open_item(key: &[u8; 32], item: &Value) -> Result<Opened, OpenError> {
     let group = item["group"].as_str().unwrap_or("").to_string();
     let seq = item["seq"].as_i64().unwrap_or(0);

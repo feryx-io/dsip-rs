@@ -66,7 +66,8 @@ pub enum Received {
     Request(Request),
     /// A grant with the `dsip.message` scope.
     Grant(Grant),
-    /// Its signature, type, recipient, lifetime or signer binding does not verify.
+    /// Its signature, type, recipient, lifetime or signer binding does not verify, or it is an introduction over its
+    /// cap.
     DoesNotVerify,
     /// An introduction that verifies but is not one under the profile (M§14.1), or whose seal does not open: the
     /// introduction's `id`, `from` and the refusal code.
@@ -110,6 +111,10 @@ pub fn received_with(item: &Value, to: &str, ctx: &Context, now: i64, secrets: &
 pub fn received_by(item: &Value, mine: impl Fn(&str) -> bool, ctx: &Context, now: i64, secrets: &[[u8; 32]]) -> Received {
     let class = item["class"].as_str().unwrap_or("");
     let compact = item["envelope"].as_str().unwrap_or("");
+    // §19.4 "Size", M§14.1: the cap is every receiver's, not only the mailbox's that took it (2.0, spec-gap 255)
+    if class == "introduction" && compact.len() > dsip_core::profile_card::introduction_cap_compact(compact) {
+        return Received::DoesNotVerify;
+    }
     let mut parts = compact.split('.');
     let mut next = || parts.next().unwrap_or("").to_string();
     let env = Envelope { protected: next(), payload: next(), signature: next() };
@@ -217,6 +222,27 @@ mod tests {
             }
             _ => panic!("not read as a grant"),
         }
+    }
+
+    #[test]
+    fn an_introduction_over_its_cap_is_none() {
+        // §19.4 "Size" (2.0, spec-gap 255): the device holds to it also when the mailbox did not
+        let (from, to) = (KeyPair::from_seed([1; 32]), KeyPair::from_seed([3; 32]).did());
+        let read = |padding: usize| {
+            let p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []}, "type": "introduction",
+                           "id": "01M6CNVZ51GZPHFE0WD2FGDNNC", "from": from.did(), "to": to, "purpose": "hello", "x-pad": "a".repeat(padding),
+                           "issued_at": NOW, "expires_at": NOW + 600});
+            let env = sign_bytes(&encode_payload(&p), &from, &from.kid(), vec![]);
+            let compact = format!("{}.{}.{}", env.protected, env.payload, env.signature);
+            let resolver = dsip_core::did::StaticResolver::default();
+            let item = json!({"class": "introduction", "envelope": compact});
+            (compact.len(), received(&item, &to, &Context::new(NOW, &resolver), NOW, None))
+        };
+        let room = dsip_core::INTRODUCTION_MAX_BYTES - read(0).0;
+        let (size, under) = read(room / 4 * 3 - 3);
+        assert!(size <= dsip_core::INTRODUCTION_MAX_BYTES && under != Received::DoesNotVerify, "{size}");
+        let (size, over) = read(room / 4 * 3 + 6);
+        assert!(size > dsip_core::INTRODUCTION_MAX_BYTES && over == Received::DoesNotVerify, "{size}");
     }
 
     #[test]

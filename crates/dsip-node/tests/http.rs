@@ -41,10 +41,15 @@ async fn overlay_routes_verify_before_store() {
     let foreign = String::from_utf8(bundle_bytes(&did, &[KeyPair::from_seed([8; 32]).record_b64()], None, None)).unwrap();
     assert_eq!(post_bundle(foreign).await.unwrap().status(), 400);
     assert_eq!(post_bundle("not a bundle".into()).await.unwrap().status(), 400);
+    // §10.3 (2.0, spec-gap 255): one that names a member twice is none, equal values included
+    assert_eq!(post_bundle(format!(r#"{{"subject":"{did}",{}"#, &bundle[1..])).await.unwrap().status(), 400);
     // the publisher posts the bundle, then the hint again
     let r = post_bundle(bundle.clone()).await.unwrap();
     assert_eq!(r.status(), 204, "{}", r.text().await.unwrap());
     assert_eq!(post_bundle(bundle.clone()).await.unwrap().status(), 204, "held already");
+    // nor is a body an envelope that names a member twice (§10.2; 2.0, spec-gap 255)
+    let twice = format!(r#"{{"payload":"e30",{}"#, &frame(now)[1..]);
+    assert_eq!(http.post(format!("{base}/dsip/v1/hints")).body(twice).send().await.unwrap().status(), 400);
     let r = http.post(format!("{base}/dsip/v1/hints")).body(frame(now)).send().await.unwrap();
     assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
     let r = http.get(format!("{base}/dsip/v1/hints/{did}")).send().await.unwrap();

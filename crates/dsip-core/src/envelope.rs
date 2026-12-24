@@ -49,15 +49,26 @@ impl Envelope {
         serde_json::to_string(self).expect("envelope serializes")
     }
 
-    /// Parse an envelope from a text frame. Shape errors become `envelope-shape`.
+    /// Parse an envelope from its text: a frame, or a body carried over HTTP. Shape errors become `envelope-shape`, and
+    /// so does a text that names a member twice ([`crate::wire::members_once`]), before any signature is computed.
+    ///
+    /// Spec: §10.2 (2.0, spec-gap 255) — a UTF-8 JSON object of exactly these three members, each named once.
     pub fn from_frame(text: &str) -> Result<Envelope, Verdict> {
-        let v: Value = serde_json::from_str(text).map_err(|_| Verdict::reject(RejectCode::EnvelopeShape))?;
-        Envelope::from_value(&v)
+        Envelope::of(crate::wire::members_once(text).map_err(|_| Verdict::reject(RejectCode::EnvelopeShape))?)
     }
 
-    /// Parse from a JSON value (the vector `input.envelope` shape).
+    /// Parse from a JSON value (the vector `input.envelope` shape), already read from a text that names each member once.
     pub fn from_value(v: &Value) -> Result<Envelope, Verdict> {
-        serde_json::from_value(v.clone()).map_err(|_| Verdict::reject(RejectCode::EnvelopeShape))
+        Envelope::of(v.clone())
+    }
+
+    /// Spec: §10.2 — an object: serde would take an array of three strings for the three members.
+    fn of(v: Value) -> Result<Envelope, Verdict> {
+        let shape = || Verdict::reject(RejectCode::EnvelopeShape);
+        if !v.is_object() {
+            return Err(shape());
+        }
+        serde_json::from_value(v).map_err(|_| shape())
     }
 
     /// Parse the compact form, `protected.payload.signature`; `None` unless it has exactly three parts.
@@ -148,13 +159,14 @@ impl ProtectedHeader {
     /// Parse the protected header bytes: a JSON object with string `alg` and `kid`, whose `dsip_keys`, when present,
     /// is an array of at most [`MAX_DSIP_KEYS`] strings (`null` is not one), and whose `revocations`, when present,
     /// is an array of at most [`MAX_HEADER_REVOCATIONS`] JSON objects (of any content), and which holds no number but
-    /// a wire-format integer ([`crate::wire::numbers_are_integers`]), read or not. Anything else is
+    /// a wire-format integer ([`crate::wire::numbers_are_integers`]), read or not, and no member twice, at any depth
+    /// ([`crate::wire::members_once`]). Anything else is
     /// `header-invalid`. The rule is of every protected header parsed, a credential's own included.
     ///
-    /// Spec: §10.2, §7.2, §7.4 "Presented alongside" (2.0, spec-gap 232), §10.3 (2.0, spec-gap 247).
+    /// Spec: §10.2, §7.2, §7.4 "Presented alongside" (2.0, spec-gap 232), §10.3 (2.0, spec-gaps 247 and 255).
     pub fn parse(raw: &[u8]) -> Result<ProtectedHeader, Verdict> {
         let bad = || Verdict::reject(RejectCode::HeaderInvalid);
-        let h: Value = serde_json::from_slice(raw).map_err(|_| bad())?;
+        let h = std::str::from_utf8(raw).ok().and_then(|t| crate::wire::members_once(t).ok()).ok_or_else(bad)?;
         if !crate::wire::numbers_are_integers(raw) {
             return Err(bad()); // §10.3 (2.0, spec-gap 247): the rule of a payload's numbers, for a header
         }
@@ -602,6 +614,24 @@ mod tests {
             }
         }
         assert!(parse(r#","x":[9007199254740991,-9007199254740991,0],"y":"1.5 \" 1e3""#).is_ok());
+    }
+
+    #[test]
+    fn a_header_and_an_envelope_name_each_member_once() {
+        let header = |more: &str| ProtectedHeader::parse(format!(r#"{{"alg":"ML-DSA-65-Ed25519","kid":"did:web:a.example#k"{more}}}"#).as_bytes());
+        for more in [r#","kid":"did:web:b.example#k""#, r#","\u0061lg":"ML-DSA-65-Ed25519""#, r#","x":{"y":1,"y":1}"#, r#","delegations":[{"payload":"a","payload":"b"}]"#] {
+            assert_eq!(header(more).unwrap_err().code, Some(RejectCode::HeaderInvalid), "{more}");
+        }
+        assert!(header(r#","Kid":1,"x":{"kid":1}"#).is_ok());
+
+        assert_eq!(Envelope::from_frame(r#" {"payload": "b", "protected": "a", "signature": "c"} "#).unwrap().payload, "b");
+        for bad in [r#"{"protected":"a","payload":"b","signature":"c","payload":"d"}"#, r#"{"protected":"a","payload":"b","signature":"c","signature":"c"}"#,
+                    r#"{"p\u0061yload":"d","protected":"a","payload":"b","signature":"c"}"#, r#"{"protected":"a","payload":"b"}"#,
+                    // an array of three strings is no object
+                    r#"["a","b","c"]"#] {
+            assert_eq!(Envelope::from_frame(bad).unwrap_err().code, Some(RejectCode::EnvelopeShape), "{bad}");
+        }
+        assert!(Envelope::from_value(&serde_json::json!(["a", "b", "c"])).is_err());
     }
 
     #[test]

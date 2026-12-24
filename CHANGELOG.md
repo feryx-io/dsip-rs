@@ -9,6 +9,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
+  depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
+  decoded, nothing folded or normalized. Before, the last of the two counted.
+  - A payload is `payload-not-json` then, a protected header `header-invalid`, an envelope's own text `envelope-shape`
+    before a signature is computed, and a sealed plaintext, a sealed presence state, the presence keys of a grant and a
+    credential bundle what they are when they are not JSON. A delegation or revocation that does it names nothing.
+  - `dsip-core`: new `wire::members_once`, the reader all of these use; it reads in one pass, with serde_json's limit on
+    nesting. `Envelope::from_frame` and `Envelope::from_value` take an object only: an array of three strings was taken
+    for one.
+  - An introduction's cap is of the text received, whitespace included. `verify_frame` of `dsip-wasm` and `dsip verify`
+    did not ask for it and do now, and a messaging device passes over a delivered introduction over it.
+  - An archive record a device has opened is read as it is, whatever numbers it holds, as before; now pinned by a test.
+  - Files and stores of earlier releases open: nothing here wrote a member twice. Configuration: no new keys. Order of
+    deployment: none is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 255 vectors (3,300).
 - **The object that carries a replaced key agreement key** (M§8.1, M§12.4, DSIP spec-gap 251). The object of the entry
   below, `key-agreement-key`, is registered, and the rules for it are the specification's.
   - It is checked against its schema, whose `key` is exactly 32 bytes of base64url, and refused outside the personal

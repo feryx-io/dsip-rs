@@ -2053,9 +2053,12 @@ impl State {
     }
 }
 
-/// A frame's payload, unverified.
+/// A frame's payload, unverified: read by the one parse of a payload, so that what is chosen or answered by it before the
+/// signature is checked is what verification reads. `None` for a text that is no envelope or no payload.
+///
+/// Spec: §10.2, §10.3 (2.0, spec-gap 255).
 fn payload_of(frame: &str) -> Option<Value> {
-    serde_json::from_slice(&dsip_core::b64::decode(&Envelope::from_frame(frame).ok()?.payload)?).ok()
+    dsip_core::wire::parse_payload(&dsip_core::b64::decode(&Envelope::from_frame(frame).ok()?.payload)?, false).ok()
 }
 
 /// The `type` a frame's payload claims, before it is verified (to choose the verification path).
@@ -2071,8 +2074,7 @@ fn claimed_id(frame: &str) -> Option<String> {
 /// The grants an unverified `subscribe` frame presents in `claims`, as frames; empty for anything else. An `invite` may
 /// present one too, but nothing is fetched for it: the relay judges it with what it holds (W§5.1 "Whose call").
 fn presented_grant_frames(frame: &str) -> Vec<String> {
-    let Ok(env) = Envelope::from_frame(frame) else { return vec![] };
-    let Some(p) = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return vec![] };
+    let Some(p) = payload_of(frame) else { return vec![] };
     if p["type"] != "subscribe" {
         return vec![];
     }

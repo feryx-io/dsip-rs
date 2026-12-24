@@ -82,68 +82,27 @@ pub fn jcs(v: &Value) -> R<Vec<u8>> {
 const MAX_SAFE: i64 = (1 << 53) - 1;
 
 /// Parse I-JSON (RFC 7493), which did:webvh's JCS assumes: no duplicate member names, no lone surrogates
-/// (serde_json already refuses those), every number an integer within ±(2^53−1). `None` otherwise.
+/// ([`crate::wire::members_once`]), every number an integer within ±(2^53−1). `None` otherwise.
 pub fn ijson(text: &str) -> Option<Value> {
-    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-    struct Seed;
-    impl<'de> DeserializeSeed<'de> for Seed {
-        type Value = Value;
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-            d.deserialize_any(Seed)
-        }
-    }
-    impl<'de> Visitor<'de> for Seed {
-        type Value = Value;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("I-JSON")
-        }
-        fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
-            Ok(Value::Bool(b))
-        }
-        fn visit_i64<E: Error>(self, n: i64) -> Result<Value, E> {
-            if (-MAX_SAFE..=MAX_SAFE).contains(&n) { Ok(json!(n)) } else { Err(E::custom("integer out of range")) }
-        }
-        fn visit_u64<E: Error>(self, n: u64) -> Result<Value, E> {
-            if n <= MAX_SAFE as u64 { Ok(json!(n)) } else { Err(E::custom("integer out of range")) }
-        }
-        fn visit_f64<E: Error>(self, x: f64) -> Result<Value, E> {
-            // After the lexical check, a float here is `-0` (or an integer beyond u64/i64, which I-JSON refuses).
-            if x == 0.0 { Ok(json!(0)) } else { Err(E::custom("integer out of range")) }
-        }
-        fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
-            Ok(Value::String(s.to_string()))
-        }
-        fn visit_string<E: Error>(self, s: String) -> Result<Value, E> {
-            Ok(Value::String(s))
-        }
-        fn visit_unit<E: Error>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-            let mut v = vec![];
-            while let Some(x) = a.next_element_seed(Seed)? {
-                v.push(x);
+    /// Whether every number is in range; `-0`, a float to the parser, becomes 0.
+    fn in_range(v: &mut Value) -> bool {
+        match v {
+            Value::Number(n) if n.is_f64() => {
+                // After the lexical check, a float here is `-0` (or an integer beyond u64/i64, which I-JSON refuses).
+                let zero = n.as_f64() == Some(0.0);
+                *v = json!(0);
+                zero
             }
-            Ok(Value::Array(v))
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-            let mut m = Map::new();
-            while let Some(k) = a.next_key::<String>()? {
-                let v = a.next_value_seed(Seed)?;
-                if m.insert(k, v).is_some() {
-                    return Err(A::Error::custom("duplicate member name"));
-                }
-            }
-            Ok(Value::Object(m))
+            Value::Number(n) => n.as_i64().is_some_and(|n| (-MAX_SAFE..=MAX_SAFE).contains(&n)),
+            Value::Array(a) => a.iter_mut().all(in_range),
+            Value::Object(o) => o.values_mut().all(in_range),
+            _ => true,
         }
     }
     if has_fraction_or_exponent(text) {
         return None;
     }
-    let mut d = serde_json::Deserializer::from_str(text);
-    let v = Seed.deserialize(&mut d).ok()?;
-    d.end().ok()?;
-    Some(v)
+    crate::wire::members_once(text).ok().and_then(|mut v| in_range(&mut v).then_some(v))
 }
 
 /// Does any number outside a string carry a fraction or an exponent? I-JSON integers here are written without either.

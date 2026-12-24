@@ -157,11 +157,12 @@ fn run_one(v: &Value) -> Result<(bool, Value, Value)> {
 fn envelope_like(v: &Value) -> Value {
     let resolver = Context::resolver_from_vector(&v["context"]);
     let ctx = Context::from_vector(&v["context"], &resolver);
-    let env = match Envelope::from_value(&v["input"]["envelope"]) {
+    // the text, where there is one, is what is read (§10.2; 2.0, spec-gap 255): `envelope` is then for information
+    let frame = v["input"]["frame"].as_str();
+    let env = match frame.map_or_else(|| Envelope::from_value(&v["input"]["envelope"]), Envelope::from_frame) {
         Ok(e) => e,
         Err(verdict) => return verdict.to_expect(),
     };
-    let frame = v["input"]["frame"].as_str();
     let ver = match envelope::verify(&env, &ctx, frame) {
         Ok(ver) => ver,
         Err(verdict) => return verdict.to_expect(),
