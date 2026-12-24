@@ -292,6 +292,7 @@ test/headers.mjs        what the relay's answers tell the browser, and the page 
                         and a voice message, with nothing refused
 test/storage.mjs        what the browser keeps, looked at from outside: nothing in clear, a store in clear from before moved whole,
                         a reload, a write that fails, a record that does not decrypt, a window that cannot keep a key
+test/hook.js            the suites' `window.dsip`; test/page.sh makes the page that has it
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named
@@ -317,7 +318,9 @@ engine's `Emission`, the session and contacts snapshots, a frame's verdict — a
 (`crates/dsip-wasm/src/types.rs`), so `npm run types` also checks those declarations against every such value the
 vectors expect.
 
-The headless tests drive the DOM like a person. `call.mjs`: two identities are made, one adds the other as a contact
+The headless tests drive the DOM like a person, and read state through `window.dsip` (`test/hook.js`). That is not in the
+page: `test/page.sh` appends it to a copy of `app.js`, which relay A of `run.sh` serves, while relay B serves the client as
+`packaging/build.sh dsip-web` releases it, for `headers.mjs`. `call.mjs`: two identities are made, one adds the other as a contact
 and calls, the incoming screen shows the caller's basis and that the identity is unknown, the call is answered, both
 sides are ACTIVE on one session and receive RTP, no frame is refused by the relay, hangup ends both, a second call is
 declined, a video call carries video both ways, the identity is exported and imported into a third browser, and a

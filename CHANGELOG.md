@@ -38,6 +38,9 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   the contact is added and the introduction sent only when the person agrees. A link does not change the name of a contact
   there is already. Before, opening it did both at once.
 - **A contact's status is shown as text.** The label of an audience in a contact's row was put into the page as markup.
+- **`window.dsip` is gone from the client as served.** It was there for the headless tests, which now add it to a copy of
+  the page (`web/test/page.sh`); `packaging/build.sh dsip-web` refuses to make a release with it. A script of your own
+  that used it has nothing to call.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.

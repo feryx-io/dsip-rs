@@ -14,6 +14,10 @@ cargo build -q -p dsip-relay -p dsip-cli -p dsip-node -p dsip-mailbox
 cargo build -q -p dsip-gateway --features host
 [ -f web/pkg/dsip_wasm.js ] || web/build.sh
 D=${DEMO_DIR:-$(mktemp -d)}; mkdir -p "$D"
+web/test/page.sh "$D/page"   # with test/hook.js, which most suites read the page through
+# relay B serves the client as it is released (the dsip-web tarball, unpacked): no hook, for headers.mjs
+bash packaging/build.sh dsip-web >/dev/null
+rm -rf "$D/release"; mkdir -p "$D/release"; tar -xzf web/dist/dsip-web-*.tar.gz --strip-components 1 -C "$D/release"
 LISTEN=${LISTEN:-127.0.0.1:8443}
 B=target/debug
 
@@ -50,9 +54,9 @@ for i in $(seq 1 80); do [ -s "$D/mbx-a/service.did" ] && [ -s "$D/mbx-b/service
 cat "$D/mbx-a/cert.pem" "$D/mbx-b/cert.pem" > "$D/mbx-ca.pem"
 MAILBOX_A_DID=$(cat "$D/mbx-a/service.did"); MAILBOX_B_DID=$(cat "$D/mbx-b/service.did")
 printf '{"nodes": ["https://%s"], "publish_hint": true, "mailbox": {"uri": "wss://%s/dsip", "did": "%s"}}\n' "$LISTEN" "$MBX_A" "$MAILBOX_A_DID" > "$D/client.json"
-$B/dsip-relay --listen "$LISTEN" --state "$D/relay" --www web "${DOCS[@]}" --client-config "$D/client.json" \
+$B/dsip-relay --listen "$LISTEN" --state "$D/relay" --www "$D/page" "${DOCS[@]}" --client-config "$D/client.json" \
   --turn-uri turn:127.0.0.1:3478 --turn-secret "$TURN_SECRET" --turn-ttl 600 --node-proxy 127.0.0.1:$NPORT >"$D/relay.log" 2>&1 & RELAY=$!
-$B/dsip-relay --listen "$LISTEN_B" --state "$D/relay-b" "${DOCS[@]}" >"$D/relay-b.log" 2>&1 & RELAYB=$!
+$B/dsip-relay --listen "$LISTEN_B" --state "$D/relay-b" --www "$D/release" --client-config "$D/client.json" "${DOCS[@]}" >"$D/relay-b.log" 2>&1 & RELAYB=$!
 $B/dsip-node --http 127.0.0.1:$NPORT --overlay-listen /ip4/127.0.0.1/tcp/${OVERLAY_PORT:-4699} --tn-policy "$D/policy.json" >"$D/node.log" 2>&1 & NODEP=$!
 trap 'kill $RELAY $RELAYB $NODEP $MBXA $MBXB ${GWAP:-} ${GWBP:-} 2>/dev/null || true' EXIT
 for i in $(seq 1 80); do grep -q 'listening on' "$D/relay.log" && [ -s "$D/relay/cert.pem" ] && grep -q 'listening on' "$D/relay-b.log" && grep -q "^http:" "$D/node.log" && break; sleep 0.25; done
@@ -75,7 +79,7 @@ rc=0
 for b in $(echo "$BROWSERS" | sed 's/all/firefox chromium/; s/,/ /g'); do
   echo "== $b"
   for t in ${TESTS:-call first-contact devices gateway deploy messaging messaging-devices messaging-voice messaging-voicemail messaging-rejoin messaging-gaps messaging-successor messaging-pending messaging-rebind messaging-group messaging-hub-move messaging-interop messaging-tree call-records call-recording presence presence-audiences presence-sealed key-agreement relay-replaced upgrade-from-1 delegation-renewal mailbox-release headers storage}; do
-    (cd web && BROWSER=$b URL="https://$LISTEN/" RELAY_B="wss://$LISTEN_B/dsip" TURN_SECRET="$TURN_SECRET" FIXTURE="$D" \
+    (cd web && BROWSER=$b URL="https://$LISTEN/" RELAY_B="wss://$LISTEN_B/dsip" RELEASED="https://$LISTEN_B/" TURN_SECRET="$TURN_SECRET" FIXTURE="$D" \
        MAILBOX_A="wss://$MBX_A/dsip" MAILBOX_A_DID="$MAILBOX_A_DID" MAILBOX_B="wss://$MBX_B/dsip" MAILBOX_B_DID="$MAILBOX_B_DID" \
        MAILBOX_BIN="$(cd .. && pwd)/$B/dsip-mailbox" DSIP_BIN="$(cd .. && pwd)/$B/dsip" NODE_URL="$NODE" node test/$t.mjs) || rc=1
   done
