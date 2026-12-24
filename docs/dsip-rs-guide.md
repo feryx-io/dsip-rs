@@ -311,7 +311,8 @@ These are tracked in the design note, §4 and §8:
 - **Device credentials without the controller key.** Devices currently hold the controller key, and
   `Engine::open` takes the controller seed.
 - **An async resolver everywhere.** `dsip_transport::resolver` fetches `did:web` documents (`DidWebResolver`,
-  `build_resolver`). `dsip-messenger` still takes its documents as files (`Config::resolver_files`).
+  `build_resolver`). A client asks a host at any address; a service calls
+  `with_addresses(Addresses::Public)`. `dsip-messenger` still takes its documents as files (`Config::resolver_files`).
 - **One `Discover` interface** over document, alias, cache and hints.
 - **A mailbox in the testkit.**
 - **A release outside this workspace (stage 5).** Until then, depend on the crates by git path.

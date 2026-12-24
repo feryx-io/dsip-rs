@@ -9,6 +9,51 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What a service fetches from, and sends to, a host that someone else named is bounded** (§8.1, §8.4, W§2.1, W§5.3; no
+  wire change). A `did:web` names the host its document is on, and a device's registration names the push gateway the
+  relay and the mailbox ask. The spec leaves the bounds open; all of them are this implementation's (Impl).
+  - `dsip-transport`: new `outbound`. These requests are `https` to the host that was named: no redirect is followed, no
+    proxy is taken from the environment, a URL with user information is refused, and only a `200` counts. An answer is
+    read in pieces up to a cap: 262,144 bytes for a document (the largest of the vectors has 8.5 KB; a listed revocation
+    takes about 5 KB) and 65,536 for a gateway's answer.
+  - **The relay, the mailbox and the push gateway ask public addresses only**, unless `private_addresses` says otherwise.
+    The addresses a name resolves to are judged as the connection is made. A client still asks any
+    (`DidWebResolver::new`, `WakeClient::new`): its user's own servers are often on the network it is on. New
+    `with_addresses` on both.
+  - `dsip-core`: new `did::did_web_url`, which reads a `did:web` strictly: a DNS name (no IP address, as the method says),
+    an optional `%3A` and port, and path segments that are not empty, not dot segments, and hide no separator. Any other
+    `did:web` has no URL and is not fetched.
+  - `dsip-core`: `did::missing_web_dids` names a document only when it could make the frame verify: not when the
+    signer's key is known and its signature does not hold, nor for a delegation of another device.
+  - `dsip-transport`: at most 32 documents are fetched at once, 4 from one host, others waiting within the 5 s. At most
+    4,096 documents and 32 MiB are held, and 4,096 failures. `WebDocuments::CONCURRENT` is gone.
+  - `dsip-transport`: new `resolver::Fetches`. A `hello` has at most two documents fetched for it and no other first frame
+    has any; a bound connection has 60 at once and one a second after that. On a relay's they are for the bound device's
+    own frames. Past that a frame is verified with what is held.
+  - `dsip-endpoint` (`Core`): asks for no document for a frame that has expired or is for someone else, nor, with
+    `first_contact_required`, for an `invite` from an identity it does not admit, which it refuses either way; an
+    `introduction` still has its sender's fetched. At most `RESOLVE_MAX_DOCUMENTS` (512) fetched documents are held.
+  - `dsip-transport`: a waker has at most 128 requests to gateways under way, 16 to one, and 1,024 waiting, each while its
+    wake is of use and a minute at most. With `wake_gateway`, kept registrations of a gateway that is no longer listed
+    are dropped at start.
+  - `dsip-push`: a request is judged by its size, its address's rate, its times and its id before a document is fetched for
+    it or a signature is checked, and none of that holds up another request. New bounds besides those per handle and per
+    waker: per platform token, per public address, on enrolments, on connections, and on how long a request may take. A
+    token that is not hex is not sent to APNs, and one FCM calls invalid ends its handle as an unregistered one does.
+  - `dsip-push`: new `waker` (repeatable): the relays and mailboxes it pushes for. Unset, any, as before.
+  - API: `resolver::web_documents` takes an `Addresses`; `dsip_push::GatewayConfig` has `wakers`, and `Limits` new
+    fields; `Error::Fetch::source` is an `outbound::Failure`.
+  - Configuration, all optional. Relay, mailbox and push gateway: `private_addresses` (`allow` or `refuse`; unset, `allow`
+    when `did_web_ca` is set and `refuse` when not). Push gateway: `per_token` (60 a minute), `per_address` (6000),
+    `enrolments_per_address` (300), `max_connections` (4096), `max_connections_per_address` (64), `waker`.
+  - **To check before upgrading**: (1) a relay, mailbox or push gateway whose `did:web` users, wakers or push gateways have
+    private addresses, with certificates of the public web PKI: set `private_addresses = "allow"`. A gateway in
+    `wake_gateway` needs nothing. (2) A `did:web` host that redirects to its document must serve it itself. (3) A
+    service that reached the internet through `HTTPS_PROXY` needs a direct way out. (4) A push gateway behind a proxy on
+    the same host: the proxy must append the client's address to `X-Forwarded-For`; without it, all requests are taken as
+    the proxy's and have no bound per address. Behind a proxy with a public address, all count as that one: raise
+    `per_address` and `max_connections_per_address`.
+  - Order of deployment: none is needed.
 - **A number in a payload is an integer from -(2^53-1) to 2^53-1, written with digits only** (§10.3, DSIP spec-gap 247):
   `0`, or an optional `-`, a digit from 1 to 9 and further digits. A fraction, an exponent, `-0` and anything outside the
   range are refused as written, whatever value a parser gives them, in a member nothing reads too. Before, 2^53, 2^64 - 1
