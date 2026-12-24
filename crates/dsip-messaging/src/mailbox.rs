@@ -1358,6 +1358,35 @@ mod tests {
     }
 
     #[test]
+    fn grants_wait_seven_days_each_in_its_own_count() {
+        // core §19.4 (2.0, spec-gap 254); M§4.4 (what a contact sends is the quota's), §19.4 (the rest is the inbox's)
+        const WEEK: i64 = 604_800;
+        let mut m = Mailbox::new(&json!({"now": 1000, "owner": B, "intro_limit": 2, "inbox_cap": 2, "quota_bytes": 100}));
+        list(&mut m, A, 0..1);
+        let deposit = |m: &mut Mailbox, session: &str, grant: &str, from: &str| {
+            let mut e = follow(session, from);
+            (e["grant"], e["size"], e["expires_at"]) = (json!(grant), json!(60), json!(1000 + WEEK));
+            m.step(&json!({"first_contact": e})).remove(0)
+        };
+        assert!(deposit(&mut m, "g0", "next", A)["accepted"]["cursor"].is_string());
+        for n in 0..3 {
+            assert!(deposit(&mut m, "nothing", &format!("s{n}"), &format!("did:dsip:s{n}"))["accepted"].is_object());
+        }
+        // on day 6, after a restart: two of the strangers' (the oldest gave way), and the contact's, which has the room
+        m.step(&json!({"advance": 6 * 86_400}));
+        let mut m = Mailbox::from_full_state(&m.full_state()).unwrap();
+        assert_eq!((m.items.len(), m.used_bytes()), (3, 60));
+        assert_eq!(deposit(&mut m, "next", "third", A)["error"]["reason"], "mailbox.quota-exceeded");
+        assert!(m.solicited(&another("next", A)), "refused with nothing changed");
+        m.step(&json!({"advance": 86_399}));
+        assert_eq!(m.items.len(), 3);
+        // all three go at their `expires_at`, and the room with them
+        m.step(&json!({"advance": 1}));
+        assert_eq!((m.items.len(), m.used_bytes()), (0, 0));
+        assert!(m.solicited(&another("next", A)));
+    }
+
+    #[test]
     fn a_state_from_before_the_list_loads() {
         let mut v = mailbox().full_state();
         v.as_object_mut().unwrap().remove("grants_held");

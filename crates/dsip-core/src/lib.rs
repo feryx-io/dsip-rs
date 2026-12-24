@@ -55,6 +55,13 @@ pub const ULID_TOLERANCE_S: i64 = 300;
 /// where it bounds how long a held introduction's id stays replay-tracked.
 pub const INTRODUCTION_MAX_VALIDITY_S: i64 = 604_800;
 
+/// Maximum validity (`expires_at − issued_at`) of a `grant`, and what its issuer gives it, unless the grant's
+/// `valid_until` comes first.
+///
+/// Spec: §12.9, §19.4 "Validity of a grant's delivery" (2.0, spec-gap 254) — a grant waits for its grantee as an
+/// introduction does; this bounds only its delivery, `valid_until` what it permits.
+pub const GRANT_MAX_VALIDITY_S: i64 = 604_800;
+
 /// Maximum validity of a `reachability-hint`, in seconds.
 ///
 /// Spec: §12.9 (v0.8, spec-gap 96), DHT profile §2 — a hint's age is bounded by its
