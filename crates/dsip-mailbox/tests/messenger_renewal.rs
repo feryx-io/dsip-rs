@@ -28,8 +28,9 @@ impl Host<MemoryStore> for Watching {
 
 const CAPS: &[&str] = &["dsip.signaling", "dsip.media.interactive", "dsip.messaging"];
 
-/// A mailbox serving any identity, and Bob's device bound to it under a delegation with `left` seconds to go.
-async fn bound(tag: &str, left: i64) -> (Messenger<MemoryStore>, Identity, std::path::PathBuf) {
+/// A mailbox serving any identity, and Bob's device bound to it under a delegation with `left` seconds to go, made once
+/// everything else is ready; when it ends.
+async fn bound(tag: &str, left: i64) -> (Messenger<MemoryStore>, Identity, std::path::PathBuf, i64) {
     let dir = std::env::temp_dir().join(format!("dsip-messenger-renewal-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -55,12 +56,12 @@ async fn bound(tag: &str, left: i64) -> (Messenger<MemoryStore>, Identity, std::
                        resolver_files: vec![], ca: Some(cert), media_dir: dir.join("media"), host_key: "test".into() };
     let mut mx = Messenger::new(engine, cfg, vec![]).unwrap();
     mx.connect(&mut Watching::default()).await.unwrap();
-    (mx, id, dir)
+    (mx, id, dir, now + left)
 }
 
-/// Drive the messenger for `d`: its frames and its clock.
-async fn run(mx: &mut Messenger<MemoryStore>, host: &mut Watching, d: Duration) {
-    let deadline = tokio::time::Instant::now() + d;
+/// Drive the messenger until some seconds after `end`: its frames and its clock.
+async fn run_past(end: i64, mx: &mut Messenger<MemoryStore>, host: &mut Watching) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs((end + 4 - now_s()).max(4) as u64);
     let mut clock = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -73,12 +74,13 @@ async fn run(mx: &mut Messenger<MemoryStore>, host: &mut Watching, d: Duration) 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_renewal_said_on_the_connection_keeps_the_binding() {
-    let (mut mx, id, dir) = bound("renewed", 4).await;
+    let (mut mx, id, dir, end) = bound("renewed", 10).await;
     let mut host = Watching::default();
     mx.sync(&mut host, true).await.unwrap();
     // the renewal: the identity's own 30-day delegation of this device
     mx.set_delegation(id.delegation.clone()).unwrap();
-    run(&mut mx, &mut host, Duration::from_secs(8)).await;
+    assert!(now_s() < end - 1, "this machine was too slow to renew in time: the test says nothing");
+    run_past(end, &mut mx, &mut host).await;
     assert!(!host.disconnected, "the binding ended with the delegation it was made under");
     mx.sync(&mut host, true).await.expect("still served");
     let _ = std::fs::remove_dir_all(dir);
@@ -86,10 +88,10 @@ async fn a_renewal_said_on_the_connection_keeps_the_binding() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_renewal_the_mailbox_closes_the_binding_at_the_delegations_end() {
-    let (mut mx, _id, dir) = bound("ended", 3).await;
+    let (mut mx, _id, dir, end) = bound("ended", 6).await;
     let mut host = Watching::default();
     mx.sync(&mut host, true).await.unwrap();
-    run(&mut mx, &mut host, Duration::from_secs(8)).await;
+    run_past(end, &mut mx, &mut host).await;
     assert!(host.disconnected, "the binding outlasted its delegation");
     let _ = std::fs::remove_dir_all(dir);
 }

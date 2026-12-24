@@ -22,7 +22,7 @@ changes.
 | 443/tcp | relay: `wss://<name>/dsip`, the client, `/config.json`, `/turn`, `/dsip/v1/` | everyone |
 | 9443/tcp | mailbox: `wss://<name>:9443/dsip` and its blob endpoint | everyone |
 | 3478/udp, 3478/tcp | coturn: STUN and TURN | everyone |
-| 49160–49200/udp | coturn's relayed media | everyone |
+| 49160–49999/udp | coturn's relayed media | everyone |
 | 4610/tcp | hints node: the DSIP overlay (libp2p) | everyone |
 | 80/tcp | certbot's HTTP-01 challenge, while it runs | everyone, or closed between renewals |
 | 127.0.0.1:8080 | hints node HTTP API, reached through the relay | loopback |
@@ -102,7 +102,17 @@ services whose files changed:
 
 Edit the scripts' options rather than these files: the next `configure` rewrites them. The hints node's config is the
 exception, where `configure` changes one key. With a TURN server elsewhere, give `--turn-uri turn:<host>:3478
---turn-secret-file <its secret>` instead of `--coturn`.
+--turn-secret-file <its secret>` instead of `--coturn`, and give that server the same limits: the block from
+`allowed-peer-ip` to `max-port` in `configure`.
+
+coturn relays media between its own clients and to public addresses, over UDP. It refuses private, shared (100.64/10),
+link-local, loopback and multicast peers, so that nobody reaches this host's own network through it. The relay gives
+TURN credentials to whoever asks; each client address (an IPv4 address, an IPv6 /64) may hold 24 allocations at a time
+(`user-quota`), of 8 Mbit/s each way (`max-bps`, in bytes). A call takes one or a few, and everyone behind one address
+shares the 24.
+
+A host set up before the relayed ports went up to 49999 must open 49160–49999/udp in its firewall **before** the next
+`configure` or `./init`: a call relayed on a closed port has no media.
 
 To join other hints nodes, list them in `/etc/dsip-node/config.toml` (`[overlay] bootstrap` and `[mainline]
 bootstrap`; the comments there explain both) and `systemctl restart dsip-node`.
