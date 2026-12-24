@@ -160,8 +160,11 @@ impl Wakes {
         if let Some(path) = &w.store {
             match std::fs::read(path).map(|b| serde_json::from_slice::<HashMap<String, Record>>(&b)) {
                 Ok(Ok(held)) => {
-                    // W§4.3: not the ones that expired while we were away, nor those whose delegation did (§7.4)
-                    for (device, r) in held.into_iter().filter(|(_, r)| r.expires_at > now && r.delegation_until.is_none_or(|t| t > now)) {
+                    // W§4.3: not the ones that expired while we were away, nor those whose delegation did (§7.4); nor,
+                    // W§4.2 step 4, those with a gateway that has since been left out of the list
+                    let used = |g: &String| w.gateways.as_ref().is_none_or(|all| all.contains(g));
+                    let held = held.into_iter().filter(|(_, r)| r.expires_at > now && r.delegation_until.is_none_or(|t| t > now) && used(&r.gateway));
+                    for (device, r) in held.collect::<Vec<_>>() {
                         w.waker.register(&device, &r.identity, r.expires_at, r.kinds.clone(), r.callers.clone());
                         w.records.insert(device, r);
                     }
@@ -470,7 +473,9 @@ impl Wakes {
 /// the reason of a refusal to act on ([`Wakes::answered`]).
 pub async fn send(client: &WakeClient, out: &Outgoing) -> Option<String> {
     for attempt in 0..2 {
-        match client.send(&out.gateway, &out.wake).await {
+        // Impl: a wake waits for its place while it is of use, and no longer than a minute
+        let wait = (out.deliver_by - crate::now_s()).clamp(0, 60) as u64;
+        match client.send_within(&out.gateway, &out.wake, std::time::Duration::from_secs(wait)).await {
             Ok(Answer::Accepted { .. }) => return None,
             Ok(Answer::Refused { reason, .. }) => {
                 tracing::info!("wake: {} refused for {}: {reason}", out.gateway, out.device);
@@ -537,6 +542,24 @@ mod tests {
         w.register(&register(&device, &waker, now), &d, &d, &waker, None, now).unwrap();
         w.settle(now + 86_400, &key);
         assert_eq!(w.registrations(), vec![d]);
+    }
+
+    #[test]
+    fn a_registration_is_kept_across_a_restart_while_its_gateway_is_used() {
+        // W§4.2 step 4: which gateways are used is the waker's own policy, and its operator may have changed it
+        let (key, device, now) = (KeyPair::generate(), KeyPair::generate(), 1_800_000_000);
+        let (waker, d) = (key.did(), device.did());
+        let dir = std::env::temp_dir().join(format!("dsip-waker-gateways-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("wake.json");
+        wakes(Some(store.clone()), now).register(&register(&device, &waker, now), &d, &d, &waker, None, now).unwrap();
+        for (gateways, kept) in [(None, 1), (Some(vec![GATEWAY.to_string()]), 1), (Some(vec!["did:web:other.example".to_string()]), 0)] {
+            let client = WakeClient::new(Arc::new(dsip_core::did::StaticResolver::default()));
+            let w = Wakes::new(WakeConfig { client, gateways, store: Some(store.clone()) }, now + 1).0;
+            assert_eq!(w.registrations().len(), kept);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

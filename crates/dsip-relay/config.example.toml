@@ -27,6 +27,9 @@
 # no_fetch_did_web = false                         # true: never fetch did:web documents, only the files above verify
 # did_web_ttl = 300                                # seconds a fetched did:web document is reused
 # did_web_ca = "/etc/dsip-relay/did-web-ca.pem"    # PEM roots trusted for did:web hosts, besides the public web PKI
+# private_addresses = "refuse"                     # may the hosts others name, a did:web's and a gateway's, have private
+#                                                  #   or loopback addresses: "allow" on a private network, "refuse"
+#                                                  #   otherwise. Unset: "allow" with did_web_ca, "refuse" without
 
 # --- store-and-forward (§13.3)
 # inbox_cap = 100                                  # queued envelopes per recipient; at it a new one takes the place of
@@ -58,7 +61,8 @@
 
 # --- waking sleeping devices (Wake Profile, draft)
 # wake = false                                     # true: answer wake-register, wake devices through their gateways
-# wake_gateway = ["did:web:push.dsip.example"]     # gateways devices may register through; unset: any
+# wake_gateway = ["did:web:push.dsip.example"]     # gateways devices may register through; unset: any with
+#                                                  #   an address private_addresses admits. These may have any
 # hints_node = ["http://127.0.0.1:8080"]           # keep devices' hint schedules, published here at their times
 
 # --- the browser client on the same origin
