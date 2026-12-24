@@ -666,7 +666,8 @@ fn leaf_standing<'k>(leaf: &LeafNode, ctx: &Context, kept: &'k KeptKeys, known: 
     }
     let (Some(deleg), Some(subject)) = (leaf_delegation(leaf), leaf_node_subject(leaf)) else { return st };
     let Ok((header, payload, _)) = dsip_core::envelope::verify_shape_and_header(&deleg) else { return st };
-    let Ok(p) = serde_json::from_slice::<Value>(&payload) else { return st };
+    // the one parse of a payload (§10.3): a delegation that parse refuses names nothing, and binds nothing
+    let Ok(p) = dsip_core::wire::parse_payload(&payload, false) else { return st };
     let carries = p["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == dsip_core::delegation::MESSAGING_CAPABILITY));
     st.binds = p["type"] == "DeviceDelegation"
         && dsip_core::did::split_did_url(&header.kid).is_some_and(|(did, _)| did == subject)
@@ -870,6 +871,14 @@ pub fn conversation_extension(group: &MlsGroup) -> Option<Vec<u8>> {
     group.extensions().unknown(EXT_DSIP_CONVERSATION).map(|u| u.0.clone())
 }
 
+/// The value of `dsip_conversation` extension bytes; `None` for what is no §10.3 JSON object (a number in it that is no
+/// wire-format integer included). Its shape is not checked here.
+///
+/// Spec: M§6.3, §10.3 (2.0, spec-gap 247).
+pub fn conversation_value(ext: &[u8]) -> Option<Value> {
+    dsip_core::wire::parse_payload(ext, false).ok()
+}
+
 /// The `dsip_conversation` value a TLS-serialized GroupInfo carries, without joining.
 ///
 /// Spec: M§6.3, M§6.8.
@@ -877,7 +886,7 @@ pub fn group_info_conversation(group_info: &[u8]) -> Option<Value> {
     let msg = MlsMessageIn::tls_deserialize(&mut &group_info[..]).ok()?;
     let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return None };
     let ext = gi.group_context().extensions().unknown(EXT_DSIP_CONVERSATION)?;
-    serde_json::from_slice(&ext.0).ok()
+    conversation_value(&ext.0)
 }
 
 /// Describe an external commit the way [`dsip_messaging::checks::check_external_join`] takes it: `{joiner: {identity,
@@ -961,7 +970,7 @@ pub fn conversation_update(before: Option<&[u8]>, staged: &StagedCommit) -> Opti
     if after == before {
         return None;
     }
-    let parse = |b: Option<&[u8]>| b.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+    let parse = |b: Option<&[u8]>| b.and_then(conversation_value).unwrap_or(Value::Null);
     Some(dsip_messaging::checks::check_conversation_update(&parse(before), &parse(after)))
 }
 
@@ -1168,7 +1177,7 @@ impl HubView {
     /// The group's `dsip_conversation` value, as JSON (M§6.3): its kind and its hub.
     pub fn conversation(&self) -> Option<Value> {
         let ext = self.group.group_context().extensions().unknown(EXT_DSIP_CONVERSATION)?;
-        serde_json::from_slice(&ext.0).ok()
+        conversation_value(&ext.0)
     }
 
     /// The current epoch.

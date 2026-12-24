@@ -16,6 +16,10 @@ pub enum Error {
     /// A record for a sealed presence scope, without the identity's secret to seal it (P§12.6: never sent in clear).
     #[error("no identity secret to seal presence for {0}")]
     PresenceSecret(String),
+    /// What the host gave to send holds a number that is not an integer from -(2^53-1) to 2^53-1: no receiver takes it
+    /// (§10.3; 2.0, spec-gap 247).
+    #[error("payload-float: {0} holds a number that is not an integer from -(2^53-1) to 2^53-1")]
+    NumberRange(&'static str),
     /// A payload could not be serialized.
     #[error("serializing payload: {0}")]
     Json(#[from] serde_json::Error),

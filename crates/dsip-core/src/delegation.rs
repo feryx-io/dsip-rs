@@ -260,7 +260,7 @@ pub fn mls_key_rule_holds(p: &Value) -> bool {
 ///
 /// Spec: §7.4, M§6.2.
 pub fn mls_key(deleg: &Envelope) -> Option<Vec<u8>> {
-    let p: Value = serde_json::from_slice(&crate::b64::decode(&deleg.payload)?).ok()?;
+    let p = parse_payload(&crate::b64::decode(&deleg.payload)?, false).ok()?;
     crate::b64::decode(p.get("mls_key")?.as_str()?)
 }
 
@@ -284,7 +284,7 @@ pub fn revocation_payload(dsip: Value, id: &str, subject: &str, device: &str, re
 }
 
 /// `(subject, device)` named by a delegation envelope, without verifying it. The payload is read by the one parse
-/// there is (§10.3): one that parse refuses (a float, not an object) names nothing.
+/// there is (§10.3): one that parse refuses (a number that is no wire-format integer, not an object) names nothing.
 ///
 /// Spec: §7.4 (spec-gap 207).
 pub fn names(deleg: &Envelope) -> Option<(String, String)> {
@@ -302,7 +302,7 @@ fn names_of_payload(payload_b64: &str) -> Option<(String, String)> {
 /// Spec: §7.4; Recording Profile C§5 (a member reads `dsip.record` from a leaf's delegation).
 pub fn capabilities(deleg: &Envelope) -> Vec<String> {
     let Some(raw) = crate::b64::decode(&deleg.payload) else { return vec![] };
-    let Ok(p) = serde_json::from_slice::<Value>(&raw) else { return vec![] };
+    let Ok(p) = parse_payload(&raw, false) else { return vec![] };
     p["capabilities"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect()
 }
 
@@ -447,7 +447,7 @@ pub fn revocation_of(rev: &Envelope, ctx: &Context, carried: &KeyRecords) -> Opt
 ///
 /// Spec: §7.4.
 pub fn revocation_unchecked(rev: &Envelope) -> Option<Revocation> {
-    let p: Value = serde_json::from_slice(&crate::b64::decode(&rev.payload)?).ok()?;
+    let p = parse_payload(&crate::b64::decode(&rev.payload)?, false).ok()?;
     if p["type"] != "delegation-revocation" {
         return None;
     }
@@ -786,5 +786,21 @@ mod presented_tests {
         }
         assert_eq!(held.len(), HANDED_REVOCATIONS_PER_SUBJECT);
         assert_eq!(revocation_unchecked(&held[0]).unwrap().revoked_at, NOW + 6, "the earliest gave way");
+    }
+
+    /// §10.3 (2.0, spec-gap 247): what the one parse refuses is read by nobody, whichever member is asked for.
+    #[test]
+    fn a_credential_with_a_number_no_payload_holds_names_nothing() {
+        let env = |payload: String| Envelope { protected: String::new(), payload: crate::b64::encode(payload.as_bytes()), signature: String::new() };
+        let deleg = |n: &str| env(format!(r#"{{"type":"DeviceDelegation","subject":"did:web:a.example","device":"did:web:d.example","capabilities":["dsip.signaling"],"mls_key":"AAAA","issued_at":1,"expires_at":2,"x":{n}}}"#));
+        let rev = |n: &str| env(format!(r#"{{"type":"delegation-revocation","subject":"did:web:a.example","device":"did:web:d.example","revoked_at":1,"x":{n}}}"#));
+        let good = deleg("9007199254740991");
+        assert!(names(&good).is_some() && times(&good).is_some() && mls_key(&good).is_some() && capabilities(&good).len() == 1);
+        assert!(revocation_unchecked(&rev("-9007199254740991")).is_some());
+        for n in ["9007199254740992", "-9007199254740992", "1.0", "1e3", "-0"] {
+            let bad = deleg(n);
+            assert!(names(&bad).is_none() && times(&bad).is_none() && mls_key(&bad).is_none() && capabilities(&bad).is_empty(), "{n}");
+            assert!(revocation_unchecked(&rev(n)).is_none(), "{n}");
+        }
     }
 }

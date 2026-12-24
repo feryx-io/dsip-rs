@@ -424,7 +424,7 @@ pub async fn peer_exchange(conn: &mut Connection, frame: &str) -> Result<Value> 
     conn.send(&envelope(frame)?).await?;
     let reply = conn.recv().await?.ok_or(Error::NoAnswer)?;
     conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "done").await;
-    wire::payload_of(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
+    wire::read_payload(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
 }
 
 impl<S: Store> Messenger<S> {
@@ -573,7 +573,7 @@ impl<S: Store> Messenger<S> {
         let size = sealed.bytes.len() as u64;
         let resp = self.http.put(&uri).header("Authorization", format!("DSIP {auth}")).body(sealed.bytes).send().await?;
         let status = resp.status().as_u16();
-        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         if !matches!(status, 200 | 201) || answer["type"] != "accepted" {
             return Err(Error::Blob(format!("upload refused: {status} {}", answer["reason"])));
         }
@@ -595,7 +595,7 @@ impl<S: Store> Messenger<S> {
             let outcome = match self.http.put(&u.uri).header("Authorization", format!("DSIP {auth}")).body(bytes).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
                     if matches!(status, 200 | 201) && answer["type"] == "accepted" { Ok(()) } else { Err(format!("{status} {}", answer["reason"])) }
                 }
                 Err(e) => Err(e.to_string()),
@@ -965,7 +965,7 @@ impl<S: Store> Messenger<S> {
 
     /// One frame from the mailbox: an answer a request waits for, or the engine's to process.
     pub async fn on_frame(&mut self, host: &mut impl Host<S>, frame: &str) {
-        let p = Envelope::from_frame(frame).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let p = Envelope::from_frame(frame).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         if self.hello_sent.is_some() && p["in_reply_to"].as_str() == self.hello_sent.as_deref() && matches!(p["type"].as_str(), Some("hello" | "error")) {
             // §13.2, §20.5: the mailbox's answer to the hello said again is verified like its first; one that does
             // not verify, or a refusal, and the binding is made anew

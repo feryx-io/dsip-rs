@@ -2304,6 +2304,10 @@ impl<S: Store> Messenger<S> {
         if !self.convs.contains_key(&gid) {
             return Err(Error::from("not a member of that group"));
         }
+        if !dsip_core::wire::holds_only_integers(obj) {
+            // M§8.1, §10.3 (2.0, spec-gap 247): every member would refuse it
+            return Err(Error::from("payload-float: the object holds a number that is not an integer from -(2^53-1) to 2^53-1"));
+        }
         if obj["object"] == "content" {
             self.may_send_content(&gid, now)?;
         }
@@ -2988,7 +2992,7 @@ impl<S: Store> Messenger<S> {
                         return out;
                     }
                 };
-                let conv: Value = conversation_extension(&group).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+                let conv: Value = conversation_extension(&group).and_then(|b| dsip_mls::conversation_value(&b)).unwrap_or(Value::Null);
                 let (epoch, kind, conversation) = (group.epoch().as_u64(), s_of(&conv["kind"]), s_of(&conv["conversation"]));
                 self.convs.insert(gid.clone(), Conv {
                     group, conversation: conversation.clone(), kind: kind.clone(), hub: j.hub.clone(), peer: None, receipts: self.new_receipts(now),

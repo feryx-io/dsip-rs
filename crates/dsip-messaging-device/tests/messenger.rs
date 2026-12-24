@@ -119,7 +119,7 @@ impl Hub {
                 }
             };
             let env = Envelope::from_frame(&frame).unwrap();
-            let p = wire::payload_of(&env).unwrap();
+            let p = wire::read_payload(&env).expect("a payload every receiver takes (§10.3)");
             let extra = if p["type"] == "deposit" && p["class"] != "archive" {
                 self.seq += 1;
                 json!({"seq": self.seq})
@@ -282,6 +282,46 @@ fn first_contact_and_any_object_sent() {
     assert_eq!(m.send_card("did:key:z6MkStranger", &card, NOW as f64 + 2.0).unwrap(), None);
     // and a card a receiver would ignore is not sent
     assert!(m.send_card(&bob.did(), &json!({"display_name": ""}), NOW as f64 + 2.0).is_err());
+}
+
+/// §10.3 (2.0, spec-gap 247): a host's clock and sizes are JavaScript numbers here; nothing sent holds a fraction for it,
+/// and an object with a number no member takes is refused before it is sent.
+#[test]
+fn a_clock_with_a_fraction_leaves_none_in_what_is_sent() {
+    let now = NOW as f64 + 0.734;
+    let (alice, phone, bob, bob_phone) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"),
+                                          KeyPair::from_fixture_name("bob"), KeyPair::from_fixture_name("bob-phone"));
+    let mut hub = Hub::new();
+    let mut m = Messenger::open(&identity_json(&alice, &phone), &hub.did(), "wss://mbx.example/dsip", MemoryStore::default(), &Value::Null, now).unwrap();
+    m.hold_key_record(&bob.record_b64());
+    // `Hub::drive` reads every frame as a receiver does
+    let out = m.create_personal(now).unwrap();
+    hub.drive(&mut m, &out);
+    let out = m.create_direct(&bob.did(), &key_packages(&bob, &bob_phone, PLAIN), None, now).unwrap();
+    let ev = hub.drive(&mut m, &out);
+    let gid = ui(&ev, "committed")[0]["group"].as_str().unwrap().to_string();
+    let conversation = m.state()["convs"][&gid]["conversation"].clone();
+    m.set_receipt_policy(ReceiptPolicy { activity: true, ..ReceiptPolicy::default() }, now);
+    let out = events(m.activity(&gid, "typing", "active", now + 6.5));
+    hub.drive(&mut m, &out);
+    let blob = dsip_messaging_device::BlobRef { uri: "https://mbx.example/b".into(), sha256: "0".repeat(64), size: 1234, key: "A".repeat(43),
+                                                content_type: "audio/ogg; codecs=opus".into() };
+    let sent = m.send_audio(&gid, &blob, 1500.0, "voice-message", None, now).unwrap();
+    hub.drive(&mut m, json!([{"send": sent}]));
+    let intro = m.introduce(&bob.did(), "lunch?", false, now).unwrap();
+    let compact = |text: &str| Envelope::from_compact(text).unwrap();
+    let frame = |text: &str| Envelope::from_frame(text).unwrap();
+    for env in [compact(&m.blob_put(&"0".repeat(64), 1234.0, now)), compact(&m.grant(&bob.did(), None, now)), compact(&intro.envelope),
+                frame(&m.release(now)), frame(&m.key_packages_frame(1, now).unwrap())] {
+        assert!(wire::read_payload(&env).is_some());
+    }
+
+    for n in [json!(1.5), json!(9_007_199_254_740_992_i64), json!(1e3)] {
+        let obj = json!({"object": "content", "id": "01J0000000000000000000EVNT", "conversation": conversation, "sender": alice.did(),
+                         "sent_at": NOW, "kind": "event", "event": {"reading": n}});
+        assert!(m.send(&gid, &obj, now).unwrap_err().0.starts_with("payload-float"), "{n}");
+    }
+    assert!(m.thread(&gid).iter().all(|e| e["object"]["kind"] != "event"), "what was refused is not shown as sent");
 }
 
 #[test]

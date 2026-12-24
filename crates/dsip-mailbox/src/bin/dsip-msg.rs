@@ -1095,7 +1095,7 @@ impl Client {
         let auth = self.mx.engine_mut().blob_put(&sha, sealed.len() as f64, now_f());
         let resp = self.mx.http().put(&uri).header("Authorization", format!("DSIP {auth}")).body(sealed.clone()).send().await?;
         let status = resp.status().as_u16();
-        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::payload_of(&e)).unwrap_or_default();
+        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         anyhow::ensure!(matches!(status, 200 | 201) && answer["type"] == "accepted", "blob upload refused: {status} {}", answer["reason"]);
 
         let now = now_f();

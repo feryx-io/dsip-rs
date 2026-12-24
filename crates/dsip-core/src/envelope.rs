@@ -147,13 +147,17 @@ impl ProtectedHeader {
 
     /// Parse the protected header bytes: a JSON object with string `alg` and `kid`, whose `dsip_keys`, when present,
     /// is an array of at most [`MAX_DSIP_KEYS`] strings (`null` is not one), and whose `revocations`, when present,
-    /// is an array of at most [`MAX_HEADER_REVOCATIONS`] JSON objects (of any content). Anything else is
+    /// is an array of at most [`MAX_HEADER_REVOCATIONS`] JSON objects (of any content), and which holds no number but
+    /// a wire-format integer ([`crate::wire::numbers_are_integers`]), read or not. Anything else is
     /// `header-invalid`. The rule is of every protected header parsed, a credential's own included.
     ///
-    /// Spec: §10.2, §7.2, §7.4 "Presented alongside" (2.0, spec-gap 232).
+    /// Spec: §10.2, §7.2, §7.4 "Presented alongside" (2.0, spec-gap 232), §10.3 (2.0, spec-gap 247).
     pub fn parse(raw: &[u8]) -> Result<ProtectedHeader, Verdict> {
         let bad = || Verdict::reject(RejectCode::HeaderInvalid);
         let h: Value = serde_json::from_slice(raw).map_err(|_| bad())?;
+        if !crate::wire::numbers_are_integers(raw) {
+            return Err(bad()); // §10.3 (2.0, spec-gap 247): the rule of a payload's numbers, for a header
+        }
         if !(h.get("alg").is_some_and(Value::is_string) && h.get("kid").is_some_and(Value::is_string)) {
             return Err(bad());
         }
@@ -586,6 +590,19 @@ pub fn accept_verdict(ver: &Verified) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_holds_no_number_but_a_wire_integer() {
+        let parse = |more: &str| ProtectedHeader::parse(format!(r#"{{"alg":"ML-DSA-65-Ed25519","kid":"did:web:a.example#k"{more}}}"#).as_bytes());
+        // read or not, at any depth: in a member of ours, in one nobody knows, in a dropped `typ`
+        for n in ["1.0", "1e3", "-0", "9007199254740992", "18446744073709551616", "1e400"] {
+            for more in [format!(r#","x":{n}"#), format!(r#","x":[{{"y":{n}}}]"#), format!(r#","typ":{n}"#), format!(r#","delegations":[{n}]"#),
+                         format!(r#","revocations":[{{"a":{n}}}]"#)] {
+                assert_eq!(parse(&more).unwrap_err().code, Some(RejectCode::HeaderInvalid), "{more}");
+            }
+        }
+        assert!(parse(r#","x":[9007199254740991,-9007199254740991,0],"y":"1.5 \" 1e3""#).is_ok());
+    }
 
     #[test]
     fn sign_verify_round_trip_did_dsip() {
