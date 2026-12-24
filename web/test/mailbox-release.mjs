@@ -10,6 +10,9 @@ const browser = await launch();
 let alice, laptop;
 const bound = (p) => until(p.page, (d) => window.dsip.mailbox() === d, MAILBOX_A_DID, 20000);
 const releaseAt = (p) => p.page.evaluate(() => window.dsip.releaseAt());
+// the client knows of a change at once, and shows and logs it once its state is stored
+const notice = (p, there) => until(p.page, (t) => document.getElementById('mailbox-release').classList.contains('hidden') === !t, there, 20000);
+const logged = (p, re) => until(p.page, (src) => new RegExp(src).test(document.getElementById('log').textContent), re.source, 20000);
 const shown = (p) => p.page.evaluate(() => !document.getElementById('mailbox-release').classList.contains('hidden'));
 try {
   alice = await person(browser, 'Alice');
@@ -27,15 +30,19 @@ try {
   check('the device that asked is told when the release takes effect: in 604,800 s', Math.abs(at - asked - T_RELEASE) < 30, `${at - asked}`);
   await until(laptop.page, () => window.dsip.releaseAt() !== null, null, 30000);
   check('the other device, bound all along, is told the same time', (await releaseAt(laptop)) === at);
+  await logged(laptop, /◇ release_waiting /); await logged(alice, /◇ release_waiting /);
   check('and that it did not ask', /◇ release_waiting .*asked_here=false/.test(await logOf(laptop)) && /◇ release_waiting .*asked_here=true/.test(await logOf(alice)));
   await laptop.page.click('nav button[data-view=messages]');
+  await notice(laptop, true);
   check('it shows it, with a way to keep the mailbox', (await shown(laptop)) && /deletes everything it holds/.test(await laptop.page.textContent('#mailbox-release-text')));
 
   await until(laptop.page, () => !document.getElementById('btn-keep-mailbox').disabled, null, 20000);
   await laptop.page.click('#btn-keep-mailbox');
   await until(laptop.page, () => window.dsip.releaseAt() === null, null, 20000);
   await until(alice.page, () => window.dsip.releaseAt() === null, null, 30000);
+  await notice(laptop, false); await notice(alice, false);
   check('cancelled on the other device, it is over on both', !(await shown(laptop)) && !(await shown(alice)));
+  await logged(laptop, /◇ release_over /); await logged(alice, /◇ release_over /);
   check('and both say it was cancelled', /◇ release_over .*due=false/.test(await logOf(laptop)) && /◇ release_over .*due=false/.test(await logOf(alice)));
   await bound(alice); await bound(laptop);
   check('both are still served', !!(await alice.page.evaluate(() => window.dsip.personalGroup())) && !/not-served/.test(await logOf(alice)));
