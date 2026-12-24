@@ -26,6 +26,7 @@ pub mod identity;
 pub mod liveness;
 #[cfg(feature = "cli")]
 pub mod logging;
+pub mod outbound;
 pub mod resolver;
 #[cfg(feature = "cli")]
 pub mod shutdown;
@@ -38,6 +39,7 @@ pub mod waker;
 pub use dsip_endpoint::verify;
 pub use dsip_endpoint::{calls, AnswerPolicy, CallCommand, CallEvent, CallsConfig, Command, GrantClaims, Invite, InvitePatch, MediaRequest, MediaResult, PresenceSealing};
 pub use error::{Error, HelloFailure, Result};
+pub use outbound::Addresses;
 pub use resolver::{Chain, DidResolver, DidWebResolver};
 
 /// Seconds of inactivity before the client sends a WebSocket Ping. Spec: §13.2 (RECOMMENDED 30 s).

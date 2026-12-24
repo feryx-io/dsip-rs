@@ -6,7 +6,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
@@ -59,6 +58,11 @@ struct Args {
     /// PEM certificates trusted, besides the public web PKI, for fetching `did:web` documents (a private CA).
     #[arg(long)]
     did_web_ca: Option<PathBuf>,
+    /// Whether the hosts others name to this service, a `did:web`'s and a push gateway's, may have private or loopback
+    /// addresses: `allow` on a private network, `refuse` otherwise. Unset: `allow` when `--did-web-ca` is given, `refuse`
+    /// when not. The gateways given with `--wake-gateway` may have any address.
+    #[arg(long, value_enum)]
+    private_addresses: Option<dsip_transport::outbound::PrivateAddresses>,
     /// Trust anchor for dialling peer mailboxes.
     #[arg(long)]
     ca: Option<PathBuf>,
@@ -176,7 +180,8 @@ async fn main() -> Result<ExitCode> {
     cfg.serve_any = args.serve_any;
     cfg.hints_nodes = args.hints_nodes;
     cfg.resolver_files = args.resolver_files;
-    cfg.did_web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, args.did_web_ttl, args.did_web_ca.as_deref())?;
+    let addresses = dsip_transport::Addresses::of_service(args.private_addresses, args.did_web_ca.is_some());
+    cfg.did_web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, args.did_web_ttl, args.did_web_ca.as_deref(), addresses)?;
     cfg.ca = args.ca;
     cfg.admit = args.admit;
     cfg.intro_limit = args.intro_limit;
@@ -195,21 +200,9 @@ async fn main() -> Result<ExitCode> {
     cfg.delegation_lifetime = args.delegation_lifetime;
     if args.wake {
         // a gateway's document: the --resolver-file documents, then (unless fetching is off) its did:web document
-        let held: Arc<dyn dsip_transport::DidResolver> = Arc::new(dsip_transport::resolver::build_resolver(&cfg.resolver_files, &[]).await?);
-        let docs: Arc<dyn dsip_transport::DidResolver> = if args.no_fetch_did_web {
-            held
-        } else {
-            let mut web = dsip_transport::DidWebResolver::new();
-            if let Some(ca) = &args.did_web_ca {
-                web = web.with_ca(&std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?)?;
-            }
-            Arc::new(dsip_transport::Chain(held, Arc::new(web)))
-        };
-        let mut client = dsip_transport::wake::WakeClient::new(docs);
-        if let Some(ca) = &args.did_web_ca {
-            client = client.with_ca(&std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?)?;
-        }
+        let files = dsip_transport::resolver::build_resolver(&cfg.resolver_files, &[]).await?;
         let gateways = (!args.wake_gateway.is_empty()).then(|| args.wake_gateway.clone());
+        let client = dsip_transport::wake::WakeClient::of_service(files, !args.no_fetch_did_web, args.did_web_ca.as_deref(), gateways.as_deref(), addresses)?;
         tracing::info!("waking devices through {} (Wake Profile)", gateways.as_ref().map_or("any gateway".to_string(), |g| g.join(", ")));
         cfg.wake = Some(dsip_transport::waker::WakeConfig { client, gateways, store: Some(args.state.join("wake-registrations.json")) });
     }
