@@ -921,6 +921,8 @@ impl State {
             w.delegation(device, identity, until); // §7.4, W§4.3: a registration follows the delegation presented now
         }
         if other.is_some() {
+            let em = self.authority.advance_to(now_s()); // the window and the grace that begin run from now
+            self.apply_authority(em);
             let em = self.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.to_string(), identity: identity.to_string() }));
             self.apply_authority(em);
         }
