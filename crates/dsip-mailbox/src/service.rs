@@ -427,10 +427,13 @@ impl Service {
                 self.drop_box = d;
             }
         }
-        // the configured quota wins over a saved one (or a state saved before quotas existed; spec-gap 99)
+        // the configured quota wins over a saved one (or a state saved before quotas existed; spec-gap 99), and so does
+        // every limit the operator sets (§19.4, M§7.4): the state has those it was saved under
         for o in self.owned.values_mut() {
             o.mailbox.set_quota(Some(self.quota_bytes));
+            o.mailbox.set_limits(&self.mailbox_ctx);
         }
+        self.drop_box.set_limits(&self.mailbox_ctx);
         // a configured owner with no saved state starts fresh
         for id in self.configured.clone() {
             self.ensure_owner(&id);
@@ -438,6 +441,7 @@ impl Service {
         for (g, h) in v["hubs"].as_object().into_iter().flatten() {
             let mut hub = Hub::from_full_state(h).ok_or_else(|| bad(&format!("saved hub of {g}"), "does not load"))?;
             hub.set_group(g); // a state saved before a hub knew its group's id (spec-gap 221)
+            hub.set_retention(self.mls_retention); // the operator's too (M§6.5)
             self.hubs.insert(g.clone(), hub);
         }
         for (g, view) in v["views"].as_object().into_iter().flatten() {
@@ -3556,5 +3560,38 @@ mod tests {
         assert_eq!(p["next"], "c:0000000000000003");
         let p = page(&wire::fit_items(items.clone(), Value::Null, build(&key)));
         assert_eq!(p["next"], Value::Null);
+    }
+
+    /// What the operator configures wins over what a state was saved under, for each owner, the drop box and the hubs;
+    /// what the owner set stands.
+    #[tokio::test]
+    async fn a_restored_state_goes_by_the_configuration_and_by_the_owners_own_settings() {
+        let dir = std::env::temp_dir().join(format!("dsip-mailbox-restored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let owners = ["did:web:a.example", "did:web:b.example"];
+        let machine = |owner: &str| Mailbox::new(&json!({"now": 1, "owner": owner, "serves": [owner]}));
+        let mut a = machine(owners[0]);
+        a.step(&json!({"config": {"id": "1", "device": "d", "admit": "open"}}));
+        let store = serde_json::to_value(Store::default()).unwrap();
+        let state = json!({"format": 2, "drop_box": Mailbox::new(&json!({"now": 1})).full_state(), "enrolled": owners,
+            "owners": {owners[0]: {"mailbox": a.full_state(), "store": store}, owners[1]: {"mailbox": machine(owners[1]).full_state(), "store": store}},
+            "hubs": {"g": Hub::new(&json!({"now": 1, "kind": "group", "epoch": 1})).full_state()}});
+        std::fs::write(dir.join(STATE_FILE), state.to_string()).unwrap();
+        // the state file, then the database it was imported into
+        for n in [7_i64, 8] {
+            let mut cfg = MailboxConfig::new(dir.clone(), "https://mailbox.invalid/blobs".into());
+            (cfg.serve_any, cfg.intro_limit, cfg.intro_window, cfg.inbox_cap) = (Some(4), n as usize, 100 * n, 10 * n as usize);
+            (cfg.handover_wait, cfg.mls_retention) = (1000 * n, 10_000 * n);
+            let server = MailboxServer::open(cfg).unwrap();
+            let st = server.service.lock().await;
+            let [a, b] = owners.map(|o| st.owned[o].mailbox.full_state());
+            for m in [&a, &b, &st.drop_box.full_state()] {
+                assert_eq!([&m["intro_limit"], &m["intro_window"], &m["inbox_cap"], &m["handover_wait"]], [n, 100 * n, 10 * n, 1000 * n].map(|x| json!(x)).each_ref());
+            }
+            assert_eq!((&a["admit"], &b["admit"]), (&json!("open"), &json!("grant")));
+            assert_eq!(st.hubs["g"].full_state()["retention"], 10_000 * n);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
