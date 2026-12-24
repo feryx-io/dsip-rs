@@ -27,10 +27,10 @@ try {
   const srv = turn.iceServers?.[0] || {};
   const [exp, user] = String(srv.username || '').split(':');
   const expect = createHmac('sha1', SECRET).update(srv.username || '').digest('base64');
-  check('/turn mints credentials: username <expiry>:dsip, credential HMAC-SHA1 of it under the secret', user === 'dsip' && srv.credential === expect && Number(exp) >= t0 + 500 && Number(exp) <= t0 + 700,
+  check('/turn mints credentials: username <expiry>:dsip-<client tag>, credential HMAC-SHA1 of it under the secret', /^dsip-[0-9a-f]{20}$/.test(user) && srv.credential === expect && Number(exp) >= t0 + 500 && Number(exp) <= t0 + 700,
     `${srv.username} ttl ${turn.ttl}`);
   const iceA = await alice.page.evaluate(() => window.dsip.iceServers());
-  check('the client uses them as its ICE servers when Settings and the operator set none', iceA.length === 1 && [].concat(iceA[0].urls)[0] === 'turn:127.0.0.1:3478' && /^\d+:dsip$/.test(iceA[0].username), JSON.stringify(iceA));
+  check('the client uses them as its ICE servers when Settings and the operator set none', iceA.length === 1 && [].concat(iceA[0].urls)[0] === 'turn:127.0.0.1:3478' && /^\d+:dsip-[0-9a-f]{20}$/.test(iceA[0].username), JSON.stringify(iceA));
 
   // 3. Bob binds to relay B and publishes his hint on the node (through relay A's origin)
   bob = await person(browser, 'Bob');

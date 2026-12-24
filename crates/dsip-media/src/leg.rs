@@ -96,7 +96,7 @@ pub struct Candidate {
 
 /// A TURN server for relay candidates (RFC 8656): the fallback path when STUN
 /// cannot punch a route (symmetric NAT on both ends).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TurnConfig {
     /// `turn:host:port` (or a bare `host:port`).
     pub uri: String,
@@ -104,6 +104,13 @@ pub struct TurnConfig {
     pub username: String,
     /// Long-term-credential password.
     pub password: String,
+}
+
+/// Without the password: a log line may hold this.
+impl std::fmt::Debug for TurnConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnConfig").field("uri", &self.uri).field("username", &self.username).finish_non_exhaustive()
+    }
 }
 
 /// Derives the SRTP keying material from what DTLS exports (RFC 5764 §4.2), returning as many octets

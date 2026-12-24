@@ -32,6 +32,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     page's clock with a fraction (`Date.now() / 1000`) stays fine: times are cut to seconds before they are written.
   - Configuration: no new keys. Order of deployment: none is needed; nothing released writes such a number of its own.
   - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,216).
+- **The one-host recipe's coturn relays to public addresses and its own clients only** (`packaging/one-host`, both
+  `configure` and the compose's `init`). Private, shared, link-local, loopback and multicast peers are refused, and
+  there are no TCP relay addresses. One client address may hold 24 allocations, of 8 Mbit/s each way.
+  - **Open 49160–49999/udp in the firewall before running `configure` or `./init` again**: the relayed ports were
+    49160–49200. A TURN server set up by hand needs the same settings (docs/one-host.md §4).
+  - `dsip-relay`: the username minted at `/turn` is `<expiry>:dsip-<tag>` and no longer `<expiry>:dsip`, with a keyed
+    tag of the client's address, by which coturn counts `user-quota`. `Routes::turn_credentials` takes that address.
+  - `dsip-transport`: a device takes at most four servers from a relay's `/turn`, for at most a day. `TurnServer` and
+    `dsip-media`'s `TurnConfig` print without their password.
 - **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
   A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
   30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
