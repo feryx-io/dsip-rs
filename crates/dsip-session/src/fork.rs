@@ -345,6 +345,21 @@ impl Relay {
         gone
     }
 
+    /// Hold `m` for the recipient it names, which has no live connection here: held when this relay knows it, else refused
+    /// to its sender. For a host whose delivery to a bound device failed, or whose attempt has a party that is away.
+    ///
+    /// Spec: §13.3 "Known versus unknown" (an envelope for a known device that is offline is held and flushed on its next
+    /// binding; any other is refused, §13.2).
+    pub fn hold(&mut self, m: &Message) -> Vec<Emission> {
+        self.out.clear();
+        if self.known(m.to.as_deref().unwrap_or("")) {
+            self.enqueue(m);
+        } else {
+            self.refuse(m, "transport.unknown-recipient");
+        }
+        std::mem::take(&mut self.out)
+    }
+
     /// The identity whose inbox an introduction to `to` goes to: that of a device this relay knows, else `to`.
     ///
     /// Spec: §19.4 "Rate limits" (2.0, spec-gap 240) — the inbox is the recipient identity's: an introduction `to` a
@@ -480,6 +495,29 @@ impl Relay {
     /// The initiator device of a tracked attempt.
     pub fn attempt_initiator(&self, session: &str) -> Option<&str> {
         self.attempts.get(session).map(|a| a.initiator.as_str())
+    }
+
+    /// Whether a device that binds now could still be sent the invite of attempt `session`: the attempt has no outcome and
+    /// its invite has not expired. While it is so a host keeps the invite's frame.
+    ///
+    /// Spec: §12.7 rule 3 (a device that binds during an attempt becomes a leg of it), §12.9.
+    pub fn may_add_legs(&self, session: &str) -> bool {
+        self.attempts.get(session).is_some_and(|a| a.outcome.is_none())
+            && self.invites.get(session).is_some_and(|inv| inv.expires_at.unwrap_or(self.now + 1) > self.now)
+    }
+
+    /// Whether `device` is a leg of attempt `session` and the attempt has no outcome yet: its `reject` may become it.
+    ///
+    /// Spec: §12.7 rule 6.
+    pub fn outcome_may_come_from(&self, session: &str, device: &str) -> bool {
+        self.attempts.get(session).is_some_and(|a| a.outcome.is_none() && a.legs.contains_key(device))
+    }
+
+    /// Whether attempt `session` is held and has no outcome yet.
+    ///
+    /// Spec: §12.7 rule 6.
+    pub fn undecided(&self, session: &str) -> bool {
+        self.attempts.get(session).is_some_and(|a| a.outcome.is_none())
     }
 
     /// Attempts held and invites on record, for an operator's status page (`attempts`, `invites`).
