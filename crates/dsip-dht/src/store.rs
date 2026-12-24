@@ -253,14 +253,14 @@ impl<'t> Tables<'t> {
 /// The books' line for a bundle of the subject whose key is `subject`, stored in `stored` bytes.
 fn bundle_entry(order: &Order, subject: &[u8], k: &Kept, stored: usize) -> Entry {
     let (kind, due) = if k.named_until.is_some() { (Kind::Named, i64::MAX) } else { (Kind::Loose, k.wanted_until()) };
-    Entry { kind, bytes: room::takes(stored), due, rank: order.rank(subject, due), subject: subject.to_vec() }
+    Entry { kind, bytes: room::takes(stored), due, rank: order.rank(subject, Some(&k.bundle), due), subject: subject.to_vec() }
 }
 
 /// The books' line for the hint under `key`, stored in `stored` bytes; without `names` it is no hint, and is past its
 /// time.
 fn hint_entry(order: &Order, key: &[u8], names: Option<&HintNames>, stored: usize) -> Entry {
     let due = names.map_or(0, |h| h.expires_at);
-    Entry { kind: Kind::Hint, bytes: room::takes(stored), due, rank: order.rank(key, due), subject: key.to_vec() }
+    Entry { kind: Kind::Hint, bytes: room::takes(stored), due, rank: order.rank(key, names.and_then(|h| h.bundle.as_deref()), due), subject: key.to_vec() }
 }
 
 /// The most hints or bundles one put sheds from each part of the store.
@@ -385,6 +385,8 @@ pub struct DiskStore {
     providers: MemoryStore,
     /// Whether [`RecordStore::put`] takes a hint the rules refuse ([`DiskStore::set_unchecked`]).
     unchecked: bool,
+    /// What [`RecordStore`]'s operations take as now.
+    clock: crate::node::Clock,
 }
 
 fn db_err<E: std::fmt::Display>(e: E) -> String {
@@ -396,6 +398,12 @@ impl DiskStore {
     /// store opened without this refuses a bundle whose delegation lasts longer than D-Delegation.
     pub fn with_delegation_lifetime(mut self, lifetime: dsip_core::delegation::LifetimePolicy) -> DiskStore {
         self.lifetime = lifetime;
+        self
+    }
+
+    /// The same store going by `clock`.
+    pub(crate) fn with_clock(mut self, clock: crate::node::Clock) -> DiskStore {
+        self.clock = clock;
         self
     }
 
@@ -421,7 +429,7 @@ impl DiskStore {
             detail,
         })?;
         let providers = MemoryStore::new(id.unwrap_or_else(PeerId::random));
-        Ok(DiskStore { db, resolver, lifetime: Default::default(), bounds, order, totals, shed: 0, unflushed: 0, providers, unchecked: false })
+        Ok(DiskStore { db, resolver, lifetime: Default::default(), bounds, order, totals, shed: 0, unflushed: 0, providers, unchecked: false, clock: Default::default() })
     }
 
     /// Test-only, for [`crate::node::Handle::put_raw`]: whether a value is stored that is no hint this store would take
@@ -455,14 +463,14 @@ impl DiskStore {
         self.shed
     }
 
-    /// Whether the record `key` of the subject whose key is `subject`, a hint or the bundle one will name, has a place
-    /// here: `false` when it is not held, the store has no room for it with its counterpart, and every hint held comes
-    /// after it in what goes first. A node then need not verify it.
+    /// Whether the record `key` has a place here: a hint of the subject whose key is `subject` that names the bundle
+    /// whose key is `bundle`, or that bundle. `false` when it is not held, the store has no room for it with its
+    /// counterpart, and every hint held comes after it in what goes first. A node then need not verify it.
     ///
     /// Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245). Impl: a bundle is judged as the hint it is put
     /// for, so that those for hints that will find no place do not pass through the store either. In a store that sheds
     /// by expiry the answer is always `true`: the hint's comes with the hint.
-    pub fn has_place(&self, key: &[u8], subject: &[u8], now: i64) -> bool {
+    pub fn has_place(&self, key: &[u8], subject: &[u8], bundle: Option<&[u8]>, now: i64) -> bool {
         /// A hint and a bundle, as they mostly are.
         const PAIR: u64 = 42_000;
         let mut with = self.totals[Part::Pairs as usize];
@@ -473,7 +481,7 @@ impl DiskStore {
         }
         let read = || -> std::result::Result<bool, redb::Error> {
             let r = self.db.begin_read()?;
-            Ok(room::entry(&r, key)?.is_some() || room::entry(&r, subject)?.is_some() || !room::would_go(&r, &self.order.rank(subject, 0), now)?)
+            Ok(room::entry(&r, key)?.is_some() || room::entry(&r, subject)?.is_some() || !room::would_go(&r, &self.order.rank(subject, bundle, 0), now)?)
         };
         read().unwrap_or(true)
     }
@@ -968,16 +976,16 @@ impl RecordStore for DiskStore {
     /// Spec: DHT Hints Profile §4 — verified on the way out; one that no longer verifies is not returned. §3 — a
     /// bundle is returned when it hashes to its key and passes §2.1's check, while it is held.
     fn get(&self, k: &RecordKey) -> Option<Cow<'_, Record>> {
-        self.get_at(k, crate::node::now_s())
+        self.get_at(k, self.clock.now())
     }
 
     fn put(&mut self, r: Record) -> Result<()> {
         // a record there is no room for was no error (Hints Profile §4 "A full store"), and libp2p puts it on the overlay
-        self.place(r, crate::node::now_s()).map(|_| ())
+        self.place(r, self.clock.now()).map(|_| ())
     }
 
     fn remove(&mut self, k: &RecordKey) {
-        self.remove_at(k, crate::node::now_s())
+        self.remove_at(k, self.clock.now())
     }
 
     fn records(&self) -> Self::RecordsIter<'_> {
@@ -1401,7 +1409,8 @@ mod tests {
     fn by_distance(id: PeerId, n: usize, at: i64) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         use libp2p::kad::KBucketKey;
         let mut all: Vec<_> = (0..n).map(|_| hint(at, 600)).collect();
-        all.sort_by_key(|(k, _, _)| KBucketKey::from(id).distance(&KBucketKey::new(k.clone())));
+        let far = |key: Vec<u8>| KBucketKey::from(id).distance(&KBucketKey::new(key));
+        all.sort_by_key(|(k, _, b)| far(k.clone()).min(far(bundle_key(b))));
         all
     }
 
@@ -1449,8 +1458,8 @@ mod tests {
         assert!(matches!(give(&mut s, &all[3], now).1, Ok(Placed::Stored(_))));
         assert_eq!((pairs(&s, &all), s.shed()), (vec![1, 3, 5], 1));
         assert!(s.raw(&bundle_key(&all[7].2)).is_none(), "its bundle went with it");
-        assert!(!s.has_place(&all[6].0, &all[6].0, now) && !s.has_place(&bundle_key(&all[6].2), &all[6].0, now));
-        assert!(s.has_place(&all[4].0, &all[4].0, now) && s.has_place(&all[5].0, &all[5].0, now));
+        let place = |i: usize| [&all[i].0, &bundle_key(&all[i].2)].map(|k| s.has_place(k, &all[i].0, Some(&bundle_key(&all[i].2)), now));
+        assert_eq!([6, 4, 5].map(place), [[false; 2], [true; 2], [true; 2]]);
         assert!(matches!(give(&mut s, &all[6], now), (Placed::Stored(_), Ok(Placed::NoRoom))));
         assert_eq!((pairs(&s, &all), s.shed()), (vec![1, 3, 5], 1));
         assert!(s.bundle(&bundle_name(&all[6].2), now).is_some(), "the newcomer's bundle stays as it was: provisional");
@@ -1461,6 +1470,39 @@ mod tests {
         }
         assert_eq!(pairs(&s, &all), [0, 1, 2]);
         balanced(&s);
+    }
+
+    #[test]
+    fn a_node_near_the_bundles_key_keeps_the_pair_when_it_sheds() {
+        // DHT Hints Profile §4 "A full store" (2.0, spec-gap 252): as far as the nearer of the two keys
+        use libp2p::kad::KBucketKey;
+        let now = crate::node::now_s();
+        let mut all: Vec<_> = (0..24).map(|_| hint(now, 600)).collect();
+        // a node whose id is nearest to the first one's bundle, and farther from its subject than from five others'
+        let far = |id: PeerId, key: &[u8]| KBucketKey::from(id).distance(&KBucketKey::new(key.to_vec()));
+        let id = std::iter::repeat_with(PeerId::random)
+            .find(|&id| {
+                all.sort_by_key(|(k, _, b)| far(id, k).min(far(id, &bundle_key(b))));
+                all[1..].sort_by_key(|(k, _, _)| far(id, k));
+                far(id, &all[5].0) < far(id, &all[0].0)
+            })
+            .unwrap();
+        all.truncate(6);
+        let (first_last, mut shed) = ((0..6).collect::<Vec<usize>>(), 0);
+        for order in [first_last.clone(), first_last.into_iter().rev().collect()] {
+            let mut s = bounded(None, Some(id), for_pairs(2));
+            for i in order {
+                let bundle = bundle_key(&all[i].2);
+                if s.has_place(&all[i].0, &all[i].0, Some(&bundle), now) {
+                    assert!(matches!(give(&mut s, &all[i], now).1, Ok(Placed::Stored(_))));
+                }
+            }
+            let held = pairs(&s, &all);
+            assert!(held.len() == 2 && held[0] == 0, "{held:?}");
+            shed += s.shed();
+            balanced(&s);
+        }
+        assert!(shed > 0, "coming last, it takes the place of one whose subject is nearer");
     }
 
     #[test]
@@ -1577,7 +1619,7 @@ mod tests {
         balanced(&s);
         s.trim(now);
         let mut near: Vec<usize> = (0..4).collect();
-        near.sort_by_key(|&i| s.order.rank(&all[i].0, 0));
+        near.sort_by_key(|&i| s.order.rank(&all[i].0, Some(&bundle_key(&all[i].2)), 0));
         near.truncate(2);
         near.sort();
         assert_eq!(pairs(&s, &all), near);

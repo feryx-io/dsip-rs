@@ -1,15 +1,15 @@
 //! How much a node's record store may hold, what it holds, and what goes first when there is no more room.
 //!
 //! Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 245) — the store is bounded in bytes; at the bound the hint
-//! whose key is farthest from the node's own id goes, with the bundle it names, and a newcomer only when it is the
-//! farthest; a node with no id sheds the hint nearest its `expires_at`.
+//! farthest from the node's own id goes, with the bundle it names, and a newcomer only when it is the farthest; a hint is
+//! as far as the nearer of two keys, its own and that of the bundle it names (spec-gap 252); a node with no id sheds the hint nearest its `expires_at`.
 //!
 //! Spec: §4 (2.0, spec-gap 245) — "a bundle that no held hint names MUST NOT take the place of a hint and its bundle",
 //! and "a node SHOULD keep a part of its bound for them". Impl: the bound has two parts, each for itself. Hints and the bundles they name have fifteen sixteenths; bundles no
 //! held hint names have the last sixteenth ([`LOOSE_SHARE`]). A publisher puts a bundle before the hint that names it
 //! (§3), so there must be room for one; and since any number of bundles can be made that no hint will ever name, none of
-//! them may take the place of a hint and its bundle. Among themselves the unnamed ones go by the same order, each by the
-//! key of its subject, which is that of the hint it was put for.
+//! them may take the place of a hint and its bundle. Among themselves the unnamed ones go by the same order, each as the
+//! hint it was put for.
 //! Impl: what is past its time goes before anything that is not: it is only on disk until the paced pass comes by.
 //!
 //! The books: for every record an entry says what it is, what it takes, when it ends and where it comes in the order.
@@ -148,23 +148,34 @@ impl Order {
         id.map_or(Order::Expiry, |id| Order::Distance(Sha256::digest(id.to_bytes()).into()))
     }
 
-    /// The rank of a record whose subject's key is `subject` and which ends at `due`.
-    pub(crate) fn rank(&self, subject: &[u8], due: i64) -> [u8; 32] {
-        let mut rank = [0; 32];
+    /// The rank of a hint whose subject's key is `subject`, that names the bundle whose key is `bundle` and ends at
+    /// `due`, or of that bundle.
+    ///
+    /// Spec: DHT Hints Profile §4 "A full store" (2.0, spec-gap 252) — a hint is as far as the nearer of two keys, its
+    /// own and that of the bundle it names. Impl: a bundle whose hint is still to come is as far as that hint will be.
+    pub(crate) fn rank(&self, subject: &[u8], bundle: Option<&[u8]>, due: i64) -> [u8; 32] {
+        let distance = |id: &[u8; 32], key: &[u8]| {
+            let mut d: [u8; 32] = Sha256::digest(key).into();
+            d.iter_mut().zip(id).for_each(|(d, id)| *d ^= id);
+            d
+        };
         match self {
             Order::Distance(id) => {
-                let key = Sha256::digest(subject);
-                rank.iter_mut().zip(id.iter().zip(key)).for_each(|(r, (a, b))| *r = a ^ b);
+                let own = distance(id, subject);
+                bundle.map_or(own, |b| own.min(distance(id, b)))
             }
-            Order::Expiry => rank[..8].copy_from_slice(&(!(due.max(0) as u64)).to_be_bytes()),
+            Order::Expiry => {
+                let mut rank = [0; 32];
+                rank[..8].copy_from_slice(&(!(due.max(0) as u64)).to_be_bytes());
+                rank
+            }
         }
-        rank
     }
 
     fn name(&self) -> Vec<u8> {
         match self {
             // the number says how the rank of an id is made: another way, and an existing store is gone through again
-            Order::Distance(id) => [b"1".as_slice(), id].concat(),
+            Order::Distance(id) => [b"2".as_slice(), id].concat(),
             Order::Expiry => b"expiry".to_vec(),
         }
     }
@@ -332,16 +343,20 @@ mod tests {
         let id = PeerId::random();
         let order = Order::of(Some(&id));
         let mut keys: Vec<Vec<u8>> = (0..50u8).map(|i| vec![0x12, 0x20, i]).collect();
-        keys.sort_by_key(|k| order.rank(k, 0));
+        keys.sort_by_key(|k| order.rank(k, None, 0));
         let mut by_libp2p = keys.clone();
         by_libp2p.sort_by_key(|k| KBucketKey::from(id).distance(&KBucketKey::new(k.clone())));
         assert_eq!(keys, by_libp2p);
+        // and of two keys, the nearer one's (§4, spec-gap 252)
+        let (near, far) = (keys[0].as_slice(), keys[49].as_slice());
+        assert_eq!(order.rank(far, Some(near), 0), order.rank(near, None, 0));
+        assert_eq!(order.rank(near, Some(far), 0), order.rank(near, None, 0));
     }
 
     #[test]
     fn without_an_id_the_nearest_its_end_goes_first() {
         let order = Order::of(None);
-        assert!(order.rank(b"a", 100) > order.rank(b"b", 101));
+        assert!(order.rank(b"a", None, 100) > order.rank(b"b", None, 101));
     }
 
     #[test]

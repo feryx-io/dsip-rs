@@ -46,16 +46,18 @@ a key (`dsip-node --help`), and a misspelt key is an error.
 - **Size the record store:** overlay records live in `overlay-records.redb` in the state directory. A browser's
   device-signed hint takes about 41 KB on disk with its credential bundle, so the default `[overlay] max_store_mb =
   4096` holds about 100,000. The file takes up to some 200 MB more on disk; `ls` shows up to twice as much, since it
-  grows by doubling and what is not written yet takes no disk. Memory is the store's page cache, `store_cache_mb` (default 256), however many records it holds.
-  `/dsip/v1/node` shows `records`, and `bytes` against `max_bytes`, plus `replicated` and `pruned` from the paced pass
-  that re-announces the store once per `republish_secs` (default 1200). A node upgraded from an
-  `overlay-records.jsonl` imports it once, then renames it `.imported`. Measured with
+  grows by doubling and what is not written yet takes no disk. Memory is the store's page cache, `store_cache_mb`
+  (default 256), however many records it holds. `/dsip/v1/node` shows `records`, and `bytes` against `max_bytes`, plus
+  `replicated` and `pruned` from the paced pass that re-announces the store once per `republish_secs` (default 1200, and
+  at most that: DHT Hints Profile §3). In an overlay of more than 20 nodes a hint and its bundle are held by up to 40 of
+  them, the 20 closest to each one's key, so a node holds up to twice the hints its share of the subjects is. A node
+  upgraded from an `overlay-records.jsonl` imports it once, then renames it `.imported`. Measured with
   `cargo run --release -p dsip-dht --example store_stress -- --records 1000000 --dir <disk path>`.
-- **A full store** (DHT Hints Profile §4) sheds and does not refuse: the hint whose key is farthest from the node's own
-  id goes, with its bundle, since the nodes nearer to it are the ones a lookup asks. A hint farther than all it holds is
-  not taken: `shed` and `no_room` count them, and the log says it at most once an hour. A publisher whose hint has no
-  place here still gets it onto the overlay (`202` with `"held": false`), and `503` with `Retry-After` when no peer took
-  it either. A sixteenth of the store is for bundles whose hint is still to come. `max_records` bounds the number of
+- **A full store** (DHT Hints Profile §4) sheds and does not refuse: the hint farthest from the node's own id goes, by
+  the nearer of its own key and its bundle's, and its bundle with it: nodes nearer to it hold them too. A hint farther
+  than all it holds is not taken: `shed` and `no_room` count them, and the log says it at most once an hour. A publisher
+  whose hint has no place here still gets it onto the overlay (`202` with `"held": false`), and `503` with `Retry-After`
+  when no peer took it either. A sixteenth of the store is for bundles whose hint is still to come. `max_records` bounds the number of
   records too, if it is set.
 - **What one peer or client may have it accept** in 1200 s: `[limits] accept_per_peer_mb` for an overlay peer (what it
   puts again unchanged does not count; past it `puts_rejected` counts `accept-limit`, and the peer is not banned) and
