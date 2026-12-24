@@ -57,6 +57,29 @@ pub const HANDOVER_WAIT_S: i64 = 300;
 /// `mailbox-config` lists.
 pub const GRANTS_HELD_KEPT: usize = 512;
 
+/// How many introductions the owner sent a mailbox keeps, of each of the two lists (`mailbox-config`
+/// `introductions_sent`, `introductions`); past it the oldest is dropped, and an answer to it is a grant nobody asked for
+/// (M§14.1): counted, and held like any.
+///
+/// Spec: M§5.7 (at most 256 per message; the lists are durable). Impl: the section sets no bound on what is held. 1,024 is
+/// four messages full of introductions that nobody has answered.
+pub const INTRODUCTIONS_KEPT: usize = 1_024;
+
+/// How many groups an owner may have registered, and how many grants it may have revoked: a `mailbox-config` that would go
+/// past either is refused `mailbox.quota-exceeded` and changes nothing.
+///
+/// Spec: M§5.7, M§4.4 (what a mailbox keeps for its owner is bounded). Impl: neither is in the owner's bytes, so they have
+/// a bound of their own. Nothing is dropped to make room: a revoked grant would count again, and a group's items would be
+/// refused. 10,000 of either is many years of a person's conversations.
+pub const LISTED_KEPT: usize = 10_000;
+
+/// How many senders the first-contact window follows at once (§19.4). Past it one that is not followed yet is answered as
+/// over its limit, since it cannot be counted.
+///
+/// Spec: §19.4 (the sender's limit is mandatory). Impl: the bound is reached by senders alone and says nothing of any
+/// recipient; a relay has the same.
+pub const SENDERS_FOLLOWED: usize = 200_000;
+
 /// The longest identity a held grant's entry keeps as it is ([`issuer`]).
 const ISSUER_MAX: usize = 128;
 
@@ -664,7 +687,12 @@ impl Mailbox {
         let (now, window, limit) = (self.now, self.intro_window, self.intro_limit);
         if counted {
             // §19.4: the sender's own limit, whoever it writes to, is the only one answered
-            let log = self.recent(&format!("sender:{}", issuer(e["sender_identity"].as_str().unwrap_or(""))));
+            let sender = format!("sender:{}", issuer(e["sender_identity"].as_str().unwrap_or("")));
+            if self.intro_log.len() >= SENDERS_FOLLOWED && !self.intro_log.contains_key(&sender) {
+                let retry = (window / 8).max(1); // when those with nothing in the window are next forgotten
+                return vec![json!({"error": {"to": e["from"], "in_reply_to": e["id"], "reason": "policy.rate-limited", "retry_after": retry}})];
+            }
+            let log = self.recent(&sender);
             if log.len() >= limit {
                 // the one whose end leaves room: not the first, when the limit was higher before (`Mailbox::set_limits`)
                 let retry = log.get(log.len() - limit).map_or(window, |t| t + window - now);
@@ -922,13 +950,44 @@ impl Mailbox {
         vec![json!({"items": {"to": e["device"], "in_reply_to": e["id"], "cursors": cursors, "next": next}})]
     }
 
+    /// Whether a `config` would leave the owner with more than [`LISTED_KEPT`] groups or revoked grants. One that adds to
+    /// neither is within it, however many there are.
+    fn past_listed(&self, e: &Value) -> bool {
+        let list = |k: &str| e[k].as_array().map_or(&[][..], Vec::as_slice);
+        let joins: BTreeSet<&str> = list("groups").iter().filter(|g| g["state"] != "left").filter_map(|g| g["group"].as_str())
+            .filter(|g| !self.groups.contains_key(*g)).collect();
+        let revokes: BTreeSet<&str> = list("revoked_grants").iter().filter_map(Value::as_str).filter(|g| !self.revoked.contains(*g)).collect();
+        (!joins.is_empty() && self.groups.len() + joins.len() > LISTED_KEPT)
+            || (!revokes.is_empty() && self.revoked.len() + revokes.len() > LISTED_KEPT)
+    }
+
+    /// The hub `group` is registered with (M§6.6).
+    pub fn hub_of(&self, group: &str) -> Option<&str> {
+        self.groups.get(group).map(|r| r.hub.as_str())
+    }
+
+    /// How many one-time KeyPackages of `device` may be served (M§5.5).
+    pub fn one_time_key_packages(&self, device: &str) -> usize {
+        self.kp.get(device).map_or(0, |k| k.one_time.max(0) as usize)
+    }
+
+    /// How many senders the first-contact window follows now.
+    pub fn senders_followed(&self) -> usize {
+        self.intro_log.len()
+    }
+
     fn config(&mut self, e: &Value) -> Vec<Value> {
         if let Some(mode) = e.get("mode") {
             let m = mode.as_str().unwrap_or("");
             if !MAILBOX_MODES.contains(&m) {
                 return Self::error(&e["device"], &e["id"], "mailbox.unsupported-mode");
             }
+            if self.past_listed(e) {
+                return Self::error(&e["device"], &e["id"], "mailbox.quota-exceeded");
+            }
             self.mode = m.to_string();
+        } else if self.past_listed(e) {
+            return Self::error(&e["device"], &e["id"], "mailbox.quota-exceeded");
         }
         if let Some(a) = e["admit"].as_str() {
             self.admit = a.to_string();
@@ -972,9 +1031,14 @@ impl Mailbox {
                 self.introductions_sent.push(id);
             }
         }
+        let over = self.introductions_sent.len().saturating_sub(INTRODUCTIONS_KEPT);
+        self.introductions_sent.drain(..over);
         // M§5.7 (spec-gap 239): added to what the mailbox holds, each id with the identity it was sent to
         for i in e["introductions"].as_array().into_iter().flatten() {
             self.introductions.insert(s(&i["id"]), s(&i["to"]));
+        }
+        while self.introductions.len() > INTRODUCTIONS_KEPT {
+            self.introductions.pop_first(); // by id, a ULID: the oldest
         }
         // M§5.7 (2.0, spec-gap 241): likewise, each with the identity that issued it
         for g in e["grants_held"].as_array().into_iter().flatten() {
@@ -1277,6 +1341,39 @@ mod tests {
         let mut e = follow(session, from);
         e["grant"] = json!("another");
         e
+    }
+
+    #[test]
+    fn a_config_that_lists_too_much_is_refused_whole_and_nothing_is_forgotten() {
+        let mut m = mailbox();
+        let groups = |of: std::ops::Range<usize>| of.map(|n| json!({"group": format!("g{n}"), "hub": "h", "state": "joined"})).collect::<Vec<_>>();
+        let revoked = |of: std::ops::Range<usize>| of.map(|n| format!("r{n}")).collect::<Vec<_>>();
+        let config = |m: &mut Mailbox, c: Value| {
+            let mut e = json!({"id": "c", "device": "d"});
+            e.as_object_mut().unwrap().extend(c.as_object().unwrap().clone());
+            m.step(&json!({"config": e}))
+        };
+        assert!(config(&mut m, json!({"groups": groups(0..LISTED_KEPT), "revoked_grants": revoked(0..LISTED_KEPT)}))[0].get("accepted").is_some());
+        for more in [json!({"admit": "open", "groups": groups(LISTED_KEPT..LISTED_KEPT + 1)}), json!({"mode": "queue", "revoked_grants": ["one more"]})] {
+            assert_eq!(config(&mut m, more)[0]["error"]["reason"], "mailbox.quota-exceeded");
+        }
+        assert_eq!((m.mode(), m.admit.as_str()), ("sync", "grant"), "none of it was applied");
+        assert!(config(&mut m, json!({"groups": groups(0..2), "revoked_grants": ["r1"]}))[0].get("accepted").is_some(), "what is there may be listed again");
+        config(&mut m, json!({"groups": [{"group": "g0", "state": "left"}]}));
+        assert!(config(&mut m, json!({"groups": groups(LISTED_KEPT..LISTED_KEPT + 1)}))[0].get("accepted").is_some());
+    }
+
+    #[test]
+    fn the_introductions_kept_are_the_latest() {
+        let mut m = mailbox();
+        for at in (0..5).map(|n| n * 256) {
+            let sent: Vec<String> = (at..at + 256).map(|n| format!("s{n:05}")).collect();
+            let named: Vec<Value> = (at..at + 256).map(|n| json!({"id": format!("i{n:05}"), "to": A})).collect();
+            m.step(&json!({"config": {"id": "c", "device": "d", "introductions_sent": sent, "introductions": named}}));
+        }
+        assert_eq!((m.introductions_sent.len(), m.introductions.len()), (INTRODUCTIONS_KEPT, INTRODUCTIONS_KEPT));
+        assert!(!m.answers_introduction(&follow("s00255", A)) && m.answers_introduction(&follow("s00256", A)));
+        assert!(!m.answers_introduction(&follow("i00255", A)) && m.answers_introduction(&follow("i00256", A)));
     }
 
     #[test]
