@@ -108,6 +108,8 @@ try {
   const conv = await convWith(alice, bob.did);
   check('Alice: the conversation has both identities and is hubbed at her mailbox', conv.members.length === 2 && conv.hub.did === MAILBOX_A_DID, JSON.stringify(conv));
   await until(bob.page, (did) => window.dsip.conversations().some((c) => c.kind === 'direct' && c.peer === did), alice.did, 30000);
+  // as for Alice above: the conversation is shown before the event is logged
+  await until(bob.page, () => /◇ joined .*kind=direct/.test(document.getElementById('log').textContent), null, 10000).catch(() => {});
   check('Bob: joined from the welcome his mailbox received (M§6.6, M§6.7)', /◇ joined .*kind=direct/.test(await logOf(bob)));
   check('mailbox A found Bob\'s mailbox through his hint (M§4.2, hub fan-out)', await fileHas(`${FIXTURE}/mbx-a.log`, /hint for .*DSIPMailbox endpoint/));
 
