@@ -2099,13 +2099,14 @@ impl RelayServer {
             let write = async {
                 loop {
                     let message = tokio::select! {
+                        // the Ping first: a device that takes long over what waits for it is asked too, and can answer
                         biased;
+                        _ = ping.notified() => WsMessage::Ping(Vec::new().into()),
                         next = bound.outgoing.next() => match next {
                             Some(w) => WsMessage::Text(writing.insert(w).frame.clone().into()),
                             // replaced (§13.2), revoked or expired (§7.4): the binding has moved on, close cleanly
                             None => return End::Finished,
                         },
-                        _ = ping.notified() => WsMessage::Ping(Vec::new().into()),
                     };
                     match tokio::time::timeout(deadline, sink.send(message)).await {
                         Ok(Ok(())) => writing = None,

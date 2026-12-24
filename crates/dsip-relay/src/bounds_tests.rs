@@ -233,6 +233,29 @@ async fn what_was_held_is_flushed_whatever_the_bound_and_is_held_on_when_it_is_n
 }
 
 #[tokio::test]
+async fn a_device_that_takes_long_over_what_was_held_is_pinged_meanwhile_and_stays_bound() {
+    let liveness = dsip_transport::liveness::LivenessConfig { ping_after: Duration::from_millis(200), dead_after: Duration::from_millis(1_000) };
+    let relay = relay(RelayConfig { liveness, ..RelayConfig::default() });
+    let (alice, bob) = (keys(1), keys(2));
+    known_and_away(&relay, &bob).await;
+    let mut a = bind(&relay, &alice).await;
+    let mut alice = core(&alice);
+    let notes: Vec<Envelope> = (0..40).map(|_| note(&mut alice, &bob.identity)).collect();
+    for e in &notes {
+        a.send(e).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    until(&relay, "held", |st| st.tracker.inbox.get(&bob.identity).is_some_and(|q| q.len() == 40)).await;
+    // it says nothing of its own, and more waits for it all the while than the pipe holds
+    let mut b = bind_through(&relay, &bob, 1 << 15).await.unwrap();
+    for e in &notes {
+        assert_eq!(next(&mut b).await["id"], id_of(e));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(relay.state.lock().await.devices.contains_key(&bob.device.did()));
+}
+
+#[tokio::test]
 async fn a_write_that_nobody_takes_ends_the_connection_though_the_far_end_still_talks() {
     let liveness = dsip_transport::liveness::LivenessConfig { ping_after: Duration::from_millis(100), dead_after: Duration::from_millis(500) };
     let relay = relay(RelayConfig { liveness, ..RelayConfig::default() });
