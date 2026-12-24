@@ -37,6 +37,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - **A contact link asks first.** Opening one shows the identity's whole DID and the name the link suggests, to be changed;
   the contact is added and the introduction sent only when the person agrees. A link does not change the name of a contact
   there is already. Before, opening it did both at once.
+- **A contact's status is shown as text.** The label of an audience in a contact's row was put into the page as markup.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.

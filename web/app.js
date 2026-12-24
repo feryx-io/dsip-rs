@@ -182,11 +182,12 @@ function renderContactRows(rows) {
     const li = document.createElement('li');
     li.dataset.did = c.did;
     // the badge sits under the name in a cell of fixed width: a presence change never moves the buttons under a click
-    li.innerHTML = `<span class="who"><span class="name"></span><span class="presence"></span></span><code class="did"></code><span class="muted small num"></span><span class="status">${status}</span>`;
+    li.innerHTML = `<span class="who"><span class="name"></span><span class="presence"></span></span><code class="did"></code><span class="muted small num"></span><span class="status"></span>`;
     li.querySelector('.name').textContent = c.name || '(unnamed)';
     renderPresence(li.querySelector('.presence'), presence);
     li.querySelector('.did').textContent = c.did;
     li.querySelector('.num').textContent = (c.numbers || []).join(' ');
+    li.querySelector('.status').textContent = status;
     const b = (text, cls, fn) => { const x = document.createElement('button'); x.textContent = text; if (cls) x.className = cls; x.onclick = fn; return x; };
     li.append(b('Call', 'primary', () => placeCall(c.did, false)), b('Video', '', () => placeCall(c.did, true)),
       b('Message', '', () => messagePeer(c.did)), b('Introduce', '', () => introduce(c.did)));

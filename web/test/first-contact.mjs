@@ -54,6 +54,19 @@ try {
   check('Alice: holds the grant', true);
   await until(bob.page, () => window.dsip.requests().length === 0);
 
+  // what a row shows is text, whatever it is made of: here the label of the audience Bob's grant to Alice carries
+  await addContact(bob, alice);
+  await bob.page.evaluate(async () => {
+    const { store } = await import('./host/store.js');
+    await window.dsip.saved();
+    const [id] = Object.keys(JSON.parse(await store.get('engine.contacts')).grants_issued);
+    await store.set('grant-audiences', { [id]: '<img src=x onerror="document.title=1">' });
+  });
+  await bob.page.reload();
+  await ready(bob.page);
+  check('Bob: a label with markup in it is shown as text', (await bob.page.evaluate((d) => window.dsip.contactStatus(d), alice.did)).includes('<img src=x') && (await bob.page.locator('#contact-list img').count()) === 0,
+    await bob.page.evaluate((d) => window.dsip.contactStatus(d), alice.did));
+
   // Now the call rings; Bob screens, then answers for real
   await rowButton(alice, bob, 'Call');
   await bob.page.waitForSelector('#view-incoming:not(.hidden)');
