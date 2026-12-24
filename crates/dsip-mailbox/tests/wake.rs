@@ -103,6 +103,7 @@ async fn world(tag: &str, cfg: impl FnOnce(&mut MailboxConfig)) -> World {
         resolver: StaticResolver::default(),
         web: None,
         limits: Limits::default(),
+        wakers: None,
         delegation_lifetime: Default::default(),
         ended: None,
         revocations: Some(Arc::new(dsip_push::Revocations::open(&dir.join("revoked.redb")).unwrap())),

@@ -30,12 +30,23 @@ app = ["apns:com.example.dsip.voip", "fcm:example-project"]   # provider:app; an
 
 # --- limits (W§5.3)
 # per_handle = 30                                  # wakes per handle per minute
+# per_token = 60                                   # wakes per platform token per minute, whichever handles they name
 # per_waker = 3000                                 # wakes per waker per minute
+# per_address = 6000                               # requests per minute from one public address (IPv6: one /64); behind a
+#                                                  #   proxy on this host, the last address in X-Forwarded-For
+# enrolments_per_address = 300                     # of those, enrolments and revocations by devices
+# max_connections = 4096                           # connections open at once
+# max_connections_per_address = 64                 # of those, from one public address; 0 turns either limit off
+# waker = ["did:web:relay.example.com"]            # the relays and mailboxes it pushes for; unset: any that a device
+#                                                  #   registers with. Another's wake ends the registration there
 
 # --- verifying wakers (relays and mailboxes, §7.2)
 # did_document = ["/etc/dsip-push/docs/relay.example.com.json"]
 # no_fetch_did_web = false                         # true: never fetch did:web documents, only the files above verify
 # did_web_ca = "/etc/dsip-push/did-web-ca.pem"     # PEM roots trusted for did:web hosts, besides the public web PKI
+# private_addresses = "refuse"                     # may the hosts others name, a did:web's, have private
+#                                                  #   or loopback addresses: "allow" on a private network, "refuse"
+#                                                  #   otherwise. Unset: "allow" with did_web_ca, "refuse" without
 # delegation_lifetime = "required"                 # "optional": also accept a device delegation that lasts longer than
 #                                                  #   30 days (§7.4; clients released before DSIP spec-gap 231 issued
 #                                                  #   them for a year), while they are still in use; each is counted

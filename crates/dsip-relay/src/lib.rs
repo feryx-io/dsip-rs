@@ -60,7 +60,7 @@ use dsip_broadcast::Authority;
 use dsip_session::fork::{Known, Queued, RelayAction, RelayEvent};
 use dsip_session::{Emission, Message, Relay};
 use dsip_transport::conn::ws_config;
-use dsip_transport::resolver::{Over, WebDocuments};
+use dsip_transport::resolver::{Fetches, Over, WebDocuments};
 use dsip_transport::verify::{verify_frame_with, Inbound, SeenIds};
 use dsip_transport::liveness::{Due, Liveness};
 use dsip_transport::{now_s, HELLO_TIMEOUT_S};
@@ -2082,8 +2082,8 @@ fn presented_grant_frames(frame: &str) -> Vec<String> {
 impl RelayServer {
     /// Fetch the `did:web` documents `frame` names that the relay does not hold, before it is verified under the
     /// lock (a fetch must not hold it): the signer, its delegations' issuers, and for a `subscribe` the signers of the
-    /// grants it presents (P§6). Without [`RelayConfig::did_web`], nothing.
-    async fn fetch_documents(&self, frame: &str) {
+    /// grants it presents (P§6); as far as `fetches` goes. Without [`RelayConfig::did_web`], nothing.
+    async fn fetch_documents(&self, frame: &str, fetches: &mut Fetches) {
         let (web, dids) = {
             let st = self.state.lock().await;
             let Some(web) = st.web.clone() else { return };
@@ -2095,8 +2095,7 @@ impl RelayServer {
                     }
                 }
             }
-            dids.truncate(WebDocuments::PER_FRAME);
-            (web, dids)
+            (web, fetches.take(frame, dids, now_s()))
         };
         if !dids.is_empty() {
             web.fetch(&dids).await;
@@ -2123,7 +2122,7 @@ impl RelayServer {
                 return Err(Error::HelloTimeout(HELLO_TIMEOUT_S));
             }
         };
-        self.fetch_documents(&first).await;
+        self.fetch_documents(&first, &mut Fetches::of_hello()).await;
         let bound = self.state.lock().await.bind(&first, peer, &mut place);
         let bound = match bound {
             Ok(b) => b,
@@ -2217,6 +2216,7 @@ impl RelayServer {
         // closed, so the binding of a device that vanished without closing ends (and it can be woken, W§5.1)
         let mut live = Liveness::new(self.liveness);
         let mut identity = bound.identity.clone();
+        let mut fetches = Fetches::of_device(&bound.device);
         loop {
             let inbound = tokio::select! {
                 _ = tokio::time::sleep(live.wait()) => {
@@ -2249,7 +2249,7 @@ impl RelayServer {
                             return End::TooFast;
                         }
                     }
-                    self.fetch_documents(&t).await;
+                    self.fetch_documents(&t, &mut fetches).await;
                     let mut st = self.state.lock().await;
                     if let Some(now_for) = st.received(bound, &identity, &t, peer) {
                         identity = now_for;
