@@ -117,7 +117,8 @@ pub fn received_by(item: &Value, mine: impl Fn(&str) -> bool, ctx: &Context, now
         let from = ver.payload["from"].as_str().unwrap_or("");
         ver.payload["type"] == class
             && ver.payload["to"].as_str().is_some_and(&mine)
-            // an introduction lives until its expires_at; a grant's delivery expiry has passed, its valid_until has not (§19.4)
+            // an introduction lives until its expires_at; a grant's delivery expiry may have passed since it was
+            // received, its valid_until has not (§19.4, M§14.1)
             && ver.payload[if class == "grant" { "valid_until" } else { "expires_at" }].as_i64().unwrap_or(0) > now
             && {
                 // §7.2: the key records the envelope presents serve its delegations too

@@ -16,7 +16,7 @@ use dsip_schema::{check_payload, SemanticContext};
 ///
 /// Spec: §12.9 — "Message id values MUST be tracked for deduplication within the window."
 /// Impl (spec-gap 31): an `introduction` is accepted until its `expires_at` (up to
-/// 604,800 s), so its id is tracked until then instead of for the 300 s window.
+/// 604,800 s), so its id is tracked until then instead of for the 300 s window. So is a `grant`'s (2.0, spec-gap 254).
 ///
 /// §12.9 "What survives a restart" (2.0, spec-gap 235): the ids outlast a restart. A service with a store writes what
 /// [`SeenIds::take_new`] gives it and starts again with [`SeenIds::from_entries`]; one without a store starts with
@@ -170,8 +170,8 @@ pub fn verify_frame_with(
         }
     }
     let p = &verified.payload;
-    // Impl (spec-gap 31): held introductions stay replay-tracked until they expire.
-    let track_until = if verified.msg_type() == "introduction" { p["expires_at"].as_i64().unwrap_or(now) } else { now };
+    // §12.9 (spec-gaps 31, 254): what is held for an offline recipient stays replay-tracked until it expires.
+    let track_until = if matches!(verified.msg_type(), "introduction" | "grant") { p["expires_at"].as_i64().unwrap_or(now) } else { now };
     seen.insert(p["id"].as_str().unwrap_or(""), now, track_until);
     Ok(Inbound { envelope, frame: frame.to_string(), verified, semantic, sealed })
 }

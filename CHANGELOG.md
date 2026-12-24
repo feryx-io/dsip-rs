@@ -18,9 +18,60 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     tag of the client's address, by which coturn counts `user-quota`. `Routes::turn_credentials` takes that address.
   - `dsip-transport`: a device takes at most four servers from a relay's `/turn`, for at most a day. `TurnServer` and
     `dsip-media`'s `TurnConfig` print without their password.
+- **A grant may wait 7 days for its grantee** (§19.4 "Validity of a grant's delivery", §12.9, M§14.1, DSIP spec-gap 254).
+  A grant is signed with an `expires_at` 604,800 s after `issued_at`, or at its `valid_until` if that comes first; it was
+  30 s, so a requester who was offline when its introduction was answered never got the answer. `expires_at` bounds only
+  the delivery: a grant received in time is held until its `valid_until`, as before.
+  - `dsip-core`: envelope stage 9 takes a `grant` of any age until its `expires_at`, and no more than 300 s in the future;
+    `expires_at - issued_at` over `GRANT_MAX_VALIDITY_S` (new, 604,800) is `RejectCode::GrantValidity`
+    (`grant-validity`).
+  - `dsip-endpoint` (`verify_frame`), and with it every endpoint and the relay: a grant's id is tracked until its
+    `expires_at`, across a restart where ids are kept. A relay with no store keeps none: it may pass a grant on a second
+    time, and the endpoint refuses it (§12.9). A mailbox tracks the ids of deposits, not of what they carry: a grant
+    deposited again is accepted (M§14.1), and the device ignores the copy.
+  - `dsip-endpoint` (`Core`) and `dsip-messaging-device` (`Messenger::grant`, and the grant a device gives a successor's
+    creator) sign the longer `expires_at`: answers, renewals, changed shares and cards, re-grants for a rotated key.
+  - `dsip-messenger`: `Messenger::deposit_grant` keeps trying for as long. The wait between two deposits doubles to an
+    hour, past the 60 s it stopped at; after the messenger has connected again, what had no answer is tried at once. A
+    refusal `policy.rate-limited` with `retry_after` is waited out, no longer final. At most 256 grants are kept, the one
+    that expires first giving way (`Output::GrantUndelivered`), and 8 are deposited a tick (all Impl).
+  - A grant kept is not deposited any more once a grant that follows it is given to `deposit_grant`, once its grantee is
+    blocked (`set_blocked`; `deposit_grant` to a blocked identity is an error), or once the host says it was withdrawn.
+    **A host that revokes a grant says so**: new `dsip_messenger::Messenger::withdraw_grant` and `withdraw_grants_to`
+    (`dsip-messaging-device`: the same, and `grants_reconnected`).
+  - A relay holds a queued grant for `offline_retention_s` (a day by default) or until its `expires_at`, whichever comes
+    first. It counts in the queue's bounds as an envelope of any other type, and does not give way.
+  - Configuration: no new keys. Order of deployment: none is needed. An endpoint on `v2026.12.20` refuses a grant older
+    than 300 s that a relay delivers (`replay-window`), and takes one of any age from its mailbox. A mailbox on it holds
+    a grant until its `expires_at` once it has it, but refuses the deposit of one older than 300 s: the messenger then
+    says `Output::GrantUndelivered`. A grant signed for 30 s by such an endpoint is taken as before.
+  - `spec/` moves to the DSIP commit with the spec-gap 254 vectors (3,197).
+- **A hint is also put beside the credential bundle it names** (DHT Hints Profile §3, §4, DSIP spec-gap 252). In an
+  overlay of more than 20 nodes the nodes closest to a hint's key and those closest to its bundle's differ. The
+  bundle's nodes held no hint that names it and dropped it after 300 s, and a reader then found the hint and nothing to
+  verify it with. Now whoever puts a hint puts the bundle first, and then the hint at the nodes closest to its own key
+  and at those closest to the bundle's: a node that a client publishes through, and every node for what it holds.
+  Measured with 80 nodes in one process, for 20 identities a run: 48 to 88 of 160 lookups found a hint that verifies
+  301 s after it was put; now 160 of 160.
+  - `dsip-dht`: a put that fails, in part or whole, does not stop the others. The bundle's puts have ended before the
+    hint's begin; they ran at once before. A hint that a newer one overtakes meanwhile is not put:
+    `Handle::publish` returns `Error::Superseded` (HTTP: 409).
+  - `dsip-dht`: `PublishOutcome::acknowledged` (HTTP: `acknowledged`) counts the nodes of both places, each once: up to
+    40, 20 before. In an overlay of 20 nodes or fewer nothing changes: each node is sent a hint once.
+  - `dsip-dht`: a node stores a record however many nodes it knows to be nearer to its key. libp2p's record lifetime,
+    which made it acknowledge and drop such a record, is off: a hint carries its own.
+  - `dsip-dht`: the paced pass goes round a store of a few records in one `republish_interval`; one of two records took
+    half as long again. At most `node::MAX_PUTTING_AGAIN` (1,024) hints are put again at a time (Impl). A
+    `republish_interval` over `node::MAX_REPUBLISH_S` (1,200 s) is used, with a warning at start.
+  - `dsip-dht`: new `record::puts`, `Put`, `PutKind` and `run_puts_vector`; `dsip vectors run` runs `check: "puts"`.
+  - Cost, in an overlay of more than 20 nodes: a hint takes two lookups, as before, and 60 requests in place of 40; up
+    to 40 nodes hold it with its bundle and put it again, 20 before. A reader asks for nothing more.
+  - Configuration: no new keys; keep `[overlay] republish_secs` at 1200 or less. Order of deployment: none is needed.
+    A node on `v2026.12.20` drops some of the hints put beside a bundle, so the gain is whole once the nodes are upgraded.
 - **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
-  245). The store is bounded in bytes. At the bound the hint whose key is farthest from the node's own id goes, with the
-  bundle it names; a new hint is dropped only when it is the farthest itself. Before, a store at its bound refused every
+  245). The store is bounded in bytes. At the bound the hint farthest from the node's own id goes, with the bundle it
+  names; it is as far as the nearer of its own key and its bundle's (spec-gap 252). A new hint is dropped only when it is
+  the farthest itself. Before, a store at its bound refused every
   new key, so that whoever came first kept everyone else out.
   - `dsip-node`: new `[overlay] max_store_mb` / `--max-store-mb`, default 4096: about 100,000 hints with their bundles.
     `max_records` has no default any more. A config that sets it still starts, and is bounded by it too: the store sheds
@@ -81,6 +132,27 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
   - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
+- **A mailbox takes a cursor only as it issued it** (M§5.4, DSIP spec-gap 253). `since` and `ack_through` are compared as
+  text: another spelling of an issued cursor's number (upper case, a sign), and the number 0, are refused
+  `mailbox.cursor-invalid`, with nothing acknowledged, deleted or bound. Before, they were taken for the cursor. An
+  `ack_through` beyond every cursor issued was refused already, and a lower one took nothing back. A device that sends
+  back the cursor it was given sees no difference; on the refusal it syncs from `null`, without `ack_through`, as before.
+  - `dsip-messaging`: `mailbox::cursor_num` is `None` for what `mailbox::cursor` does not produce.
+- **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
+  state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
+  hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
+  after it. Now the configuration holds for every owner, configured or enrolled, for the first contact of those not served
+  here, and for every hub, a state of an earlier release included.
+  - A lowered first-contact limit removes nothing by itself: what is held stays until the next introduction needs the
+    room, and then the oldest go until the bound is kept to. With `inbox_cap` 0 nothing new is held, and what is held
+    stays for its owner. A shorter `mls_retention` counts for what a hub has queued already, as M§6.5 has it: a member
+    that has acknowledged nothing for longer loses its queues when the hub's clock next runs.
+  - `admit` is as it was: the owner's, set with `mailbox-config` (M§5.7), and the configured one is what a new owner
+    starts with. An owner served before a change of the configured one keeps what it had (Impl: a state does not say
+    whether the owner chose it).
+  - `retry_after` of a sender over a limit that was lowered says when there is room for it again.
+  - **Before updating, check these settings**: one changed since the mailbox first ran takes effect with this release.
+  - `dsip-messaging`: `Mailbox::set_limits`, `Hub::set_retention`.
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored

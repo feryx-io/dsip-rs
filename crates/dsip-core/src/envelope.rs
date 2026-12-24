@@ -23,7 +23,7 @@ use crate::verdict::{RejectCode, Verdict};
 use crate::version::Supported;
 use crate::wire::parse_payload;
 use crate::{
-    HINT_MAX_VALIDITY_S, INTRODUCTION_MAX_VALIDITY_S, PRESENCE_MAX_VALIDITY_S, REPLAY_WINDOW_S, ULID_TOLERANCE_S,
+    GRANT_MAX_VALIDITY_S, HINT_MAX_VALIDITY_S, INTRODUCTION_MAX_VALIDITY_S, PRESENCE_MAX_VALIDITY_S, REPLAY_WINDOW_S, ULID_TOLERANCE_S,
     WS_MAX_ENVELOPE_BYTES,
 };
 
@@ -508,6 +508,15 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         // `expires_at` (checked next), and the future bound stays.
         if ea - ia > INTRODUCTION_MAX_VALIDITY_S {
             return Err(Verdict::reject(RejectCode::IntroductionValidity));
+        }
+        if ia > ctx.now + REPLAY_WINDOW_S {
+            return Err(Verdict::reject(RejectCode::ReplayWindow));
+        }
+    } else if msg_type == "grant" {
+        // Spec: §12.9, §19.4 (2.0, spec-gap 254) — a grant is held for an offline grantee as an introduction is for its
+        // recipient: the same cap, its age bounded by `expires_at` (checked next), and the future bound stays.
+        if ea - ia > GRANT_MAX_VALIDITY_S {
+            return Err(Verdict::reject(RejectCode::GrantValidity));
         }
         if ia > ctx.now + REPLAY_WINDOW_S {
             return Err(Verdict::reject(RejectCode::ReplayWindow));
