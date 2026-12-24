@@ -26,6 +26,9 @@
 //! only those whose caller's presented grant admits it (W§5.1 "Whose call"; 2.0, spec-gap 242) — [`wake`]; with
 //! [`RelayConfig::hints`] too, `hint-schedule`: the hints devices leave are published at their times, W§4.5).
 //!
+//! What it holds and what it does for one sender, address, identity or device is bounded ([`limits`], [`RelayConfig`]):
+//! §13.2 (`rate_limit`, answered `transport.rate-limited`), §13.3 "Bounded store".
+//!
 //! Envelopes are forwarded as the exact text frames received (§10.2: the
 //! signature covers the bytes; a relay never re-serializes).
 
@@ -40,7 +43,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
@@ -62,6 +66,8 @@ use dsip_transport::liveness::{Due, Liveness};
 use dsip_transport::{now_s, HELLO_TIMEOUT_S};
 
 mod error;
+pub mod limits;
+mod outbox;
 mod revocations;
 mod status;
 
@@ -72,6 +78,9 @@ pub mod wake;
 pub mod www;
 
 pub use error::{Error, Result};
+
+use limits::{ConnectionLimits, Connections, Place, Rate, RateLimits, Rates};
+use outbox::{Outbox, Outgoing, Stored, Unsent, Waiting};
 
 /// How a relay behaves. The defaults are the binary's.
 #[derive(Debug, Clone)]
@@ -93,7 +102,24 @@ pub struct RelayConfig {
     pub inbox_cap: usize,
     /// Maximum bytes of queued envelopes across all recipients; beyond it new envelopes for offline recipients are
     /// refused `transport.routing-refused` (§13.3).
+    ///
+    /// Impl: as many again may be held for attempts under way (the invites a device that binds meanwhile still gets,
+    /// §12.7 rule 3, and the rejects an outcome is chosen from, rule 6), and as many for publications (§22).
     pub queue_budget_bytes: usize,
+    /// How much of [`RelayConfig::queue_budget_bytes`], and of what is held for attempts and publications, may be from
+    /// one sender identity; past it that sender is refused `transport.routing-refused` (an introduction is dropped
+    /// silently, §19.4) and others are not. `None`: an eighth of the budget, at least 1 MiB; `Some(0)`: no such bound.
+    pub queue_sender_bytes: Option<usize>,
+    /// How many bytes may wait to be written to one bound device; past it the connection is closed and the device is not
+    /// bound (§13.3 applies to what comes for it then). What a binding flushes from the store does not count here.
+    /// 0: no bound.
+    ///
+    /// Impl: the default is more than a device with 500 presence subscriptions is sent at once when it comes back.
+    pub send_queue_bytes: usize,
+    /// How much a bound device may send (§13.2), advertised as `rate_limit`.
+    pub rates: RateLimits,
+    /// How many connections may be open at once.
+    pub connections: ConnectionLimits,
     /// The identities a *private* relay serves (§13.6): only traffic to or from them is routed, held or published.
     /// `None`: an *open* relay that serves every identity that binds.
     pub served: Option<HashSet<String>>,
@@ -153,6 +179,10 @@ impl Default for RelayConfig {
             presence_public: vec![],
             inbox_cap: 100,
             queue_budget_bytes: 67_108_864,
+            queue_sender_bytes: None,
+            send_queue_bytes: 33_554_432,
+            rates: RateLimits::default(),
+            connections: ConnectionLimits::default(),
             served: None,
             offline_retention: 86_400,
             did_web: None,
@@ -185,6 +215,8 @@ pub struct RelayServer {
     dirty_rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     /// [`RelayConfig::liveness`].
     liveness: dsip_transport::liveness::LivenessConfig,
+    /// The connections open now ([`RelayConfig::connections`]).
+    connections: Connections,
 }
 
 impl RelayServer {
@@ -232,7 +264,7 @@ impl RelayServer {
         let mut frames = HashMap::new();
         let (mut seen, mut intro_log, mut intro_inbox) = (SeenIds::starting_at(now), HashMap::new(), HashMap::new());
         let (mut records, mut statements, mut presence_frames) = (HashMap::new(), HashMap::new(), HashMap::new());
-        let (mut queue_store, mut unsaved) = (None, Unsaved::default());
+        let (mut queue_store, mut unsaved, mut last_seen) = (None, Unsaved::default(), HashMap::new());
         let mut revocations = revocations::Revocations::restored(vec![], now, cfg.delegation_lifetime);
         match kept {
             None => tracing::warn!("no store: nothing is held for offline recipients, and offline_retention_s is 0 (§13.3)"),
@@ -247,8 +279,15 @@ impl RelayServer {
                         authority.learn_identity(&k.who, identity);
                     }
                 }
+                last_seen = held.known.iter().filter(|k| k.identity.is_some()).map(|k| (k.who.clone(), now)).collect();
                 tracker.restore(held.inbox, ended_at_the_stop(held.known, held.running, now));
-                frames = held.frames;
+                let mut held_frames = held.frames;
+                for q in tracker.inbox.values().flatten() {
+                    if let Some((frame, _)) = held_frames.remove(&q.message.id) {
+                        let identity = tracker.devices.get(&q.message.from).unwrap_or(&q.message.from).clone();
+                        frames.insert(q.message.id.clone(), HeldFrame { frame, identity });
+                    }
+                }
                 // §12.9 (2.0, spec-gap 235): what this relay refuses by, for as long as it would have held it
                 seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
                 seen.follow_new();
@@ -261,7 +300,7 @@ impl RelayServer {
                     match &r.kept {
                         Kept::Record { record, .. } => {
                             if let Some(f) = &r.frame {
-                                presence_frames.insert(record.id.clone(), (f.clone(), record.expires_at));
+                                presence_frames.insert(record.id.clone(), f.clone());
                             }
                         }
                         Kept::Publication { publication, .. } => {
@@ -287,6 +326,8 @@ impl RelayServer {
             None => (None, None),
         };
         let (dirty, dirty_rx) = mpsc::channel(1);
+        let connections = Connections::new(cfg.connections);
+        let sender_bytes = cfg.queue_sender_bytes.unwrap_or_else(|| (cfg.queue_budget_bytes / 8).max(1 << 20));
         let state = State {
             wakes,
             hints: cfg.hints,
@@ -298,8 +339,15 @@ impl RelayServer {
             web: cfg.did_web.clone(),
             seen,
             devices: HashMap::new(),
+            bindings: 0,
+            ending: vec![],
+            unsent: Unsent::default(),
+            send_queue_bytes: cfg.send_queue_bytes,
+            rates: Rates::new(cfg.rates, tokio::time::Instant::now()),
+            connections: connections.clone(),
             identities: HashMap::new(),
             bound_at: HashMap::new(),
+            last_seen,
             tracker,
             queue_store,
             known_touched: false,
@@ -317,6 +365,7 @@ impl RelayServer {
             intro_window: cfg.intro_window,
             inbox_cap: cfg.inbox_cap,
             queue_budget_bytes: cfg.queue_budget_bytes,
+            sender_bytes,
             served: cfg.served,
             offline_retention,
             authority,
@@ -327,7 +376,7 @@ impl RelayServer {
             stats: status::Stats::new(now_s()),
         };
         RelayServer { state: Arc::new(Mutex::new(state)), did, wake_rx: Arc::new(std::sync::Mutex::new(wake_rx)),
-                      dirty_rx: Arc::new(std::sync::Mutex::new(Some(dirty_rx))), liveness }
+                      dirty_rx: Arc::new(std::sync::Mutex::new(Some(dirty_rx))), liveness, connections }
     }
 
     /// The relay's DID: the `from` of its `hello` and the address of what it is the authority for.
@@ -421,6 +470,8 @@ impl RelayServer {
                     continue;
                 }
             };
+            // Impl: over a limit the connection is closed before TLS: there is nobody yet to give a reason to
+            let Ok(place) = self.connections.enter(Some(peer.ip())) else { continue };
             let (acceptor, relay, routes) = (acceptor.clone(), self.clone(), routes.clone());
             tokio::spawn(async move {
                 // The TLS handshake has the time a `hello` has (§13.2): a peer that opens and says nothing is closed.
@@ -431,7 +482,7 @@ impl RelayServer {
                 match tls {
                     Ok(tls_stream) => match www::dispatch(tls_stream, &routes, peer.ip()).await {
                         Ok(www::First::WebSocket(stream)) => {
-                            if let Err(e) = relay.accept(stream, &peer.to_string()).await {
+                            if let Err(e) = relay.accept_at(stream, &peer.to_string(), place).await {
                                 tracing::info!("{peer}: {e}");
                             }
                         }
@@ -449,16 +500,21 @@ impl RelayServer {
 
     /// Serve one connection over `stream` (already through TLS, or an in-process pipe): the WebSocket upgrade, then
     /// [`RelayServer::connection`]. `peer` names it in log lines.
+    ///
+    /// Impl: no address is known here, so of [`RelayConfig::connections`] the total and the devices of an identity count.
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, peer: &str) -> Result<()> {
+        let place = self.connections.enter(None).map_err(Error::LimitReached)?;
+        self.accept_at(stream, peer, place).await
+    }
+
+    async fn accept_at<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, peer: &str, place: Place) -> Result<()> {
         let upgrade = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()));
         let Ok(ws) = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_S), upgrade).await else {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no WebSocket upgrade in time").into());
         };
-        self.connection(ws?, peer).await
+        self.serve(ws?, peer, place).await
     }
 }
-
-type Tx = mpsc::UnboundedSender<String>;
 
 /// How often the store is told that the relay runs, seconds.
 const RUNNING_EVERY_S: i64 = 60;
@@ -482,8 +538,34 @@ fn from_key(identity: &str) -> String {
     format!("from:{identity}")
 }
 
-/// How long an invite's frame is kept for the devices that bind while its attempt is live (§12.7 rule 3), at most.
-const ATTEMPT_FRAME_S: i64 = 86_400;
+/// How long the relay waits for the far end to take a refusal or a Close frame before it drops the connection.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// The `retry_after` of a `hello` refused for a connection limit, seconds: when another connection ends is not known.
+const CONNECTIONS_RETRY_S: i64 = 60;
+
+/// How long what no one asks for any more is kept: a publication that is over after its record expired, and which identity
+/// a device that is no longer known here acted for (§9.3: its identity is a target this relay has seen), seconds.
+const KEPT_AFTER_S: i64 = 86_400;
+
+/// How many streams one publisher may have published here at once.
+const PUBLICATIONS_PER_PUBLISHER: usize = 256;
+
+/// How many provenance statements are kept for one publication.
+const STATEMENTS_PER_PUBLICATION: usize = 16;
+
+/// How many bytes of frames a publication and its statements may have together: a `notify` carries them in its body
+/// (§9.3), encoded once more, beside the relay's own keys and signature, and is an envelope like any other (§13.2).
+const PUBLICATION_FRAMES_MAX: usize = (dsip_core::WS_MAX_ENVELOPE_BYTES - 32_768) / 4 * 3;
+
+/// How many presence records, each for an audience of its own (P§6), one device may have here.
+const AUDIENCES_PER_DEVICE: usize = 128;
+
+/// How many subscriptions one device may have here.
+const SUBSCRIPTIONS_PER_DEVICE: usize = 1_000;
+
+/// How many revoked grants this relay holds, of every identity together.
+const GRANT_REVOCATIONS: usize = 200_000;
 
 /// What changed and is not in the store yet, besides the known recipients. It is kept when a write fails, and written
 /// with the next one.
@@ -597,6 +679,13 @@ fn ended_at_the_stop(known: Vec<Known>, running: Option<i64>, now: i64) -> Vec<K
     known.into_iter().map(|k| Known { last_bound: k.last_bound.or(Some(end)), ..k }).collect()
 }
 
+/// The frame of an envelope this relay holds, and the identity that sent it.
+#[derive(Debug)]
+struct HeldFrame {
+    frame: String,
+    identity: String,
+}
+
 struct State {
     /// Wake Profile (draft): registrations and the wakes for held invites; `None` without [`RelayConfig::wake`].
     wakes: Option<wake::Wakes>,
@@ -611,10 +700,24 @@ struct State {
     resolver: StaticResolver,
     web: Option<Arc<WebDocuments>>,
     seen: SeenIds,
-    devices: HashMap<String, Tx>,
+    /// The bound devices, each with what waits to be written to it.
+    devices: HashMap<String, Outbox>,
+    /// How many bindings there have been: the latest one's [`Outbox::binding`].
+    bindings: u64,
+    /// Devices whose connection was cut off ([`State::cut_off`]) and that are still to be unbound, with what was not
+    /// written to them.
+    ending: Vec<(String, Vec<Waiting>)>,
+    /// What came out of the store and is not written yet.
+    unsent: Unsent,
+    send_queue_bytes: usize,
+    /// What each device and identity has sent lately (§13.2).
+    rates: Rates,
+    connections: Connections,
     identities: HashMap<String, HashSet<String>>,
     /// Each bound device's identity, the address it bound from and when (`dsip-relay admin bindings`).
     bound_at: HashMap<String, (String, String, i64)>,
+    /// When each device the authority knows the identity of was last bound here, or was found in the store.
+    last_seen: HashMap<String, i64>,
     tracker: Relay,
     queue_store: Option<Arc<store::QueueStore>>,
     /// Whether a binding began or ended, or the clock advanced, since the writer last took a batch (the known recipients
@@ -632,9 +735,10 @@ struct State {
     /// Whether the last write to the store failed: said once when it starts and once when it ends.
     store_failing: bool,
     /// Per (session, leg): the leg's reject frame, forwarded if chosen as the attempt outcome.
-    reject_frames: HashMap<(String, String), String>,
-    /// Every verified frame within the retention window, by envelope id (served for queued deliveries).
-    frames: HashMap<String, (String, i64)>,
+    reject_frames: HashMap<(String, String), HeldFrame>,
+    /// By envelope id, the frames of what is queued, and of the invites a device that binds now would still be sent
+    /// (§12.7 rule 3). What was delivered or refused is not here.
+    frames: HashMap<String, HeldFrame>,
     /// §19.4 rate limiting: [`from_key`] of a sender identity → the times of its recent introductions.
     intro_log: HashMap<String, Vec<i64>>,
     /// Likewise, [`to_key`] of a recipient identity → the times of the introductions taken for it, the latest
@@ -644,6 +748,8 @@ struct State {
     intro_window: i64,
     inbox_cap: usize,
     queue_budget_bytes: usize,
+    /// How much of it one sender identity may take; 0: all of it.
+    sender_bytes: usize,
     /// §13.6: the identities a private relay serves; `None` = open.
     served: Option<HashSet<String>>,
     offline_retention: i64,
@@ -653,8 +759,8 @@ struct State {
     records: HashMap<String, String>,
     /// Provenance statement frames by publication id (statements reference a specific record, §22.3).
     statements: HashMap<String, Vec<String>>,
-    /// Presence record frames by record id, with their `expires_at` (P§3: notify bodies carry the signed record).
-    presence_frames: HashMap<String, (String, i64)>,
+    /// The frames of the presence records the authority holds, by record id (P§3: notify bodies carry the signed record).
+    presence_frames: HashMap<String, String>,
     /// `delegation-revocation` records handed to this relay (§7.4, v0.8; spec-gap 57): applied to every later
     /// `hello` and frame. A `did:dsip` identity has no document, so this is where its revocations reach the relay.
     /// They are in the store too, and outlast a restart (§12.9; 2.0, spec-gap 235).
@@ -690,7 +796,7 @@ impl State {
                     // P§3: each presence record rides as the device's signed envelope beside its fields
                     if let Some(recs) = body.get_mut("records").and_then(Value::as_array_mut) {
                         for r in recs {
-                            if let Some((f, _)) = r["id"].as_str().and_then(|id| self.presence_frames.get(id)) {
+                            if let Some(f) = r["id"].as_str().and_then(|id| self.presence_frames.get(id)) {
                                 r["frame"] = f.clone().into();
                             }
                         }
@@ -780,7 +886,21 @@ impl State {
             .collect()
     }
 
+    /// A refusal with a `retry_after`: whether, and in how many seconds, the sender may try again.
+    ///
+    /// Spec: §15 (`transport.rate-limited`), §19.4 (`policy.rate-limited`).
+    fn error_frame_after(&mut self, to: &str, reason: &str, in_reply_to: Option<&str>, detail: Option<&str>, retry_after: i64) -> String {
+        let mut p = self.error_payload(to, reason, in_reply_to, None, detail);
+        p["retry_after"] = retry_after.into();
+        sign(&p, &self.key, &self.key.kid()).frame()
+    }
+
     fn error_frame(&mut self, to: &str, reason: &str, in_reply_to: Option<&str>, session: Option<&str>, detail: Option<&str>) -> String {
+        let p = self.error_payload(to, reason, in_reply_to, session, detail);
+        sign(&p, &self.key, &self.key.kid()).frame()
+    }
+
+    fn error_payload(&mut self, to: &str, reason: &str, in_reply_to: Option<&str>, session: Option<&str>, detail: Option<&str>) -> Value {
         self.stats.refused(reason, detail);
         let now = now_s();
         let mut p = json!({
@@ -796,7 +916,13 @@ impl State {
         if let Some(d) = detail {
             p["detail"] = d.into();
         }
-        sign(&p, &self.key, &self.key.kid()).frame()
+        p
+    }
+
+    /// Refuse envelope `id` of bound `device`, `transport.routing-refused` with `why`.
+    fn refuse(&mut self, device: &str, id: &str, why: &str) {
+        let f = self.error_frame(device, "transport.routing-refused", Some(id), None, Some(why));
+        self.deliver(device, &f);
     }
 
     /// Whether this relay serves `identity`: every identity for an open relay, the configured ones for a private one.
@@ -860,10 +986,12 @@ impl State {
                              "store_and_forward": self.offline_retention > 0,
                              "offline_retention_s": self.offline_retention,
                              // §19.4 (profile-card/1.0): this relay holds the larger introductions
-                             "introduction_max_bytes": dsip_core::profile_card::INTRODUCTION_CARD_MAX_BYTES,
-                             "rate_limit": {"envelopes_per_minute": 600, "invites_per_minute": 30}},
+                             "introduction_max_bytes": dsip_core::profile_card::INTRODUCTION_CARD_MAX_BYTES},
             "issued_at": now, "expires_at": now + 30,
         });
+        if let Some(r) = self.rates.limits().advertised() {
+            hello["capabilities"]["rate_limit"] = r; // what [`Rates`] enforces
+        }
         if self.wakes.is_some() {
             // W§4.4: the profile and the kinds this relay sends
             hello["capabilities"]["wake"] = json!({"profiles": [dsip_wake::PROFILE], "kinds": wake::KINDS});
@@ -903,10 +1031,7 @@ impl State {
         let hello = self.hello_frame(&id);
         self.deliver(device, &hello);
         self.advance();
-        let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.to_string(), identity: identity.to_string(), until }));
-        self.unsaved.touched.insert(identity.to_string());
-        self.unsaved.touched.insert(device.to_string());
-        self.apply(em, None, None, "");
+        self.bind_and_flush(device, identity, until);
         if let Some(w) = self.wakes.as_mut() {
             w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
         }
@@ -992,27 +1117,206 @@ impl State {
         }
     }
 
-    /// Bytes of the envelopes currently queued for offline recipients (their frames are held in `frames`).
-    fn queued_bytes(&self) -> usize {
-        self.tracker
-            .inbox
-            .values()
-            .flatten()
-            .filter_map(|q| self.frames.get(&q.message.id))
-            .map(|(frame, _)| frame.len())
-            .sum()
+    /// Bytes of the envelopes held for offline recipients, those on their way to a device that bound included: from
+    /// every sender, or `of` one identity.
+    fn queued_bytes(&self, of: Option<&str>) -> usize {
+        let queued = self.tracker.inbox.values().flatten().filter_map(|q| self.frames.get(&q.message.id));
+        let queued: usize = queued.filter(|h| of.is_none_or(|i| h.identity == i)).map(|h| h.frame.len()).sum();
+        queued + of.map_or_else(|| self.unsent.total(), |i| self.unsent.of(i))
     }
 
-    fn deliver(&self, device: &str, frame: &str) -> bool {
+    /// Bytes held for attempts under way: the invites a device that binds now would be sent, and the rejects an outcome is
+    /// chosen from. From every sender, or `of` one identity.
+    fn attempt_bytes(&self, of: Option<&str>) -> usize {
+        let queued: HashSet<&str> = self.tracker.inbox.values().flatten().map(|q| q.message.id.as_str()).collect();
+        let invites = self.frames.iter().filter(|(id, _)| !queued.contains(id.as_str())).map(|(_, h)| h);
+        invites.chain(self.reject_frames.values()).filter(|h| of.is_none_or(|i| h.identity == i)).map(|h| h.frame.len()).sum()
+    }
+
+    /// Bytes of the publications held and the statements about them: every publisher's, or `of` one.
+    fn publication_bytes(&self, of: Option<&str>) -> usize {
+        let held = self.authority.publications.values().filter(|p| of.is_none_or(|i| p.publisher == i));
+        held.map(|p| self.frames_of_publication(&p.publication)).sum()
+    }
+
+    fn frames_of_publication(&self, id: &str) -> usize {
+        self.records.get(id).map_or(0, String::len) + self.statements.get(id).into_iter().flatten().map(String::len).sum::<usize>()
+    }
+
+    /// Whether `size` more bytes fit in the budget where `held` says how many are held, of everyone and of `identity`, and
+    /// if not, why.
+    ///
+    /// Spec: §13.3 "Bounded store". Impl (spec-gap 99): a relay holds this in memory, so what is counted is bytes, across
+    /// all recipients. One sender identity gets a share, so that it cannot leave the others none.
+    fn no_room(&self, held: impl Fn(Option<&str>) -> usize, identity: &str, size: usize) -> Option<&'static str> {
+        if held(None) + size > self.queue_budget_bytes {
+            tracing::warn!("queue budget of {} bytes reached", self.queue_budget_bytes);
+            return Some("relay queue full");
+        }
+        (self.sender_bytes > 0 && held(Some(identity)) + size > self.sender_bytes).then_some("this sender's share of the relay queue is full")
+    }
+
+    /// Hand `frame` to bound `device`. `false`: it is not bound, or read so slowly that it is not any more.
+    fn deliver(&mut self, device: &str, frame: &str) -> bool {
         if tracing::enabled!(tracing::Level::TRACE) {
             // What this relay can read of what it routes (§20.7; with §10.4 sealing, only the routing fields).
             if let Some(p) = Envelope::from_frame(frame).ok().and_then(|e| dsip_core::b64::decode(&e.payload)) {
                 tracing::trace!("routed payload → {device}: {}", String::from_utf8_lossy(&p));
             }
         }
-        match self.devices.get(device) {
-            Some(tx) => tx.send(frame.to_string()).is_ok(),
-            None => false,
+        let Some(out) = self.devices.get(device) else { return false };
+        if out.takes(frame.len(), self.send_queue_bytes) {
+            out.send(frame.to_string());
+            return true;
+        }
+        self.cut_off(device);
+        false
+    }
+
+    /// More waits for `device` than may ([`RelayConfig::send_queue_bytes`]), or its connection is gone: the connection ends
+    /// now, and with it the binding, at the latest at the end of this step ([`State::end_bindings`]).
+    ///
+    /// Spec: §13.2 (what was handed to a connection is delivered or the connection fails).
+    fn cut_off(&mut self, device: &str) {
+        let Some(out) = self.devices.remove(device) else { return };
+        tracing::info!("{} bytes wait for {device}, which does not read them: closing its connection", out.waiting());
+        self.stats.cut_off();
+        self.ending.push((device.to_string(), out.close()));
+    }
+
+    /// Unbind the devices that were cut off.
+    fn end_bindings(&mut self) {
+        while let Some((device, left)) = self.ending.pop() {
+            self.unbind(&device);
+            self.hold_again(&device, left);
+        }
+    }
+
+    /// The binding of `device` is over: everything that says it is bound goes, and its connection, if it still has one,
+    /// writes what waits and closes.
+    ///
+    /// Spec: §13.2, §13.3 (an envelope for it is held from now on), W§5.1 (it can be woken), P§3.
+    fn unbind(&mut self, device: &str) {
+        self.devices.remove(device);
+        let Some((identity, _, _)) = self.bound_at.remove(device) else { return };
+        self.no_longer_of(device, &identity);
+        self.last_seen.insert(device.to_string(), now_s());
+        let _ = self.tracker.step(&RelayEvent::Relay(RelayAction::Unbind { device: device.to_string(), identity: identity.clone() }));
+        if let Some(w) = self.wakes.as_mut() {
+            w.bound(device, false);
+        }
+        self.known_touched = true;
+        // P§3: every device's unbind, not only the identity's last: its own record's grace starts from it
+        let em = self.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Unbind { device: device.to_string(), identity }));
+        self.apply_authority(em);
+    }
+
+    /// `device` is not among the bound devices of `identity` any more.
+    fn no_longer_of(&mut self, device: &str, identity: &str) {
+        if let Some(set) = self.identities.get_mut(identity) {
+            set.remove(device);
+            if set.is_empty() {
+                self.identities.remove(identity);
+            }
+        }
+    }
+
+    /// Bind `device` in the tracker, and send it what was held for it and its identity (§13.3) and the invites of the
+    /// attempts under way (§12.7 rule 3).
+    fn bind_and_flush(&mut self, device: &str, identity: &str, until: Option<i64>) {
+        let queues = [identity, device].into_iter().filter_map(|to| self.tracker.inbox.get_key_value(to));
+        let mut held: HashMap<String, (String, Queued)> =
+            queues.flat_map(|(to, q)| q.iter().map(move |e| (e.message.id.clone(), (to.clone(), e.clone())))).collect();
+        let em = self.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.to_string(), identity: identity.to_string(), until }));
+        // the bind flushed both queues, and the device and its identity are known
+        self.unsaved.touched.insert(identity.to_string());
+        self.unsaved.touched.insert(device.to_string());
+        self.known_touched = true;
+        let mut rest = vec![];
+        for e in em {
+            let Emission::Deliver { msg_type, id: Some(id), .. } = &e else {
+                rest.push(e);
+                continue;
+            };
+            let Some((to, queued)) = held.remove(id) else {
+                rest.push(e);
+                continue;
+            };
+            if let Some(h) = self.frames.get(id) {
+                tracing::info!("deliver stored {msg_type} {id} → {device}");
+                let (frame, identity) = (h.frame.clone(), h.identity.clone());
+                self.send_stored(device, frame, Stored { to, queued, identity });
+            }
+        }
+        self.apply(rest, None, None, "");
+    }
+
+    /// Send `device` what was held for it; hold it again, in its old place, when the device is not bound any more.
+    fn send_stored(&mut self, device: &str, frame: String, stored: Stored) {
+        if let Some(out) = self.devices.get(device) {
+            return out.send_stored(frame, stored, &self.unsent);
+        }
+        let Stored { to, queued, identity } = stored;
+        let id = queued.message.id.clone();
+        // Impl: the first device that binds takes an identity's queue (§13.3). When others of it are bound by now nothing
+        // would flush that queue, and what this device did not get waits for it.
+        let to = if self.tracker.legs_for(&to).is_empty() { to } else { device.to_string() };
+        self.frames.insert(id, HeldFrame { frame, identity });
+        let queue = self.tracker.inbox.entry(to.clone()).or_default();
+        queue.insert(queue.partition_point(|e| e.arrival < queued.arrival), queued);
+        self.unsaved.touched.insert(to);
+    }
+
+    /// What a connection of `device` ended without writing. What had been held for the device was promised to its sender
+    /// and is held on; an envelope that was only passing through is lost with the connection, as one in transit is.
+    ///
+    /// Spec: §13.3 (held until delivered, or its deadline). Impl: an invite whose attempt is over meanwhile is not held
+    /// again: its `cancel` went the way of what was passing through.
+    fn hold_again(&mut self, device: &str, left: impl IntoIterator<Item = Waiting>) {
+        let now = now_s();
+        for w in left {
+            let Some(stored) = w.stored().cloned() else { continue };
+            let m = &stored.queued.message;
+            if stored.queued.deadline > now && (m.msg_type != "invite" || self.tracker.undecided(&m.id)) {
+                let frame = w.frame.clone();
+                drop(w);
+                self.send_stored(device, frame, stored);
+            }
+        }
+    }
+
+    /// A routed `frame` is for `device`, which has no connection here (a leg or the initiator of an attempt that is away):
+    /// it is held for the device within the bounds, or refused to `sender`.
+    ///
+    /// Spec: §13.3 (an envelope for a known device that is offline is held), §13.2 (no silent drops).
+    fn hold_for(&mut self, device: &str, frame: &str, sender: Option<&str>) {
+        let Some(payload) = payload_of(frame) else { return };
+        let Some(mut m) = Message::from_payload(&payload) else { return };
+        m.to = Some(device.to_string());
+        let sender = sender.unwrap_or(&m.from).to_string();
+        let identity = self.identity_of(&sender);
+        let full = self.tracker.inbox.get(device).is_some_and(|q| q.len() >= self.inbox_cap);
+        let no_room = if full { Some("recipient inbox full") } else { self.no_room(|of| self.queued_bytes(of), &identity, frame.len()) };
+        if let Some(why) = no_room.filter(|_| self.offline_retention > 0) {
+            if m.msg_type != "introduction" {
+                self.refuse(&sender, &m.id, why);
+            }
+            return;
+        }
+        for e in self.tracker.hold(&m) {
+            match e {
+                Emission::Queue { to, msg_type } => {
+                    tracing::info!("queued {msg_type} for {to} (§13.3)");
+                    self.frames.insert(m.id.clone(), HeldFrame { frame: frame.to_string(), identity: identity.clone() });
+                    self.unsaved.queued.push(JustQueued { to: to.clone(), id: m.id.clone(), sender: sender.clone(), identity: identity.clone(), message: payload.clone() });
+                    self.unsaved.touched.insert(to);
+                }
+                Emission::Send(e) => {
+                    let f = self.error_frame(&sender, e.reason.as_deref().unwrap_or("transport.routing-refused"), Some(&m.id), None, None);
+                    self.deliver(&sender, &f);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1072,7 +1376,7 @@ impl State {
     /// together. The new one is dropped with nothing given up when it would not fit across recipients even in the place
     /// of the other. A `contact_token` changes nothing here: tokens are the recipient's endpoint's, and this relay cannot
     /// tell a valid one.
-    fn room_for_introduction(&mut self, to: &str, size: usize) -> bool {
+    fn room_for_introduction(&mut self, to: &str, sender_identity: &str, size: usize) -> bool {
         if !self.tracker.legs_for(to).is_empty() {
             return true; // delivered, not held
         }
@@ -1086,15 +1390,24 @@ impl State {
             return false;
         }
         let gives_way = oldest.filter(|_| full || self.inbox_at_limit(&identity));
-        let freed = gives_way.as_ref().and_then(|(_, id)| self.frames.get(id)).map_or(0, |(frame, _)| frame.len());
-        if self.queued_bytes() + size > self.queue_budget_bytes + freed {
-            tracing::warn!("queue budget of {} bytes reached: dropping an introduction", self.queue_budget_bytes);
+        if let Some(why) = self.no_room_beside(gives_way.as_ref().map(|(_, id)| id.as_str()), sender_identity, size) {
+            tracing::info!("dropping an introduction: {why}");
             return false;
         }
         if let Some((queue, id)) = gives_way {
             self.gives_way(queue, &id);
         }
         true
+    }
+
+    /// Why `size` more bytes from `identity` are not queued, if they are not, once introduction `gives_way` has gone.
+    fn no_room_beside(&self, gives_way: Option<&str>, identity: &str, size: usize) -> Option<&'static str> {
+        let freed = gives_way.and_then(|id| self.frames.get(id));
+        let held = |of: Option<&str>| {
+            let freed = freed.filter(|h| of.is_none_or(|i| h.identity == i)).map_or(0, |h| h.frame.len());
+            self.queued_bytes(of).saturating_sub(freed)
+        };
+        self.no_room(held, identity, size)
     }
 
     /// Introduction `id`, held in `queue`, gives way, and nobody is told (§19.4, §13.3).
@@ -1120,11 +1433,10 @@ impl State {
         Some(oldest.message.id.clone())
     }
 
-    /// Advance the tracker's clock to now (expires queues) and forget frames past retention.
+    /// Advance the tracker's clock to now (expires queues) and forget what is not needed any more.
     fn tick(&mut self) -> Vec<Emission> {
         let now = now_s();
         self.stats.prune(now);
-        self.frames.retain(|_, (_, deadline)| *deadline > now);
         let delta = now - self.tracker.now;
         if delta > 0 {
             let em = self.tracker.step(&RelayEvent::Advance { advance: delta });
@@ -1157,15 +1469,34 @@ impl State {
     }
 
     /// This binary's own tables follow what the tracker and the authority still hold, at most once a second (spec-gap
-    /// 131: the relay's memory follows live traffic). Nothing here is observable: a reject frame is kept only while its
-    /// attempt is (the outcome is chosen from it), an introduction rate-limit key only while it has a time inside the
-    /// window, a publication record and its statements only while the publication is the stream's current one.
+    /// 131: the relay's memory follows live traffic): a frame is kept only while its envelope is queued or its invite may
+    /// still go to a device that binds, a reject frame only while its attempt has no outcome (it is chosen from them), an
+    /// introduction rate-limit key only while it has a time inside the window, a presence record's frame only while the
+    /// authority holds the record, a publication record and its statements only while the publication is the stream's
+    /// current one. None of that is observable. A publication that is over goes a day after its record expired, and the
+    /// identity of a device that is not known here any more a day after it was last bound.
     ///
     /// Spec: none (infrastructure).
+    /// Impl: §9.3 asks whether a target is one the authority has seen, and leaves open for how long it remembers. After
+    /// that day a `subscribe` to either is answered as for one that never was (`policy.blocked`), as after a restart of a
+    /// relay that had forgotten it.
     fn forget(&mut self, now: i64) {
         let tracker = &self.tracker;
         self.revocations.forget_ended(now); // §12.9
-        self.reject_frames.retain(|(sid, _), _| tracker.attempt_initiator(sid).is_some());
+        self.reject_frames.retain(|(sid, _), _| tracker.undecided(sid));
+        let queued: HashSet<&str> = tracker.inbox.values().flatten().map(|q| q.message.id.as_str()).collect();
+        self.frames.retain(|id, _| queued.contains(id.as_str()) || tracker.may_add_legs(id));
+        let (devices, authority) = (&self.devices, &mut self.authority);
+        self.last_seen.retain(|device, t| {
+            let keep = *t + KEPT_AFTER_S >= now || devices.contains_key(device) || tracker.devices.contains_key(device);
+            if !keep {
+                authority.forget_identity(device);
+            }
+            keep
+        });
+        authority.forget_publications(now - KEPT_AFTER_S);
+        let held: HashSet<&str> = authority.record_ids().collect();
+        self.presence_frames.retain(|id, _| held.contains(id.as_str()));
         let window = self.intro_window;
         let unsaved = &mut self.unsaved;
         for logs in [&mut self.intro_log, &mut self.intro_inbox] {
@@ -1184,8 +1515,10 @@ impl State {
     }
 
     /// Something may have changed that a restart must not lose: the writer takes it with its next commit
-    /// ([`write_batches`]). Called at the end of every step; it neither writes nor waits.
+    /// ([`write_batches`]). Called at the end of every step, with the bindings that ended in it; it neither writes nor
+    /// waits.
     fn persist(&mut self) {
+        self.end_bindings();
         if self.queue_store.is_some() {
             self.asked += 1;
             let _ = self.dirty.try_send(()); // full: the writer has not taken the one before, and takes both together
@@ -1211,7 +1544,7 @@ impl State {
         let unsaved = std::mem::take(&mut self.unsaved);
         let queues: Vec<(String, Vec<Queued>)> = unsaved.touched.iter().map(|to| (to.clone(), self.tracker.inbox.get(to).cloned().unwrap_or_default())).collect();
         let ids = queues.iter().flat_map(|(_, q)| q).map(|e| &e.message.id);
-        let frames = ids.filter_map(|id| Some((id.clone(), self.frames.get(id)?.0.clone()))).collect();
+        let frames = ids.filter_map(|id| Some((id.clone(), self.frames.get(id)?.frame.clone()))).collect();
         let intro = unsaved.intro.iter().map(|k| (k.clone(), self.intro_log.get(k).or_else(|| self.intro_inbox.get(k)).cloned())).collect();
         let rows = unsaved.authority.values().map(|held| held.clone().map(|h| self.authority_row(h))).collect();
         let revocations = unsaved.revocations.iter().map(|s| (s.clone(), self.revocations.of(s))).collect();
@@ -1257,7 +1590,7 @@ impl State {
     /// What the store keeps for `kept`: with it, the signed frames this relay's notifies carry (P§3, §22.3).
     fn authority_row(&self, kept: Kept) -> store::AuthorityRow {
         let (frame, statements) = match &kept {
-            Kept::Record { record, .. } => (self.presence_frames.get(&record.id).map(|(f, _)| f.clone()), vec![]),
+            Kept::Record { record, .. } => (self.presence_frames.get(&record.id).cloned(), vec![]),
             Kept::Publication { publication: p, .. } => {
                 (self.records.get(&p.publication).cloned(), self.statements.get(&p.publication).cloned().unwrap_or_default())
             }
@@ -1270,32 +1603,33 @@ impl State {
     fn apply(&mut self, em: Vec<Emission>, sender: Option<&str>, inbound: Option<&Inbound>, sid: &str) {
         for e in em {
             match e {
-                Emission::Deliver { leg, msg_type, id: Some(id), .. } => {
-                    // A queued envelope, or an invite for a leg added mid-attempt: served from the frame store.
-                    if let Some((frame, _)) = self.frames.get(&id).cloned() {
-                        tracing::info!("deliver stored {msg_type} {id} → {leg}");
-                        self.deliver(&leg, &frame);
-                    }
-                }
-                Emission::Deliver { leg, msg_type, id: None, .. } => {
-                    if let Some(inb) = inbound {
-                        tracing::info!("{msg_type} {sid} → leg {leg}");
-                        self.deliver(&leg, &inb.frame);
+                Emission::Deliver { leg, msg_type, id, .. } => {
+                    // The frame in hand, or the invite of an attempt under way for a leg added to it (§12.7 rule 3)
+                    let in_hand = inbound.filter(|inb| id.as_deref().is_none_or(|id| inb.verified.payload["id"] == id));
+                    let stored = || id.as_ref().and_then(|id| self.frames.get(id)).map(|h| h.frame.clone());
+                    let Some(frame) = in_hand.map(|inb| inb.frame.clone()).or_else(stored) else { continue };
+                    tracing::info!("{msg_type} {} → leg {leg}", id.as_deref().unwrap_or(sid));
+                    if !self.deliver(&leg, &frame) {
+                        self.hold_for(&leg, &frame, in_hand.and(sender));
                     }
                 }
                 Emission::Forward { msg_type, from, session, .. } => {
                     // the emission names its attempt: an outcome reached on a clock advance has no frame in hand
                     let sid = session.as_str();
                     let Some(initiator) = self.tracker.attempt_initiator(sid).map(String::from) else { continue };
-                    if msg_type == "reject" {
+                    let frame = if msg_type == "reject" {
                         // §12.7 rule 6: forward the most informative leg's reject as the attempt outcome
-                        if let Some(f) = self.reject_frames.get(&(sid.to_string(), from.clone())).cloned() {
+                        let reject = self.reject_frames.remove(&(sid.to_string(), from.clone())).map(|h| h.frame);
+                        if reject.is_some() {
                             tracing::info!("attempt {sid} outcome: reject from {from}");
                             self.stats.attempt_failed(sid, "reject");
-                            self.deliver(&initiator, &f);
                         }
-                    } else if let Some(inb) = inbound {
-                        self.deliver(&initiator, &inb.frame);
+                        reject
+                    } else {
+                        inbound.map(|inb| inb.frame.clone())
+                    };
+                    if let Some(f) = frame.filter(|f| !self.deliver(&initiator, f)) {
+                        self.hold_for(&initiator, &f, Some(&from));
                     }
                 }
                 Emission::Queue { to, msg_type } => {
@@ -1331,13 +1665,13 @@ impl State {
                 }
                 Emission::Unbound { device, identity, why } => {
                     // §7.4, §13.2 (2.0, spec-gap 234): the binding ended with the delegation behind it. The tracker
-                    // has unbound the device; dropping its channel ends its connection loop, which closes the socket
-                    // and clears what else this relay keeps of the binding. The device binds again with a `hello`
-                    // that presents a delegation that verifies.
-                    if self.devices.remove(&device).is_some() {
+                    // has unbound the device, and here the rest of the binding goes; dropping its outbox ends its
+                    // connection loop, which closes the socket. The device binds again with a `hello` that presents a
+                    // delegation that verifies.
+                    if self.devices.contains_key(&device) {
                         tracing::info!("closed the binding of {device} for {identity}: {why}");
                     }
-                    self.known_touched = true;
+                    self.unbind(&device);
                 }
                 Emission::Drop(why) => tracing::info!("dropped on {sid}: {why}"),
                 _ => {}
@@ -1356,19 +1690,21 @@ impl State {
         self.advance();
         self.stats.frame_in(&t);
 
+        if t == "invite" {
+            // §13.2: the advertised `invites_per_minute`
+            let wait = self.rates.invite(sender, sender_identity, tokio::time::Instant::now());
+            if wait > 0 {
+                let f = self.error_frame_after(sender, "transport.rate-limited", Some(&id), Some("too many invites a minute"), wait);
+                self.deliver(sender, &f);
+                return;
+            }
+        }
         if t == "introduction" {
             // §19.4: relays MUST rate-limit introductions per sender identity and per recipient inbox. The sender's own
             // limit is the only one answered (2.0, spec-gap 240); the inbox's bounds what is held, below.
             let wait = self.intro_rate(sender_identity);
             if wait > 0 {
-                let mut f = self.error_frame(sender, "policy.rate-limited", Some(&id), None, None);
-                if let Ok(mut env) = Envelope::from_frame(&f) {
-                    if let Some(mut payload) = dsip_core::b64::decode(&env.payload).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-                        payload["retry_after"] = wait.into();
-                        env = sign(&payload, &self.key, &self.key.kid());
-                        f = env.frame();
-                    }
-                }
+                let f = self.error_frame_after(sender, "policy.rate-limited", Some(&id), None, wait);
                 self.deliver(sender, &f);
                 return;
             }
@@ -1382,8 +1718,20 @@ impl State {
             }
             return;
         }
+        let size = inbound.frame.len();
+        if !ACTED_ON.contains(&t.as_str()) {
+            // A device this is for that reads too slowly to take it is unbound first, so that it is held for the device
+            // (§13.3) rather than lost with the connection.
+            let initiator = self.tracker.attempt_initiator(&sid).map(String::from);
+            for d in self.tracker.legs_for(&to).into_iter().chain(initiator) {
+                if self.devices.get(&d).is_some_and(|out| !out.takes(size, self.send_queue_bytes)) {
+                    self.cut_off(&d);
+                }
+            }
+            self.end_bindings();
+        }
         if t == "introduction" {
-            if !self.room_for_introduction(&to, inbound.frame.len()) {
+            if !self.room_for_introduction(&to, sender_identity, size) {
                 return; // §19.4: silently, as from a recipient that ignores it
             }
             let identity = self.tracker.inbox_identity(&to).to_string();
@@ -1402,23 +1750,25 @@ impl State {
             self.deliver(sender, &f);
             return;
         }
-        // Memory budget across all recipients (§13.3: refuse, never drop silently). Impl (spec-gap 99): a relay holds
-        // queued envelopes in memory, so the per-recipient cap alone lets traffic to many recipients grow it without
-        // bound. An introduction was dropped silently above, so a full relay reveals nothing (§19.4).
-        let freed = in_the_way.as_ref().and_then(|id| self.frames.get(id)).map_or(0, |(frame, _)| frame.len());
-        if bounded && self.queued_bytes() + inbound.frame.len() > self.queue_budget_bytes + freed {
-            tracing::warn!("queue budget of {} bytes reached: refusing {t} for {to}", self.queue_budget_bytes);
-            let f = self.error_frame(sender, "transport.routing-refused", Some(&id), None, Some("relay queue full"));
-            self.deliver(sender, &f);
-            return;
+        // Memory budget across all recipients, and this sender's share of it (§13.3: refuse, never drop silently). An
+        // introduction was dropped silently above, so a full relay reveals nothing (§19.4).
+        if bounded && !ACTED_ON.contains(&t.as_str()) && self.offline_retention > 0 {
+            if let Some(why) = self.no_room_beside(in_the_way.as_deref(), sender_identity, size) {
+                return self.refuse(sender, &id, why);
+            }
         }
-        // Keep the frame within retention so queued deliveries and mid-attempt legs can be served.
-        // An invite's is kept for its attempt too, whether or not this relay holds anything for offline recipients.
-        let longest = if t == "invite" { self.offline_retention.max(ATTEMPT_FRAME_S) } else { self.offline_retention };
-        let deadline = p["expires_at"].as_i64().unwrap_or(now_s()).min(now_s() + longest);
-        self.frames.insert(id.clone(), (inbound.frame.clone(), deadline));
-        if t == "reject" && self.tracker.attempt_initiator(&sid).is_some_and(|i| i != sender) {
-            self.reject_frames.insert((sid.clone(), sender.to_string()), inbound.frame.clone());
+        // An attempt's frames are kept while it is under way: the invite for a device that binds meanwhile (§12.7 rule 3),
+        // whether or not this relay holds anything for offline recipients, and a leg's reject, which may become the
+        // outcome (rule 6). They have a budget of their own.
+        let may_be_outcome = t == "reject" && self.tracker.outcome_may_come_from(&sid, sender);
+        if may_be_outcome || (t == "invite" && !bounded) {
+            if let Some(why) = self.no_room(|of| self.attempt_bytes(of), sender_identity, size) {
+                return self.refuse(sender, &id, why);
+            }
+        }
+        let held = || HeldFrame { frame: inbound.frame.clone(), identity: sender_identity.to_string() };
+        if may_be_outcome {
+            self.reject_frames.insert((sid.clone(), sender.to_string()), held());
         }
         if ACTED_ON.contains(&t.as_str()) {
             // §9.3/§22: addressed to this relay as the target's authority (publish/unpublish carry no `to`);
@@ -1432,10 +1782,8 @@ impl State {
                 self.deliver(sender, &f);
                 return;
             }
-            if t == "presence" {
-                let now = now_s();
-                self.presence_frames.retain(|_, (_, exp)| *exp > now);
-                self.presence_frames.insert(id.clone(), (inbound.frame.clone(), p["expires_at"].as_i64().unwrap_or(now)));
+            if let Some(why) = self.authority_is_full(&t, sender, sender_identity, p, size) {
+                return self.refuse(sender, &id, why);
             }
             let mut m = p.clone();
             m["from"] = sender.into();
@@ -1444,15 +1792,23 @@ impl State {
                 m["profiles"] = p["dsip"]["profiles"].clone(); // P§12.6: whether it reads sealed records
             }
             self.authority.learn_identity(sender, sender_identity);
-            if t == "publish" {
-                self.records.insert(id.clone(), inbound.frame.clone());
-            }
-            if t == "provenance" {
-                self.statements.entry(p["original_publication"].as_str().unwrap_or("").to_string()).or_default().push(inbound.frame.clone());
-            }
             let em = self.authority.advance_to(now_s());
             self.apply_authority(em);
             let em = self.authority.recv_value(&m);
+            // the signed frame is kept only of what the authority took, and before the notifies that carry it are made
+            let frame = || inbound.frame.clone();
+            match t.as_str() {
+                "presence" if self.authority.record_ids().any(|r| r == id) => {
+                    self.presence_frames.insert(id, frame());
+                }
+                "publish" if em.iter().any(|e| e.get("publication").is_some()) => {
+                    self.records.insert(id, frame());
+                }
+                "provenance" if em.iter().any(|e| e.get("provenance").is_some()) => {
+                    self.statements.entry(p["original_publication"].as_str().unwrap_or("").to_string()).or_default().push(frame());
+                }
+                _ => {}
+            }
             self.apply_authority(em);
             return;
         }
@@ -1464,10 +1820,62 @@ impl State {
         if let Some(introduction) = in_the_way.filter(|_| em.iter().any(|e| matches!(e, Emission::Queue { to: queue, .. } if *queue == to))) {
             self.gives_way(to.clone(), &introduction);
         }
+        let queued = em.iter().any(|e| matches!(e, Emission::Queue { .. }));
+        if queued || (t == "invite" && self.tracker.may_add_legs(&id)) {
+            self.frames.insert(id.clone(), held());
+        }
         self.apply(em, Some(sender), Some(inbound), &sid);
         // an invite put in a queue wakes nobody until it is written ([`State::wrote`])
         if t != "invite" || self.unsaved.queued.last().is_none_or(|q| q.id != id) {
             self.wake_on(&t, &sid, &to, sender, sender_identity, p);
+        }
+    }
+
+    /// Why the authority takes no more of this from `sender`, if it does not: what it keeps for one publisher, publication
+    /// or device, and in all, is bounded.
+    ///
+    /// Spec: §13.2 (the relay's own signed refusal), §9.3, §22, P§3. Impl: the profiles name no bound and no reason token
+    /// for one, so the answer is `transport.routing-refused` with a `detail`, as at the bounds of §13.3. It says nothing of
+    /// the target. A renewal, a termination and a record that replaces another are taken at the bound.
+    fn authority_is_full(&self, t: &str, sender: &str, sender_identity: &str, p: &Value, size: usize) -> Option<&'static str> {
+        let field = |k: &str| p[k].as_str().unwrap_or("");
+        let a = &self.authority;
+        match t {
+            "publish" => {
+                let replaced = a.publications.get(field("stream_id"));
+                if replaced.is_none() && a.publications.values().filter(|x| x.publisher == sender_identity).count() >= PUBLICATIONS_PER_PUBLISHER {
+                    return Some("too many publications of this publisher");
+                }
+                if size > PUBLICATION_FRAMES_MAX {
+                    return Some("no notify could carry this publication");
+                }
+                let gone = replaced.map_or(0, |x| self.frames_of_publication(&x.publication));
+                self.no_room(|of| self.publication_bytes(of).saturating_sub(gone), sender_identity, size)
+            }
+            "provenance" => {
+                let publication = field("original_publication");
+                if self.statements.get(publication).map_or(0, Vec::len) >= STATEMENTS_PER_PUBLICATION
+                    || self.frames_of_publication(publication) + size > PUBLICATION_FRAMES_MAX
+                {
+                    return Some("too many statements about this publication");
+                }
+                (self.publication_bytes(None) + size > self.queue_budget_bytes).then_some("relay queue full")
+            }
+            "presence" => {
+                let audience = field("audience");
+                (!a.audiences_of(sender).any(|x| x == audience) && a.audiences_of(sender).count() >= AUDIENCES_PER_DEVICE).then_some("too many presence records of this device")
+            }
+            "subscribe" => {
+                let own = || a.subscriptions.values().filter(|s| s.device == sender);
+                let events: Vec<&str> = p["events"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let new = p["expires_in"] != 0 && !own().any(|s| s.target == field("target") && s.events == events);
+                (new && own().count() >= SUBSCRIPTIONS_PER_DEVICE).then_some("too many subscriptions of this device")
+            }
+            // Impl: a revocation that is held is never dropped to make room (the grant would admit again)
+            "grant-revocation" => {
+                (a.revocations_held() >= GRANT_REVOCATIONS && !a.grant_revoked(sender_identity, field("grant"))).then_some("this relay holds too many revocations")
+            }
+            _ => None,
         }
     }
 
@@ -1597,18 +2005,19 @@ impl State {
     }
 }
 
+/// A frame's payload, unverified.
+fn payload_of(frame: &str) -> Option<Value> {
+    serde_json::from_slice(&dsip_core::b64::decode(&Envelope::from_frame(frame).ok()?.payload)?).ok()
+}
+
 /// The `type` a frame's payload claims, before it is verified (to choose the verification path).
 fn claimed_type(frame: &str) -> Option<String> {
-    let env = Envelope::from_frame(frame).ok()?;
-    let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
-    p["type"].as_str().map(String::from)
+    payload_of(frame)?["type"].as_str().map(String::from)
 }
 
 /// The `id` a frame's payload carries, for answering a frame whose signer was bound and which was then refused.
 fn claimed_id(frame: &str) -> Option<String> {
-    let env = Envelope::from_frame(frame).ok()?;
-    let p: Value = serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()?;
-    p["id"].as_str().map(String::from)
+    payload_of(frame)?["id"].as_str().map(String::from)
 }
 
 /// The grants an unverified `subscribe` frame presents in `claims`, as frames; empty for anything else. An `invite` may
@@ -1648,8 +2057,12 @@ impl RelayServer {
 
     /// Serve one WebSocket connection until it closes: its `hello` binds a device (§13.2), then every frame is verified
     /// and routed. `peer` names it in log lines.
-    pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(&self, mut ws: WebSocketStream<S>, peer: &str) -> Result<()> {
-        let state = &self.state;
+    pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(&self, ws: WebSocketStream<S>, peer: &str) -> Result<()> {
+        let place = self.connections.enter(None).map_err(Error::LimitReached)?;
+        self.serve(ws, peer, place).await
+    }
+
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut ws: WebSocketStream<S>, peer: &str, mut place: Place) -> Result<()> {
         self.spawn_writer();
 
         // --- hello phase (§13.2): first envelope, within HELLO_TIMEOUT_S
@@ -1658,237 +2071,399 @@ impl RelayServer {
             Ok(Some(Ok(_))) | Ok(None) => return Err(Error::NoHello),
             Ok(Some(Err(e))) => return Err(e.into()),
             Err(_) => {
-                let _ = ws.close(None).await;
+                close(&mut ws, None).await;
                 return Err(Error::HelloTimeout(HELLO_TIMEOUT_S));
             }
         };
         self.fetch_documents(&first).await;
-        let (device, identity, hello_id, until) = {
-            let mut st = state.lock().await;
-            let sem = st.hello_context();
-            let State { resolver, web, seen, revocations, .. } = &mut *st;
-            match verify_frame_with(&first, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(&first), seen, &sem) {
-                Ok(inb) if inb.verified.msg_type() == "hello" && inb.verified.payload.get("in_reply_to").is_none() => {
-                    // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
-                    st.keep_presented(&inb);
-                    let p = &inb.verified.payload;
-                    // §7.4, §13.2 (2.0, spec-gap 234): the binding lasts as long as the delegation this hello presented
-                    (inb.verified.signer_did.clone(), inb.verified.identity.clone(), p["id"].as_str().unwrap_or("").to_string(), inb.verified.link_until)
+        let bound = self.state.lock().await.bind(&first, peer, &mut place);
+        let bound = match bound {
+            Ok(b) => b,
+            Err(refused) => {
+                if let Some(f) = refused.answer {
+                    let _ = tokio::time::timeout(CLOSE_WAIT, ws.send(WsMessage::Text(f.into()))).await;
                 }
-                Ok(inb) => {
-                    let to = inb.verified.signer_did.clone();
-                    let f = st.error_frame(&to, "transport.hello-required", Some(inb.verified.payload["id"].as_str().unwrap_or("")), None, None);
-                    let _ = ws.send(WsMessage::Text(f.into())).await;
-                    let _ = ws.close(None).await;
-                    return Err(Error::NotHello(inb.verified.msg_type().to_string()));
-                }
-                Err(v) => {
-                    // We cannot address the sender before verification; close with the reason in the close frame: the
-                    // reason token and the verdict's code token as the vectors spell it (`delegation-revoked`, …).
-                    let code = v.to_expect()["code"].as_str().unwrap_or("rejected").to_string();
-                    st.stats.refused("transport.hello-rejected", Some(&code));
-                    let _ = ws
-                        .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
-                            reason: format!("transport.hello-rejected: {code}").into(),
-                        }))
-                        .await;
-                    return Err(Error::HelloRejected { code, detail: v.detail.unwrap_or_default() });
-                }
+                close(&mut ws, refused.close).await;
+                return Err(refused.why);
             }
         };
 
-        // --- bind and answer with the relay hello
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        // a weak handle: it does not keep the channel open, so a replaced connection still sees its queue close
-        let mine = tx.downgrade();
-        {
-            let mut st = state.lock().await;
-            if let Some(old) = st.devices.insert(device.clone(), tx) {
-                // §13.2: a new verified hello from an already-bound device replaces the prior connection, and the relay
-                // says so on it (spec-gap 158) so that its client does not reconnect and replace this one in turn. The
-                // old connection sends what is queued, this last, then sees its queue end and closes.
-                tracing::info!("{peer}: rebinding {device} (replacing prior connection)");
-                let f = st.error_frame(&device, "transport.replaced", None, None, Some("this device bound here on another connection"));
-                let _ = old.send(f);
+        // --- steady state: what waits is written while what comes is read, so that a far end which takes nothing does not
+        // keep the relay from noticing that it is gone, and each write has a deadline of its own
+        let (mut sink, mut stream) = ws.split();
+        let ping = Notify::new();
+        let mut writing: Option<Waiting> = None;
+        let end = {
+            // Impl: the deadline is §13.2's 90 s of silence: a connection that takes nothing for so long is as dead
+            let deadline = self.liveness.dead_after;
+            let write = async {
+                loop {
+                    let message = tokio::select! {
+                        biased;
+                        next = bound.outgoing.next() => match next {
+                            Some(w) => WsMessage::Text(writing.insert(w).frame.clone().into()),
+                            // replaced (§13.2), revoked or expired (§7.4): the binding has moved on, close cleanly
+                            None => return End::Finished,
+                        },
+                        _ = ping.notified() => WsMessage::Ping(Vec::new().into()),
+                    };
+                    match tokio::time::timeout(deadline, sink.send(message)).await {
+                        Ok(Ok(())) => writing = None,
+                        Ok(Err(e)) => return End::Failed(e.into()),
+                        Err(_) => return End::NotRead,
+                    }
+                }
+            };
+            tokio::select! {
+                end = write => end,
+                end = self.read(&mut stream, &bound, peer, &ping) => end,
+                _ = bound.outgoing.over() => End::NotRead,
             }
-            st.identities.entry(identity.clone()).or_default().insert(device.clone());
-            let now = now_s();
-            st.bound_at.insert(device.clone(), (identity.clone(), peer.to_string(), now));
-            let hello = st.hello_frame(&hello_id);
-            ws.send(WsMessage::Text(hello.into())).await?;
-            tracing::info!("{peer}: bound device {device} for identity {identity}");
-            st.stats.bound();
-            // §13.3: binding flushes the store-and-forward queues and adds this device as a leg to live attempts (§12.7 rule 3)
-            st.advance();
-            let em = st.tracker.step(&RelayEvent::Relay(RelayAction::Bind { device: device.clone(), identity: identity.clone(), until }));
-            // the bind flushed both queues (§13.3), and the device and its identity are known
-            st.unsaved.touched.insert(identity.clone());
-            st.unsaved.touched.insert(device.clone());
-            st.known_touched = true;
-            st.apply(em, None, None, "");
-            if let Some(w) = st.wakes.as_mut() {
-                w.bound(&device, true);
-                w.delegation(&device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+        };
+
+        if matches!(end, End::TooFast) {
+            // The far end may be reading all the same: what others sent it, and the refusals so far, are written first
+            {
+                let mut st = self.state.lock().await;
+                st.unbind_if_ours(&bound);
+                st.persist();
             }
-            let em = st.authority.advance_to(now_s());
-            st.apply_authority(em);
-            let em = st.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.clone(), identity: identity.clone() }));
-            st.apply_authority(em);
-            st.persist();
+            let rest = async {
+                sink.flush().await?;
+                writing = None;
+                while let Some(w) = bound.outgoing.next().await {
+                    sink.send(WsMessage::Text(writing.insert(w).frame.clone().into())).await?;
+                    writing = None;
+                }
+                Ok::<_, tokio_tungstenite::tungstenite::Error>(())
+            };
+            let _ = tokio::time::timeout(CLOSE_WAIT, rest).await;
         }
 
-        // --- steady state
-        let result: Result<()> = async {
-            // §13.2: a connection silent for 30 s is pinged; one from which nothing comes for 90 s, not even a Pong, is
-            // closed, so the binding of a device that vanished without closing ends (and it can be woken, W§5.1)
-            let mut live = Liveness::new(self.liveness);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(live.wait()) => match live.due() {
+        // Unbound first: the far end may take its time over the Close frame, or never take it.
+        self.state.lock().await.connection_ended(&bound, peer, writing.into_iter());
+        drop(place);
+        let (code, reason, result) = match end {
+            End::Gone => return Ok(()),
+            End::Finished => {
+                close(&mut sink, None).await;
+                return Ok(());
+            }
+            End::Failed(e) => return Err(e),
+            End::NotRead => (CloseCode::Policy, "what was sent is not read", Err(Error::NotRead)),
+            End::TooFast => (CloseCode::Policy, "transport.rate-limited", Err(Error::TooFast)),
+            End::NotText => (CloseCode::Unsupported, "text frames only", Ok(())),
+            End::TooLarge => (CloseCode::Size, "transport.envelope-too-large", Ok(())), // §13.2: oversize → close 1009
+        };
+        close(&mut sink, Some(CloseFrame { code, reason: reason.into() })).await;
+        result
+    }
+
+    /// Read and act on what a bound connection sends, until it is to end.
+    async fn read<R>(&self, stream: &mut R, bound: &Bound, peer: &str, ping: &Notify) -> End
+    where
+        R: futures_util::Stream<Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        // §13.2: a connection silent for 30 s is pinged; one from which nothing comes for 90 s, not even a Pong, is
+        // closed, so the binding of a device that vanished without closing ends (and it can be woken, W§5.1)
+        let mut live = Liveness::new(self.liveness);
+        loop {
+            let inbound = tokio::select! {
+                _ = tokio::time::sleep(live.wait()) => {
+                    match live.due() {
                         Due::Nothing => {}
                         Due::Ping => {
-                            ws.send(WsMessage::Ping(Vec::new().into())).await?;
+                            ping.notify_one();
                             live.pinged();
                         }
                         Due::Dead => {
                             tracing::info!("{peer}: silent for {} s: closed (§13.2)", self.liveness.dead_after.as_secs());
-                            break;
+                            return End::Gone;
                         }
-                    },
-                    inbound = ws.next() => { if matches!(inbound, Some(Ok(_))) { live.heard(); } match inbound {
-                        Some(Ok(WsMessage::Text(t))) => {
-                            self.fetch_documents(&t).await;
-                            let mut st = state.lock().await;
-                            if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("wake-register") {
-                                st.wake_register(&device, &identity, &t);
-                                st.persist();
-                                continue;
-                            }
-                            if st.wakes.is_some() && claimed_type(&t).as_deref() == Some("hint-schedule") {
-                                st.hint_schedule(&device, &identity, &t);
-                                st.persist();
-                                continue;
-                            }
-                            // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The
-                            // type is read before verification to choose, and it is the verified payload's own.
-                            let acted_on = claimed_type(&t).is_some_and(|c| ACTED_ON.contains(&c.as_str()));
-                            // §13.2: a hello on an established connection is judged as the first one was
-                            let again = claimed_type(&t).as_deref() == Some("hello");
-                            let sem = if again {
-                                st.hello_context()
-                            } else {
-                                dsip_schema::SemanticContext {
-                                    supported: st.supported.clone(),
-                                    addressed_as: acted_on.then(|| vec![st.key.did()]),
-                                    delegation_lifetime: st.delegation_lifetime.clone(),
-                                    ..Default::default()
-                                }
-                            };
-                            let verdict = {
-                                let State { resolver, web, seen, revocations, .. } = &mut *st;
-                                verify_frame_with(&t, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(&t), seen, &sem)
-                            };
-                            match verdict {
-                                Ok(inb) => {
-                                    // §7.4 "Presented alongside" (2.0, spec-gap 232): what the header presented counts
-                                    st.keep_presented(&inb);
-                                    if inb.verified.msg_type() == "hello" {
-                                        st.hello_again(&device, &identity, &inb, peer);
-                                    } else if inb.verified.msg_type() == "delegation-revocation" {
-                                        // signed by the identity key, not the bound device: handled before the signer check
-                                        st.revoke(&device, &inb);
-                                    } else if inb.verified.signer_did != device {
-                                        let f = st.error_frame(&device, "transport.routing-refused", Some(inb.verified.payload["id"].as_str().unwrap_or("")), None, Some("signer is not the bound device"));
-                                        st.deliver(&device, &f);
-                                    } else {
-                                        st.route(&device, &identity, &inb);
-                                    }
-                                }
-                                Err(v) => {
-                                    // §13.2: no silent drops on a live connection
-                                    // A verdict that names a reason token (e.g. `policy.subscription-lifetime`, §9.3 v0.7) is
-                                    // answered with that token; otherwise the generic routing refusal.
-                                    // The detail is the verdict's code token (`schema-invalid`, …) and its detail, as the
-                                    // vectors spell them, so a client can show why its frame was refused.
-                                    let expect = v.to_expect();
-                                    let code = expect["code"].as_str().unwrap_or("rejected").to_string();
-                                    let detail = match &v.detail {
-                                        Some(d) if !d.is_empty() => format!("{code}: {d}"),
-                                        _ => code,
-                                    };
-                                    // a refusal that follows the signer's binding (stage 7b) can name what it answers
-                                    // and so can the refusal of a hello sent again: the binding it would have replaced stays
-                                    let misdirected = v.code == Some(dsip_core::RejectCode::Misdirected);
-                                    let answers = (misdirected || again).then(|| claimed_id(&t)).flatten();
-                                    let f = st.error_frame(&device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&detail));
-                                    st.deliver(&device, &f);
-                                }
-                            }
-                            st.persist();
-                        }
-                        Some(Ok(WsMessage::Ping(p))) => ws.send(WsMessage::Pong(p)).await?,
-                        Some(Ok(WsMessage::Pong(_))) => {}
-                        Some(Ok(WsMessage::Close(_))) | None => break,
-                        Some(Ok(_)) => {
-                            let _ = ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported,
-                                reason: "text frames only".into() })).await;
-                            break;
-                        }
-                        Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_))) => {
-                            // §13.2: oversize → close 1009
-                            let _ = ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size,
-                                reason: "transport.envelope-too-large".into() })).await;
-                            break;
-                        }
-                        Some(Err(e)) => return Err(e.into()),
-                    } },
-                    outbound = rx.recv() => match outbound {
-                        Some(frame) => ws.send(WsMessage::Text(frame.into())).await?,
-                        None => {
-                            // replaced (§13.2) or revoked: the binding has moved on, close cleanly
-                            let _ = ws.close(None).await;
-                            break;
-                        }
-                    },
+                    }
+                    continue;
                 }
+                inbound = stream.next() => inbound,
+            };
+            if matches!(inbound, Some(Ok(_))) {
+                live.heard();
             }
-            Ok(())
-        }
-        .await;
-
-        let mut st = state.lock().await;
-        st.stats.unbound();
-        // §13.2: a connection replaced by a newer hello leaves the binding to it: removing the device here would drop the
-        // new connection's queue (closing it too) and unbind a device that is still bound
-        let replaced = st.devices.get(&device).is_some_and(|t| mine.upgrade().is_none_or(|m| !m.same_channel(t)));
-        if replaced {
-            tracing::info!("{peer}: replaced connection of {device} closed");
-            return result;
-        }
-        st.devices.remove(&device);
-        st.bound_at.remove(&device);
-        if let Some(set) = st.identities.get_mut(&identity) {
-            set.remove(&device);
-            if set.is_empty() {
-                st.identities.remove(&identity);
+            match inbound {
+                Some(Ok(WsMessage::Text(t))) => {
+                    // §13.2: counted before anything is spent on it
+                    match self.state.lock().await.within_rate(bound, &t) {
+                        Rate::Within => {}
+                        Rate::Over(_) => continue,
+                        Rate::FarOver => {
+                            tracing::info!("{peer}: {} goes on far beyond its rate limit: closed (§13.2)", bound.device);
+                            return End::TooFast;
+                        }
+                    }
+                    self.fetch_documents(&t).await;
+                    let mut st = self.state.lock().await;
+                    st.received(bound, &t, peer);
+                    st.persist();
+                }
+                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {} // the WebSocket answers a Ping itself
+                Some(Ok(WsMessage::Close(_))) | None => return End::Gone,
+                Some(Ok(_)) => return End::NotText,
+                Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_))) => return End::TooLarge,
+                Some(Err(e)) => return End::Failed(e.into()),
             }
         }
-        let _ = st.tracker.step(&RelayEvent::Relay(RelayAction::Unbind { device: device.clone(), identity: identity.clone() }));
-        if let Some(w) = st.wakes.as_mut() {
-            w.bound(&device, false);
-        }
-        st.known_touched = true;
-        // P§3: every device's unbind, not only the identity's last: its own record's grace starts from it
-        let em = st.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Unbind { device: device.clone(), identity: identity.clone() }));
-        st.apply_authority(em);
-        st.persist();
-        tracing::info!("{peer}: unbound {device}");
-        result
     }
 }
+
+/// Send a Close frame, for as long as [`CLOSE_WAIT`].
+async fn close<W: futures_util::Sink<WsMessage> + Unpin>(ws: &mut W, frame: Option<CloseFrame>) {
+    let _ = tokio::time::timeout(CLOSE_WAIT, ws.send(WsMessage::Close(frame))).await;
+}
+
+/// Why a bound connection ends.
+enum End {
+    /// The far end closed it, or is silent.
+    Gone,
+    /// The relay ended the binding, or a newer connection has it, and what waited is written.
+    Finished,
+    /// The far end does not read what it is sent.
+    NotRead,
+    /// It goes on far beyond its rate limit.
+    TooFast,
+    /// It sent something other than text.
+    NotText,
+    /// It sent more than an envelope may have.
+    TooLarge,
+    /// The WebSocket failed.
+    Failed(Error),
+}
+
+/// A connection whose `hello` was accepted.
+struct Bound {
+    device: String,
+    identity: String,
+    /// Its [`Outbox::binding`].
+    binding: u64,
+    outgoing: Outgoing,
+}
+
+/// A connection whose first envelope was refused: what it is told, how it is closed, and the error it ends with.
+struct Refused {
+    answer: Option<String>,
+    close: Option<CloseFrame>,
+    why: Error,
+}
+
+impl State {
+    /// The first envelope of a connection: a client `hello` that verifies binds its device, is answered with the relay's
+    /// `hello`, and gets what was held.
+    ///
+    /// Spec: §13.2, §13.3, §12.7 rule 3.
+    /// Impl: a `hello` beyond the rate or a connection limit is refused `transport.rate-limited` with a `retry_after`, and
+    /// the connection closed: the refusal says when to come back and nothing about the device's key or delegation, which
+    /// `transport.hello-rejected` would.
+    fn bind(&mut self, first: &str, peer: &str, place: &mut Place) -> std::result::Result<Bound, Box<Refused>> {
+        let policy = |reason: String| Some(CloseFrame { code: CloseCode::Policy, reason: reason.into() });
+        let sem = self.hello_context();
+        let State { resolver, web, seen, revocations, .. } = &mut *self;
+        let inb = match verify_frame_with(first, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(first), seen, &sem) {
+            Ok(inb) => inb,
+            Err(v) => {
+                // We cannot address the sender before verification; close with the reason in the close frame: the
+                // reason token and the verdict's code token as the vectors spell it (`delegation-revoked`, …).
+                let code = v.to_expect()["code"].as_str().unwrap_or("rejected").to_string();
+                self.stats.refused("transport.hello-rejected", Some(&code));
+                let close = policy(format!("transport.hello-rejected: {code}"));
+                return Err(Box::new(Refused { answer: None, close, why: Error::HelloRejected { code, detail: v.detail.unwrap_or_default() } }));
+            }
+        };
+        let p = &inb.verified.payload;
+        let hello_id = p["id"].as_str().unwrap_or("").to_string();
+        let (device, identity) = (inb.verified.signer_did.clone(), inb.verified.identity.clone());
+        if inb.verified.msg_type() != "hello" || p.get("in_reply_to").is_some() {
+            let f = self.error_frame(&device, "transport.hello-required", Some(&hello_id), None, None);
+            return Err(Box::new(Refused { answer: Some(f), close: None, why: Error::NotHello(inb.verified.msg_type().to_string()) }));
+        }
+        // §7.4 "Presented alongside" (2.0, spec-gap 232): the identity's revocations this hello presented
+        self.keep_presented(&inb);
+        self.persist();
+        // §7.4, §13.2 (2.0, spec-gap 234): the binding lasts as long as the delegation this hello presented
+        let until = inb.verified.link_until;
+
+        // what is refused, and in how many seconds it may be tried again; `None`: refused without an answer
+        let limited = match self.rates.envelope(&device, &identity, tokio::time::Instant::now()) {
+            Rate::Over(wait) => Some(("too many envelopes a minute", Some(wait))),
+            Rate::FarOver => Some(("too many envelopes a minute", None)),
+            Rate::Within => {
+                let others = self.identities.get(&identity).map_or(0, |d| d.iter().filter(|d| **d != device).count());
+                match self.connections.one_more_device(others).and_then(|()| place.bind()) {
+                    Ok(()) => None,
+                    Err("max_devices_per_identity") => Some(("too many devices of this identity are bound here", Some(CONNECTIONS_RETRY_S))),
+                    Err(_) => Some(("too many connections from this address", Some(CONNECTIONS_RETRY_S))),
+                }
+            }
+        };
+        if let Some((detail, retry_after)) = limited {
+            let answer = retry_after.map(|s| self.error_frame_after(&device, "transport.rate-limited", Some(&hello_id), Some(detail), s));
+            return Err(Box::new(Refused { answer, close: policy("transport.rate-limited".into()), why: Error::LimitReached(detail) }));
+        }
+
+        // --- bind and answer with the relay hello
+        self.bindings += 1;
+        let binding = self.bindings;
+        let (outbox, outgoing) = Outbox::new(binding);
+        if let Some(old) = self.devices.insert(device.clone(), outbox) {
+            // §13.2: a new verified hello from an already-bound device replaces the prior connection, and the relay
+            // says so on it (spec-gap 158) so that its client does not reconnect and replace this one in turn. The
+            // old connection sends what is queued, this last, then sees its queue end and closes.
+            tracing::info!("{peer}: rebinding {device} (replacing prior connection)");
+            old.send(self.error_frame(&device, "transport.replaced", None, None, Some("this device bound here on another connection")));
+        }
+        let now = now_s();
+        if let Some((before, _, _)) = self.bound_at.insert(device.clone(), (identity.clone(), peer.to_string(), now)) {
+            if before != identity {
+                self.no_longer_of(&device, &before);
+            }
+        }
+        self.identities.entry(identity.clone()).or_default().insert(device.clone());
+        self.last_seen.insert(device.clone(), now);
+        let hello = self.hello_frame(&hello_id);
+        self.deliver(&device, &hello);
+        tracing::info!("{peer}: bound device {device} for identity {identity}");
+        self.stats.bound();
+        // §13.3: binding flushes the store-and-forward queues and adds this device as a leg to live attempts (§12.7 rule 3)
+        self.advance();
+        self.bind_and_flush(&device, &identity, until);
+        if let Some(w) = self.wakes.as_mut() {
+            w.bound(&device, true);
+            w.delegation(&device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+        }
+        let em = self.authority.advance_to(now_s());
+        self.apply_authority(em);
+        let em = self.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.clone(), identity: identity.clone() }));
+        self.apply_authority(em);
+        self.persist();
+        Ok(Bound { device, identity, binding, outgoing })
+    }
+
+    /// A frame came on a bound connection: whether it may be looked at. One over the rate is answered here.
+    ///
+    /// Spec: §13.2 (`envelopes_per_minute`, `transport.rate-limited`; no silent drops on a live connection), §15.
+    /// Impl: what is refused is not verified, so the answer names the `id` the frame claims, when it has the form of one,
+    /// and no `session`: an endpoint that took the refusal for one of its session's would act on it (§12.8).
+    fn within_rate(&mut self, bound: &Bound, frame: &str) -> Rate {
+        let rate = self.rates.envelope(&bound.device, &bound.identity, tokio::time::Instant::now());
+        if let Rate::Over(wait) = rate {
+            let id = claimed_id(frame).filter(|id| Ulid::parse(id).is_some());
+            let f = self.error_frame_after(&bound.device, "transport.rate-limited", id.as_deref(), Some("too many envelopes a minute"), wait);
+            self.deliver(&bound.device, &f);
+            self.persist();
+        }
+        rate
+    }
+
+    /// Verify and act on `frame` from a bound connection.
+    fn received(&mut self, bound: &Bound, frame: &str, peer: &str) {
+        let (device, identity) = (bound.device.as_str(), bound.identity.as_str());
+        let claimed = claimed_type(frame);
+        let claimed = claimed.as_deref();
+        // §13.2: a hello on an established connection is judged as the first one was
+        let again = claimed == Some("hello");
+        // A binding that ended while this connection was still read is not continued by it, nor is one that a newer
+        // connection has replaced by a hello here.
+        match self.devices.get(device) {
+            None => return,
+            Some(out) if again && out.binding != bound.binding => return,
+            Some(_) => {}
+        }
+        if self.wakes.is_some() && claimed == Some("wake-register") {
+            return self.wake_register(device, identity, frame);
+        }
+        if self.wakes.is_some() && claimed == Some("hint-schedule") {
+            return self.hint_schedule(device, identity, frame);
+        }
+        // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The type is read
+        // before verification to choose, and it is the verified payload's own.
+        let acted_on = claimed.is_some_and(|c| ACTED_ON.contains(&c));
+        let sem = if again {
+            self.hello_context()
+        } else {
+            dsip_schema::SemanticContext {
+                supported: self.supported.clone(),
+                addressed_as: acted_on.then(|| vec![self.key.did()]),
+                delegation_lifetime: self.delegation_lifetime.clone(),
+                ..Default::default()
+            }
+        };
+        let State { resolver, web, seen, revocations, .. } = &mut *self;
+        match verify_frame_with(frame, now_s(), &Over(resolver, web.as_deref()), &[], &revocations.about_frame(frame), seen, &sem) {
+            Ok(inb) => {
+                // §7.4 "Presented alongside" (2.0, spec-gap 232): what the header presented counts
+                self.keep_presented(&inb);
+                if inb.verified.msg_type() == "hello" {
+                    self.hello_again(device, identity, &inb, peer);
+                } else if inb.verified.msg_type() == "delegation-revocation" {
+                    // signed by the identity key, not the bound device: handled before the signer check
+                    self.revoke(device, &inb);
+                } else if inb.verified.signer_did != device {
+                    self.refuse(device, inb.verified.payload["id"].as_str().unwrap_or(""), "signer is not the bound device");
+                } else {
+                    self.route(device, identity, &inb);
+                }
+            }
+            Err(v) => {
+                // §13.2: no silent drops on a live connection
+                // A verdict that names a reason token (e.g. `policy.subscription-lifetime`, §9.3 v0.7) is answered with
+                // that token; otherwise the generic routing refusal.
+                // The detail is the verdict's code token (`schema-invalid`, …) and its detail, as the vectors spell
+                // them, so a client can show why its frame was refused.
+                let expect = v.to_expect();
+                let code = expect["code"].as_str().unwrap_or("rejected").to_string();
+                let detail = match &v.detail {
+                    Some(d) if !d.is_empty() => format!("{code}: {d}"),
+                    _ => code,
+                };
+                // a refusal that follows the signer's binding (stage 7b) can name what it answers, and so can the
+                // refusal of a hello sent again: the binding it would have replaced stays
+                let misdirected = v.code == Some(dsip_core::RejectCode::Misdirected);
+                let answers = (misdirected || again).then(|| claimed_id(frame)).flatten();
+                let f = self.error_frame(device, v.reason.unwrap_or("transport.routing-refused"), answers.as_deref(), None, Some(&detail));
+                self.deliver(device, &f);
+            }
+        }
+    }
+
+    /// Unbind the device of `bound`, unless its binding has ended or a newer connection has it.
+    ///
+    /// Spec: §13.2 (a connection replaced by a newer hello leaves the binding to it).
+    fn unbind_if_ours(&mut self, bound: &Bound) -> bool {
+        let ours = self.devices.get(&bound.device).is_some_and(|out| out.binding == bound.binding);
+        if ours {
+            self.unbind(&bound.device);
+        }
+        ours
+    }
+
+    /// The connection of `bound` is over: the binding ends with it, unless a newer connection has it, and what was held for
+    /// the device and not written is held on.
+    ///
+    /// Spec: §13.2, §13.3.
+    fn connection_ended(&mut self, bound: &Bound, peer: &str, writing: impl Iterator<Item = Waiting>) {
+        self.stats.unbound();
+        let left = writing.chain(bound.outgoing.end());
+        if self.unbind_if_ours(bound) {
+            tracing::info!("{peer}: unbound {}", bound.device);
+        } else if self.devices.contains_key(&bound.device) {
+            tracing::info!("{peer}: replaced connection of {} closed", bound.device);
+        } else {
+            tracing::info!("{peer}: connection of {} closed after its binding", bound.device);
+        }
+        self.hold_again(&bound.device, left);
+        self.persist();
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1925,14 +2500,14 @@ mod tests {
         }
     }
 
-    fn keys(seed: u8) -> IdentityKeys {
+    pub(super) fn keys(seed: u8) -> IdentityKeys {
         let (controller, device) = (KeyPair::from_seed([seed; 32]), KeyPair::from_seed([seed + 100; 32]));
         let now = now_s();
         let p = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
         IdentityKeys { identity: controller.did(), delegation: sign(&p, &controller, &controller.kid()), device, display_name: String::new() }
     }
 
-    async fn bind(relay: &RelayServer, k: &IdentityKeys) -> Connection {
+    pub(super) async fn bind(relay: &RelayServer, k: &IdentityKeys) -> Connection {
         let (ours, theirs) = tokio::io::duplex(1 << 17);
         let r = relay.clone();
         tokio::spawn(async move {
