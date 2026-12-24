@@ -1,5 +1,6 @@
 // Shared by the headless tests: launch a browser with fake media, make a person (a fresh storage context, so a fresh
 // identity), and small waits. Env: BROWSER=firefox|chromium, URL=https://127.0.0.1:8443/.
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { chromium, firefox } from 'playwright';
 import { exportIdentity } from '../host/identity-file.js';
@@ -16,16 +17,78 @@ export function checker() {
   return check;
 }
 
+/** A browser whose pages all have limits (`limited`), whoever opens them. SIGTERM is this file's (`stopped`), not
+ *  Playwright's, which would close the browser before its pages were asked anything. */
 export async function launch() {
+  const browser = await start();
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (options) => {
+    const ctx = await newContext(options);
+    const newPage = ctx.newPage.bind(ctx);
+    ctx.newPage = async () => limited(await newPage());
+    return ctx;
+  };
+  const close = browser.close.bind(browser);
+  browser.close = () => Promise.race([close(), sleep(15000).then(() => console.log('  the browser did not close within 15 s'))]);
+  process.once('SIGTERM', stopped);
+  return browser;
+}
+
+function start() {
   if (which === 'chromium') {
-    return chromium.launch({ headless: true, args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
+    return chromium.launch({ headless: true, handleSIGTERM: false, args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
       '--disable-features=WebRtcHideLocalIpsWithMdns', '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required'] });
   }
-  return firefox.launch({ headless: true, firefoxUserPrefs: {
+  return firefox.launch({ headless: true, handleSIGTERM: false, firefoxUserPrefs: {
     'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true,
     'media.peerconnection.ice.obfuscate_host_addresses': false, 'network.websocket.allowInsecureFromHTTPS': true,
     'media.autoplay.default': 0, 'media.autoplay.blocking_policy': 0,
   } });
+}
+
+/** What a page may take to answer, unless the test says otherwise. */
+const ANSWER_MS = 30000;
+/** Each page's name, for errors: its person's, once openPage has it. */
+const names = new WeakMap();
+
+/** `page`, with a limit on all that waits for it. Playwright gives `evaluate` and a locator's `count` none, and the one of
+ *  `waitForFunction` is not kept when the page gets stuck during the wait: having run out, it first undoes in the page
+ *  what it set up there, and waits for that. Page and locators both go through the main frame, so its methods are the ones wrapped; each may take its own timeout and 5 s
+ *  more, so that Playwright's error comes first where there is one. `page.evaluate(fn, arg, { timeout })` asks for
+ *  another limit than 30 s. */
+function limited(page) {
+  names.set(page, `page ${pages.push(page)}`);
+  const within = (what, ms, work) => {
+    const step = new Error().stack.split('\n').map((l) => /([\w-]+\.mjs:\d+):\d+\)?$/.exec(l)?.[1]).find((l) => l && !l.startsWith('lib.mjs'));
+    let timer;
+    work.catch(() => {});   // given up, it may still fail later
+    const limit = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`${names.get(page)}: the page did not answer ${what} within ${ms / 1000} s${step ? ` (${step})` : ''}`)), ms); });
+    return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+  };
+  const frame = page.mainFrame();
+  const evaluate = frame.evaluate.bind(frame);
+  page.evaluate = (fn, arg, { timeout = ANSWER_MS } = {}) => within('evaluate', timeout, evaluate(fn, arg));
+  const limit = (on, name) => {
+    const f = on[name].bind(on);
+    on[name] = (...args) => {
+      const own = args.find((a) => typeof a?.timeout === 'number')?.timeout ?? ANSWER_MS;
+      const what = typeof args[0] === 'string' ? `${name} ${args[0]}` : name;
+      return within(what, own + 5000, f(...args));
+    };
+  };
+  for (const name of ['evaluate', 'evaluateHandle', 'waitForFunction', 'waitForSelector', 'waitForNavigation', 'goto', 'click', 'fill', 'press', 'check', 'uncheck',
+    'selectOption', 'setInputFiles', 'textContent', 'innerText', 'innerHTML', 'inputValue', 'getAttribute', 'isVisible', 'isHidden', 'isChecked', 'isEnabled', 'isDisabled', '_queryCount']) limit(frame, name);
+  for (const name of ['reload', 'close', 'bringToFront']) limit(page, name);
+  return page;
+}
+
+/** run.sh ends a suite that is over its time with SIGTERM: what each page can still say, and what the suite started
+ *  (the browser, a mailbox) is stopped with it. */
+async function stopped() {
+  console.log('  stopped before it was done; its pages:');
+  await Promise.race([dump(...pages.filter((p) => !p.isClosed()).map((page) => ({ page, name: names.get(page) }))), sleep(40000)]);
+  try { execFileSync('pkill', ['-TERM', '-P', String(process.pid)]); } catch { /* nothing left to stop */ }
+  process.exit(1);
 }
 
 /** Every page opened, so a click that hangs on one can be compared with a click on another (clickDiag). */
@@ -69,7 +132,7 @@ export async function openPage(browser, name, url = URL, { policy = false, init 
   await ctx.addInitScript(heartbeat);
   await ctx.addInitScript(socketTap);
   const page = await ctx.newPage();
-  pages.push(page);
+  names.set(page, name);
   diagnoseClicks(page);
   page.on('pageerror', (e) => console.log(`  [${name}] page error: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error') console.log(`  [${name}] console: ${m.text()}`); });
@@ -220,8 +283,9 @@ export async function rowButton(p, other, label) {
 export async function dump(...people) {
   for (const p of people) {
     if (!p) continue;
-    const lines = (await p.page.textContent('#log').catch(() => '')).trim().split('\n');
-    console.log(`--- ${p.name} (${await p.page.evaluate(() => window.dsip.state()).catch(() => '?')}) note: ${await p.page.evaluate(() => window.dsip.note()).catch(() => '')}`);
+    const ask = (fn) => p.page.evaluate(fn, null, { timeout: 3000 });
+    const lines = (await p.page.textContent('#log', { timeout: 3000 }).catch(() => '')).trim().split('\n');
+    console.log(`--- ${p.name} (${await ask(() => window.dsip.state()).catch(() => '?')}) note: ${await ask(() => window.dsip.note()).catch(() => '')}`);
     // whether this page's main thread was ever held, and for how long (the heartbeat of openPage): a hung click
     // with a long max_gap_ms is the page; with a short one it is the browser or the driver
     const d = await pageDiag(p.page);
