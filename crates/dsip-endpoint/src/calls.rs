@@ -364,6 +364,9 @@ struct Call {
     /// An automatic answer held until the recording is accepted (C§4): `answered_by`.
     deferred: Option<String>,
     awaiting: Option<Awaiting>,
+    /// The host was asked for an offer or an answer, so it may have a media leg for the call: it is told to close it
+    /// when the call ends, answered or not.
+    leg: bool,
     /// Media started (the engine's `start` for this session has been acted on).
     started: bool,
     /// The leg's last offer or answer has a video section: a re-offer keeps it.
@@ -402,6 +405,7 @@ impl Call {
             consent: dsip_recording::Consent::new(callee, policy),
             deferred: None,
             awaiting: None,
+            leg: false,
             started: false,
             video: false,
             updating: false,
@@ -459,6 +463,7 @@ impl Calls {
             let video = invite.patch.video.unwrap_or(core.video());
             if let Some(c) = self.calls.get_mut(session) {
                 c.awaiting = Some(Awaiting::Place { to, invite: Box::new(invite) });
+                c.leg = true;
             }
             return Ok(vec![CallOut::Media(MediaRequest::Offer { session: session.to_string(), add_source: false, video })]);
         }
@@ -475,9 +480,24 @@ impl Calls {
             out.extend(reactions);
         }
         out.extend(self.lapsed(core));
-        // A call that ended before its media started gets no `stop`: its glue state goes now.
-        self.calls.retain(|s, c| c.started || !matches!(core.endpoint().session(s).map(|x| x.state), Some(SessionState::Ended)));
+        out.extend(self.ended(core));
         Ok(out)
+    }
+
+    /// Let go of the calls that are over, in whatever way: declined, cancelled, never answered, hung up, refused, or
+    /// replaced. The host closes the leg of each, once, whether or not its media ever started.
+    fn ended(&mut self, core: &Core) -> Vec<CallOut> {
+        let mut over: Vec<String> = self.calls.iter()
+            .filter(|(s, c)| match core.endpoint().session(s).map(|x| x.state) {
+                Some(state) => state == SessionState::Ended,
+                // not placed yet: it waits on the host's offer
+                None => !matches!(c.awaiting, Some(Awaiting::Place { .. })),
+            })
+            .map(|(s, _)| s.clone())
+            .collect();
+        over.sort();
+        let legs = over.into_iter().filter(|s| self.calls.remove(s).is_some_and(|c| c.leg));
+        legs.map(|session| CallOut::Media(MediaRequest::Close { session })).collect()
     }
 
     /// §12.8 rule 7: what the glue does about updates the engine no longer holds, though nothing answered them: they
@@ -570,7 +590,8 @@ impl Calls {
                 out.extend(self.local(core, LocalEvent::Hangup { session: sid.to_string(), reason: Some(dsip_recording::DECLINED.into()) }, now)?);
             }
         }
-        let call = self.calls.get_mut(sid).expect("call");
+        // a recording declined just now ended the call: there is no more to do for it
+        let Some(call) = self.calls.get_mut(sid) else { return Ok(out) };
         match msg_type {
             "invite" if offered => {
                 let silent = matches!(self.cfg.answer, AnswerPolicy::Silent | AnswerPolicy::Host);
@@ -681,7 +702,7 @@ impl Calls {
     }
 
     /// The engine's media command (§14.1). It names no session: it is about the call the engine just moved, found by
-    /// state — `start` for an ACTIVE call whose media has not started, `stop` for one that has ended.
+    /// state — `start` for an ACTIVE call whose media has not started.
     fn media_command(&mut self, core: &mut Core, m: MediaCommand, now: i64) -> Result<Vec<CallOut>> {
         if !self.cfg.media {
             return Ok(vec![]);
@@ -704,10 +725,7 @@ impl Calls {
                 MediaCommand::ApplyUpdate if state == Some(SessionState::Active) && call.started && !hold => {
                     out.push(CallOut::Media(MediaRequest::StartSending { session: sid.clone() }));
                 }
-                MediaCommand::Stop if call.started && matches!(state, None | Some(SessionState::Ended)) => {
-                    out.push(CallOut::Media(MediaRequest::Close { session: sid.clone() }));
-                    self.calls.remove(&sid);
-                }
+                // `stop` is about a call that ended: [`Calls::ended`] closes its leg
                 _ => {}
             }
         }
@@ -733,6 +751,7 @@ impl Calls {
         let Some(call) = self.calls.get_mut(sid) else { return Ok(vec![]) };
         if let (true, Some(offer)) = (media, call.remote_offer.take()) {
             call.awaiting = Some(Awaiting::Accept { answered_by: answered_by.to_string() });
+            call.leg = true;
             let screening = answered_by == "screening";
             return Ok(vec![CallOut::Media(MediaRequest::Answer { session: sid.to_string(), offer, screening })]);
         }
@@ -801,6 +820,7 @@ impl Calls {
                 return Ok(vec![]);
             }
             call.awaiting = Some(Awaiting::Update { answered_by });
+            call.leg = true;
             let video = add_video || call.video || core.video();
             return Ok(vec![CallOut::Media(MediaRequest::Offer { session, add_source: escalate, video })]);
         }
@@ -813,8 +833,9 @@ impl Calls {
         let media = self.cfg.media;
         // A call ended before the host produced its offer never reached the engine: it is dropped here.
         if let CallCommand::Cancel { session } | CallCommand::Hangup { session } = &cmd {
-            if core.endpoint().session(session).is_none() && self.calls.remove(session).is_some() {
-                return Ok(if media { vec![CallOut::Media(MediaRequest::Close { session: session.clone() })] } else { vec![] });
+            if let (None, Some(leg)) = (core.endpoint().session(session), self.calls.get(session).map(|c| c.leg)) {
+                self.calls.remove(session);
+                return Ok(if leg { vec![CallOut::Media(MediaRequest::Close { session: session.clone() })] } else { vec![] });
             }
         }
         match cmd {
@@ -836,6 +857,7 @@ impl Calls {
                 let Some(in_reply_to) = call.pending_update.take() else { return Ok(vec![]) };
                 if let (true, Some(offer)) = (media, call.remote_offer.take()) {
                     call.awaiting = Some(Awaiting::AnswerUpdate { in_reply_to });
+                    call.leg = true;
                     call.described();
                     return Ok(vec![CallOut::Media(MediaRequest::Answer { session, offer, screening: false })]);
                 }

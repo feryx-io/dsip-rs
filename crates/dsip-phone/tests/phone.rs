@@ -362,6 +362,50 @@ async fn video_phone(net: &Network, name: &str, answer: AnswerPolicy) -> VideoPh
     VideoPhone { phone, frames, received }
 }
 
+/// A video phone, and the feed its legs are made with: each leg holds a copy, so its count says how many legs live.
+async fn counted_phone(net: &Network, name: &str, answer: AnswerPolicy) -> (Phone, std::sync::Weak<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<dsip_media::VideoFrame>>>) {
+    let (_, feed) = dsip_media::VideoFeed::channel();
+    let count = std::sync::Arc::downgrade(&feed.0);
+    let media = dsip_phone::Media::Native(dsip_media::MediaConfig {
+        source: dsip_media::Source::Tone { hz: 440.0 },
+        video: Some(dsip_media::VideoConfig { source: Some(feed), sink: Some(tokio::sync::mpsc::unbounded_channel().0), ..Default::default() }),
+        ..Default::default()
+    });
+    let phone = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).media(media).answer(answer).build().await.unwrap();
+    (phone, count)
+}
+
+#[tokio::test]
+async fn a_call_that_ends_unanswered_leaves_no_media_leg() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let (alice, legs) = counted_phone(&net, "Alice", AnswerPolicy::Ring).await;
+    let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
+    let idle = legs.strong_count();
+    // declined
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let incoming = within("incoming call", bob.incoming()).await.unwrap();
+    assert!(legs.strong_count() > idle, "a leg was made for the offer: {:?}", call.state());
+    incoming.decline();
+    within("rejection", call.ended()).await;
+    until("the declined call's leg is gone", || legs.strong_count() == idle).await;
+    // cancelled
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let _ringing = within("incoming call", bob.incoming()).await.unwrap();
+    call.hang_up();
+    within("our end", call.ended()).await;
+    until("the cancelled call's leg is gone", || legs.strong_count() == idle).await;
+    // the phone closed while it rings
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let _ringing = within("incoming call", bob.incoming()).await.unwrap();
+    alice.close().await.unwrap();
+    within("our end", call.ended()).await;
+    until("a closed phone's legs are gone", || legs.strong_count() == 0).await;
+}
+
 /// An H.264 keyframe (SPS, PPS, IDR), `n` in its bytes.
 fn keyframe(n: u32) -> dsip_media::VideoFrame {
     let mut f = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xda, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65];

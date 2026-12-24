@@ -754,3 +754,73 @@ fn our_own_candidates_wait_up_to_a_number() {
     assert_eq!(info["candidates"].as_array().map(Vec::len), Some(100));
     assert_eq!(info["end_of_candidates"], true, "the end is said all the same");
 }
+
+/// How many times `side`'s host was told to close the leg of `sid`.
+fn closed(side: &Side, sid: &str) -> usize {
+    side.media.iter().filter(|m| matches!(m, MediaRequest::Close { session } if session == sid)).count()
+}
+
+#[test]
+fn a_call_that_ends_unanswered_closes_the_legs_made_for_it() {
+    // declined: the caller made a leg for its offer, the callee none
+    let (mut a, mut b) = pair(AnswerPolicy::Decline);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 0), "declined: {:?}", a.media);
+    // cancelled while it rings
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.command(CallCommand::Cancel { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 0), "cancelled: {:?}", a.media);
+    // never answered: the caller's timers end it (§12.9)
+    let (mut a, b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    for s in [40, 200, 400] {
+        tick(&mut a, NOW + s);
+    }
+    assert_eq!(a.state(&sid).filter(|s| *s != SessionState::Ended), None);
+    assert_eq!(closed(&a, &sid), 1, "timed out: {:?}", a.media);
+}
+
+#[test]
+fn a_call_cancelled_while_its_answer_is_made_closes_the_callees_leg() {
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    b.auto_media = false;
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Accept { session: sid.clone() });
+    assert!(matches!(b.media.last(), Some(MediaRequest::Answer { .. })));
+    a.command(CallCommand::Cancel { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!(closed(&b, &sid), 1, "{:?}", b.media);
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: sdp("active", "sendrecv") });
+    assert!(b.sent_of("answer").is_empty(), "a late SDP answer answers nothing");
+}
+
+#[test]
+fn an_answered_call_closes_both_legs_once_however_it_ends() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Hangup { session: sid.clone() });
+    pump(&mut a, &mut b);
+    for s in [1, 400] {
+        tick(&mut a, NOW + s);
+        tick(&mut b, NOW + s);
+    }
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 1));
+}
+
+#[test]
+fn a_recording_declined_in_an_answer_ends_the_call_and_closes_its_leg() {
+    let mut a = Side::new(1, "Alice", CallsConfig { recording: AcceptPolicy::Never, ..Default::default() }, CoreConfig::default());
+    let mut b = Side::new(2, "Bob", CallsConfig { answer: AnswerPolicy::Accept, ..Default::default() }, CoreConfig::default());
+    b.core.set_recording(Some(json!({"state": "on", "recorder": b.did()})));
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!(a.sent_of("bye").first().map(|r| r["reason"].clone()), Some(json!(dsip_recording::DECLINED)), "{:?}", a.sent_types());
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 1));
+    assert!(!a.media.iter().any(|m| matches!(m, MediaRequest::ApplyAnswer { .. })), "the leg of a call that ended is given nothing: {:?}", a.media);
+}

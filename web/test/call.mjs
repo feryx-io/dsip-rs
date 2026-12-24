@@ -101,6 +101,33 @@ try {
   await bob.page.click('#btn-hangup');
   await until(alice.page, () => window.dsip.state() === null);
 
+  // a call that ends while its leg is being made, or before it is answered, leaves no leg and no microphone behind
+  await bob.page.evaluate(() => {
+    const w = /** @type {any} */ (window), devices = navigator.mediaDevices, open = devices.getUserMedia.bind(devices), Pc = w.RTCPeerConnection;
+    w.legs = { pcs: [], tracks: [], wait: 0 };
+    w.RTCPeerConnection = class extends Pc { constructor(...a) { super(...a); w.legs.pcs.push(this); } };
+    devices.getUserMedia = async (c) => { await new Promise((r) => setTimeout(r, w.legs.wait)); const s = await open(c); w.legs.tracks.push(...s.getTracks()); return s; };
+  });
+  const left = () => bob.page.evaluate(() => { const l = /** @type {any} */ (window).legs; return { made: l.pcs.length, asked: l.tracks.length, open: l.pcs.filter((p) => p.signalingState !== 'closed').length, live: l.tracks.filter((t) => t.readyState !== 'ended').length }; });
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+  await bob.page.click('#contact-list li button:text("Call")');
+  await alice.page.waitForSelector('#view-incoming:not(.hidden)');
+  await alice.page.click('#btn-decline');
+  await until(bob.page, () => window.dsip.state() === null);
+  let l = await left();
+  check('a declined call leaves no leg and no microphone on', l.made === 1 && l.asked > 0 && l.open === 0 && l.live === 0, JSON.stringify(l));
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+  await bob.page.evaluate(() => { /** @type {any} */ (window).legs.wait = 1500; });
+  await bob.page.click('#contact-list li button:text("Call")');
+  await bob.page.waitForFunction(() => /** @type {any} */ (window).legs.pcs.length === 2);
+  await bob.page.click('#btn-hangup');
+  await sleep(2500);
+  l = await left();
+  check('a call given up while the microphone was asked for turns it off again', l.made === 2 && l.open === 0 && l.live === 0, JSON.stringify(l));
+  await bob.page.evaluate(() => { /** @type {any} */ (window).legs.wait = 0; });
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+  await until(alice.page, () => window.dsip.state() === null);
+
   // an audio call moved to video by an update (§12.9, B§2): the video joins the audio, it does not replace it, on
   // both sides (a person reported two-way video and no audio after "Add video")
   await bob.page.click('#contact-list li button:text("Call")');

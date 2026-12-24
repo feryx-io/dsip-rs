@@ -689,48 +689,52 @@ async function onCall(e) {
 /** Media work the call glue asks for (B§2–B§6, §12.12, §14.1, §14.4, C§4): SDP for offers and answers is handed
  *  back to it; local candidates go to it as they are gathered, and it sends them once the call is ACTIVE. */
 async function onMediaRequest(m) {
-  if (!call || call.sid !== m.session) return;
+  const leg = call;
+  if (!leg || leg.sid !== m.session) return;
   try {
     switch (m.kind) {
       case 'offer': {
-        if (!call.media) {
-          call.media = await newMedia(m.session);
-          await call.media.capture(!!call.video);
+        if (!leg.media) {
+          await openLeg(leg);
+          await leg.media.capture(!!leg.video);
         } else if (m.add_source) {
           // §14.4 step 3: the screening leg was receive-only; our source joins and the re-offer says answered_by user
-          await call.media.unscreen(!!call.offer?.media?.some((x) => x.type === 'video'));
-          call.screening = false; $('call-mode').textContent = '';
+          await leg.media.unscreen(!!leg.offer?.media?.some((x) => x.type === 'video'));
+          leg.screening = false; $('call-mode').textContent = '';
         }
-        $('local').srcObject = call.media.localStream;
-        const sdp = await call.media.offer();
-        const video = !!call.media.localStream?.getVideoTracks().length;
+        $('local').srcObject = leg.media.localStream;
+        const sdp = await leg.media.offer();
+        const video = !!leg.media.localStream?.getVideoTracks().length;
         engine.setVideo(video);                 // the offer's descriptors match the SDP that rides with it (B§2.1)
         if (video) engine.setVideoCodecsFromSdp(sdp);
         await engine.media({ kind: 'offer', session: m.session, sdp });
-        if (call?.sid === m.session) call.placing = false;
+        leg.placing = false;
         break;
       }
       case 'answer': {
         const wantVideo = /(^|\n)m=video /.test(m.offer);
-        if (!call.media) {
-          call.media = await newMedia(m.session);
-          call.screening = m.screening;
-          if (!m.screening) { await call.media.capture(wantVideo); $('local').srcObject = call.media.localStream; }
-        } else if (wantVideo && !call.screening) { await call.media.addVideo(); $('local').srcObject = call.media.localStream; }
-        const sdp = await call.media.answer(m.offer, m.screening || call.screening);
+        if (!leg.media) {
+          await openLeg(leg);
+          leg.screening = m.screening;
+          if (!m.screening) { await leg.media.capture(wantVideo); $('local').srcObject = leg.media.localStream; }
+        } else if (wantVideo && !leg.screening) { await leg.media.addVideo(); $('local').srcObject = leg.media.localStream; }
+        const sdp = await leg.media.answer(m.offer, m.screening || leg.screening);
         await engine.media({ kind: 'answer', session: m.session, sdp });
         legAnswerSdp(m.session, sdp);
         break;
       }
-      case 'apply_answer': await call.media?.acceptAnswer(m.sdp); legAnswerSdp(m.session ?? call.sid, m.sdp); break;
-      case 'remote_candidates': for (const c of m.candidates) await call.media?.addRemoteCandidate(c); break;
-      case 'start_sending': await call.media?.resume(); break;   // §14.1: once the signed answer made the call active
-      case 'hold_sending': await call.media?.hold(); break;      // C§4: a recording waits on acceptance
-      case 'rollback': await call.media?.rollback(); break;   // B§5.2: our update was refused; the media is as it was
-      case 'close': call.media?.close(); call.media = null; break;
+      case 'apply_answer': await leg.media?.acceptAnswer(m.sdp); legAnswerSdp(m.session ?? leg.sid, m.sdp); break;
+      case 'remote_candidates': for (const c of m.candidates) await leg.media?.addRemoteCandidate(c); break;
+      case 'start_sending': await leg.media?.resume(); break;   // §14.1: once the signed answer made the call active
+      case 'hold_sending': await leg.media?.hold(); break;      // C§4: a recording waits on acceptance
+      case 'rollback': await leg.media?.rollback(); break;   // B§5.2: our update was refused; the media is as it was
+      case 'close': leg.media?.close(); leg.media = null; break;
       default: log(`media request ${m.kind}: not handled here`);
     }
   } catch (err) {
+    // the call ended while a step above waited (on TURN credentials, on the person's yes to the microphone): what the
+    // step gave was closed, and there is no call to end
+    if (call !== leg) { log(`media for a call that is over: ${err.message || err}`); return; }
     notify(`${call?.role === 'responder' ? 'cannot answer' : 'cannot call'}: ${err.message || err}`);
     const sid = m.session, st = engine.state(sid);
     if (st === 'ALERTING' || st === 'OFFERED') await engine.call('decline', sid);
@@ -851,6 +855,13 @@ async function iceServers() {
 
 /** `https://host:port` of a `wss://host:port/dsip` relay URL. */
 function httpOrigin(wss) { return wss.replace(/^wss:/, 'https:').replace(/\/dsip\/?$/, ''); }
+
+/** Make the media leg of `leg`, a call; closed again at once when the call ended while it was made. */
+async function openLeg(leg) {
+  const media = await newMedia(leg.sid);
+  if (call !== leg) { media.close(); throw new Error('the call is over'); }
+  leg.media = media;
+}
 
 /** A media leg for `sid`: its local candidates go to the call glue, which sends them in signed info once the call is
  *  ACTIVE (§12.12). */
@@ -1172,9 +1183,14 @@ async function hangup() {
 /** Add video (a re-offer with the camera, §12.8), or answer for real from screening (§14.4 step 3: the glue asks
  *  for an offer with our source added, and the update says answered_by user). */
 async function sendUpdate(escalate) {
-  if (!call?.media) return;
-  if (!escalate) { await call.media.addVideo(); $('local').srcObject = call.media.localStream; }
-  await engine.call(escalate ? 'escalate' : 'update', call.sid);
+  const leg = call;
+  if (!leg?.media) return;
+  if (!escalate) {
+    try { await leg.media.addVideo(); } catch (e) { return notify(`no video: ${e.message || e}`); }
+    if (call !== leg) return;
+    $('local').srcObject = leg.media.localStream;
+  }
+  await engine.call(escalate ? 'escalate' : 'update', leg.sid);
   renderCall();
 }
 

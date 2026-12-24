@@ -113,29 +113,32 @@ impl Runner {
         }
     }
 
+    /// Run until the phone is closed or its agent fails; whichever it is, every call has then ended for its handle and
+    /// every media leg is closed.
     pub(crate) async fn run(mut self) -> Result<()> {
+        let end = self.serve().await;
+        self.end_all("transport.closed").await;
+        end
+    }
+
+    async fn serve(&mut self) -> Result<()> {
         loop {
             let events = match self.agent.next().await {
                 Ok(events) => events,
                 // closed while the relay was away: there is no connection to close
                 Err(dsip_transport::Error::Closing) => {
                     self.agent.save_contacts()?;
-                    self.end_all("transport.closed");
                     return Ok(());
                 }
-                Err(e) => {
-                    self.end_all("transport.closed");
-                    return Err(e.into());
-                }
+                Err(e) => return Err(e.into()),
             };
             self.observe(events).await?;
             loop {
                 match self.cmds.try_recv() {
                     Ok(Cmd::Close) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                        self.agent.save_contacts()?;
+                        let saved = self.agent.save_contacts();
                         self.agent.close().await;
-                        self.end_all("transport.closed");
-                        return Ok(());
+                        return saved.map_err(Into::into);
                     }
                     Ok(cmd) => self.command(cmd).await?,
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -492,6 +495,9 @@ impl Runner {
                                     *err = Some(format!("media: {e}"));
                                 }
                             }
+                            // whatever becomes of the hanging up, the leg that failed is not kept
+                            #[cfg(feature = "media")]
+                            self.legs.close(&session).await;
                             self.hang_up(session).await;
                         }
                     }
@@ -546,7 +552,9 @@ impl Runner {
         }
     }
 
-    fn end_all(&mut self, reason: &str) {
+    async fn end_all(&mut self, reason: &str) {
+        #[cfg(feature = "media")]
+        self.legs.close_all().await;
         for (_, t) in self.calls.drain() {
             t.state.send_replace(CallState::Ended { reason: reason.into() });
         }
@@ -856,14 +864,24 @@ mod legs {
                         l.leg.hold_sending();
                     }
                 }
-                MediaRequest::Close { session } => {
-                    if let Some(l) = self.legs.remove(&session) {
-                        l.leg.close().await;
-                    }
-                }
+                MediaRequest::Close { session } => self.close(&session).await,
                 other => tracing::warn!("unhandled media request {other:?}"),
             }
             Ok(())
+        }
+
+        /// Close `session`'s leg, if it has one.
+        pub(super) async fn close(&mut self, session: &str) {
+            if let Some(l) = self.legs.remove(session) {
+                l.leg.close().await;
+            }
+        }
+
+        /// Close every leg.
+        pub(super) async fn close_all(&mut self) {
+            for (_, l) in self.legs.drain() {
+                l.leg.close().await;
+            }
         }
 
         /// What `session`'s leg negotiated for its media ([`crate::Call::media_security`]); `None` until its SRTP keys
