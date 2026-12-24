@@ -1427,7 +1427,7 @@ mod tests {
         }
         let a = node(&da, vec![], 2).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let b = node(&db, a.addrs().await.unwrap(), 2).await;
+        let b = node(&db, listening(&a).await, 2).await;
         for _ in 0..50 {
             if a.stats().await.unwrap().routing_peers > 0 && b.stats().await.unwrap().routing_peers > 0 {
                 break;
@@ -1480,7 +1480,7 @@ mod tests {
         let one = device(&alice);
         let a = node(&da, vec![], 3600).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let b = node(&db, a.addrs().await.unwrap(), 3600).await;
+        let b = node(&db, listening(&a).await, 3600).await;
         for _ in 0..50 {
             if a.stats().await.unwrap().routing_peers > 0 && b.stats().await.unwrap().routing_peers > 0 {
                 break;
@@ -1507,6 +1507,18 @@ mod tests {
         let far = |key: Vec<u8>| KBucketKey::from(id).distance(&KBucketKey::new(key));
         all.sort_by_key(|(k, d)| far(key_for(&k.did())).min(far(bundle_key(&d.1))));
         all
+    }
+
+    /// The node's addresses, once it listens: right after its start it may have none yet.
+    async fn listening(h: &Handle) -> Vec<Multiaddr> {
+        for _ in 0..50 {
+            let addrs = h.addrs().await.unwrap();
+            if !addrs.is_empty() {
+                return addrs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the node does not listen");
     }
 
     async fn joined(a: &Handle, b: &Handle) {
@@ -1541,7 +1553,7 @@ mod tests {
         let stats = full.stats().await.unwrap();
         assert_eq!((stats.shed, stats.no_room), (1, 1), "{stats:?}");
         // with a peer: it goes to the peer
-        let (other, _) = start(NodeConfig { bootstrap: full.addrs().await.unwrap(), ..Default::default() }).await.unwrap();
+        let (other, _) = start(NodeConfig { bootstrap: listening(&full).await, ..Default::default() }).await.unwrap();
         joined(&full, &other).await;
         let out = full.publish(third).await.unwrap();
         assert_eq!((out.held, out.acknowledged), (false, 1));
@@ -1565,7 +1577,7 @@ mod tests {
         let (limited, _) = start(cfg).await.unwrap();
         let peer = |republish_s: u64| NodeConfig { republish_interval: Duration::from_secs(republish_s), ..Default::default() };
         let mut one = peer(1);
-        one.bootstrap = limited.addrs().await.unwrap();
+        one.bootstrap = listening(&limited).await;
         let (one, _) = start(one).await.unwrap();
         joined(&limited, &one).await;
         let now = now_s();
@@ -1588,7 +1600,7 @@ mod tests {
         assert!(after.stored >= 5 && after.stored < 10 && after.puts_rejected["accept-limit"] > 0, "{after:?}");
         // another peer has its own
         let mut two = peer(3600);
-        two.bootstrap = limited.addrs().await.unwrap();
+        two.bootstrap = listening(&limited).await;
         let (two, _) = start(two).await.unwrap();
         joined(&limited, &two).await;
         give(two.clone()).await;
