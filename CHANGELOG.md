@@ -92,6 +92,47 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `DEFAULT_MAX_RECORDS` are gone, for `DEFAULT_MAX_BYTES`. `NodeConfig`: new `max_store_bytes`,
     `accept_per_peer_bytes`; `max_records` is an `Option`. New `Error::NoRoom`, `PublishOutcome::held`. `dsip-node`: new
     `Limits::accepted_per_ip`.
+- **A relay bounds what one device, sender, identity or address takes of it** (§13.2, §13.3). Nothing on the wire is new.
+  `dsip-relay`; each key is a flag too, and `0` turns a limit off.
+  - The `rate_limit` in the relay's `hello` is enforced, and says what is configured: `envelopes_per_minute` (600) and
+    `invites_per_minute` (30) for a device, a minute's worth at once and the rate after that, and `identity_rate_factor`
+    (4) times as much for an identity's devices together. Every frame counts before it is verified, a `hello` too; an
+    `invite` counts again once it is. Each one refused is answered `transport.rate-limited` with `retry_after`; past a
+    quarter as many refusals in a minute the connection is closed. Before, the numbers were advertised and not applied.
+    **A gateway is one device: raise `invites_per_minute` on the relay of a busy one.**
+  - `send_queue_bytes` (32 MiB): when more waits to be written to a device, its connection is closed, and what comes for
+    it is held as for any device that is offline (§13.3). What a device gets from the queue when it binds does not count,
+    however much it is. Every write has 90 s, and a write that is stuck does not keep the relay from seeing that the
+    connection is silent.
+  - An envelope that was held, and that a connection ended without delivering, is held on in its old place. Before, it was
+    gone once the device had bound. An `answer`, `progress` or `reject` for a caller that is away for the moment, and a
+    `cancel` for a callee that is, are held for the device too (or refused, by a relay that holds nothing).
+  - `queue_sender_bytes` (an eighth of `queue_budget_bytes`, at least 1 MiB): one sender identity's share of the
+    store-and-forward budget. Past it that sender is refused `transport.routing-refused`, and an introduction is dropped
+    silently (§19.4). Attempts under way and publications have each a budget of the same size, with the same share.
+  - A frame is kept in memory only while its envelope is queued or its invite may still go to a device that binds.
+    Before, every frame was kept until it expired.
+  - `max_connections` (20,000), and for one public IPv4 address or IPv6 /64 `max_unbound_per_address` (256) and
+    `max_bound_per_address` (2,000). Loopback, private, shared (100.64.0.0/10) and link-local addresses count in the
+    total only: a proxy may be behind them. `max_devices_per_identity` (256). A `hello` past one of them is refused
+    `transport.rate-limited`.
+  - The authority takes at most 256 publications of one publisher, 16 statements about a publication, 128 presence records
+    and 1,000 subscriptions of one device, and 200,000 revoked grants in all (Impl; `transport.routing-refused` beyond).
+    A publication that is over is forgotten a day after its record expired, and so is the identity of a device the relay
+    does not know any more.
+  - The proxy to the hints node (`node_proxy`) forwards the requests a node serves and no other (404, 405), with a body no
+    larger than the node takes (413) and of one clear length (400, 411), and gives up on a client or a node that does not
+    go on. `/metrics` of the node is not reachable through it, as before. Files are read off the async workers.
+  - `/status`: `limits`, `connections.open`, `refused`, `cut_off` and `waiting_bytes`, `queues.sender_bytes` and
+    `attempt_bytes`. `/metrics`: `dsip_relay_connections`, `dsip_relay_connections_refused_total`,
+    `dsip_relay_cut_off_total`.
+  - The status port (relay and mailbox) answers a request only when its `Host` is `localhost`, a loopback address or an
+    address of the port, or absent from an HTTP/1.0 request, else 403; and it outlives a connection it could not accept.
+    **A scraper that reaches it by a name must use the address.**
+  - Library: `RelayConfig::rates`, `connections`, `send_queue_bytes`, `queue_sender_bytes`; new module `limits`; new
+    `Error::LimitReached`, `TooFast`, `NotRead`. `dsip-session` (`Relay`): `hold`, `may_add_legs`,
+    `outcome_may_come_from`, `undecided`. `dsip-broadcast` (`Authority`): `forget_identity`, `forget_publications`,
+    `revocations_held`, `record_ids`, `audiences_of`.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other

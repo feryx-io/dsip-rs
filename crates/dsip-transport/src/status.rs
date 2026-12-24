@@ -9,11 +9,15 @@
 //! Impl (service-nodes plan S5): an admin command that changes state is a `POST` carrying the header [`ADMIN_HEADER`].
 //! A web page the operator has open can make the browser send a plain `POST` to a loopback port, but not one with a
 //! header of its own without a CORS preflight, which this port never answers; a `POST` without it is refused 403.
+//! Impl: a request is answered only when its `Host` is `localhost`, a loopback address, or an address this port has; else
+//! 403. The page of a site whose name was made to resolve to the loopback is this port's own origin to a browser, and
+//! could read what it answers; what it cannot do is name another `Host` than its own. An HTTP/1.0 request may have no
+//! `Host` and is answered: no browser sends one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,6 +91,17 @@ fn decode(v: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whether `host`, a request's `Host`, names this port as someone on the machine or in its network does: `localhost`, a
+/// loopback address, or one of `ours`: the address it listens on, and the one the connection came to.
+fn host_is_ours(host: &str, ours: &[IpAddr]) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(name, _)| name),
+    };
+    let ip = name.parse::<IpAddr>().map(|ip| ip.to_canonical());
+    name.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback() || ours.iter().any(|o| o.to_canonical() == ip))
+}
+
 /// Serve status requests on `listen` until the process ends. `render` answers each [`Page`] with a content type and
 /// a body; one request per connection.
 pub async fn serve<F, Fut>(listen: SocketAddr, render: F) -> crate::Result<()>
@@ -101,7 +116,15 @@ where
         tracing::warn!("status on http://{listen}/status and /metrics: not loopback, so anyone who can reach it sees who is bound here");
     }
     loop {
-        let (mut tcp, _) = listener.accept().await?;
+        // One connection that cannot be accepted (no descriptors left, a reset before accept) is not the port's end
+        let mut tcp = match listener.accept().await {
+            Ok((tcp, _)) => tcp,
+            Err(e) => {
+                tracing::warn!("status port {listen}: accepting a connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let render = render.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -127,7 +150,14 @@ where
             let mut line = text.lines().next().unwrap_or("").split_whitespace();
             let (method, target) = (line.next().unwrap_or(""), line.next().unwrap_or("/"));
             let admin_header = text.lines().skip(1).any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(ADMIN_HEADER)));
+            let host = text.lines().skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("host")));
+            let addresses: Vec<IpAddr> = tcp.local_addr().ok().map(|a| a.ip()).into_iter().chain([listen.ip()]).collect();
+            let ours = match host {
+                Some((_, v)) => host_is_ours(v.trim(), &addresses),
+                None => line.next() == Some("HTTP/1.0"),
+            };
             let (status, ctype, body) = match page_of(method, target) {
+                _ if !ours => ("403 Forbidden", "text/plain; charset=utf-8", "ask by localhost or this port's address\n".to_string()),
                 Some(Page::Admin { write: true, .. }) if !admin_header => {
                     ("403 Forbidden", JSON_TYPE, format!("{{\"error\": \"an admin POST carries the {ADMIN_HEADER} header\"}}\n"))
                 }
@@ -138,8 +168,11 @@ where
                 None => ("404 Not Found", "text/plain; charset=utf-8", "GET /status, /status?detail=1, /metrics or /admin/<command>\n".to_string()),
             };
             let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            let _ = tcp.write_all(head.as_bytes()).await;
-            let _ = tcp.write_all(body.as_bytes()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                tcp.write_all(head.as_bytes()).await?;
+                tcp.write_all(body.as_bytes()).await
+            })
+            .await;
         });
     }
 }
@@ -242,7 +275,7 @@ mod tests {
         let get = |path: &'static str| async move {
             for _ in 0..50 {
                 if let Ok(mut s) = tokio::net::TcpStream::connect(addr).await {
-                    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+                    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();
                     let mut r = String::new();
                     s.read_to_string(&mut r).await.unwrap();
                     return r;
@@ -259,9 +292,30 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("write: true") && body.contains("did:key:z"), "{body}");
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /admin/release?identity=did:key:z HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        s.write_all(b"POST /admin/release?identity=did:key:z HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
         let mut r = String::new();
         s.read_to_string(&mut r).await.unwrap();
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let rebound = "Host: rebound.example:9101\r\n";
+        for (version, host, status) in
+            [("1.1", rebound, 403), ("1.0", rebound, 403), ("1.1", "", 403), ("1.0", "", 200), ("1.1", "host: 127.0.0.1:9101\r\n", 200)]
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET /status HTTP/{version}\r\n{host}\r\n").as_bytes()).await.unwrap();
+            let mut r = String::new();
+            s.read_to_string(&mut r).await.unwrap();
+            assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{version} {host}: {r}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_ours_when_it_is_the_loopback_or_the_address_asked() {
+        let local: &[IpAddr] = &["10.1.2.3".parse().unwrap(), "0.0.0.0".parse().unwrap()];
+        for ours in ["localhost", "LocalHost:9101", "127.0.0.1", "127.0.0.1:9101", "[::1]:9101", "[::1]", "10.1.2.3:9101", "[::ffff:10.1.2.3]", "0.0.0.0:9101"] {
+            assert!(host_is_ours(ours, local), "{ours}");
+        }
+        for other in ["", "relay.example", "localhost.example:9101", "10.1.2.4:9101", "127.0.0.1.example", "::1:9101x"] {
+            assert!(!host_is_ours(other, local), "{other}");
+        }
     }
 }

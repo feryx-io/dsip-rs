@@ -30,6 +30,17 @@ pub enum Error {
         /// The verdict's detail.
         detail: String,
     },
+    /// The relay has as many connections as it may, of everyone, this address or this identity, or its `hello` came
+    /// beyond the rate ([`crate::limits`]); this says which.
+    #[error("refused: {0}")]
+    LimitReached(&'static str),
+    /// The far end went on far beyond its rate limit (§13.2; closed `transport.rate-limited`).
+    #[error("closed: far beyond its rate limit")]
+    TooFast,
+    /// The far end did not read what it was sent: a write did not finish in time, or more waited than may
+    /// ([`crate::RelayConfig::send_queue_bytes`]).
+    #[error("closed: it does not read what it is sent")]
+    NotRead,
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for Error {

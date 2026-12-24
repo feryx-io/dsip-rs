@@ -155,6 +155,14 @@ contacts and call; a call between two networks that block each other's media is 
 - **Logs:** `journalctl -u dsip-relay -u dsip-mailbox -u dsip-node`, or `docker compose logs`.
 - **Upgrades:** `apt install ./<new>.deb` keeps the configs (conffiles) and restarts the service; state is kept across
   versions (S3, S4). In compose, a new `DSIP_VERSION` and `docker compose up -d`.
+- **Limits:** the relay bounds what one device, identity and address takes of it
+  (`/usr/share/doc/dsip-relay/config.example.toml`, "how much one device, identity or address may take"). Look at three
+  before an update that brings them. A gateway is one device, so `invites_per_minute` (30) is what it can place: raise it
+  to the calls it makes in its busiest minute, and `envelopes_per_minute` with it. A TCP forwarder in front of the relay
+  with a public address of its own makes every client one address: set `max_unbound_per_address` and
+  `max_bound_per_address` to 0. `max_connections` (20,000) stays below the process's open files (65,536 in the packaged
+  unit). `curl -s http://127.0.0.1:9101/status` shows the limits in force, and under `connections` and `totals.refused`
+  whether anyone meets one.
 - **Backups:** the state directories `/var/lib/dsip-relay` (the relay's key and its queue), `/var/lib/dsip-mailbox`
   (the service key, `mailbox.sqlite` and blobs) and `/var/lib/dsip-node`, or the three volumes. The mailbox's service
   key is its DID: losing it means every enrolled identity enrols again.
