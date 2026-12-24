@@ -73,7 +73,16 @@ export async function openPage(browser, name, url = URL, { policy = false, init 
   diagnoseClicks(page);
   page.on('pageerror', (e) => console.log(`  [${name}] page error: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error') console.log(`  [${name}] console: ${m.text()}`); });
-  await page.goto(url);
+  // a load that does not end (seen once, in presence.mjs): what it still waits for, and whether the relay answers meanwhile
+  const open = new Set();
+  page.on('request', (r) => open.add(r)); page.on('requestfinished', (r) => open.delete(r)); page.on('requestfailed', (r) => open.delete(r));
+  await page.goto(url).catch(async (e) => {
+    const at = Date.now();
+    const relay = await page.context().request.get(new globalThis.URL(url).origin + '/style.css', { timeout: 10000 }).then((r) => `${r.status()} in ${Date.now() - at} ms`, (x) => x.message.split('\n')[0]);
+    const state = await Promise.race([page.evaluate(() => document.readyState), sleep(3000).then(() => 'no answer from the page')]).catch((x) => x.message.split('\n')[0]);
+    console.log(`  [${name}] the page did not load: not finished ${[...open].map((r) => r.url()).join(' ') || 'nothing'}; document ${state}; the relay asked now: ${relay}`);
+    throw e;
+  });
   if (welcome) await page.waitForSelector('#view-welcome:not(.hidden)');
   return { ctx, page };
 }
