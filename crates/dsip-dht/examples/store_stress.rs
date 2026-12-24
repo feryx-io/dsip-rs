@@ -89,7 +89,7 @@ fn main() -> anyhow::Result<()> {
         }
         let bundle_key = dsip_dht::record::bundle_key(&bundle);
         let tp = Instant::now();
-        store.has_place(&key, &key, at);
+        store.has_place(&key, &key, Some(&bundle_key), at);
         asked.push(tp.elapsed().as_secs_f64() * 1e6);
         let (tp, shed) = (Instant::now(), store.shed());
         // the bundle is a record of its own, under the hash of its bytes (§3): two records an identity

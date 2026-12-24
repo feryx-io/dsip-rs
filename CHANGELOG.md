@@ -9,9 +9,32 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A hint is also put beside the credential bundle it names** (DHT Hints Profile §3, §4, DSIP spec-gap 252). In an
+  overlay of more than 20 nodes the nodes closest to a hint's key and those closest to its bundle's differ. The
+  bundle's nodes held no hint that names it and dropped it after 300 s, and a reader then found the hint and nothing to
+  verify it with. Now whoever puts a hint puts the bundle first, and then the hint at the nodes closest to its own key
+  and at those closest to the bundle's: a node that a client publishes through, and every node for what it holds.
+  Measured with 80 nodes in one process, for 20 identities a run: 48 to 88 of 160 lookups found a hint that verifies
+  301 s after it was put; now 160 of 160.
+  - `dsip-dht`: a put that fails, in part or whole, does not stop the others. The bundle's puts have ended before the
+    hint's begin; they ran at once before. A hint that a newer one overtakes meanwhile is not put:
+    `Handle::publish` returns `Error::Superseded` (HTTP: 409).
+  - `dsip-dht`: `PublishOutcome::acknowledged` (HTTP: `acknowledged`) counts the nodes of both places, each once: up to
+    40, 20 before. In an overlay of 20 nodes or fewer nothing changes: each node is sent a hint once.
+  - `dsip-dht`: a node stores a record however many nodes it knows to be nearer to its key. libp2p's record lifetime,
+    which made it acknowledge and drop such a record, is off: a hint carries its own.
+  - `dsip-dht`: the paced pass goes round a store of a few records in one `republish_interval`; one of two records took
+    half as long again. At most `node::MAX_PUTTING_AGAIN` (1,024) hints are put again at a time (Impl). A
+    `republish_interval` over `node::MAX_REPUBLISH_S` (1,200 s) is used, with a warning at start.
+  - `dsip-dht`: new `record::puts`, `Put`, `PutKind` and `run_puts_vector`; `dsip vectors run` runs `check: "puts"`.
+  - Cost, in an overlay of more than 20 nodes: a hint takes two lookups, as before, and 60 requests in place of 40; up
+    to 40 nodes hold it with its bundle and put it again, 20 before. A reader asks for nothing more.
+  - Configuration: no new keys; keep `[overlay] republish_secs` at 1200 or less. Order of deployment: none is needed.
+    A node on `v2026.12.20` drops some of the hints put beside a bundle, so the gain is whole once the nodes are upgraded.
 - **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
-  245). The store is bounded in bytes. At the bound the hint whose key is farthest from the node's own id goes, with the
-  bundle it names; a new hint is dropped only when it is the farthest itself. Before, a store at its bound refused every
+  245). The store is bounded in bytes. At the bound the hint farthest from the node's own id goes, with the bundle it
+  names; it is as far as the nearer of its own key and its bundle's (spec-gap 252). A new hint is dropped only when it is
+  the farthest itself. Before, a store at its bound refused every
   new key, so that whoever came first kept everyone else out.
   - `dsip-node`: new `[overlay] max_store_mb` / `--max-store-mb`, default 4096: about 100,000 hints with their bundles.
     `max_records` has no default any more. A config that sets it still starts, and is bounded by it too: the store sheds
@@ -113,6 +136,21 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - `dsip-session` (`Relay`): `inbox_identity`, `held_for`, `oldest_introduction`.
   - Configuration: no new keys, and the defaults are as they were. Order of deployment: none is needed.
   - `spec/` moves to the DSIP commit with the spec-gap 240 vectors (3,187).
+- **A mailbox goes by the limits it is configured with, also after a restart** (§19.4, M§7.4, M§6.5). One with saved
+  state went on with `intro_limit`, `intro_window`, `inbox_cap`, `handover_wait` and `mls_retention` (for the groups it
+  hubs) as they were when the state was first made: a changed setting reached only the owners and the groups that came
+  after it. Now the configuration holds for every owner, configured or enrolled, for the first contact of those not served
+  here, and for every hub, a state of an earlier release included.
+  - A lowered first-contact limit removes nothing by itself: what is held stays until the next introduction needs the
+    room, and then the oldest go until the bound is kept to. With `inbox_cap` 0 nothing new is held, and what is held
+    stays for its owner. A shorter `mls_retention` counts for what a hub has queued already, as M§6.5 has it: a member
+    that has acknowledged nothing for longer loses its queues when the hub's clock next runs.
+  - `admit` is as it was: the owner's, set with `mailbox-config` (M§5.7), and the configured one is what a new owner
+    starts with. An owner served before a change of the configured one keeps what it had (Impl: a state does not say
+    whether the owner chose it).
+  - `retry_after` of a sender over a limit that was lowered says when there is room for it again.
+  - **Before updating, check these settings**: one changed since the mailbox first ran takes effect with this release.
+  - `dsip-messaging`: `Mailbox::set_limits`, `Hub::set_retention`.
 - **What an existing contact sends next is not counted as first contact at the mailbox** (M§5.7 `grants_held`, M§14.1,
   DSIP spec-gap 241). A device lists the grants it holds, each with the identity that issued it. A `grant` deposit from
   that identity that follows a listed one (a renewal, a changed share or card, a re-grant for a rotated key) is stored
