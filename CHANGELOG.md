@@ -9,6 +9,29 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
+  245). The store is bounded in bytes. At the bound the hint whose key is farthest from the node's own id goes, with the
+  bundle it names; a new hint is dropped only when it is the farthest itself. Before, a store at its bound refused every
+  new key, so that whoever came first kept everyone else out.
+  - `dsip-node`: new `[overlay] max_store_mb` / `--max-store-mb`, default 4096: about 100,000 hints with their bundles.
+    `max_records` has no default any more. A config that sets it still starts, and is bounded by it too: the store sheds
+    at whichever bound it comes to first. A store written by an earlier release is measured once when it is opened (30 s
+    for 100,000 records, before the node serves); one that is over the bound comes down by about 250 hints a second.
+  - Hints and the bundles they name have fifteen sixteenths of the store, bundles that no held hint names the last one,
+    so that these never take a hint's place (Impl). What is past its time goes first.
+  - `POST /dsip/v1/hints` at a node that has no place for the hint: `202` with the new field `held: false` when a peer
+    took it, `503` with `Retry-After` when none did. `POST /dsip/v1/credentials`: `503` when there is no place. `held` is
+    `true` otherwise.
+  - A node limits what it accepts in 1200 s (Impl): from one overlay peer four times `max_store_mb` and at least 16 GiB
+    (`[limits] accept_per_peer_mb`; what is put again unchanged does not count), and from one HTTP client 20,000 records
+    (`[limits] http_accepted_per_ip`, `429` beyond). `0` turns either off.
+  - `/dsip/v1/node` and `/metrics`: `bytes`, `max_bytes`, `shed`, `no_room`. The store is flushed after every 64 MB
+    written besides once a minute, so that the file does not grow far past what it holds.
+  - `dsip-dht`: new module `room` (`Bounds`); `DiskStore::open` takes the node's id as an `Option` and `Bounds`; new
+    `DiskStore::place`, `Placed`, `bytes`, `bounds`, `shed`, `has_place`, `keep_books`, `trim`; `max_records` and
+    `DEFAULT_MAX_RECORDS` are gone, for `DEFAULT_MAX_BYTES`. `NodeConfig`: new `max_store_bytes`,
+    `accept_per_peer_bytes`; `max_records` is an `Option`. New `Error::NoRoom`, `PublishOutcome::held`. `dsip-node`: new
+    `Limits::accepted_per_ip`.
 - **The limit on introductions for one recipient bounds what is held, and is not answered** (§19.4, §13.3, M§14.1, DSIP
   spec-gap 240). Only a sender over its own limit is answered `policy.rate-limited`. At the recipient's limit
   (`intro_limit` within `intro_window`) and at the hold bound (`inbox_cap`) a new introduction is accepted as any other
