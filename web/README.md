@@ -219,6 +219,7 @@ host/engine.js          the wasm Endpoint behind callbacks (send, received, emis
 host/relay.js           the WebSocket: hello first, the relay's hello verified by the engine, reconnect
 host/media.js           RTCPeerConnection per call: offers, answers, remote candidates, hold/resume (C§4)
 host/store.js           what the browser keeps (identity, contacts, engine state, messages, settings): IndexedDB, encrypted
+host/outbound.js        requests to an address somebody else named, bounded: did:web documents, attachments, trees, hints, /turn
 host/identity-file.js   the identity export: PBKDF2 + AES-GCM under a passphrase, version 1
 ../crates/dsip-wasm/src/messaging.rs   the messaging device (stage 6): OpenMLS + the profile's client rules, driven by app.js
 test/engine.mjs         Node: two wasm endpoints run a call + first contact in memory (no browser)
@@ -293,6 +294,8 @@ test/headers.mjs        what the relay's answers tell the browser, and the page 
 test/storage.mjs        what the browser keeps, looked at from outside: nothing in clear, a store in clear from before moved whole,
                         a reload, a write that fails, a record that does not decrypt, a window that cannot keep a key
 test/hook.js            the suites' `window.dsip`; test/page.sh makes the page that has it
+test/outbound.mjs       Node: host/outbound.js by itself, the hosts it refuses in every spelling and a server that answers badly
+test/fetching.mjs       an attachment at a host nobody here uses waits for a click; bodies and redirects given up; did:web documents
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named
@@ -439,6 +442,32 @@ browser enrols that browser as a device of the identity: a device key of its own
 locally (§7.4). Importing it on the same browser replaces its device key the same way. Without the file, a lost
 browser profile is a lost identity; the client says so at first run. A lost device is revoked from another one
 (Settings): the revocation reaches the relay, not the world, which is what a `did:key` identity can do.
+
+## What the page fetches from addresses others name
+
+A frame can name a `did:web`, a message an attachment, a hint a relay. The page asks such an address through
+`host/outbound.js` only: `https`, no redirect followed, no cookie and no referrer sent, one time limit for the connection
+and the body, and the body read in pieces up to a bound and given up when it passes it.
+
+| what | at most | within |
+|---|---|---|
+| a DID document | 256 KiB | 5 s |
+| an answer of a hints node, `/turn` | 1 MiB | 15 s |
+| an attachment, a ratchet tree | the size its message declares, never over 32 MiB | 120 s |
+
+- **`did:web` documents.** A document is fetched when a frame that is addressed here and signed as it says needs one: of
+  anybody for an introduction, and with "require first contact" on, for a call only of somebody already admitted. Without
+  the document the frame is refused, so nothing is accepted for its being missing. For contacts four are fetched at once
+  and 60 a minute, for others two and 20, one at a time from any host; a DID that failed, and a host that could not be
+  reached, are left alone for a minute.
+- **Hosts.** IP addresses, `localhost`, names without a dot and names under `.local`, `.internal` and `.home.arpa` are not
+  asked for a document, nor for a tree unless it is a mailbox in use. **A page cannot see what a name resolves to**: a
+  public-looking name that points into your network is asked like any other. A page that is itself served from a loopback
+  host (a demo, the tests) asks loopback hosts.
+- **Attachments.** By themselves they are fetched only from the mailboxes in use, yours and the conversation's hub, and
+  only in a conversation with a contact, somebody you granted contact, or something you wrote in it. Your mailbox takes a
+  copy of what others send (M§8.4 rule 6), so that is the ordinary case. One that lies elsewhere is shown with its host
+  and size and a button: loading it tells that host your address, and when you read the message.
 
 ## What the browser keeps
 

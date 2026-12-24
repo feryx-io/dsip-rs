@@ -9,6 +9,16 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What the browser client fetches from addresses others name is bounded.** DID documents, attachments, ratchet trees,
+  hints, numbers and `/turn` are asked over `https` only, without following a redirect, without cookies or a referrer,
+  within a time limit and up to a size; the numbers are in `web/README.md`.
+  - An attachment that lies neither at your mailbox nor at the conversation's hub, or in a conversation with nobody you
+    know, is no longer fetched when the message is shown: the message names the host and the size, with a button. One
+    declared larger than 32 MiB is not opened.
+  - A `did:web` under an IP address, `localhost`, a name without a dot, `.local`, `.internal` or `.home.arpa` is not
+    fetched by the client, so such an identity cannot be verified in it unless its document is held (Settings). A page
+    served from a loopback host still asks loopback hosts.
+  - For operators: a hints node or a relay's `/turn` that answers with a redirect is not followed.
 - **The client's origin tells the browser what the page may do.** Everything the relay answers over HTTP now carries a
   `Content-Security-Policy` made for the browser client (its own script and WebAssembly only, nothing inline, no frames;
   connections over `https:` and `wss:` anywhere, since relays, mailboxes and `did:web` documents are), with

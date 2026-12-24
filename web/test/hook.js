@@ -135,6 +135,13 @@ await booted;
   media: (id) => (media[id] ? { state: media[id].state, from: media[id].from, size: media[id].size, why: media[id].why } : null),
   playAudio: async (id) => { const a = /** @type {HTMLAudioElement | null} */ (document.querySelector(`audio[data-id="${id}"]`)); if (!a) return false; await a.play().catch(() => {}); return true; },
   blobEndpoint,
+  resolveDid,
+  // an audio content whose blob lies at `base` (not uploaded there: the test serves it), declaring `size` if given
+  sendAudioAt: async (gid, base, size = null) => {
+    const s = messenger.seal_blob(b64u.encode(new Uint8Array(3000).buffer));
+    await driveMailbox([{ send: messenger.send_audio(gid, { uri: `${base}/${s.sha256}`, sha256: s.sha256, size: size ?? s.size, key: s.key, content_type: 'audio/webm' }, 1000, 'voice-message', undefined, now()) }]);
+    return { sha256: s.sha256, size: s.size, sealed: s.sealed };
+  },
   // a release of this identity at its mailbox (spec-gap 237)
   releaseMailbox: () => mailboxRelease(true),
   releaseAt: () => messenger?.release_at() ?? null,

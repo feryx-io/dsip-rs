@@ -76,9 +76,10 @@ for _ in $(seq 50); do grep -q "DSIP leg" "$D/gw-a.log" && grep -q "DSIP leg" "$
 grep -q "DSIP leg" "$D/gw-a.log" && grep -q "DSIP leg" "$D/gw-b.log" || { echo "the gateways did not start"; tail -20 "$D/gw-a.log" "$D/gw-b.log"; exit 1; }
 
 rc=0
+node web/test/outbound.mjs || rc=1   # host/outbound.js by itself, in Node
 for b in $(echo "$BROWSERS" | sed 's/all/firefox chromium/; s/,/ /g'); do
   echo "== $b"
-  for t in ${TESTS:-call first-contact devices gateway deploy messaging messaging-devices messaging-voice messaging-voicemail messaging-rejoin messaging-gaps messaging-successor messaging-pending messaging-rebind messaging-group messaging-hub-move messaging-interop messaging-tree call-records call-recording presence presence-audiences presence-sealed key-agreement relay-replaced upgrade-from-1 delegation-renewal mailbox-release headers storage}; do
+  for t in ${TESTS:-call first-contact devices gateway deploy messaging messaging-devices messaging-voice messaging-voicemail messaging-rejoin messaging-gaps messaging-successor messaging-pending messaging-rebind messaging-group messaging-hub-move messaging-interop messaging-tree call-records call-recording presence presence-audiences presence-sealed key-agreement relay-replaced upgrade-from-1 delegation-renewal mailbox-release headers storage fetching}; do
     (cd web && BROWSER=$b URL="https://$LISTEN/" RELAY_B="wss://$LISTEN_B/dsip" RELEASED="https://$LISTEN_B/" TURN_SECRET="$TURN_SECRET" FIXTURE="$D" \
        MAILBOX_A="wss://$MBX_A/dsip" MAILBOX_A_DID="$MAILBOX_A_DID" MAILBOX_B="wss://$MBX_B/dsip" MAILBOX_B_DID="$MAILBOX_B_DID" \
        MAILBOX_BIN="$(cd .. && pwd)/$B/dsip-mailbox" DSIP_BIN="$(cd .. && pwd)/$B/dsip" NODE_URL="$NODE" node test/$t.mjs) || rc=1
