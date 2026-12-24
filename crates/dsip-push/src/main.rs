@@ -168,7 +168,8 @@ async fn main() -> Result<ExitCode> {
     }
 
     let resolver = dsip_transport::resolver::build_resolver(&args.did_document, &[]).await?;
-    let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref())?;
+    let web = dsip_transport::resolver::web_documents(!args.no_fetch_did_web, dsip_transport::DidWebResolver::TTL_S, args.did_web_ca.as_deref(),
+        dsip_transport::Addresses::of_service(None, args.did_web_ca.is_some()))?;
     let limits = Limits { per_handle: args.per_handle, per_waker: args.per_waker, ..Limits::default() };
     // W§5.3 `wake-revoke`, §12.9 (2.0, spec-gap 243): what devices ended stays ended; a file that cannot be read stops
     // the start

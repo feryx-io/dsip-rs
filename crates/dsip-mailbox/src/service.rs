@@ -64,7 +64,7 @@ use dsip_messaging::hub::Hub;
 use dsip_messaging::mailbox::Mailbox;
 use dsip_mls::{digest, message_header, HubView};
 use dsip_transport::conn::{ConnectParams, Connection};
-use dsip_transport::resolver::{Over, WebDocuments};
+use dsip_transport::resolver::{Fetches, Over, WebDocuments};
 use dsip_transport::liveness::{Due, Liveness, LivenessConfig};
 use dsip_transport::verify::SeenIds;
 use dsip_transport::waker::{Outgoing, WakeConfig, Wakes};
@@ -1721,7 +1721,7 @@ async fn blob_request<S: AsyncRead + AsyncWrite + Unpin>(mut req: http::Request<
                 Some(Envelope { protected: parts.next()?.to_string(), payload: parts.next()?.to_string(), signature: parts.next()?.to_string() })
             });
             if let Some(env) = &credential {
-                fetch_documents(&service, &env.frame()).await;
+                fetch_documents(&service, &env.frame(), &mut Fetches::of_request()).await;
             }
             // The credential: the full envelope pipeline, the device's delegation, the message rules (M§5.1).
             let (authorization, mbx, stored) = {
@@ -1894,7 +1894,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         Ok(Some(Ok(WsMessage::Text(t)))) => t.to_string(),
         _ => return Err(Error::NoHello),
     };
-    fetch_documents(&service, &first).await;
+    fetch_documents(&service, &first, &mut Fetches::of_hello()).await;
     let (device, identity, hello_env, until) = {
         let mut st = service.lock().await;
         let resolver = st.resolver();
@@ -1998,6 +1998,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         // closed. Without it the binding of a device that vanished without closing stays for ever: it is pushed to and
         // never woken (W§5.1: no wake while bound), and a later connection of the device ends as its standby.
         let mut live = Liveness::new(liveness);
+        let mut fetches = Fetches::of_connection();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(live.wait()) => match live.due() {
@@ -2025,7 +2026,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
                         if is_live_sync(&t) {
                             take_binding(&service, &device, &tx).await;
                         }
-                        let replies = handle(&service, t.to_string(), &device, &identity).await;
+                        let replies = handle(&service, t.to_string(), &device, &identity, &mut fetches).await;
                         for frame in replies {
                             ws.send(WsMessage::Text(frame.into())).await?;
                         }
@@ -2085,8 +2086,8 @@ async fn take_binding(service: &Arc<Mutex<Service>>, device: &str, tx: &mpsc::Un
 }
 
 /// Verify one frame and run it through the state machines; returns frames for this connection.
-async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, bound_identity: &str) -> Vec<String> {
-    fetch_documents(service, &frame).await;
+async fn handle(service: &Arc<Mutex<Service>>, frame: String, sender: &str, bound_identity: &str, fetches: &mut Fetches) -> Vec<String> {
+    fetch_documents(service, &frame, fetches).await;
     let now = now_s();
     let mut st = service.lock().await;
     st.catch_up(now);
@@ -2891,13 +2892,13 @@ impl Resolver for Documents {
 }
 
 /// Fetch the `did:web` documents `frame` names that the mailbox does not hold, before it is verified under the lock
-/// (a fetch must not hold it). Without [`MailboxConfig::did_web`], nothing.
-async fn fetch_documents(service: &Arc<Mutex<Service>>, frame: &str) {
+/// (a fetch must not hold it); as far as `fetches` goes. Without [`MailboxConfig::did_web`], nothing.
+async fn fetch_documents(service: &Arc<Mutex<Service>>, frame: &str, fetches: &mut Fetches) {
     let (web, dids) = {
         let st = service.lock().await;
         let Some(web) = st.web.clone() else { return };
         let dids = web.missing(frame, &st.resolver());
-        (web, dids)
+        (web, fetches.take(frame, dids, now_s()))
     };
     if !dids.is_empty() {
         web.fetch(&dids).await;
