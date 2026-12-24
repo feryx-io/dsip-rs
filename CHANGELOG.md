@@ -9,6 +9,29 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A number in a payload is an integer from -(2^53-1) to 2^53-1, written with digits only** (§10.3, DSIP spec-gap 247):
+  `0`, or an optional `-`, a digit from 1 to 9 and further digits. A fraction, an exponent, `-0` and anything outside the
+  range are refused as written, whatever value a parser gives them, in a member nothing reads too. Before, 2^53, 2^64 - 1
+  and the like were taken in a payload, and any number at all in a protected header.
+  - `dsip-core`: `wire::parse_payload` reads the text's numbers (one pass over the bytes, nothing copied) and answers
+    `payload-float`; `1e400`, which serde_json calls a syntax error, is `payload-float` too. `ProtectedHeader::parse`
+    answers `header-invalid`. `delegation::names`, `times`, `mls_key`, `capabilities` and `revocation_unchecked` read
+    nothing from a credential that parse refuses, and `did::missing_web_dids` nothing from such a header. New:
+    `wire::numbers_are_integers` (a text), `wire::holds_only_integers` (a value), `wire::MAX_INTEGER`. Removed:
+    `wire::contains_float`.
+  - With it, by the same parse: a sealed body and a sealed introduction, card or wake hint (`sealed-plaintext-invalid`), a
+    credential bundle (`credentials-invalid`), a `key-rotation` record, a leaf's delegation.
+  - `dsip-messaging`, `dsip-mls`, `dsip-messaging-device`: the plaintext of an MLS application message is read by that
+    parse (dropped as `payload-float`), and so is `dsip_conversation` wherever it is read: a Welcome whose
+    `dsip_conversation` is no such JSON object is dropped and leaves no group behind, a commit that would set one is
+    refused. New: `dsip_mls::conversation_value`, `dsip_messaging::wire::read_payload`. Removed:
+    `dsip_messaging::checks::has_float`.
+  - **What a host gives to send is held to it before it is signed**: `dsip_endpoint::Core::sign_payload` and
+    `Core::command` (an invite's `claims` and `patch`, an `info`'s `data`) return the new `Error::NumberRange`, and
+    `dsip_messaging_device::Messenger::send` an error, where such a message was sent and refused by every receiver. A
+    page's clock with a fraction (`Date.now() / 1000`) stays fine: times are cut to seconds before they are written.
+  - Configuration: no new keys. Order of deployment: none is needed; nothing released writes such a number of its own.
+  - `spec/` moves to the DSIP commit with the spec-gap 247 vectors (3,216).
 - **The one-host recipe's coturn relays to public addresses and its own clients only** (`packaging/one-host`, both
   `configure` and the compose's `init`). Private, shared, link-local, loopback and multicast peers are refused, and
   there are no TCP relay addresses. One client address may hold 24 allocations, of 8 Mbit/s each way.

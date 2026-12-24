@@ -3357,7 +3357,7 @@ async fn peer_run(
             frame = conn.recv() => match frame? {
                 Some(text) => {
                     let Ok(env) = Envelope::from_frame(&text) else { continue };
-                    let Some(p) = wire::payload_of(&env) else { continue };
+                    let Some(p) = wire::read_payload(&env) else { continue };
                     if let Some(device) = p["in_reply_to"].as_str().and_then(|id| forwarded.remove(id)) {
                         // The hub's answer to a forwarded deposit, passed through to the device (M§5.2).
                         let st = service.lock().await;

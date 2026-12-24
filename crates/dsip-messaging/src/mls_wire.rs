@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use dsip_core::delegation::{names, verify_delegation_for};
 use dsip_core::envelope::{Context, Envelope};
+use dsip_core::verdict::RejectCode;
 
 use crate::checks::{check_conversation_ext, reject};
 
@@ -166,15 +167,14 @@ pub fn authenticate_leaf(
 ///
 /// Spec: M§6.3, §10.3.
 pub fn check_conversation_bytes(data: &[u8]) -> Value {
-    let Ok(text) = std::str::from_utf8(data) else { return reject("payload-not-utf8", None) };
-    let obj: Value = match serde_json::from_str(text) {
-        Ok(v @ Value::Object(_)) => v,
-        _ => return reject("payload-not-json", None),
-    };
-    if crate::checks::has_float(&obj) {
-        return reject("payload-float", None);
+    match dsip_core::wire::parse_payload(data, false) {
+        Ok(obj) => check_conversation_ext(&obj),
+        Err(v) => match v.code {
+            Some(RejectCode::PayloadNotUtf8) => reject("payload-not-utf8", None),
+            Some(RejectCode::PayloadFloat) => reject("payload-float", None),
+            _ => reject("payload-not-json", None),
+        },
     }
-    check_conversation_ext(&obj)
 }
 
 /// What a sealed value is for; selects its AAD.

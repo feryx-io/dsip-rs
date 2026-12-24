@@ -30,10 +30,25 @@ const sdp = (setup, direction = 'sendrecv') => ['v=0', `o=- ${++sdpN} 1 IN IP4 1
   'a=ice-pwd:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', `a=fingerprint:sha-256 ${FP}`,
   `a=setup:${setup}`, 'a=mid:0', `a=${direction}`, 'a=rtcp-mux', 'a=rtpmap:111 opus/48000/2'].join('\r\n') + '\r\n';
 const box = { A: [], B: [] };
+// §10.3 (2.0, spec-gap 247): `now()` here has a fraction, as a page's clock does; nothing sent holds one, nor an exponent, a
+// `-0` or an integer past 2^53-1
+const badNumbers = [];
+let framesRead = 0;
+function noteNumbers(frame) {
+  const e = JSON.parse(frame);
+  for (const part of [e.protected, e.payload]) {
+    const text = Buffer.from(part, 'base64url').toString();
+    for (const n of text.replace(/"(?:[^"\\]|\\.)*"/g, '""').match(/[-\d][-+.\deE]*/g) || []) {
+      if (!/^(0|-?[1-9]\d*)$/.test(n) || !Number.isSafeInteger(Number(n))) badNumbers.push(`${n} in ${text.slice(0, 200)}`);
+    }
+  }
+  framesRead++;
+}
 function drive(who, ev) {
   const out = [];
   for (const e of ev) {
     out.push(e);
+    if (e.send) noteNumbers(e.send.frame);
     if (e.send) box[who === 'A' ? 'B' : 'A'].push(e.send.frame);
     const m = e.media_request;
     if (m?.kind === 'offer') out.push(...drive(who, eps()[who].media({ kind: 'offer', session: m.session, sdp: sdp('actpass') }, now())));
@@ -113,6 +128,7 @@ check('info on ended session refused', probe.some((e) => e.emission?.refused ===
 
 // 6. standalone verifier: fresh introduction accepted, tampered frame rejected
 const goodFrame = B.local({ local: 'introduce', id: B.new_id(now()), to: alice.identity, purpose: 'hi' }, now()).find((e) => e.send).send.frame;
+noteNumbers(goodFrame);
 const v1 = verify_frame(goodFrame, { now: Math.floor(now()) });
 check('verify_frame accepts a fresh introduction', v1.verdict === 'accept' && v1.type === 'introduction', JSON.stringify(v1).slice(0, 100));
 const env = JSON.parse(goodFrame);
@@ -140,6 +156,7 @@ check('granted invite carries the grant id', payloadOf(evs.find((e) => e.send).s
 // §19.4, W§5.1 "Whose call" (2.0, spec-gap 242): and the signed grant itself, as Carol's device signed it
 const claims = payloadOf(evs.find((e) => e.send).send.frame).claims;
 const signedGrant = JSON.parse(grantEv.find((e) => e.send).send.frame);
+for (const ev of [grantEv, evs]) for (const e of ev) if (e.send) noteNumbers(e.send.frame);
 check('granted invite presents the signed grant', claims?.length === 1 && claims[0].type === 'dsip-grant'
   && ['protected', 'payload', 'signature'].every((k) => claims[0].grant[k] === signedGrant[k]), JSON.stringify(claims)?.slice(0, 120));
 for (const [grant_claims, presents] of [['omitted', false], ['presented', true]]) {
@@ -150,6 +167,7 @@ for (const [grant_claims, presents] of [['omitted', false], ['presented', true]]
 }
 cev = C.inbound(evs.find((e) => e.send).send.frame, now());
 check('granted invite is offered (rings)', cev.some((e) => e.emission?.ui === 'offered'));
+check(`${framesRead} frames sent hold integers only (§10.3)`, framesRead > 8 && badNumbers.length === 0, badNumbers.join('; '));
 
 console.log(`\n${failures} failure(s)`);
 process.exit(failures ? 1 : 0);

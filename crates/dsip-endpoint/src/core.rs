@@ -30,6 +30,7 @@ use dsip_core::keys::KeyPair;
 use dsip_core::presence_seal;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
+use dsip_core::wire::holds_only_integers;
 use dsip_session::endpoint::Grant;
 use dsip_session::event::SendMsg;
 use dsip_session::{DropReason, Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig};
@@ -641,7 +642,13 @@ impl Core {
     /// Sign an application-built payload (publish, subscribe, provenance, …) with the device key,
     /// filling `id`/`from`/`issued_at`/`expires_at` when absent. A preset `from` equal to our identity
     /// is kept: the header delegation then binds the device signature to the identity (§7.4, spec-gap 8).
+    ///
+    /// Spec: §10.3 (2.0, spec-gap 247) — a payload with a number no receiver takes is not signed
+    /// ([`Error::NumberRange`]).
     pub fn sign_payload(&mut self, mut p: Value, now: i64, ttl: i64) -> Result<String> {
+        if !holds_only_integers(&p) {
+            return Err(Error::NumberRange("the payload"));
+        }
         if p.get("id").is_none() {
             p["id"] = self.new_id(now).into();
         }
@@ -1174,6 +1181,17 @@ impl Core {
     /// A host request. What it carries goes into the message the engine sends for it, and only that message: a
     /// refused request leaves nothing behind for a later one.
     pub fn command(&mut self, cmd: Command, now: i64) -> Result<Vec<CoreEvent>> {
+        // §10.3 (2.0, spec-gap 247): what the host supplies is refused before anything moves
+        let given = match &cmd {
+            Command::PlaceCall { invite: Invite { claims, patch, .. }, .. } => {
+                claims.iter().chain(&patch.recording_session).chain(&patch.destination).all(holds_only_integers)
+            }
+            Command::Info { data, .. } => holds_only_integers(data),
+            _ => true,
+        };
+        if !given {
+            return Err(Error::NumberRange("what the host gave"));
+        }
         let mut out = self.tick(now)?;
         let ev = match cmd {
             Command::PlaceCall { session, to, invite } => {

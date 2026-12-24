@@ -73,6 +73,14 @@ fn one_processing_for_every_host() {
     assert!(matches!(out, Outcome::Dropped(_)), "{out:?}");
     assert_eq!(bg.group_id().as_slice(), gid.as_slice());
 
+    // M§8.1, §10.3 (2.0, spec-gap 247): a number is judged as written, in a member nobody reads too
+    for n in ["1e3", "-0", "1.0", "9007199254740992", "18446744073709551616", "1e400"] {
+        let raw = text(5, &alice).to_string().replacen('{', &format!(r#"{{"x":{n},"#), 1);
+        let m = bytes(&ag.create_message(alice_dev.provider(), &alice_dev.signer(), raw.as_bytes()).unwrap());
+        let out = process(&bob_laptop, Some((&mut bg, &conversation, "group")), "application", &m, &ctx, &bob).unwrap();
+        assert!(matches!(&out, Outcome::Dropped(why) if why == "payload-float"), "{n}: {out:?}");
+    }
+
     // leave proposals (M§7.3 "Leaving"): each stored for the next commit, reported with the proposer's others
     let laptop_leaves = bytes(&bg.leave_group(bob_laptop.provider(), &bob_laptop.signer()).unwrap());
     let out = process(&alice_dev, Some((&mut ag, &conversation, "group")), "handshake", &laptop_leaves, &ctx, &alice).unwrap();
@@ -86,4 +94,25 @@ fn one_processing_for_every_host() {
     assert!(removes.contains(&json!({"identity": bob, "device": bob_phone.did()})));
     assert_eq!((others, roster.len()), (0, 3));
     assert_eq!(ag.pending_proposals().count(), 2, "stored for the next commit");
+}
+
+/// M§6.3, §10.3 (2.0, spec-gap 247): a Welcome to a group whose `dsip_conversation` holds a number no payload may is
+/// refused, and leaves no group behind.
+#[test]
+fn a_welcome_whose_conversation_is_no_payload_is_refused() {
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(NOW, &resolver);
+    let (_, alice_dev) = device("alice", "alice-phone");
+    let (bob, bob_phone) = device("bob", "bob-phone");
+    for (n, taken) in [("9007199254740991", true), ("9007199254740992", false), ("-0", false), ("1e3", false)] {
+        let conv = format!(r#"{{"conversation":"{}","kind":"group","hub":{{"did":"did:web:mbx.example","uri":"wss://mbx.example/dsip"}},"successor_of":null,"x":{n}}}"#, ulid(1));
+        let mut ag = alice_dev.create_group(ulid(if taken { 6 } else { 7 }).as_bytes(), conv.as_bytes()).unwrap();
+        let kp = authenticate_key_package(&bob_phone.key_package().unwrap(), alice_dev.provider(), &ctx).unwrap().0;
+        let (_, welcome, _) = ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
+        ag.merge_pending_commit(alice_dev.provider()).unwrap();
+        let out = process(&bob_phone, None, "welcome", &bytes(&welcome), &ctx, &bob).unwrap();
+        assert_eq!(matches!(out, Outcome::Joined { .. }), taken, "{n}: {out:?}");
+        assert_eq!(bob_phone.load_group(ag.group_id().as_slice()).unwrap().is_some(), taken, "{n}");
+        ag.delete(alice_dev.provider().storage()).unwrap();
+    }
 }

@@ -57,6 +57,14 @@ pub fn payload_of(env: &Envelope) -> Option<Value> {
     serde_json::from_slice(&dsip_core::b64::decode(&env.payload)?).ok()
 }
 
+/// The payload of an envelope of another party's that is acted on before, or without, the pipeline (an answer read on a
+/// connection to the service that gave it): `None` also for one the payload parse refuses.
+///
+/// Spec: §10.3 (2.0, spec-gap 247).
+pub fn read_payload(env: &Envelope) -> Option<Value> {
+    dsip_core::wire::parse_payload(&dsip_core::b64::decode(&env.payload)?, false).ok()
+}
+
 /// A signed `accepted` (M§5.3): the service's claim that it took responsibility.
 pub fn accepted(key: &KeyPair, to: &str, now: i64, in_reply_to: &str, extra: Value) -> Envelope {
     let mut fields = json!({"in_reply_to": in_reply_to});
