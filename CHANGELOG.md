@@ -9,6 +9,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **The one-host recipe's coturn relays to public addresses and its own clients only** (`packaging/one-host`, both
+  `configure` and the compose's `init`). Private, shared, link-local, loopback and multicast peers are refused, and
+  there are no TCP relay addresses. One client address may hold 24 allocations, of 8 Mbit/s each way.
+  - **Open 49160–49999/udp in the firewall before running `configure` or `./init` again**: the relayed ports were
+    49160–49200. A TURN server set up by hand needs the same settings (docs/one-host.md §4).
+  - `dsip-relay`: the username minted at `/turn` is `<expiry>:dsip-<tag>` and no longer `<expiry>:dsip`, with a keyed
+    tag of the client's address, by which coturn counts `user-quota`. `Routes::turn_credentials` takes that address.
+  - `dsip-transport`: a device takes at most four servers from a relay's `/turn`, for at most a day. `TurnServer` and
+    `dsip-media`'s `TurnConfig` print without their password.
 - **A full hints store sheds the farthest hints, and does not refuse new ones** (DHT Hints Profile §4, DSIP spec-gap
   245). The store is bounded in bytes. At the bound the hint whose key is farthest from the node's own id goes, with the
   bundle it names; a new hint is dropped only when it is the farthest itself. Before, a store at its bound refused every
