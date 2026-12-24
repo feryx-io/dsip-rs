@@ -20,7 +20,8 @@ use dsip_core::envelope::{sign, sign_bytes, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::ulid::Ulid;
 use dsip_core::version::{version_block, Supported};
-use dsip_relay::{ConnectionLimits, RelayConfig, RelayServer};
+use dsip_relay::limits::ConnectionLimits;
+use dsip_relay::{RelayConfig, RelayServer};
 use dsip_transport::now_s;
 
 const HERE: &str = "wss://relay-a.test/dsip";
