@@ -9,6 +9,24 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A device has one binding at a relay, its newest, whatever the identity** (§13.2, P§3, DSIP spec-gap 250). When a
+  device says `hello` for another identity, on a new connection or on the one it has, its binding for the earlier one
+  ends then, as if that connection had closed: what comes for that identity is held as for any that is offline, its
+  watchers are told, and its retention window and the grace of its presence records begin. Before, a relay went on
+  listing the device under both identities, and refused such a `hello` on the same connection
+  (`transport.hello-rejected`). A device stays a leg of the attempts it was forked to.
+  - `dsip-session`: `RelayAction::Bind` ends another identity's binding; `Unbind` naming an identity the device is not
+    bound for does nothing.
+  - `dsip-broadcast`: the same for `Binding`. The grace of presence records is per identity and device. **A `Bind` no
+    longer says whose messages a device's are: a host calls `Authority::learn_identity`** before it gives one, as the
+    relay does.
+  - `dsip-relay`: a wake registration made for the earlier identity stays, until the delegation it was made under ends;
+    while the device is bound, for whichever identity, it is not woken (W§5.1). `dsip-transport`:
+    `waker::Wakes::delegation` takes the identity.
+  - **A client that serves two identities at one relay uses a device key for each.** A mailbox is not a relay here: it
+    keeps a device's second connection beside the first, and refuses a `hello` for another identity on one.
+  - Configuration: no new keys. Order of deployment: none is needed.
+  - `spec/` moves to the DSIP commit with the spec-gap 250 vectors (3,245).
 - **How long a presence target counts as seen** (§9.3, §13.3, DSIP spec-gap 249). A grant admits a watcher to a target
   the authority has seen: one bound there now, or one whose last binding ended no more than `offline_retention_s` ago,
   across a restart too. Before, dsip-rs's authority counted every identity whose device had ever bound to it, or only

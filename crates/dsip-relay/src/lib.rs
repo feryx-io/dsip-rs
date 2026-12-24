@@ -551,6 +551,9 @@ const CONNECTIONS_RETRY_S: i64 = 60;
 /// a device that is no longer known here acted for (§9.3: its identity is a target this relay has seen), seconds.
 const KEPT_AFTER_S: i64 = 86_400;
 
+/// What a `hello` is told that would bind one device more for its identity than `max_devices_per_identity`.
+const TOO_MANY_DEVICES: &str = "too many devices of this identity are bound here";
+
 /// How many streams one publisher may have published here at once.
 const PUBLICATIONS_PER_PUBLISHER: usize = 256;
 
@@ -1012,33 +1015,76 @@ impl State {
     /// `hello` like the first. This is how a device renews before its old delegation ends.
     ///
     /// Spec: §13.2 (a `hello` on an established connection replaces the prior binding), §7.4 (2.0, spec-gap 234).
-    /// Impl (DSIP spec-gap 234): the connection stays the same device's for the same identity. A `hello` that
-    /// verifies for another device or another identity is refused `transport.hello-rejected` and the binding stays
-    /// as it was: §13.2 does not say that a connection may change whom it is bound for, and every table here (the
-    /// device's queue, its legs, its presence) is keyed by the device that bound.
-    fn hello_again(&mut self, device: &str, identity: &str, inb: &Inbound, peer: &str) {
+    /// One that names another identity ends the binding for the earlier one, as if its connection had closed (2.0,
+    /// spec-gap 250); then what is returned is the identity this connection is bound for from now on.
+    /// Impl (DSIP spec-gap 234): the connection stays the same device's. A `hello` that verifies for another device is
+    /// refused `transport.hello-rejected` and the binding stays as it was: every table here (the device's queue, its
+    /// legs, its presence) is keyed by the device that bound.
+    /// Impl: `max_devices_per_identity` holds for the other identity as for a connection that opens for it: beyond it the
+    /// `hello` is refused `transport.rate-limited` with a `retry_after`, and the binding stays as it was.
+    fn hello_again(&mut self, device: &str, identity: &str, inb: &Inbound, peer: &str) -> Option<String> {
         let id = inb.verified.payload["id"].as_str().unwrap_or("").to_string();
         if inb.verified.payload.get("in_reply_to").is_some() {
             // the server's form: this relay said hello to nobody on this connection
             let f = self.error_frame(device, "transport.routing-refused", Some(&id), None, Some("a hello that answers none"));
             self.deliver(device, &f);
-            return;
+            return None;
         }
-        if inb.verified.signer_did != device || inb.verified.identity != identity {
-            let f = self.error_frame(device, "transport.hello-rejected", Some(&id), None, Some("this connection is bound for another device or identity"));
+        if inb.verified.signer_did != device {
+            let f = self.error_frame(device, "transport.hello-rejected", Some(&id), None, Some("this connection is bound for another device"));
             self.deliver(device, &f);
-            return;
+            return None;
         }
+        let other = (inb.verified.identity != identity).then(|| inb.verified.identity.clone());
+        if let Some(other) = &other {
+            if self.connections.one_more_device(self.others_of(other, device)).is_err() {
+                let f = self.error_frame_after(device, "transport.rate-limited", Some(&id), Some(TOO_MANY_DEVICES), CONNECTIONS_RETRY_S);
+                self.deliver(device, &f);
+                return None;
+            }
+        }
+        let identity = other.as_deref().unwrap_or(identity);
         let until = inb.verified.link_until;
         tracing::info!("{peer}: {device} said hello again: its binding now lasts until {}", until.map_or("it closes".to_string(), |t| t.to_string()));
         let hello = self.hello_frame(&id);
         self.deliver(device, &hello);
         self.advance();
+        if other.is_some() {
+            self.bound_for(device, identity, peer);
+        }
         self.bind_and_flush(device, identity, until);
         if let Some(w) = self.wakes.as_mut() {
-            w.delegation(device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+            w.delegation(device, identity, until); // §7.4, W§4.3: a registration follows the delegation presented now
         }
+        if other.is_some() {
+            let em = self.authority.advance_to(now_s()); // the window and the grace that begin run from now
+            self.apply_authority(em);
+            let em = self.authority.step(&dsip_broadcast::AuthorityEvent::Relay(dsip_broadcast::authority::Binding::Bind { device: device.to_string(), identity: identity.to_string() }));
+            self.apply_authority(em);
+        }
+        other
     }
+
+    /// `device` is bound for `identity` from now on, on the connection from `peer`, and for no other identity: what this
+    /// relay lists of its bindings. The tracker and the authority end an earlier binding themselves.
+    ///
+    /// Spec: §13.2 "Connection model" (2.0, spec-gap 250).
+    fn bound_for(&mut self, device: &str, identity: &str, peer: &str) {
+        let now = now_s();
+        let was = self.bound_at.insert(device.to_string(), (identity.to_string(), peer.to_string(), now));
+        if let Some((was, ..)) = was.filter(|(was, ..)| was != identity) {
+            tracing::info!("{peer}: {device} was bound for {was}, and is for {identity} now");
+            self.no_longer_of(device, &was);
+        }
+        self.identities.entry(identity.to_string()).or_default().insert(device.to_string());
+        self.last_seen.insert(device.to_string(), now);
+    }
+
+    /// How many devices other than `device` are bound for `identity`.
+    fn others_of(&self, identity: &str, device: &str) -> usize {
+        self.identities.get(identity).map_or(0, |d| d.iter().filter(|d| *d != device).count())
+    }
+
 
     /// A `delegation-revocation` handed to this relay (§7.4, v0.8; spec-gap 57). The frame passed verification like
     /// any other; here its signer must be the subject itself (the semantic signer rule needs the kid, which the
@@ -1073,7 +1119,7 @@ impl State {
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235) — a service keeps the revocations of the identities
     /// it serves or has bound, not every record handed to it.
     fn keeps_revocations_of(&self, subject: &str, sender: &str) -> bool {
-        subject == sender || self.tracker.devices.values().any(|i| i == subject) || self.served.as_ref().is_some_and(|s| s.contains(subject))
+        subject == sender || self.tracker.bindings.contains_key(subject) || self.served.as_ref().is_some_and(|s| s.contains(subject))
     }
 
     /// Keep the revocations a verified envelope presented in its header (`Verified::revocations`, each verified as
@@ -2169,6 +2215,7 @@ impl RelayServer {
         // §13.2: a connection silent for 30 s is pinged; one from which nothing comes for 90 s, not even a Pong, is
         // closed, so the binding of a device that vanished without closing ends (and it can be woken, W§5.1)
         let mut live = Liveness::new(self.liveness);
+        let mut identity = bound.identity.clone();
         let mut fetches = Fetches::of_device(&bound.device);
         loop {
             let inbound = tokio::select! {
@@ -2194,7 +2241,7 @@ impl RelayServer {
             match inbound {
                 Some(Ok(WsMessage::Text(t))) => {
                     // §13.2: counted before anything is spent on it
-                    match self.state.lock().await.within_rate(bound, &t) {
+                    match self.state.lock().await.within_rate(bound, &identity, &t) {
                         Rate::Within => {}
                         Rate::Over(_) => continue,
                         Rate::FarOver => {
@@ -2204,7 +2251,9 @@ impl RelayServer {
                     }
                     self.fetch_documents(&t, &mut fetches).await;
                     let mut st = self.state.lock().await;
-                    st.received(bound, &t, peer);
+                    if let Some(now_for) = st.received(bound, &identity, &t, peer) {
+                        identity = now_for;
+                    }
                     st.persist();
                 }
                 Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {} // the WebSocket answers a Ping itself
@@ -2243,6 +2292,7 @@ enum End {
 /// A connection whose `hello` was accepted.
 struct Bound {
     device: String,
+    /// Whom the first `hello` bound it for; one said again may name another ([`State::received`]).
     identity: String,
     /// Its [`Outbox::binding`].
     binding: u64,
@@ -2297,10 +2347,10 @@ impl State {
             Rate::Over(wait) => Some(("too many envelopes a minute", Some(wait))),
             Rate::FarOver => Some(("too many envelopes a minute", None)),
             Rate::Within => {
-                let others = self.identities.get(&identity).map_or(0, |d| d.iter().filter(|d| **d != device).count());
+                let others = self.others_of(&identity, &device);
                 match self.connections.one_more_device(others).and_then(|()| place.bind()) {
                     Ok(()) => None,
-                    Err("max_devices_per_identity") => Some(("too many devices of this identity are bound here", Some(CONNECTIONS_RETRY_S))),
+                    Err("max_devices_per_identity") => Some((TOO_MANY_DEVICES, Some(CONNECTIONS_RETRY_S))),
                     Err(_) => Some(("too many connections from this address", Some(CONNECTIONS_RETRY_S))),
                 }
             }
@@ -2321,14 +2371,7 @@ impl State {
             tracing::info!("{peer}: rebinding {device} (replacing prior connection)");
             old.send(self.error_frame(&device, "transport.replaced", None, None, Some("this device bound here on another connection")));
         }
-        let now = now_s();
-        if let Some((before, _, _)) = self.bound_at.insert(device.clone(), (identity.clone(), peer.to_string(), now)) {
-            if before != identity {
-                self.no_longer_of(&device, &before);
-            }
-        }
-        self.identities.entry(identity.clone()).or_default().insert(device.clone());
-        self.last_seen.insert(device.clone(), now);
+        self.bound_for(&device, &identity, peer);
         let hello = self.hello_frame(&hello_id);
         self.deliver(&device, &hello);
         tracing::info!("{peer}: bound device {device} for identity {identity}");
@@ -2338,7 +2381,7 @@ impl State {
         self.bind_and_flush(&device, &identity, until);
         if let Some(w) = self.wakes.as_mut() {
             w.bound(&device, true);
-            w.delegation(&device, until); // §7.4, W§4.3: a registration follows the delegation presented now
+            w.delegation(&device, &identity, until); // §7.4, W§4.3: a registration follows the delegation presented now
         }
         let em = self.authority.advance_to(now_s());
         self.apply_authority(em);
@@ -2353,8 +2396,8 @@ impl State {
     /// Spec: §13.2 (`envelopes_per_minute`, `transport.rate-limited`; no silent drops on a live connection), §15.
     /// Impl: what is refused is not verified, so the answer names the `id` the frame claims, when it has the form of one,
     /// and no `session`: an endpoint that took the refusal for one of its session's would act on it (§12.8).
-    fn within_rate(&mut self, bound: &Bound, frame: &str) -> Rate {
-        let rate = self.rates.envelope(&bound.device, &bound.identity, tokio::time::Instant::now());
+    fn within_rate(&mut self, bound: &Bound, identity: &str, frame: &str) -> Rate {
+        let rate = self.rates.envelope(&bound.device, identity, tokio::time::Instant::now());
         if let Rate::Over(wait) = rate {
             let id = claimed_id(frame).filter(|id| Ulid::parse(id).is_some());
             let f = self.error_frame_after(&bound.device, "transport.rate-limited", id.as_deref(), Some("too many envelopes a minute"), wait);
@@ -2364,9 +2407,10 @@ impl State {
         rate
     }
 
-    /// Verify and act on `frame` from a bound connection.
-    fn received(&mut self, bound: &Bound, frame: &str, peer: &str) {
-        let (device, identity) = (bound.device.as_str(), bound.identity.as_str());
+    /// Verify and act on `frame` from a bound connection, which is for `identity` now. When the frame is a `hello` that
+    /// changes that, the identity it is for from then on is returned (§13.2; 2.0, spec-gap 250).
+    fn received(&mut self, bound: &Bound, identity: &str, frame: &str, peer: &str) -> Option<String> {
+        let device = bound.device.as_str();
         let claimed = claimed_type(frame);
         let claimed = claimed.as_deref();
         // §13.2: a hello on an established connection is judged as the first one was
@@ -2374,15 +2418,17 @@ impl State {
         // A binding that ended while this connection was still read is not continued by it, nor is one that a newer
         // connection has replaced by a hello here.
         match self.devices.get(device) {
-            None => return,
-            Some(out) if again && out.binding != bound.binding => return,
+            None => return None,
+            Some(out) if again && out.binding != bound.binding => return None,
             Some(_) => {}
         }
         if self.wakes.is_some() && claimed == Some("wake-register") {
-            return self.wake_register(device, identity, frame);
+            self.wake_register(device, identity, frame);
+            return None;
         }
         if self.wakes.is_some() && claimed == Some("hint-schedule") {
-            return self.hint_schedule(device, identity, frame);
+            self.hint_schedule(device, identity, frame);
+            return None;
         }
         // §10.2 (stage 7b): what the relay acts on itself is addressed to it; the rest it routes. The type is read
         // before verification to choose, and it is the verified payload's own.
@@ -2403,7 +2449,7 @@ impl State {
                 // §7.4 "Presented alongside" (2.0, spec-gap 232): what the header presented counts
                 self.keep_presented(&inb);
                 if inb.verified.msg_type() == "hello" {
-                    self.hello_again(device, identity, &inb, peer);
+                    return self.hello_again(device, identity, &inb, peer);
                 } else if inb.verified.msg_type() == "delegation-revocation" {
                     // signed by the identity key, not the bound device: handled before the signer check
                     self.revoke(device, &inb);
@@ -2433,6 +2479,7 @@ impl State {
                 self.deliver(device, &f);
             }
         }
+        None
     }
 
     /// Unbind the device of `bound`, unless its binding has ended or a newer connection has it.
