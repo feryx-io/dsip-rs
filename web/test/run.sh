@@ -57,7 +57,8 @@ printf '{"nodes": ["https://%s"], "publish_hint": true, "mailbox": {"uri": "wss:
 $B/dsip-relay --listen "$LISTEN" --state "$D/relay" --www "$D/page" "${DOCS[@]}" --client-config "$D/client.json" \
   --turn-uri turn:127.0.0.1:3478 --turn-secret "$TURN_SECRET" --turn-ttl 600 --node-proxy 127.0.0.1:$NPORT >"$D/relay.log" 2>&1 & RELAY=$!
 $B/dsip-relay --listen "$LISTEN_B" --state "$D/relay-b" --www "$D/release" --client-config "$D/client.json" "${DOCS[@]}" >"$D/relay-b.log" 2>&1 & RELAYB=$!
-$B/dsip-node --http 127.0.0.1:$NPORT --overlay-listen /ip4/127.0.0.1/tcp/${OVERLAY_PORT:-4699} --tn-policy "$D/policy.json" >"$D/node.log" 2>&1 & NODEP=$!
+# no limit on requests: every browser of every suite asks from one address, and past it a hint, and the keys with it, is not had
+$B/dsip-node --http 127.0.0.1:$NPORT --overlay-listen /ip4/127.0.0.1/tcp/${OVERLAY_PORT:-4699} --tn-policy "$D/policy.json" --http-requests-per-ip-per-min 0 >"$D/node.log" 2>&1 & NODEP=$!
 trap 'kill $RELAY $RELAYB $NODEP $MBXA $MBXB ${GWAP:-} ${GWBP:-} 2>/dev/null || true' EXIT
 for i in $(seq 1 80); do grep -q 'listening on' "$D/relay.log" && [ -s "$D/relay/cert.pem" ] && grep -q 'listening on' "$D/relay-b.log" && grep -q "^http:" "$D/node.log" && break; sleep 0.25; done
 grep -q 'listening on' "$D/relay.log" || { echo "relay did not start"; cat "$D/relay.log"; exit 1; }

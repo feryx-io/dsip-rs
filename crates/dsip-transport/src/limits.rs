@@ -1,9 +1,9 @@
-//! What one sender, one address and one identity may take of a relay: how fast a device may send, how many connections
-//! are open at once. A normal client meets none of these.
+//! What one sender, one address and one identity may take of a service that devices bind to, a relay or a mailbox: how
+//! fast a device may send, how many connections are open at once. A normal client meets none of these.
 //!
 //! Spec: §13.2 (`rate_limit` in the relay's `hello`: the relay enforces it, "MAY apply stricter limits per identity", and
-//! answers what it refuses, `transport.rate-limited`). How the limits are counted is this relay's choice (Impl lines
-//! below).
+//! answers what it refuses, `transport.rate-limited`), M§14.3 (a mailbox and a hub limit each sending identity). How the
+//! limits are counted is these services' choice (Impl lines below).
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -75,6 +75,7 @@ impl Default for ConnectionLimits {
     }
 }
 
+/// The time a [`RateLimits`] is given for.
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// A limit of so many a minute, as what is used of it: nothing at first, and it drains at the limit's rate.
@@ -91,14 +92,19 @@ impl Bucket {
 
     /// Seconds until one more fits under `per_minute`; 0: now. A limit of 0 is none.
     fn wait(&mut self, per_minute: u32, now: Instant) -> i64 {
-        if per_minute == 0 {
+        self.wait_in(per_minute, MINUTE, now)
+    }
+
+    /// As [`Bucket::wait`], for a limit of so many in `period`.
+    fn wait_in(&mut self, limit: u32, period: Duration, now: Instant) -> i64 {
+        if limit == 0 {
             return 0;
         }
-        let limit = f64::from(per_minute);
-        self.used = (self.used - now.saturating_duration_since(self.at).as_secs_f64() * limit / 60.0).max(0.0);
+        let (limit, period) = (f64::from(limit), period.as_secs_f64());
+        self.used = (self.used - now.saturating_duration_since(self.at).as_secs_f64() * limit / period).max(0.0);
         self.at = now;
         let over = self.used + 1.0 - limit;
-        if over <= 1e-6 { 0 } else { ((over * 60.0 / limit).ceil() as i64).max(1) }
+        if over <= 1e-6 { 0 } else { ((over * period / limit).ceil() as i64).max(1) }
     }
 }
 
@@ -119,7 +125,7 @@ impl Used {
 
 /// Whether a frame may be looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rate {
+pub enum Rate {
     /// Within the limits, and counted.
     Within,
     /// Over: it is refused, and may be sent again in so many seconds.
@@ -130,19 +136,23 @@ pub(crate) enum Rate {
 
 /// What every device and identity has sent lately. The clock is an argument.
 #[derive(Debug)]
-pub(crate) struct Rates {
+pub struct Rates {
     limits: RateLimits,
     devices: HashMap<String, Used>,
     identities: HashMap<String, Used>,
+    /// What has a limit of its own ([`Rates::one_more`]): what it has used, and when all of it has drained.
+    others: HashMap<String, (Bucket, Instant)>,
     swept: Instant,
 }
 
 impl Rates {
-    pub(crate) fn new(limits: RateLimits, now: Instant) -> Rates {
-        Rates { limits, devices: HashMap::new(), identities: HashMap::new(), swept: now }
+    /// Nobody has sent anything yet.
+    pub fn new(limits: RateLimits, now: Instant) -> Rates {
+        Rates { limits, devices: HashMap::new(), identities: HashMap::new(), others: HashMap::new(), swept: now }
     }
 
-    pub(crate) fn limits(&self) -> RateLimits {
+    /// The limits.
+    pub fn limits(&self) -> RateLimits {
         self.limits
     }
 
@@ -153,7 +163,7 @@ impl Rates {
     }
 
     /// A frame came from `device`, bound for `identity`.
-    pub(crate) fn envelope(&mut self, device: &str, identity: &str, now: Instant) -> Rate {
+    pub fn envelope(&mut self, device: &str, identity: &str, now: Instant) -> Rate {
         let per_minute = self.limits.envelopes_per_minute;
         let wait = self.take(device, identity, per_minute, |u| &mut u.envelopes, now);
         if wait == 0 {
@@ -170,8 +180,24 @@ impl Rates {
 
     /// A verified `invite` came from `device`: 0 when it may be routed, else seconds until one may. What is refused here
     /// was an envelope within that limit, which bounds the refusals.
-    pub(crate) fn invite(&mut self, device: &str, identity: &str, now: Instant) -> i64 {
+    pub fn invite(&mut self, device: &str, identity: &str, now: Instant) -> i64 {
         self.take(device, identity, self.limits.invites_per_minute, |u| &mut u.invites, now)
+    }
+
+    /// One more under a limit of its own, `limit` in `period` for `key`: 0 when it fits, and it is counted then, else the
+    /// seconds until it does. As with the others, all of it may come at once. A limit of 0 is none.
+    pub fn one_more(&mut self, key: &str, limit: u32, period: Duration, now: Instant) -> i64 {
+        self.sweep(now);
+        if limit == 0 {
+            return 0;
+        }
+        let (bucket, drained) = self.others.entry(key.to_string()).or_insert_with(|| (Bucket::new(now), now));
+        let wait = bucket.wait_in(limit, period, now);
+        if wait == 0 {
+            bucket.used += 1.0;
+            *drained = now + period;
+        }
+        wait
     }
 
     /// One more in a bucket of the device and in the same one of its identity, or in neither.
@@ -201,6 +227,7 @@ impl Rates {
         for of in [&mut self.devices, &mut self.identities] {
             of.retain(|_, u| now.saturating_duration_since(u.last) < MINUTE);
         }
+        self.others.retain(|_, (_, drained)| *drained > now);
     }
 }
 
@@ -254,17 +281,19 @@ fn one_less(of: &mut HashMap<IpAddr, usize>, ip: IpAddr) {
 
 /// Counts the connections against [`ConnectionLimits`]. Clones share the count.
 #[derive(Debug, Clone)]
-pub(crate) struct Connections {
+pub struct Connections {
     limits: ConnectionLimits,
     open: Arc<Mutex<Open>>,
 }
 
 impl Connections {
-    pub(crate) fn new(limits: ConnectionLimits) -> Connections {
+    /// None is open.
+    pub fn new(limits: ConnectionLimits) -> Connections {
         Connections { limits, open: Arc::default() }
     }
 
-    pub(crate) fn limits(&self) -> ConnectionLimits {
+    /// The limits.
+    pub fn limits(&self) -> ConnectionLimits {
         self.limits
     }
 
@@ -273,13 +302,13 @@ impl Connections {
     }
 
     /// Open now, and refused so far by which limit.
-    pub(crate) fn count(&self) -> (usize, BTreeMap<&'static str, u64>) {
+    pub fn count(&self) -> (usize, BTreeMap<&'static str, u64>) {
         let open = self.open();
         (open.total, open.refused.clone())
     }
 
     /// A connection from `ip` (`None`: not over the network) is there: its place, or the limit that leaves it none.
-    pub(crate) fn enter(&self, ip: Option<IpAddr>) -> Result<Place, &'static str> {
+    pub fn enter(&self, ip: Option<IpAddr>) -> Result<Place, &'static str> {
         let ip = ip.and_then(counted_as);
         let mut open = self.open();
         if self.limits.total > 0 && open.total >= self.limits.total {
@@ -297,7 +326,7 @@ impl Connections {
     }
 
     /// Whether an identity with `devices` others bound may bind one more; it is counted as refused when not.
-    pub(crate) fn one_more_device(&self, devices: usize) -> Result<(), &'static str> {
+    pub fn one_more_device(&self, devices: usize) -> Result<(), &'static str> {
         if self.limits.devices_per_identity > 0 && devices >= self.limits.devices_per_identity {
             return Err(self.open().refuse("max_devices_per_identity"));
         }
@@ -307,7 +336,7 @@ impl Connections {
 
 /// A connection's place among those open: given up when it is dropped.
 #[derive(Debug)]
-pub(crate) struct Place {
+pub struct Place {
     of: Connections,
     ip: Option<IpAddr>,
     bound: bool,
@@ -315,7 +344,7 @@ pub(crate) struct Place {
 
 impl Place {
     /// The connection binds a device: it counts among its address's bound ones, if there is room.
-    pub(crate) fn bind(&mut self) -> Result<(), &'static str> {
+    pub fn bind(&mut self) -> Result<(), &'static str> {
         if let (false, Some(ip)) = (self.bound, self.ip) {
             let mut open = self.of.open();
             let bound = open.bound.get(&ip).copied().unwrap_or(0);
@@ -413,6 +442,17 @@ mod tests {
         }
         r.envelope("d", "i", t + Duration::from_secs(61));
         assert_eq!((r.devices.len(), r.identities.len()), (1, 1));
+    }
+
+    #[test]
+    fn what_has_a_limit_of_its_own_is_counted_by_itself_and_forgotten_when_it_has_drained() {
+        let (mut r, t) = rates(1, 1, 1);
+        let hour = Duration::from_secs(3600);
+        assert_eq!([(); 3].map(|()| r.one_more("a", 2, hour, t)), [0, 0, 1800], "two an hour: the next in half of one");
+        assert_eq!((r.one_more("b", 2, hour, t), r.one_more("a", 0, hour, t)), (0, 0));
+        assert_eq!(r.one_more("a", 2, hour, t + hour / 2), 0);
+        r.one_more("c", 1, MINUTE, t + hour);
+        assert_eq!(r.others.len(), 2, "b's has drained, a's has not");
     }
 
     #[test]
