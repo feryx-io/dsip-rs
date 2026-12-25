@@ -822,8 +822,15 @@ impl Service {
                 "push" => {
                     if let Some(c) = body["cursor"].as_str() {
                         if let Some(it) = self.owned.get(owner).and_then(|o| o.store.get(c)) {
-                            let env = wire::items(&self.key, &to, now, None, vec![self.item_value(owner, it, c)], Value::Null);
-                            out.push(Out::Device(to, env));
+                            let item = self.item_value(owner, it, c);
+                            let sent = wire::within_limits(&item);
+                            let env = wire::items(&self.key, &to, now, None, vec![item], Value::Null);
+                            // M§5.4 (2.0, spec-gap 258): one the device could not read is left out here as in a page
+                            if sent && env.frame().len() <= dsip_core::WS_MAX_ENVELOPE_BYTES {
+                                out.push(Out::Device(to, env));
+                            } else {
+                                tracing::info!("item {c} of {owner} is over the limits of an envelope: not sent");
+                            }
                         }
                     }
                 }
@@ -3434,6 +3441,10 @@ async fn peer_step(
                         }
                         dep["to"] = json!(st.key.did());
                         let env = envelope::sign(&dep, &st.key, &st.key.kid());
+                        if !wire::deliverable(&env) {
+                            drop_undeliverable(&service, &mut st, &identity, &dep, now);
+                            continue;
+                        }
                         let frame = env.frame();
                         let resolver = st.resolver();
                         let me = st.key.did();
@@ -3626,6 +3637,13 @@ async fn peer_run(
                         }
                         p["to"] = json!(mailbox_did);
                         env = envelope::sign(&p, key, &key.kid());
+                        if !wire::deliverable(&env) {
+                            inflight.remove(p["id"].as_str().unwrap_or(""));
+                            let mut st = service.lock().await;
+                            let to = s_of(&p["recipient"]);
+                            drop_undeliverable(service, &mut st, &to, &p, now_s());
+                            continue;
+                        }
                     }
                     sent(conn.send(&env)).await?
                 }
@@ -3734,6 +3752,25 @@ async fn sent(send: impl std::future::Future<Output = dsip_transport::Result<()>
     }
 }
 
+/// Drop the fan-out `dep` for the member `identity` alone: no envelope carries it to that member's mailbox, or none that
+/// the mailbox would take, now or at a retry. The hub goes on to the next item; the member's devices find the gap in `seq`.
+///
+/// Spec: M§6.5 rule 5 (2.0, spec-gap 258).
+fn drop_undeliverable(service: &Arc<Mutex<Service>>, st: &mut Service, identity: &str, dep: &Value, now: i64) {
+    let (group, class, seq) = (s_of(&dep["group"]), s_of(&dep["class"]), dep["seq"].as_i64().unwrap_or(-1));
+    tracing::info!("{class} seq {} in {group} fits no envelope to {identity}'s mailbox: dropped for that member", dep["seq"]);
+    let welcome_seq = st.welcomes_sent.remove(dep["id"].as_str().unwrap_or("")).map(|(_, _, s)| s);
+    if class != "welcome" && seq < 0 {
+        return; // in no queue
+    }
+    let more = st.hubs.get_mut(&group).map(|h| h.step(&too_large(identity, &class, seq, welcome_seq))).unwrap_or_default();
+    let outs = st.hub_out(&group, more, now);
+    let (local, rest): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| matches!(o, Out::Device(..)));
+    st.send_local(local);
+    route_identities(service, st, rest);
+    st.persist();
+}
+
 /// The hub event for a fan-out a member's mailbox refused `mailbox.object-too-large`: of the welcome queue when the
 /// item was a welcome (`welcome_seq`, the seq of the commit that made it), else of the item queue at `seq`.
 ///
@@ -3804,6 +3841,41 @@ mod tests {
         assert_eq!(p["next"], items[k - 1]["cursor"], "next is the last cursor sent");
         assert!(build(&key)(items[..=k].to_vec(), Value::Null).frame().len() > dsip_core::WS_MAX_ENVELOPE_BYTES, "the longest prefix");
         assert_eq!(p["in_reply_to"], "01K742SG00NPM1814RWZ3GWQZW");
+    }
+
+    /// An item that fits no envelope, and one stored before M§5.1 gave its members a length, are left out: the page goes on
+    /// with the next, and `next` still leads the device to the end.
+    /// Spec: M§5.4 (2.0, spec-gap 258).
+    #[test]
+    fn an_item_that_no_envelope_carries_is_left_out_of_the_page() {
+        let key = KeyPair::generate();
+        let cursors = |p: &Value| p["items"].as_array().unwrap().iter().map(|i| i["cursor"].clone()).collect::<Vec<_>>();
+        let (mut items, all) = (items_of(5, 500), items_of(5, 500));
+        items[0]["mls"] = json!("A".repeat(400_000));
+        items[2]["blobs"] = json!([{"uri": format!("https://b.example/{}", "a".repeat(2_048)), "sha256": "0".repeat(64), "size": 1}]);
+        items[4]["mls"] = json!("A".repeat(400_000));
+        let env = wire::fit_items(items.clone(), json!("c:0000000000000005"), build(&key));
+        assert!(env.frame().len() <= dsip_core::WS_MAX_ENVELOPE_BYTES);
+        assert_eq!(cursors(&page(&env)), [all[1]["cursor"].clone(), all[3]["cursor"].clone()], "the first and the third are gone, the last waits");
+        assert_eq!(page(&env)["next"], all[3]["cursor"]);
+        let last = page(&wire::fit_items(items[4..].to_vec(), Value::Null, build(&key)));
+        assert!(cursors(&last).is_empty() && last["next"].is_null(), "nothing left to send, and the device is told so");
+    }
+
+    /// A deposit whose members have the lengths M§5.1 allows can be delivered; one longer, or over the frame cap, cannot.
+    /// Spec: M§6.5 rule 5 (2.0, spec-gap 258).
+    #[test]
+    fn a_fan_out_that_no_envelope_carries_is_not_deliverable() {
+        let key = KeyPair::generate();
+        let to = key.did();
+        let made = |mls: usize, uri: usize| {
+            let blob = json!([{"uri": format!("https://b.example/{}", "a".repeat(uri)), "sha256": "0".repeat(64), "size": 1}]);
+            wire::deposit(&key, &to, 1_790_000_000, "MDFLNzQyU0cwMEhBWlpDS0MxMzFFQzBQR1M", "application",
+                          json!({"recipient": to, "seq": 1, "mls": "A".repeat(mls), "blobs": blob}))
+        };
+        assert!(wire::deliverable(&made(500, 100)));
+        assert!(!wire::deliverable(&made(500, 2_048)), "a URI over the length");
+        assert!(!wire::deliverable(&made(400_000, 100)), "a frame over the cap");
     }
 
     /// A page that fits goes as the machine made it, `next` included (a page `limit` cut short).

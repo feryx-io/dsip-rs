@@ -156,25 +156,71 @@ pub fn items(key: &KeyPair, to: &str, now: i64, in_reply_to: Option<&str>, items
     message(key, "items", to, now, TTL_S, fields)
 }
 
+/// Whether a stored item's members keep the lengths of M§5.1, by the schema of `items`; one stored before they applied may
+/// not.
+///
+/// Spec: M§5.1 "The other members have lengths too", M§5.4 (2.0, spec-gap 258).
+/// Impl: only those members are judged, with the rest of the item as it is: an item the schema refuses for another reason
+/// was sent before and still is.
+pub fn within_limits(item: &Value) -> bool {
+    let long = |v: &Value, max: usize| v.as_str().is_some_and(|s| s.len() > max);
+    let uri_bad = |v: &Value| v.as_str().is_some_and(|s| s.len() > MAX_URI_CHARS || !s.bytes().all(is_uri_byte));
+    let blobs = item["blobs"].as_array().into_iter().flatten();
+    !(long(&item["group"], MAX_GROUP_CHARS)
+        || long(&item["source"], MAX_DID_CHARS)
+        || long(&item["recipient"], MAX_DID_CHARS)
+        || uri_bad(&item["ratchet_tree_blob"]["uri"])
+        || uri_bad(&item["hub"]["uri"])
+        || long(&item["hub"]["did"], MAX_DID_CHARS)
+        || blobs.into_iter().any(|b| uri_bad(&b["uri"])))
+}
+
+/// Whether the binding can carry `env`, a deposit made here for another mailbox, and that mailbox take it: its frame fits
+/// the cap and it is what the schema of `deposit` allows.
+///
+/// Spec: M§6.5 rule 5, M§5.1 (2.0, spec-gap 258), §13.2 (524,288 bytes).
+pub fn deliverable(env: &Envelope) -> bool {
+    env.frame().len() <= dsip_core::WS_MAX_ENVELOPE_BYTES && payload_of(env).is_some_and(|p| crate::schemas::schema_ok("deposit", &p))
+}
+
+/// The most characters of a URI in a message of this profile (M§5.1; 2.0, spec-gap 258).
+pub const MAX_URI_CHARS: usize = 2_048;
+/// The most characters of a DID in a message of this profile (M§5.1; 2.0, spec-gap 258).
+pub const MAX_DID_CHARS: usize = 2_048;
+/// The most characters of a group id (M§5.1; 2.0, spec-gap 258).
+pub const MAX_GROUP_CHARS: usize = 128;
+
+/// Whether RFC 3986 allows the character in a URI (unreserved, reserved, or the `%` of an encoded one).
+fn is_uri_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b)
+}
+
 /// The `items` envelope `build` makes of the longest prefix of `items` whose frame fits the `ws/2.0` cap, `next` the
 /// last cursor it carries when any are left out (`next` as the page had it otherwise). The page the mailbox machine
 /// chose bounds the count (`limit`); this bounds the bytes, which the machine does not see. A device follows `next`
-/// with another sync, as it does for a page `limit` cut short. One item always goes: `MAX_MLS_BYTES` makes any item
-/// fit. Found on a phone whose 54 items (44,756 bytes, about 80 KB as one frame) were sent as one page: it refused the
+/// with another sync, as it does for a page `limit` cut short. Found on a phone whose 54 items (44,756 bytes, about 80 KB as one frame) were sent as one page: it refused the
 /// frame, reconnected and synced from the start again, every second.
 ///
 /// Spec: M§5.4 ("A mailbox MUST paginate so every `items` envelope fits the transport cap"), §13.2 (524,288 bytes).
 /// Impl: the prefix is found by measuring the signed frame (a binary search over the prefix's length), not estimated
 /// from the items' sizes. The mailbox machine pages by count; this is the paging by bytes the `items-pages` vectors test
-/// (spec-gap 180).
+/// (spec-gap 180). An item that fits no envelope by itself, or that breaks the lengths of M§5.1 ([`within_limits`]), is left
+/// out and the page goes on with the next (2.0, spec-gap 258): no page with it could be read.
 pub fn fit_items(items: Vec<Value>, next: Value, build: impl Fn(Vec<Value>, Value) -> Envelope) -> Envelope {
+    let mut items: Vec<Value> = items.into_iter().filter(within_limits).collect();
     let fits = |env: &Envelope| env.frame().len() <= dsip_core::WS_MAX_ENVELOPE_BYTES;
-    let whole = build(items.clone(), next.clone());
-    if items.len() <= 1 || fits(&whole) {
-        return whole;
+    loop {
+        let whole = build(items.clone(), next.clone());
+        if items.is_empty() || fits(&whole) {
+            return whole;
+        }
+        if fits(&build(items[..1].to_vec(), items[0]["cursor"].clone())) {
+            break;
+        }
+        items.remove(0);
     }
     let page = |k: usize| build(items[..k].to_vec(), items[k - 1]["cursor"].clone());
-    // the longest k in 1..items.len() that fits; 1 is taken even if it does not (it cannot, by MAX_MLS_BYTES)
+    // the first item fits and all of them do not: the longest k in 1..items.len() that fits
     let (mut lo, mut hi) = (1, items.len() - 1);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);

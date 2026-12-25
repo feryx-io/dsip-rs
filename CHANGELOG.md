@@ -37,6 +37,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     without one it ends with an error, or calls in clear with `--send-clear-without-key`.
   - For operators: `dsip-gateway` answers a call to a DSIP user whose key was not found with SIP `503`. It looks keys up
     on its `--tn-node`s; `--send-clear-without-key` sends such calls in clear, off by default.
+- **Lengths for URIs, DIDs and group ids in messages** (M§5.1, DSIP spec-gap 258). A URI or a DID over 2,048 characters, a
+  URI with a character RFC 3986 does not allow, and a group id over 128 are refused as any other malformed message. What
+  clients send today is far shorter.
+  - `dsip-mailbox`: an item that fits no envelope of a hop, or was stored before these limits and breaks them, is left out
+    of a page and dropped from a member's queue, and what comes after it is delivered. It held up everything after it.
+  - `dsip-messaging`: `wire::fit_items` may return a page with fewer items, or none; new `wire::within_limits` and
+    `wire::deliverable`.
 - **A device that holds the identity's key renews the delegations of the identity's other devices** (§7.4, M§12.3, DSIP
   spec-gap 256). A delegation lasts 30 days at most, and a device added by pairing holds no controller key: it stopped then,
   unless it was enrolled again. Now a sibling that holds the key sends it the next delegation in the personal group, in the
