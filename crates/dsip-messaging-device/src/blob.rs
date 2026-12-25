@@ -69,18 +69,33 @@ pub fn attachment_content(id: &str, conversation: &str, sender: &str, now: i64, 
     obj
 }
 
-/// The name a fetched blob is kept under: the content's id, then its `name` made safe for any file system (a
-/// `file`'s, M§8.2), else an extension for its media type (`.ogg` for audio, as before).
-pub fn file_name(object: &Value) -> String {
-    let id: String = object["id"].as_str().unwrap_or("blob").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+/// The most bytes of a content's own `name` kept in a file's: with what goes before it, under the 255 a file system takes.
+const NAME_BYTES: usize = 120;
+
+/// The name a fetched blob is kept under: the content's id, sixteen digits that tell this content from any other of the
+/// same id, then its `name` made safe for any file system (a `file`'s, M§8.2), else an extension for its media type
+/// (`.ogg` for audio). `group` and `sender` are the conversation and the identity the content came from.
+///
+/// Spec: M§8.5 (an id is the sender's to choose: the same one from another sender, or in another conversation, is another
+/// content). Impl: the digits are of the group, the sender and the blob's `sha256`, so a file is only ever written again
+/// with the bytes it has.
+pub fn file_name(group: &str, sender: &str, object: &Value) -> String {
+    let id: String = object["id"].as_str().unwrap_or("blob").chars().filter(|c| c.is_ascii_alphanumeric()).take(26).collect();
     let id = if id.is_empty() { "blob".to_string() } else { id };
+    let whose = json!([group, sender, object["blob"]["sha256"]]).to_string();
+    let id = format!("{id}-{}", &dsip_mls::digest(whose.as_bytes())[..16]);
     if let Some(name) = object["name"].as_str() {
         let safe: String = name.chars()
             .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')') { c } else { '_' })
             .collect::<String>()
             .trim_matches(|c| c == '.' || c == ' ')
-            .chars()
-            .rev().take(120).collect::<Vec<_>>().into_iter().rev().collect();
+            .to_string();
+        // its end is kept, with the extension
+        let mut from = safe.len().saturating_sub(NAME_BYTES);
+        while !safe.is_char_boundary(from) {
+            from += 1;
+        }
+        let safe = &safe[from..];
         if !safe.is_empty() {
             return format!("{id}-{safe}");
         }
@@ -192,15 +207,34 @@ mod tests {
 
     #[test]
     fn a_fetched_blob_is_kept_under_its_id_and_a_safe_name() {
+        // the name without the sixteen digits after the id
+        let kept = |o: &Value| {
+            let name = file_name("G", "did:key:a", o);
+            let at = name.find('-').expect("a dash");
+            assert!(name[at + 1..at + 17].bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            format!("{}{}", &name[..at], &name[at + 17..])
+        };
         let named = |name: &str| json!({"id": "01J00", "kind": "file", "name": name, "blob": {"content_type": "application/pdf"}});
-        assert_eq!(file_name(&named("plan.pdf")), "01J00-plan.pdf");
-        assert_eq!(file_name(&named("../../etc/passwd")), "01J00-_.._etc_passwd", "no path leaves the media folder");
-        assert_eq!(file_name(&named("C:\\x:y?.txt")), "01J00-C__x_y_.txt");
-        assert_eq!(file_name(&named("...")), "01J00.pdf", "nothing left of the name: the type's extension");
+        assert_eq!(kept(&named("plan.pdf")), "01J00-plan.pdf");
+        assert_eq!(kept(&named("../../etc/passwd")), "01J00-_.._etc_passwd", "no path leaves the media folder");
+        assert_eq!(kept(&named("C:\\x:y?.txt")), "01J00-C__x_y_.txt");
+        assert_eq!(kept(&named("...")), "01J00.pdf", "nothing left of the name: the type's extension");
         let typed = |kind: &str, ct: &str| json!({"id": "01J00", "kind": kind, "blob": {"content_type": ct}});
-        assert_eq!(file_name(&typed("audio", "audio/ogg; codecs=opus")), "01J00.ogg", "as before for audio");
-        assert_eq!(file_name(&typed("image", "image/jpeg")), "01J00.jpg");
-        assert_eq!(file_name(&typed("file", "application/x-unknown")), "01J00.bin");
-        assert_eq!(file_name(&json!({"id": "../x", "blob": {}})), "x.bin", "the id too is kept to letters and digits");
+        assert_eq!(kept(&typed("audio", "audio/ogg; codecs=opus")), "01J00.ogg", "as before for audio");
+        assert_eq!(kept(&typed("image", "image/jpeg")), "01J00.jpg");
+        assert_eq!(kept(&typed("file", "application/x-unknown")), "01J00.bin");
+        assert_eq!(kept(&json!({"id": "../x", "blob": {}})), "x.bin", "the id too is kept to letters and digits");
+        let long = file_name("G", "did:key:a", &named(&format!("{}.pdf", "\u{20000}".repeat(200))));
+        assert!(long.len() <= 255 && long.ends_with(".pdf"), "bytes, not characters: {}", long.len());
+    }
+
+    #[test]
+    fn contents_that_share_an_id_and_a_name_are_kept_apart() {
+        let of = |sha: &str| json!({"id": "01J00", "kind": "file", "name": "plan.pdf", "blob": {"sha256": sha, "content_type": "application/pdf"}});
+        let one = file_name("G", "did:key:a", &of("aa"));
+        assert_eq!(one, file_name("G", "did:key:a", &of("aa")), "the same content again: the same file");
+        for other in [file_name("G", "did:key:b", &of("aa")), file_name("H", "did:key:a", &of("aa")), file_name("G", "did:key:a", &of("bb"))] {
+            assert_ne!(one, other);
+        }
     }
 }

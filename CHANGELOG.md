@@ -108,6 +108,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     waited for 20 s (`peer_exchange`), also when it keeps the connection alive.
   - `dsip-transport`: the hints nodes' and the relay's `/turn` answers are read up to 1 MiB and 64 KiB, and a redirect is
     not followed there either.
+- **Received files are kept apart by who sent them.** The name of a fetched attachment has sixteen more digits after the
+  content's id, of the conversation, the sender and the file's own digest: `<id>-<digits>-<name>`. Two contents with the
+  same id and name were written to the same file. Files fetched before keep their names, and `Output::Blob` gives the path as
+  it did.
+  - `dsip-messaging-device`: `blob::file_name` takes the group and the sender too. The name is kept to 120 bytes, not
+    characters, so that long names in any script can be written.
 - **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
   far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
   declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call

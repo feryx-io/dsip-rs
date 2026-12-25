@@ -1685,9 +1685,10 @@ impl<S: Store> Messenger<S> {
             return host.output(&self.m, want.waits()).await;
         }
         let (fetcher, object, dir, key) = (self.fetcher.clone(), want.object.clone(), self.cfg.media_dir.clone(), want.key());
+        let name = blob::file_name(&want.group, &want.sender, &object);
         want.fetched_all = !others;
         self.downloading.insert(key.clone(), want);
-        self.downloads.spawn(async move { Done::Blob(key, downloads::attachment(fetcher, sources, object, dir).await) });
+        self.downloads.spawn(async move { Done::Blob(key, downloads::attachment(fetcher, sources, object, dir, name).await) });
     }
 
     /// What an attachment's sources came to. One that found nothing is kept and tried again (spec-gap 106).
