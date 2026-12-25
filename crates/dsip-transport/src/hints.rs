@@ -9,7 +9,7 @@
 //! §5 (reading), §10 (`GET /dsip/v1/hints/{did}`, `POST /dsip/v1/hints`, `POST /dsip/v1/credentials`, `424`), M§4.2
 //! (a mailbox found through a hint).
 //! Impl: a node may be plain `http` (one on the same host, or behind the relay's proxy): the records are signed, and the
-//! transport is not what is trusted. Nodes are asked in turn; one that does not answer is skipped.
+//! transport is not what is trusted. Nodes are asked at once; one that does not answer is skipped.
 
 use std::time::Duration;
 
@@ -115,6 +115,17 @@ pub struct Records {
 }
 
 impl Records {
+    /// Add what a node answered.
+    fn add(&mut self, answer: &Value) {
+        for (member, into) in [("hints", &mut self.hints), ("credentials", &mut self.credentials)] {
+            for f in answer[member].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !into.iter().any(|x| x == f) {
+                    into.push(f.to_string());
+                }
+            }
+        }
+    }
+
     /// The bundle named `name` among those the nodes returned: found by hashing what was received, so a node cannot
     /// pass one bundle off as another.
     pub fn bundle(&self, name: &str) -> Option<Vec<u8>> {
@@ -132,6 +143,41 @@ impl Records {
     }
 }
 
+/// What a lookup came to ([`HintsClient::look_up`], [`HintsClient::look_up_patiently`]).
+///
+/// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257) — for a `did:dsip` whose key is not held, neither
+/// `NoRecord` nor `Unavailable` says that there is no key; they are told apart for what a host does and shows next.
+#[derive(Debug, Clone)]
+pub enum Lookup {
+    /// The winning hint.
+    Found(Box<Hint>),
+    /// Every node answered, and none holds a record that verifies.
+    NoRecord,
+    /// No hint, and at least one node could not be asked: it refused (`429`, `503`), did not answer, or is no hints node.
+    /// Nothing is known of what it holds. Also when there is no node to ask.
+    Unavailable,
+}
+
+impl Lookup {
+    /// The hint, when one was found.
+    pub fn hint(self) -> Option<Hint> {
+        match self {
+            Lookup::Found(h) => Some(*h),
+            Lookup::NoRecord | Lookup::Unavailable => None,
+        }
+    }
+}
+
+/// What one node said to one question.
+enum Asked {
+    /// `200`, and its body.
+    Answered(Value),
+    /// It may answer later: no sooner than this, when it said so.
+    Later(Option<Duration>),
+    /// It will not answer this within a lookup.
+    No,
+}
+
 /// A client of the hints nodes.
 #[derive(Debug, Clone)]
 pub struct HintsClient {
@@ -142,6 +188,13 @@ pub struct HintsClient {
 impl HintsClient {
     /// Seconds a node may take to answer.
     pub const TIMEOUT_S: u64 = 5;
+    /// Seconds [`HintsClient::look_up_patiently`] takes at most, from its first question to its last answer.
+    ///
+    /// Spec: §10.4 (2.0, spec-gap 257) — "for a few seconds at most". Impl: room for one node that does not answer in
+    /// [`HintsClient::TIMEOUT_S`] to be asked once more.
+    pub const LOOK_AGAIN_S: u64 = 8;
+    /// Milliseconds before a node that named no time is asked again.
+    const AGAIN_MS: u64 = 1000;
     /// The longest answer read. Impl: a credential bundle has 32,768 bytes at most and a hint a few KB, so this is some
     /// thirty of each; the browser client reads as much.
     pub const MAX_ANSWER_BYTES: usize = 1_048_576;
@@ -168,23 +221,52 @@ impl HintsClient {
     /// Every record the nodes hold for `did`, each frame once, and the bundles they name.
     pub async fn records(&self, did: &str) -> Records {
         let mut out = Records::default();
-        for n in &self.nodes {
-            match self.http.get(format!("{n}/dsip/v1/hints/{did}")).send().await {
-                Ok(r) if r.status().as_u16() == 200 => {
-                    let v = answer(r).await;
-                    for (member, into) in [("hints", &mut out.hints), ("credentials", &mut out.credentials)] {
-                        for f in v[member].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                            if !into.iter().any(|x| x == f) {
-                                into.push(f.to_string());
-                            }
-                        }
-                    }
-                }
-                Ok(r) => tracing::debug!("hints for {did} at {n}: {}", r.status()),
-                Err(e) => tracing::debug!("hints for {did} at {n}: {e}"),
+        for asked in self.pass(did, self.nodes.iter(), Duration::from_secs(Self::TIMEOUT_S)).await {
+            if let Asked::Answered(v) = asked {
+                out.add(&v);
             }
         }
         out
+    }
+
+    /// Ask each of `nodes` once, at the same time: what each said, in their order.
+    async fn pass(&self, did: &str, nodes: impl Iterator<Item = &String>, timeout: Duration) -> Vec<Asked> {
+        futures_util::future::join_all(nodes.map(|n| self.ask(n, did, timeout))).await
+    }
+
+    /// One `GET /dsip/v1/hints/{did}`.
+    async fn ask(&self, n: &str, did: &str, timeout: Duration) -> Asked {
+        let r = match self.http.get(format!("{n}/dsip/v1/hints/{did}")).timeout(timeout).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("hints for {did} at {n}: {e}");
+                return Asked::Later(None);
+            }
+        };
+        let status = r.status().as_u16();
+        if status == 200 {
+            return match answer(r).await {
+                Value::Null => {
+                    tracing::debug!("hints for {did} at {n}: no JSON, or longer than what is read");
+                    Asked::Later(None)
+                }
+                v => Asked::Answered(v),
+            };
+        }
+        tracing::debug!("hints for {did} at {n}: {status}");
+        // Impl: 502 and 504 are a relay's proxy saying that the node behind it did not answer. A `404` is a server that is
+        // no hints node (one that holds nothing answers `200` with empty lists), and asking it again changes nothing.
+        if !matches!(status, 429 | 502 | 503 | 504) {
+            return Asked::No;
+        }
+        match r.headers().get("retry-after") {
+            None => Asked::Later(None),
+            // Impl: only the form in seconds is read (RFC 9110 §10.2.3); a node that gave a date is not asked again
+            Some(v) => match v.to_str().ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+                Some(s) => Asked::Later(Some(Duration::from_secs(s.into()))),
+                None => Asked::No,
+            },
+        }
     }
 
     /// Every record the nodes hold for `did`, each frame once.
@@ -196,7 +278,59 @@ impl HintsClient {
     /// names, unexpired, the highest `seq`), or `None`. `documents` resolves a `did:web` subject; a `did:dsip` needs
     /// none: its key record is in the bundle ([`Hint::keys`]).
     pub async fn lookup(&self, did: &str, documents: &StaticResolver, now: i64) -> Option<Hint> {
-        self.records(did).await.winner(did, documents, now)
+        self.look_up(did, documents, now).await.hint()
+    }
+
+    /// As [`HintsClient::lookup`], telling a node that holds nothing from one that could not be asked. Each node is asked
+    /// once.
+    pub async fn look_up(&self, did: &str, documents: &StaticResolver, now: i64) -> Lookup {
+        self.look(did, documents, now, None).await
+    }
+
+    /// As [`HintsClient::look_up`], and while no hint was found, the nodes that refused for now (`429`, `503`) or did not
+    /// answer are asked again, for [`HintsClient::LOOK_AGAIN_S`] in all: each no sooner than its `Retry-After` says, and
+    /// not at all when that is later than there is time for. For a caller that needs the key and does not hold it.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257) — SHOULD look again before it gives up, at each hints
+    /// node it knows and for a few seconds at most, honoring a `Retry-After` within that time.
+    /// Impl: a node that answered and holds nothing is not asked again; a second later it holds nothing still.
+    pub async fn look_up_patiently(&self, did: &str, documents: &StaticResolver, now: i64) -> Lookup {
+        self.look(did, documents, now, Some(Duration::from_secs(Self::LOOK_AGAIN_S))).await
+    }
+
+    async fn look(&self, did: &str, documents: &StaticResolver, now: i64, again_within: Option<Duration>) -> Lookup {
+        let started = tokio::time::Instant::now();
+        let deadline = started + again_within.unwrap_or(Duration::from_secs(Self::TIMEOUT_S));
+        let mut found = Records::default();
+        let mut unavailable = self.nodes.is_empty();
+        // the nodes still to be asked, each with the time it is asked at
+        let mut due: Vec<(&String, tokio::time::Instant)> = self.nodes.iter().map(|n| (n, started)).collect();
+        while let Some(at) = due.iter().map(|(_, at)| *at).min() {
+            tokio::time::sleep_until(at).await;
+            let asked_at = tokio::time::Instant::now();
+            let (ask, rest): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, at)| *at <= asked_at);
+            due = rest;
+            let timeout = deadline.saturating_duration_since(asked_at).min(Duration::from_secs(Self::TIMEOUT_S));
+            let said = self.pass(did, ask.iter().map(|(n, _)| *n), timeout).await;
+            for ((n, _), asked) in ask.into_iter().zip(said) {
+                match asked {
+                    Asked::Answered(v) => found.add(&v),
+                    Asked::No => unavailable = true,
+                    Asked::Later(wait) => {
+                        let at = tokio::time::Instant::now() + wait.unwrap_or(Duration::from_millis(Self::AGAIN_MS));
+                        if again_within.is_some() && at < deadline {
+                            due.push((n, at));
+                        } else {
+                            unavailable = true;
+                        }
+                    }
+                }
+            }
+            if let Some(h) = found.winner(did, documents, now) {
+                return Lookup::Found(Box::new(h));
+            }
+        }
+        if unavailable { Lookup::Unavailable } else { Lookup::NoRecord }
     }
 
     /// Publish `hint` on every node, with the bundle it names where a node lacks it.
@@ -456,6 +590,97 @@ mod tests {
         assert_eq!(listed(&with), ["profile-card/1.0"]);
         let without = reachability(&controller.did(), &device, &delegation, &advertised, now, 3600);
         assert!(listed(&without).is_empty());
+    }
+
+    /// A hints node that says `answers` in turn, the last one from then on: `(status, a further header line, body)`. Its URL
+    /// and the count of questions.
+    async fn node_saying(answers: Vec<(&'static str, &'static str, String)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", tcp.local_addr().unwrap());
+        let asked = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp.accept().await {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, header, body) = answers[n.min(answers.len() - 1)].clone();
+                let _ = s.read(&mut [0u8; 4096]).await;
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    /// A subject and what a node that holds its hint answers.
+    fn held_hint() -> (String, String, i64) {
+        let (controller, device) = (KeyPair::generate(), KeyPair::generate());
+        let now = crate::now_s();
+        let p = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), now - 60, now + 86_400, &["dsip.signaling"], Some(&device.mls_public()));
+        let delegation = dsip_core::envelope::sign(&p, &controller, &controller.kid());
+        let hint = reachability(&controller.did(), &device, &delegation, &endpoints(Some("wss://relay.test/dsip"), None), now, 3600);
+        (controller.did(), json!({"hints": [hint.frame()], "credentials": [hint.credentials.text]}).to_string(), now)
+    }
+
+    fn times(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_node_that_refuses_for_now_is_asked_again() {
+        let (did, body, now) = held_hint();
+        let none = StaticResolver::default();
+        for (status, header) in [("429 Too Many Requests", "retry-after: 1\r\n"), ("503 Service Unavailable", "")] {
+            let (url, asked) = node_saying(vec![(status, header, String::new()), ("200 OK", "", body.clone())]).await;
+            let client = HintsClient::new(vec![url], None).unwrap();
+            let started = std::time::Instant::now();
+            assert!(matches!(client.look_up_patiently(&did, &none, now).await, Lookup::Found(h) if h.subject == did), "{status}");
+            assert_eq!(times(&asked), 2);
+            assert!(started.elapsed() >= Duration::from_secs(1), "no sooner than it said");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_question_each_without_patience_and_what_it_came_to() {
+        let (did, body, now) = held_hint();
+        let none = StaticResolver::default();
+        let (url, asked) = node_saying(vec![("429 Too Many Requests", "", String::new()), ("200 OK", "", body)]).await;
+        let client = HintsClient::new(vec![url], None).unwrap();
+        assert!(matches!(client.look_up(&did, &none, now).await, Lookup::Unavailable));
+        assert_eq!(times(&asked), 1);
+        assert!(client.lookup(&did, &none, now).await.is_some(), "as ever, one question");
+        assert_eq!(times(&asked), 2);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_holds_nothing_is_not_asked_again() {
+        let (did, _, now) = held_hint();
+        let none = StaticResolver::default();
+        let empty = json!({"hints": [], "credentials": []}).to_string();
+        let (url, asked) = node_saying(vec![("200 OK", "", empty.clone())]).await;
+        assert!(matches!(HintsClient::new(vec![url], None).unwrap().look_up_patiently(&did, &none, now).await, Lookup::NoRecord));
+        assert_eq!(times(&asked), 1);
+        // one that asks for longer than there is, or is no hints node, is not asked again either; and what it holds is unknown
+        for (status, header) in [("429 Too Many Requests", "retry-after: 60\r\n"), ("503 Service Unavailable", "retry-after: Wed, 21 Oct 2099 07:28:00 GMT\r\n"), ("404 Not Found", "")] {
+            let (holds_none, _) = node_saying(vec![("200 OK", "", empty.clone())]).await;
+            let (url, asked) = node_saying(vec![(status, header, String::new())]).await;
+            let client = HintsClient::new(vec![holds_none, url], None).unwrap();
+            let started = std::time::Instant::now();
+            assert!(matches!(client.look_up_patiently(&did, &none, now).await, Lookup::Unavailable), "{status}");
+            assert_eq!(times(&asked), 1, "{status}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{status}: nothing to wait for");
+        }
+    }
+
+    #[tokio::test]
+    async fn looking_again_ends() {
+        let (did, _, now) = held_hint();
+        // nothing listens at this address
+        let gone = format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+        let started = std::time::Instant::now();
+        assert!(matches!(HintsClient::new(vec![gone], None).unwrap().look_up_patiently(&did, &StaticResolver::default(), now).await, Lookup::Unavailable));
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(1) && took <= Duration::from_secs(HintsClient::LOOK_AGAIN_S + 1), "{took:?}");
+        assert!(matches!(HintsClient::new(vec![], None).unwrap().look_up(&did, &StaticResolver::default(), now).await, Lookup::Unavailable));
     }
 
     /// M§4.2's selection, as dsip-messaging makes it, reduced to what this test needs (the crate is not a dependency).

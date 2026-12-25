@@ -32,6 +32,10 @@ pub struct Fork {
     pub ca: Option<PathBuf>,
     /// Whether the leg's invite presents the signed grants held (§19.4).
     pub grant_claims: dsip_transport::GrantClaims,
+    /// Key records to hold: the recorder's, for the leg to be sealed to it (§10.4).
+    pub key_records: Vec<String>,
+    /// Open the leg in clear when the recorder's key is not among them (§10.4; 2.0, spec-gap 257).
+    pub clear_without_key: bool,
     /// The declared recorder identity.
     pub recorder: String,
     /// The recorded session.
@@ -74,6 +78,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     agent.set_grant_claims(f.grant_claims);
+    agent.hold_key_records(&f.key_records);
     let backend = dsip_media::Backend::parse(&f.backend)?;
     let participants = json!([{"identity": f.me, "role": "self"}, {"identity": f.peer, "role": "peer"}]);
     let mut legs: HashMap<String, Leg> = HashMap::new();
@@ -86,6 +91,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
         let invite = Invite {
             sdp: Some(leg.create_offer().await?),
             patch: InvitePatch { direction: Some("sendonly".into()), recording_session: Some(rs), ..Default::default() },
+            clear_without_key: f.clear_without_key,
             ..Default::default()
         };
         let sid = agent.place_call_with(&f.recorder, invite).await?;

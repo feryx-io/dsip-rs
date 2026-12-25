@@ -20,6 +20,12 @@ pub enum Error {
     /// (§10.3; 2.0, spec-gap 247).
     #[error("payload-float: {0} holds a number that is not an integer from -(2^53-1) to 2^53-1")]
     NumberRange(&'static str),
+    /// The key agreement key of this DID, whom an invite is for, was not found, and the invite does not say that the user
+    /// chose to send it in clear ([`crate::Invite::clear_without_key`]). Nothing was signed or sent.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    #[error("the key of {0} was not found, so what is sent to it cannot be sealed; nothing was sent")]
+    KeyNotFound(String),
     /// A payload could not be serialized.
     #[error("serializing payload: {0}")]
     Json(#[from] serde_json::Error),

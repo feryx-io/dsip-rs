@@ -6,8 +6,7 @@
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::sign;
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
-use dsip_session::LocalEvent;
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, IdentityKeys, Invite};
 use proptest::prelude::*;
 
 const NOW: i64 = 1_790_000_000;
@@ -33,7 +32,7 @@ fn invite_frame() -> (String, String) {
     let mut alice = core(1, "Alice");
     let bob = keys(2, "Bob").identity;
     let sid = alice.new_id(NOW);
-    let out = alice.local(LocalEvent::PlaceCall { session: sid, to: bob.clone() }, NOW).unwrap();
+    let out = alice.command(Command::PlaceCall { session: sid, to: bob.clone(), invite: Invite { clear_without_key: true, ..Default::default() } }, NOW).unwrap();
     let frame = out
         .into_iter()
         .find_map(|e| match e {

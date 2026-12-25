@@ -224,6 +224,9 @@ enum Cmd {
     AdoptKeyAgreement { key: Box<KeyAgreement>, reply: oneshot::Sender<Result<Adopted>> },
     AdoptDelegation { delegation: Box<dsip_core::envelope::Envelope>, reply: oneshot::Sender<Result<()>> },
     HoldKeyAgreement(serde_json::Value),
+    /// Whether the key of this DID is to be looked up: it is neither held nor known to be none (§10.4).
+    KeyWanted { did: String, reply: oneshot::Sender<bool> },
+    HoldCallee(dsip_transport::callee::Callee),
     HoldKeyRecords(Vec<String>),
     Revoke { identity: String, reply: oneshot::Sender<Result<usize>> },
     Granted { reply: oneshot::Sender<Vec<String>> },
@@ -271,6 +274,8 @@ pub struct Phone {
     line: Line,
     relay_url: String,
     hints: Option<dsip_transport::hints::HintsClient>,
+    /// Fetches a callee's DID document.
+    documents: Arc<dyn dsip_transport::DidResolver>,
     incoming: Mutex<mpsc::UnboundedReceiver<IncomingCall>>,
     issued: Mutex<mpsc::UnboundedReceiver<IssuedGrant>>,
     ended: Mutex<mpsc::UnboundedReceiver<ShareEnded>>,
@@ -320,7 +325,8 @@ impl Phone {
         self.delegation.clone()
     }
 
-    /// Call `to` (an identity, ringing every device it has bound, or one device).
+    /// Call `to` (an identity, ringing every device it has bound, or one device). When its key is not held and cannot be
+    /// found, nothing is sent: [`Error::KeyNotFound`], for the application to ask its user ([`Phone::call_in_clear`]).
     pub async fn call(&self, to: &str) -> Result<Call> {
         self.call_with(to, Invite::default()).await
     }
@@ -332,13 +338,35 @@ impl Phone {
         self.call_with(to, Invite { patch, ..Default::default() }).await
     }
 
+    /// Call `to`, with video when `video` is set and the phone's media has it, although its key was not found: after
+    /// [`Error::KeyNotFound`], when the user was told that the operators of the relays on the way can read its
+    /// invite and chose to call anyway. The choice is for this one call; the application asks again the next time, and
+    /// never chooses for its user. The key is looked up once more, and a call whose key is found is sealed.
+    /// [`Call::bodies_sealed`] says which it is.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    pub async fn call_in_clear(&self, to: &str, video: bool) -> Result<Call> {
+        let patch = dsip_endpoint::InvitePatch { video: video.then_some(self.video), ..Default::default() };
+        self.call_with(to, Invite { patch, clear_without_key: true, ..Default::default() }).await
+    }
+
     /// Call `to` with what the host adds to the invite (claims, the PSTN number asked of a gateway).
     ///
     /// With [`PhoneBuilder::hints`], a callee that has no DID document (a `did:dsip`) is looked up on the hints tier
     /// first (§8.1: discovery before the invite; a hint is used only for an identity with no document, rule 6): when
-    /// its hint names another relay, the call goes through that relay ([`Call::via`]).
+    /// its hint names another relay, the call goes through that relay ([`Call::via`]). A callee whose key is not held is
+    /// looked for longer: the nodes that cannot answer now are asked again for a few seconds, and the DID document of one
+    /// that has a document is fetched. [`Error::KeyNotFound`] when that brought no key, unless
+    /// [`Invite::clear_without_key`] says that the user chose so for this call.
     pub async fn call_with(&self, to: &str, invite: Invite) -> Result<Call> {
-        let via = self.relay_for(to).await;
+        // Impl: a user who chose clear has waited for the hints nodes already; each is asked once more, and no longer
+        let (wanted, asked) = oneshot::channel();
+        if !self.line.send(Cmd::KeyWanted { did: to.into(), reply: wanted }) {
+            return Err(Error::Closed);
+        }
+        let wanted = asked.await.map_err(|_| Error::Closed)?
+            && !(invite.clear_without_key && to.starts_with(dsip_core::did::DID_DSIP));
+        let via = self.relay_for(to, wanted).await;
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::Place { to: to.into(), invite, via, reply }) {
             return Err(Error::Closed);
@@ -346,19 +374,12 @@ impl Phone {
         answer.await.map_err(|_| Error::Closed)?
     }
 
-    /// The relay a callee's hint names, when it is not ours (§8.1).
-    async fn relay_for(&self, to: &str) -> Option<String> {
-        let hints = self.hints.as_ref()?;
-        if !to.starts_with(dsip_core::did::DID_DSIP) {
-            return None; // §8.1 rule 6: an identity with a document is reached as its document says, never by a hint
-        }
-        let hint = hints.lookup(to, &dsip_core::did::StaticResolver::default(), dsip_transport::now_s()).await?;
-        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
-        // are taken from; what we seal to `to` goes to that key (§7.3, spec-gap 179), else to its record's `#ka`
-        self.line.send(Cmd::HoldKeyRecords(hint.keys.clone()));
-        if let Some(ka) = hint.key_agreement.clone() {
-            self.line.send(Cmd::HoldKeyAgreement(ka));
-        }
+    /// Look `to` up ([`dsip_transport::callee::look_up`]) and hold what was found: what we seal to it goes to that key
+    /// (§7.3, spec-gap 179). The relay its hint names, when it is not ours (§8.1). `key_wanted`: its key is not held.
+    async fn relay_for(&self, to: &str, key_wanted: bool) -> Option<String> {
+        let found = dsip_transport::callee::look_up(to, key_wanted, self.hints.as_ref(), &*self.documents).await;
+        self.line.send(Cmd::HoldCallee(found.clone()));
+        let hint = found.hint?;
         let relay = dsip_transport::hints::relay_of(&hint)?;
         tracing::info!("hint for {to}: relay {relay}, seq {}, signed by {} (a hint, not authority, §8.1)", hint.seq, hint.signer);
         (relay != self.relay_url).then_some(relay)
@@ -376,7 +397,7 @@ impl Phone {
     /// grants held from it (P§6), and renews before the subscription lapses. A refusal is tried again later.
     /// Spec: §9.3, P§6.
     pub async fn watch(&self, identity: &str) {
-        let via = self.relay_for(identity).await;
+        let via = self.relay_for(identity, false).await;
         self.line.send(Cmd::Watch { target: identity.into(), via });
     }
 
@@ -906,6 +927,7 @@ impl PhoneBuilder {
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();
         let key_records = agent.key_records();
+        let documents = agent.did_resolver();
         let (cmds, cmds_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let (issued_tx, issued) = mpsc::unbounded_channel();
@@ -917,7 +939,7 @@ impl PhoneBuilder {
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
         let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn, self.added)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
+        Ok(Phone { line, relay_url: home, hints: self.hints, documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }
@@ -932,6 +954,7 @@ pub struct Call {
     video: Arc<std::sync::atomic::AtomicBool>,
     camera: Arc<std::sync::atomic::AtomicBool>,
     added: watch::Receiver<Vec<OfferedMedia>>,
+    bodies: watch::Receiver<Option<bool>>,
     asked: Arc<std::sync::atomic::AtomicU8>,
     pq: Arc<std::sync::atomic::AtomicBool>,
     security: Arc<std::sync::Mutex<Option<MediaSecurity>>>,
@@ -1022,6 +1045,18 @@ impl Call {
     /// may carry video ([`Call::video`]) that this side only receives (native media only).
     pub fn sends_video(&self) -> bool {
         self.camera.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether what is sent for this call, placed or taken, is sealed, now and as that changes: `None` until the first
+    /// message that carries something sealable has gone or come, and `Some(false)` from the first one that did so in
+    /// clear to the end of the call. While it is `Some(false)` the application shows its user, for as long as the call
+    /// lasts, that the operators of the relays on the way can read what went in clear: the invite, with the caller's name, the
+    /// numbers it presents, its network addresses and the media it offers. What follows it is sealed to the devices whose
+    /// keys came with their messages, and the call's sound and video are encrypted all the same.
+    ///
+    /// Spec: §10.4 "Who seals" (2.0, spec-gap 257), B§7.
+    pub fn bodies_sealed(&self) -> watch::Receiver<Option<bool>> {
+        self.bodies.clone()
     }
 
     /// The media the far end asks to add to this call (its `update`, §12.8), now and as that changes: empty while it

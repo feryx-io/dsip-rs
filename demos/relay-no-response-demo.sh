@@ -35,7 +35,7 @@ $B/dsip answer --identity "$DIR/bob" --relay $U --ca "$CA" --auto silent --scrip
 BOB_PID=$!
 wait_for "$DIR/relay.log" "bound device" 20
 T0=$(date +%s)
-$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --t-establish 60 --script "sleep 50; quit" >"$DIR/alice1.log" 2>&1 &
+$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$DIR/bob") --t-establish 60 --script "sleep 50; quit" >"$DIR/alice1.log" 2>&1 &
 A1=$!
 wait_for "$DIR/alice1.log" "ended reason=transport.no-response" 45
 took=$(( $(date +%s) - T0 ))
@@ -49,7 +49,7 @@ kill $BOB_PID $A1 2>/dev/null || true; wait $BOB_PID $A1 2>/dev/null || true
 echo "=== a device that rings is not cut off when the invite expires"
 $B/dsip answer --identity "$DIR/bob" --relay $U --ca "$CA" --auto none --script "sleep 50; quit" >"$DIR/bob2.log" 2>&1 &
 sleep 2
-$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --t-establish 60 --script "sleep 42; hangup; sleep 1; quit" >"$DIR/alice2.log" 2>&1 &
+$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$DIR/bob") --t-establish 60 --script "sleep 42; hangup; sleep 1; quit" >"$DIR/alice2.log" 2>&1 &
 A=$!
 wait_for "$DIR/alice2.log" "progress" 15
 sleep 38

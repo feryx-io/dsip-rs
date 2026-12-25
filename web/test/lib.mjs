@@ -195,6 +195,7 @@ export async function person(browser, name, url = URL) {
   await page.fill('#welcome-name', name);
   await page.click('#welcome-continue');
   await ready(page);
+  await published(page);
   const did = await page.evaluate(() => window.dsip.identity());
   return { ctx, page, did, name };
 }
@@ -298,6 +299,12 @@ export async function clickDiag(page, selector, keyTarget) {
 export async function ready(page) {
   await page.waitForSelector('#view-contacts:not(.hidden)');
   await page.waitForFunction(() => window.dsip && window.dsip.relay(), null, { timeout: 15000 });
+}
+
+/** Where the page publishes a reachability hint, a node has taken it: who calls this person finds their key (§10.4). */
+export async function published(page) {
+  if (!(await page.evaluate(() => /published on the nodes/.test(window.dsip.network())))) return;
+  await page.waitForFunction(() => /hint published → .*accepted/.test(document.getElementById('log').textContent), null, { timeout: 15000 });
 }
 
 export const until = (page, fn, arg = null, timeout = 20000) => page.waitForFunction(fn, arg, { timeout });

@@ -8,7 +8,7 @@
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, IdentityKeys, Invite};
 use dsip_session::LocalEvent;
 
 const NOW: i64 = 1_790_000_000;
@@ -150,7 +150,7 @@ fn a_revocation_presented_with_an_invite_ends_the_link_it_covers_and_is_kept() {
     assert!(kept.presented_revocations(NOW + 1 + dsip_core::delegation::DELEGATION_MAX_LIFETIME_S).is_empty(), "not past D-Delegation");
 
     let sid = kept.new_id(NOW + 2);
-    let out = kept.local(LocalEvent::PlaceCall { session: sid, to: bob.keys().identity.clone() }, NOW + 2).unwrap();
+    let out = kept.command(Command::PlaceCall { session: sid, to: bob.keys().identity.clone(), invite: Invite { clear_without_key: true, ..Default::default() } }, NOW + 2).unwrap();
     let invite = out.into_iter().find_map(|e| match e { CoreEvent::Send { frame, msg_type, .. } if msg_type == "invite" => Some(frame), _ => None }).expect("an invite");
     let header = dsip_core::envelope::ProtectedHeader::parse(&dsip_core::b64::decode(&Envelope::from_frame(&invite).unwrap().protected).unwrap()).unwrap();
     assert_eq!(header.revocation_envelopes(), vec![revocation.clone()], "the invite presents the identity's revocation");

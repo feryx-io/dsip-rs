@@ -88,7 +88,7 @@ async fn a_call_through_an_embedded_relay() {
     let mut bob = Device::bind(&relay, keys(2, "Bob"), AnswerPolicy::Accept).await;
 
     let to = bob.core.keys().identity.clone();
-    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite::default(), now_s()).unwrap();
+    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     alice.act(out).await;
     bob.until(&sid, SessionState::Active).await;
     alice.until(&sid, SessionState::Active).await;
@@ -121,7 +121,7 @@ async fn a_revocation_ends_only_its_subjects_own_binding() {
 
     mallory.conn.send(&revocation(3, &bobs_device)).await.unwrap();
     let to = bob.core.keys().identity.clone();
-    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite::default(), now_s()).unwrap();
+    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     alice.act(out).await;
     bob.until(&sid, SessionState::Active).await;
     alice.until(&sid, SessionState::Active).await;

@@ -8,11 +8,12 @@ B=target/debug; D=${DEMO_DIR:-/tmp/dsip-private-relay-demo}; rm -rf "$D"; mkdir 
 R=wss://127.0.0.1:8447/dsip
 for n in alice bob carol; do $B/dsip identity init --dir "$D/$n" --name "$n" >/dev/null; done
 did() { python3 -c "import json;print(json.load(open('$D/$1/identity.json'))['identity'])"; }
+for n in alice bob carol; do $B/dsip identity records --dir "$D/$n"; done >"$D/keys"   # a call is sealed to its callee's key (§10.4)
 ALICE=$(did alice); BOB=$(did bob); CAROL=$(did carol)
 $B/dsip-relay --listen 127.0.0.1:8447 --state "$D/relay" --serve "$BOB" >"$D/relay.log" 2>&1 & RELAY=$!
 trap 'kill $RELAY 2>/dev/null || true' EXIT; sleep 1.5; CA="$D/relay/cert.pem"
 call() { # from to log
-  $B/dsip call --identity "$D/$1" --relay $R --ca "$CA" --to "$2" --t-establish 4 --script "sleep 5; quit" >"$D/$3" 2>&1 || true
+  $B/dsip call --identity "$D/$1" --relay $R --ca "$CA" --to "$2" --key-record "$D/keys" --t-establish 4 --script "sleep 5; quit" >"$D/$3" 2>&1 || true
 }
 expect() { # log pattern what
   if grep -qE "$2" "$D/$1"; then echo "  ok: $3"; else echo "FAIL: $3"; echo "--- $1"; tail -20 "$D/$1"; exit 1; fi

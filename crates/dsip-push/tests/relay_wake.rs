@@ -206,7 +206,7 @@ async fn a_sleeping_phone_is_woken_for_a_call_and_receives_it_when_it_binds() {
 
     let mut alice_conn = bind(&w.relay, &alice).await;
     let (mut a_core, mut a_calls) = core(alice.clone());
-    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite::default(), now_s()).unwrap();
+    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     act(&mut alice_conn, out).await;
 
     let p = pushes(&w.recorder, 1).await;
@@ -232,7 +232,7 @@ async fn a_call_cancelled_before_the_phone_binds_ends_on_its_screen() {
 
     let mut alice_conn = bind(&w.relay, &alice).await;
     let (mut a_core, mut a_calls) = core(alice);
-    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite::default(), now_s()).unwrap();
+    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     act(&mut alice_conn, out).await;
     pushes(&w.recorder, 1).await;
     let out = a_calls.command(&mut a_core, CallCommand::Cancel { session: sid.clone() }, now_s()).unwrap();
@@ -255,7 +255,7 @@ async fn a_dead_token_ends_the_registration() {
 
     let mut alice_conn = bind(&w.relay, &alice).await;
     let (mut a_core, mut a_calls) = core(alice);
-    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite::default(), now_s()).unwrap();
+    let (sid, out) = a_calls.place(&mut a_core, &bob.identity, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     act(&mut alice_conn, out).await;
     // the gateway answers wake.registration-ended and the relay forgets the registration: the cancel wakes nothing
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -282,7 +282,7 @@ fn granted(bob: &IdentityKeys, to: &str) -> Envelope {
 /// as a caller would that holds them.
 async fn call(conn: &mut Connection, from: &IdentityKeys, to: &str, grants: &[Envelope]) -> String {
     let (mut c, mut calls) = core(from.clone());
-    let (sid, out) = calls.place(&mut c, to, Invite::default(), now_s()).unwrap();
+    let (sid, out) = calls.place(&mut c, to, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     let frame = out.into_iter().find_map(|o| match o { CallOut::Core(CoreEvent::Send { frame, .. }) => Some(frame), _ => None }).expect("an invite");
     let mut p = payload(&frame);
     if !grants.is_empty() {

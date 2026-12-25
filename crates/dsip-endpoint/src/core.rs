@@ -36,6 +36,7 @@ use dsip_session::event::SendMsg;
 use dsip_session::{DropReason, Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig, SessionState};
 
 use crate::error::{Error, Result};
+use crate::sealing::RecipientKey;
 use crate::verify::{verify_frame_with, SeenIds};
 
 /// Interactive Media Profile identifier. Spec: §17.
@@ -369,6 +370,18 @@ pub enum CoreEvent {
         #[cfg_attr(feature = "ts", tsify(type = "string | null"))]
         pq_answer: Option<String>,
     },
+    /// Whether the bodies of `session` are sealed: said with the first message of the session that carries a sealable
+    /// field, sent or received, and again when one goes or comes in clear after that. `false` stays `false` for the
+    /// session ([`Core::bodies_sealed`]). A host shows its user, for as long as the session lasts, that its bodies are
+    /// not sealed: the relays on the way read them.
+    ///
+    /// Spec: §10.4 "Who seals" (2.0, spec-gap 257).
+    Bodies {
+        /// The session.
+        session: String,
+        /// Whether they are.
+        sealed: bool,
+    },
     /// Fetch the DID document of `did` (a `did:web`) and pass the outcome to [`Core::resolved`]. Emitted only with
     /// [`CoreConfig::resolve_on_demand`]; the frame that needs it is held meanwhile.
     Resolve {
@@ -428,6 +441,14 @@ pub struct Invite {
     /// Changes to this invite's offer.
     #[cfg_attr(feature = "ts", tsify(optional))]
     pub patch: InvitePatch,
+    /// The user, told that the relays on the way will read what is otherwise sealed, chose to place this call although
+    /// the callee's key agreement key was not found. It counts for this one attempt and is not kept; when a key is held,
+    /// it changes nothing. Never set by a program for its user: an application asks each time, and one with no user
+    /// present sets it from its operator's configuration.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    #[cfg_attr(feature = "ts", tsify(optional))]
+    pub clear_without_key: bool,
 }
 
 /// Changes to one invite's offer.
@@ -546,6 +567,12 @@ pub struct Core {
     offers: HashMap<String, Value>,
     /// The keys in `offers` of each session, its invite's first: they go with it.
     session_offers: HashMap<String, Vec<String>>,
+    /// What was chosen for, and is known of, the bodies of each session (§10.4).
+    bodies: crate::sealing::Sessions,
+    /// What the message just built made of its session's status, said after it ([`CoreEvent::Bodies`]).
+    bodies_changed: Option<bool>,
+    /// The invite being placed may go in clear ([`Invite::clear_without_key`]).
+    pending_clear: bool,
     /// Signed grants held, by id, compact (§19.4; presented as credentials, M§14.2).
     grant_frames: std::collections::BTreeMap<String, String>,
     /// Ids of the `subscribe`s we signed, newest last (bounded): a `reject` or `error` naming one in `session` answers
@@ -688,6 +715,9 @@ impl Core {
             offers: HashMap::new(),
             session_offers: HashMap::new(),
             grant_frames: Default::default(),
+            bodies: Default::default(),
+            bodies_changed: None,
+            pending_clear: false,
             subscriptions: Default::default(),
             peer_delegations: BTreeMap::new(),
             peers: HashMap::new(),
@@ -786,17 +816,46 @@ impl Core {
             .frame())
     }
 
-    /// The X-Wing key agreement key of `did` at `now`: its resolved document's `keyAgreement`, else its current held
-    /// key agreement delegation, else for a `did:dsip` the `#ka` key of its key record, when held.
+    /// The X-Wing key agreement key of `did`, when it is held ([`Core::recipient_key`]).
+    fn key_agreement_of(&self, did: &str, now: i64) -> Option<Vec<u8>> {
+        match self.recipient_key(did, now) {
+            RecipientKey::Held(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Whether an invite to `to` could be placed at `now`: [`Error::KeyNotFound`] when `to`'s key was not found and
+    /// `invite` does not say that the user chose clear for this call. [`crate::Calls::place`] and [`Core::command`] ask
+    /// it themselves; a host asks before work of its own, such as connecting to the callee's relay.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    pub fn may_place(&self, to: &str, invite: &Invite, now: i64) -> Result<()> {
+        crate::sealing::decide(self.recipient_key(to, now), to, invite.clear_without_key).map(|_| ())
+    }
+
+    /// Whether the bodies of `session` are sealed, as [`CoreEvent::Bodies`] says it: `None` for a session that is over,
+    /// is not known, or has carried nothing sealable yet.
+    ///
+    /// Spec: §10.4 "Who seals" (2.0, spec-gap 257).
+    pub fn bodies_sealed(&self, session: &str) -> Option<bool> {
+        self.bodies.sealed(session)
+    }
+
+    /// What is known at `now` of the X-Wing key agreement key of `did`: held (its resolved document's `keyAgreement`, else
+    /// its current held key agreement delegation, else for a `did:dsip` the `#ka` key of its key record), or that there is
+    /// none, or neither: it was not found, and a host looks it up ([`Core::hold_key_records`],
+    /// [`Core::hold_key_agreement`], [`Core::resolved`] take what it finds).
     ///
     /// Spec: §10.4 rule 3, §7.3 (spec-gap 179), §7.2, §8.1 — never hint data: a delegation is the subject's own
-    /// credential, and a key record hashes to its DID.
-    fn key_agreement_of(&self, did: &str, now: i64) -> Option<Vec<u8>> {
-        let document = dsip_core::did::Resolver::resolve(&self.resolver, did)
-            .and_then(|d| d.xwing_key_agreement())
-            .map(|k| dsip_core::did::jwk_ka(&k));
+    /// credential, and a key record hashes to its DID. §10.4 "A key that was not found" (2.0, spec-gap 257).
+    pub fn recipient_key(&self, did: &str, now: i64) -> RecipientKey {
+        let held = dsip_core::did::Resolver::resolve(&self.resolver, did);
+        let document = held.as_ref().and_then(|d| d.xwing_key_agreement()).map(|k| dsip_core::did::jwk_ka(&k));
         let ctx = dsip_core::envelope::Context::new(now, &self.resolver);
-        dsip_schema::key_agreement::recipient_key(did, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k)
+        match dsip_schema::key_agreement::recipient_key(did, document.as_ref(), &self.key_agreements, &ctx) {
+            Some((_, k)) => RecipientKey::Held(k),
+            None => RecipientKey::absent(did, held.is_some()),
+        }
     }
 
     /// The key records this endpoint presents with what it signs: its device's. Its identity's rides in the
@@ -952,6 +1011,7 @@ impl Core {
             }
             live
         });
+        self.bodies.retain(|session| ep.session(session).is_some_and(|s| s.state != SessionState::Ended));
     }
 
     /// Hold key records (§7.2), unpadded base64url, as a hint's credential bundle carries them (DHT Hints Profile
@@ -1668,11 +1728,18 @@ impl Core {
         if !given {
             return Err(Error::NumberRange("what the host gave"));
         }
+        // §10.4 (2.0, spec-gap 257): before anything moves, so that nothing is signed and no session opens
+        match &cmd {
+            Command::PlaceCall { to, invite, .. } => self.may_place(to, invite, now)?,
+            Command::Engine(LocalEvent::PlaceCall { to, .. }) => self.may_place(to, &Invite::default(), now)?,
+            _ => {}
+        }
         let mut out = self.tick(now)?;
         let ev = match cmd {
             Command::PlaceCall { session, to, invite } => {
                 self.pending_sdp = invite.sdp;
                 self.pending_claims = invite.claims;
+                self.pending_clear = invite.clear_without_key;
                 self.invite_patch = (!invite.patch.is_empty()).then_some(invite.patch);
                 LocalEvent::PlaceCall { session, to }
             }
@@ -1702,6 +1769,7 @@ impl Core {
         let handled = self.handle(em, now);
         self.pending_sdp = None;
         self.pending_claims.clear();
+        self.pending_clear = false;
         self.invite_patch = None;
         self.pending_info_data = None;
         self.issued_before.clear();
@@ -2318,6 +2386,13 @@ impl Core {
                 _ => false,
             })
         });
+        // §10.4 (2.0, spec-gap 257): how the message's bodies came, said before the message itself
+        let live = self.ep.session(msg.session_id()).is_some_and(|s| s.state != SessionState::Ended);
+        if let Some(sealed) = crate::sealing::arrived_sealed(&p, &inbound.sealed).filter(|_| live && !refused) {
+            if let Some(sealed) = self.bodies.note(msg.session_id(), sealed) {
+                out.push(CoreEvent::Bodies { session: msg.session_id().to_string(), sealed });
+            }
+        }
         out.push(CoreEvent::Received { message: msg.clone(), identity: identity.to_string(), display_name, payload: p, refused });
         if let Some(em) = em {
             if msg.msg_type == "grant" && self.ep.contacts.grants_held.contains_key(&msg.id) {
@@ -2415,6 +2490,9 @@ impl Core {
                         session: m.session.clone().or_else(|| m.id.clone()).unwrap_or_default(),
                         to: m.to.clone(),
                     });
+                    if let Some(sealed) = std::mem::take(&mut self.bodies_changed) {
+                        out.push(CoreEvent::Bodies { session: m.session.clone().or_else(|| m.id.clone()).unwrap_or_default(), sealed });
+                    }
                     out.append(&mut self.media_keys); // B§7.1: said with the answer that settles them
                 }
                 Emission::Revoke(ids) => {
@@ -2647,8 +2725,31 @@ impl Core {
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
         // §10.4 (spec-gap 218): every sealable field is sealed to the DID in `to` whenever its key agreement key
-        // resolves (a document's, a delegation's, or a held key record's); in clear only when none resolves
-        let seal_to = p["to"].as_str().and_then(|to| self.key_agreement_of(to, now));
+        // resolves (a document's, a delegation's, or a held key record's); in clear only when there is none, or when it
+        // was not found and the user chose so for this attempt (2.0, spec-gap 257)
+        let mut seal_to = None;
+        if crate::sealing::has_sealable(&p) {
+            if std::mem::take(&mut self.pending_clear) && m.msg_type == "invite" {
+                self.bodies.choose_clear(&session, &m.to);
+            }
+            let clear = self.bodies.clear_chosen(&session, &m.to);
+            seal_to = match crate::sealing::decide(self.recipient_key(&m.to, now), &m.to, clear) {
+                Ok(k) => k,
+                // Impl: the end of a session is told whatever is known of the peer; only what its `detail` says is left out
+                Err(_) if matches!(m.msg_type.as_str(), "reject" | "cancel" | "bye") => {
+                    if let Some(o) = p.as_object_mut() {
+                        o.remove("detail");
+                    }
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            // what ends a session says nothing more about it
+            let live = self.ep.session(&session).is_some_and(|s| s.state != SessionState::Ended);
+            if live && crate::sealing::has_sealable(&p) {
+                self.bodies_changed = self.bodies.note(&session, seal_to.is_some());
+            }
+        }
         if matches!(m.msg_type.as_str(), "invite" | "update" | "answer") {
             self.pq_media(&mut p, &m.msg_type, &session, m.in_reply_to.as_deref(), seal_to.is_some());
         }

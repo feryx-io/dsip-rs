@@ -40,7 +40,7 @@ echo "    ok: $(q $RS/status "d['scope'], d['queues']['budget_bytes']") (scope, 
 echo "=== a call: answered while it lasts, ended by bye after"
 $B/dsip answer --identity "$DIR/bob" --relay $U --ca "$CA" --auto accept --script "sleep 8; quit" >"$DIR/bob.log" 2>&1 &
 P=$!; sleep 1.5
-$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --script "sleep 4; hangup; sleep 1; quit" >"$DIR/alice.log" 2>&1 &
+$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$DIR/bob") --script "sleep 4; hangup; sleep 1; quit" >"$DIR/alice.log" 2>&1 &
 A=$!
 for _ in $(seq 40); do [ "$(q $RS/status "d['sessions']['answered']")" = 1 ] && break; sleep 0.2; done
 during=$(q "$RS/status?detail=1" "d['sessions']['answered'], d['sessions']['list'][0]['state'], d['sessions']['list'][0]['to'] == '$BOB', d['connections']['devices_bound']")
@@ -52,7 +52,7 @@ after=$(q $RS/status "d['sessions']['answered'], d['sessions']['started_total'],
 echo "    ok: after: started 1, answered 1, ended by bye 1"
 
 echo "=== a refusal is counted with its reason"
-$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$NOBODY" --script "sleep 2; quit" >"$DIR/alice2.log" 2>&1 || true
+$B/dsip call --identity "$DIR/alice" --relay $U --ca "$CA" --to "$NOBODY" --key-record <($B/dsip identity records --dir "$DIR/nobody") --script "sleep 2; quit" >"$DIR/alice2.log" 2>&1 || true
 refused=$(q $RS/status "sum(r['count'] for r in d['totals']['refused'] if r['reason'] == 'transport.unknown-recipient')")
 [ "$refused" -ge 1 ] || fail "no transport.unknown-recipient counted"
 curl -sf "http://$RS/metrics" >"$DIR/relay.metrics"

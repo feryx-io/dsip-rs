@@ -16,6 +16,9 @@
 //! # }
 //! ```
 //!
+//! A device knows the key records of the identities its network made, as one that looked them up does, so
+//! [`Device::call`] seals (§10.4); a test of a callee whose key is not known calls [`Agent::place`] itself.
+//!
 //! Identities are `did:dsip`, with fresh keys in a directory the [`Network`] removes when dropped. Time is the wall
 //! clock: a test that waits on a protocol timer waits for it, so tests shorten timers through [`AgentConfig`].
 //!
@@ -61,7 +64,11 @@ pub struct Network {
     dir: PathBuf,
     names: AtomicU64,
     url: String,
+    records: Records,
 }
+
+/// The key records of the identities a network made.
+type Records = Arc<std::sync::Mutex<Vec<String>>>;
 
 impl Network {
     /// An open relay with the binary's defaults. Call within a Tokio runtime: the relay's clock runs on it.
@@ -87,7 +94,7 @@ impl Network {
         });
         let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
         let clock = relay.spawn_clock();
-        Network { relay, clock, dir, names: AtomicU64::new(0), url }
+        Network { relay, clock, dir, names: AtomicU64::new(0), url, records: Records::default() }
     }
 
     /// A relay that wakes its devices through `gateway` (W§5).
@@ -125,7 +132,15 @@ impl Network {
 
     /// A new identity with one device, named `name` (its display name claim).
     pub fn identity(&self, name: &str) -> Identity {
-        Identity::init(&self.slot(name), name, None, None).expect("identity")
+        let id = Identity::init(&self.slot(name), name, None, None).expect("identity");
+        self.records.lock().expect("records").extend(id.key_records());
+        id
+    }
+
+    /// The key records of the identities made here so far, for a caller to hold: [`Device::call`] does so itself; a phone
+    /// (`dsip-phone`), or a device of another network, is given them, as if it had looked them up (§10.4).
+    pub fn key_records(&self) -> Vec<String> {
+        self.records.lock().expect("records").clone()
     }
 
     /// Another device of `of`'s identity, with its own device key and delegation (§7.4).
@@ -156,7 +171,7 @@ impl Network {
     pub async fn connect(&self, id: Identity, cfg: AgentConfig) -> Device {
         let name = id.meta.display_name.clone();
         let agent = Agent::connect(id, cfg, StaticResolver::default()).await.expect("bound");
-        Device { name, agent, backlog: VecDeque::new() }
+        Device { name, agent, backlog: VecDeque::new(), records: self.records.clone() }
     }
 
     /// A new identity named `name`, bound with [`Network::config`].
@@ -218,6 +233,7 @@ pub struct Device {
     /// The agent.
     pub agent: Agent,
     backlog: VecDeque<AgentEvent>,
+    records: Records,
 }
 
 impl Device {
@@ -287,8 +303,11 @@ impl Device {
         .await;
     }
 
-    /// Place a call to `to` through the call glue; returns the session id.
+    /// Place a call to `to` through the call glue, sealed when `to` is an identity of this device's network; returns the
+    /// session id.
     pub async fn call(&mut self, to: &str) -> String {
+        let records = self.records.lock().expect("records").clone();
+        self.agent.hold_key_records(&records);
         self.agent.place(to, Invite::default()).await.unwrap_or_else(|e| panic!("{}: placing a call: {e}", self.name))
     }
 

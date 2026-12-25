@@ -8,8 +8,7 @@ use dsip_core::did::{DidDocument, ResolveError, StaticResolver};
 use dsip_core::envelope::sign;
 use dsip_core::keys::KeyPair;
 use dsip_endpoint::core::{ContactFile, RESOLVE_MAX_DOCUMENTS, RESOLVE_MAX_PENDING, RESOLVE_RETRY_S, RESOLVE_WAIT_S};
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
-use dsip_session::LocalEvent;
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, IdentityKeys, Invite};
 
 const NOW: i64 = 1_790_000_000;
 
@@ -47,7 +46,7 @@ fn invite_at(n: u8, bob: &Core, now: i64) -> (String, DidDocument) {
     resolver.insert(doc.clone());
     let mut alice = Core::new(keys, CoreConfig::default(), resolver, now);
     let sid = alice.new_id(now);
-    let out = alice.local(LocalEvent::PlaceCall { session: sid, to: bob.keys().identity.clone() }, now).unwrap();
+    let out = alice.command(Command::PlaceCall { session: sid, to: bob.keys().identity.clone(), invite: Invite { clear_without_key: true, ..Default::default() } }, now).unwrap();
     let frame = out.into_iter().find_map(|e| match e {
         CoreEvent::Send { frame, msg_type, .. } if msg_type == "invite" => Some(frame),
         _ => None,

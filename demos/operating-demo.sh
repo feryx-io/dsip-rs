@@ -64,7 +64,7 @@ wait_for "$DIR/relay.log" "SIGHUP: certificate reloaded" 10
 echo "  ok: the next handshake gets the renewed certificate"
 [ "$(count "$DIR/relay.log" "bound device .* for identity $BOB")" = 1 ] || fail "2: Bob bound again"
 $B/dsip-relay admin --status $RS bindings | grep >/dev/null "^$BOB$" || fail "2: Bob is no longer bound"
-$B/dsip call --identity "$DIR/alice" --relay $U --ca "$DIR/new.pem" --to "$BOB" --media none --script "sleep 2; quit" >"$DIR/alice.log" 2>&1 || true
+$B/dsip call --identity "$DIR/alice" --relay $U --ca "$DIR/new.pem" --to "$BOB" --key-record <($B/dsip identity records --dir "$DIR/bob") --media none --script "sleep 2; quit" >"$DIR/alice.log" 2>&1 || true
 grep -q "^← invite" "$DIR/bob.log" || fail "2: the call did not reach Bob on his binding"
 echo "  ok: Bob still bound on his first connection; Alice's call (trusting only the new certificate) reached him"
 

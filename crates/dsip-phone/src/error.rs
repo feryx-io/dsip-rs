@@ -22,6 +22,15 @@ pub enum Error {
     /// The relay's answer to a request did not verify.
     #[error(transparent)]
     Wake(#[from] dsip_transport::wake::WakeError),
+    /// The key of this DID was not found, so a call to it cannot be sealed: nothing was sent, and no media was started. The
+    /// application tells its user that the operators of the relays on the way could read what the invite says (the caller's
+    /// name, the numbers it presents, its network addresses, the media offered; sound and video stay encrypted, and what
+    /// follows the invite is sealed), and offers to look again (the same call once more), to call anyway
+    /// ([`crate::Phone::call_in_clear`]) and to give up, which is what happens when the user chooses nothing.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    #[error("the key of {0} was not found, so a call to it cannot be sealed; nothing was sent")]
+    KeyNotFound(String),
     /// The phone has closed.
     #[error("the phone has closed")]
     Closed,

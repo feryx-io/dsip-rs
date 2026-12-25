@@ -40,7 +40,7 @@ call() { # n caller binding [mallory-doc]
   $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --auto reject --media none "${DOCS[@]}" \
     --tn-policy "$D/policy.json" --contacts "$D/contacts.json" --script "sleep 5; quit" >"$D/$n-bob.log" 2>&1 & BP=$!
   for _ in $(seq 50); do grep -q "capabilities" "$D/$n-bob.log" && break; sleep 0.2; done
-  $B/dsip call --identity "$D/$who" --relay $R --ca "$CA" --to "$BOB" --media none "${DOCS[@]}" \
+  $B/dsip call --identity "$D/$who" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --media none "${DOCS[@]}" \
     --tn-binding "$binding" --script "sleep 3; quit" >"$D/$n-$who.log" 2>&1 || true
   wait $BP || true
   grep -E "^← invite|☎|⚠|🔎" "$D/$n-bob.log" | sed 's/^/  /'

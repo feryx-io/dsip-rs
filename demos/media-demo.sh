@@ -21,7 +21,7 @@ $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --auto accept --media t
   --media-backend "$BB" --script "sleep 16; quit" >"$D/bob.log" 2>&1 & P=$!
 sleep 1.5
 echo "════════ alice ($BA) calls bob ($BB) with media (tone 440 Hz), talks 8 s, hangs up"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --media tone:440 --record "$D/alice-heard-bob.ogg" --media-backend "$BA" \
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --media tone:440 --record "$D/alice-heard-bob.ogg" --media-backend "$BA" \
   --script "sleep 8; hangup; sleep 1; quit" | tee "$D/alice.log" | grep -E "^(→|←|  ◆|  ♫|  media|media)"
 wait $P
 echo; echo "──── bob's side:"; grep -E "^(→|←|  ◆|  ♫|  media|media)" "$D/bob.log"

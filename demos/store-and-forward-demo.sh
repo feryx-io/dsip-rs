@@ -17,7 +17,7 @@ echo "════════ 0. bob's phone binds once (so the relay knows bob
 $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --script "sleep 1; quit" | grep -E "capabilities"
 
 echo; echo "════════ 1. alice calls while bob is offline: the invite is queued (no error); 4 s later bob's phone binds and rings"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --t-establish 20 --script "sleep 12; hangup; sleep 1; quit" >"$D/alice.log" 2>&1 & P=$!
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --t-establish 20 --script "sleep 12; hangup; sleep 1; quit" >"$D/alice.log" 2>&1 & P=$!
 sleep 4
 $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --auto none --script "sleep 3; accept; sleep 8; quit" >"$D/bob.log" 2>&1 & P2=$!
 sleep 1.5
@@ -30,4 +30,4 @@ echo "──── bob laptop:"; grep -E "^(→|←|  ◆)" "$D/laptop.log"
 echo "──── relay:"; grep -oE "(queued|deliver stored|dequeued|invite .* → leg|per-leg cancel|attempt).*" "$D/relay.log" | cut -c1-110
 
 echo; echo "════════ 2. alice calls; nobody binds: the queued invite expires with the invite (30 s) — alice's T-Establish fires first"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --t-establish 5 --script "sleep 7; quit" | grep -E "^(→|←|  ◆|  ⏱)"
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --t-establish 5 --script "sleep 7; quit" | grep -E "^(→|←|  ◆|  ⏱)"

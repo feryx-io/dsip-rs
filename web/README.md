@@ -141,6 +141,12 @@ and WebCrypto, and refuses wasm from `file://`.
 The app is static files: any origin can serve it, and Settings → Network points it at any relay. Only the relay must
 be reachable by both ends. Hosting is the runbook below.
 
+**A call whose key was not found.** A call's invite is sealed to the callee's key, which comes from their hint on the
+nodes, or for a `did:web` from their document. The nodes are asked for up to 8 seconds when the key is not held. When it is
+still missing, nothing is sent: a dialog says what the relays' operators would read, and offers "Try again", "Call anyway"
+and "Cancel" (the default, also Escape). The choice holds for that call and is not stored. The call screen then says for as
+long as the call lasts that its start was not sealed, on the callee's side too.
+
 **What the page may do.** The relay sends the page a `Content-Security-Policy` (`BROWSER_POLICY` in
 `crates/dsip-relay/src/www.rs`): it runs its own script files and its own wasm, nothing inline and nothing from elsewhere,
 has no frames, workers or plugins, and is shown in nobody's frame. Connections go anywhere over `https:` and `wss:`,
@@ -226,6 +232,8 @@ test/engine.mjs         Node: two wasm endpoints run a call + first contact in m
 test/types/vectors.mjs   writes the values the vectors expect in the hand-declared shapes as typed arrays, for `tsc` (tsconfig.json)
 test/lib.mjs            Playwright helpers: launch with fake media, a person (fresh context = fresh identity), waits
 test/call.mjs           stage 1: two headless browsers call each other through a local relay (audio, video), export/import
+test/clear-call.mjs     a callee whose key is not found: asked before anything is sent, one call in clear by choice, the notice
+                        during it, a node that refuses at first asked again
 test/first-contact.mjs  stage 2: refusal until introduced, requests, grants, screening + escalation, contact link, ignore
 test/devices.mjs        stage 3: one identity on two browsers (enrolled from the file), forked ringing, answered elsewhere, revocation
 test/gateway.mjs        stage 4: the two-gateway demo with browsers: attested crossing, downgrade, no route, N§4 claim, N§5 warning
@@ -328,7 +336,11 @@ and calls, the incoming screen shows the caller's basis and that the identity is
 sides are ACTIVE on one session and receive RTP, no frame is refused by the relay, hangup ends both, a second call is
 declined, a video call carries video both ways when answered with video and one way when not, video added to an audio
 call waits for a yes, a call that ends early leaves no microphone on, the identity is exported and imported into a third browser, and a
-reload keeps identity and contacts. `first-contact.mjs`: a stranger's call is refused until introduced, the request
+reload keeps identity and contacts. `clear-call.mjs`: a DID no node knows is called; the
+question comes before anything is sent, with the focus on Cancel; "Call anyway" sends that one invite in clear and the
+next call asks again; "Try again" asks the nodes again; a call in clear by choice says so on both sides until it ends,
+with what follows the invite sealed; an incoming call closes the question; a node that answers `429` is asked again and
+the call is sealed. `first-contact.mjs`: a stranger's call is refused until introduced, the request
 shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link asks before anything is sent or stored
 and then grants at once, an
 ignored introduction is reported, and a request survives a reload. `devices.mjs`: a second browser enrols from the

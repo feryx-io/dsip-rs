@@ -108,6 +108,23 @@ every call. Reconnects with backoff (§13.2) happen inside the phone.
   (§12.7 rule 6), so a call to an identity that isn't bound still ends by T-Establish. `error()` tells you why,
   for example `transport.unknown-recipient`.
 
+### The callee's key
+
+What sets a call up (names, numbers, network addresses, the media offered) is sealed to the callee's key agreement key, so
+that the relays on the way cannot read it (§10.4). The phone finds that key in the callee's reachability hint
+(`PhoneBuilder::hints`), in the DID document of a `did:web`, or among what the application gave it
+(`Phone::hold_key_records`). Three things are the application's:
+
+- **`Err(Error::KeyNotFound(did))`** from `call` or `video_call`: the key was not found after some seconds of asking, and
+  nothing was sent. Say so, and let the user choose: call again to look again, or
+  **`call_in_clear(to, video)`**, when they accept that the operators of the relays read their name, numbers and network
+  addresses. Sound and video stay encrypted either way. The choice is for that call: do not store it, and do not make it
+  for the user.
+- **`call.bodies_sealed()`**: a watch, `None` until something was sent or received. While it is `Some(false)`, show that
+  the call was not sealed. It is there on incoming calls too.
+- A callee known to have no such key (its document names none) is called without a question, and `bodies_sealed()` says
+  `Some(false)`.
+
 A call to someone whose grant the phone holds (`hold_grant`) presents that grant in its invite (§19.4). The callee's
 relay can then wake a phone that registered with `wake_register(…, callers)` as `granted` (W§5.1 "Whose call"): such a
 phone sleeps through every other call, and is still given it if it binds while the call is held.
@@ -310,6 +327,7 @@ alice.until(&sid, SessionState::Active).await;
 - **More parties:** `net.identity(name)` makes an identity without connecting it, and `net.device_of(&id, name)`
   makes a second device of that identity.
 - **Phones:** connect a `Phone` with `.relay(net.url()).dialer(net.dialer())` to put it on the testkit network.
+- **Keys:** `Device::call` holds the callee's key record; give a phone `net.key_records()` with `hold_key_records`.
 - **Relay settings:** `Network::with(RelayConfig)` tests a relay configured your way.
 - **Timeouts:** every wait gives up after `TIMEOUT` (10 s) with a message naming what it waited for.
 

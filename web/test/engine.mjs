@@ -112,6 +112,7 @@ check('bob: update answered → answer applied', kinds(r.B).includes('media:appl
 
 // 4. one call at a time: a second call to bob is declined busy and never put to the user
 const D = new Endpoint(create_identity(null, null, 'Dan', now()), {}, now());
+D.hold_key_records(JSON.parse(hint_credentials(JSON.stringify(bob))).keys);
 const busyPlaced = D.place(bob.identity, {}, now());
 const busyInvite = D.media({ kind: 'offer', session: busyPlaced.session, sdp: sdp('actpass') }, now()).find((e) => e.send?.type === 'invite').send.frame;
 const busyOut = B.inbound(busyInvite, now());
@@ -139,6 +140,15 @@ check('verify_frame rejects a tampered frame', v2.verdict === 'reject' && v2.cod
 // 7. first contact in wasm (the engine's own vocabulary, beside the call glue)
 const carol = JSON.parse(create_identity(null, null, 'Carol', now()));
 const C = new Endpoint(JSON.stringify(carol), { first_contact_required: true }, now());
+// §10.4 (2.0, spec-gap 257): nothing is made for a callee whose key was not found, unless this one invite says so
+const attempt = (extra) => { try { return A.local({ local: 'place_call', session: A.new_id(now()), to: carol.identity, ...extra }, now()); } catch (e) { return String(e); } };
+check('carol\'s key was not found: no invite', A.recipient_key(carol.identity, now()) === 'not-found' && typeof attempt({}) === 'string', String(attempt({})));
+const chosen = attempt({ clear_without_key: true });
+check('chosen: one invite in clear, and said so', Array.isArray(chosen) && !!payloadOf(chosen.find((e) => e.send).send.frame).transports && chosen.some((e) => e.bodies?.sealed === false));
+check('the next asks again', typeof attempt({}) === 'string');
+const carolKeys = JSON.parse(hint_credentials(JSON.stringify(carol))).keys;
+A.hold_key_records(carolKeys);
+check('with her key record: held', A.recipient_key(carol.identity, now()) === 'held');
 const sid2 = A.new_id(now());
 let evs = A.local({ local: 'place_call', session: sid2, to: carol.identity }, now());
 let cev = C.inbound(evs.find((e) => e.send).send.frame, now());
@@ -162,6 +172,7 @@ check('granted invite presents the signed grant', claims?.length === 1 && claims
 for (const [grant_claims, presents] of [['omitted', false], ['presented', true]]) {
   const A2 = new Endpoint(JSON.stringify(alice), { grant_claims }, now());
   A2.load_contacts(A.contacts_json());
+  A2.hold_key_records(carolKeys);
   const p = payloadOf(A2.local({ local: 'place_call', session: A2.new_id(now()), to: carol.identity }, now()).find((e) => e.send).send.frame);
   check(`grant_claims ${grant_claims}: the grant's id, ${presents ? 'and' : 'not'} the signed grant`, p.grant !== undefined && (p.claims !== undefined) === presents);
 }

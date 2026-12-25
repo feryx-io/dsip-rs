@@ -334,6 +334,13 @@ enum IdentityCmd {
         #[arg(long = "also-known-as", requires = "did_web")]
         also_known_as: Vec<String>,
     },
+    /// Print the key records of an identity directory (§7.2), one per line: public, and what a caller needs to seal a
+    /// call to the identity (`dsip call --key-record`).
+    Records {
+        /// Directory.
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Show an identity directory.
     Show {
         /// Directory.
@@ -353,6 +360,18 @@ struct ConnOpts {
     /// DHT bootstrap peer(s): join the hints overlay (discover the callee's relay; publish our own with --publish-hint).
     #[arg(long)]
     dht: Vec<libp2p::Multiaddr>,
+    /// A hints node (http(s)://host:port, repeatable): look the callee's key up there, and its relay when --relay names
+    /// none.
+    #[arg(long = "hints-node")]
+    hints_nodes: Vec<String>,
+    /// A file of key records, one per line, as `dsip identity records` prints them (repeatable): a call to a did:dsip
+    /// whose record is given is sealed to its key without a lookup.
+    #[arg(long = "key-record")]
+    key_records: Vec<PathBuf>,
+    /// Place the call even when the callee's key is not found: the relays on the way can then read its invite
+    /// (your name, the numbers you present, network addresses, the media offered). Without this such a call is not placed (§10.4).
+    #[arg(long)]
+    send_clear_without_key: bool,
     /// Publish a signed reachability hint for this identity at the relay we bind to (answer side).
     #[arg(long)]
     publish_hint: bool,
@@ -461,6 +480,7 @@ impl ConnOpts {
         console::ConsoleOpts {
             identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, grant_claims: self.grant_claims, script: self.script,
             did_documents: self.did_document, t_establish: self.t_establish, t_ring: self.t_ring, t_ring_local: self.t_ring_local,
+            hints_nodes: self.hints_nodes, key_records: self.key_records, clear_without_key: self.send_clear_without_key,
             dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal_presence: self.seal_presence,
             tn_binding: self.tn_binding, tn_policy: self.tn_policy, contacts: self.contacts, tn_nodes: self.tn_nodes,
             gateway: self.gateway, destination: None, tn_authorities: self.tn_authorities,
@@ -573,6 +593,11 @@ async fn main() -> Result<()> {
             println!("identity   {}", id.meta.identity);
             println!("device     {}", id.meta.device);
             println!("delegation {}/delegation.json (controller→device, dsip.signaling, 1 year)   §7.4", dir.display());
+        }
+        Cmd::Identity { cmd: IdentityCmd::Records { dir } } => {
+            for record in dsip_transport::identity::Identity::load(&dir)?.key_records() {
+                println!("{record}");
+            }
         }
         Cmd::Identity { cmd: IdentityCmd::Show { dir } } => {
             let id = dsip_transport::identity::Identity::load(&dir)?;

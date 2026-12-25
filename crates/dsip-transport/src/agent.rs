@@ -74,6 +74,17 @@ pub enum AgentEvent {
     },
     /// An inbound frame was rejected (code, detail).
     Rejected(String, String),
+    /// Whether the bodies of `session` are sealed ([`dsip_endpoint::CoreEvent::Bodies`]): said once it is known, and again
+    /// when it becomes `false`, which it stays for the session. While it is `false` a host shows its user that the
+    /// relays on the way read what the bodies carry. [`Agent::bodies_sealed`] reads it.
+    ///
+    /// Spec: §10.4 "Who seals" (2.0, spec-gap 257).
+    Bodies {
+        /// The session.
+        session: String,
+        /// Whether they are.
+        sealed: bool,
+    },
     /// B§7.1: how the SRTP keys of `session`'s media are derived, now that its offer and answer are both in hand:
     /// through [`MediaKeys::mix`] when both carried a contribution, as DTLS exports them otherwise. Only with
     /// [`AgentConfig::pq_media`].
@@ -650,7 +661,8 @@ impl Agent {
         self.place_call_with(to, Invite::default()).await
     }
 
-    /// Place a call with what the host adds to the invite (SDP, claims, patch); returns the new session id.
+    /// Place a call with what the host adds to the invite (SDP, claims, patch); returns the new session id. It fails as
+    /// [`Agent::place`] does when the callee's key was not found.
     pub async fn place_call_with(&mut self, to: &str, invite: Invite) -> Result<String> {
         let sid = self.core.new_id(now_s());
         self.command(Command::PlaceCall { session: sid.clone(), to: to.to_string(), invite }).await?;
@@ -775,6 +787,49 @@ impl Agent {
     /// device to list at its mailbox ([`Core::held_grants`]). Spec: §19.4, M§5.7 (2.0, spec-gap 241).
     pub fn held_grants(&self) -> Vec<(String, String)> {
         self.core.held_grants(now_s())
+    }
+
+    /// What is known of the key agreement key of `did`: held, none, or not found ([`Core::recipient_key`]). A host that
+    /// finds it [`dsip_endpoint::RecipientKey::NotFound`] looks it up before it places a call.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    pub fn recipient_key(&self, did: &str) -> dsip_endpoint::RecipientKey {
+        self.core.recipient_key(did, now_s())
+    }
+
+    /// Whether the bodies of `session` are sealed ([`AgentEvent::Bodies`]); `None` before anything sealable went or came.
+    ///
+    /// Spec: §10.4 "Who seals" (2.0, spec-gap 257).
+    pub fn bodies_sealed(&self, session: &str) -> Option<bool> {
+        self.core.bodies_sealed(session)
+    }
+
+    /// The resolver this agent fetches DID documents with ([`AgentConfig::did_resolver`]): a host fetches a callee's with
+    /// it, off the agent's loop ([`crate::callee::look_up`]), and hands it in with [`Agent::hold_callee`].
+    pub fn did_resolver(&self) -> Arc<dyn DidResolver> {
+        Arc::clone(&self.did_resolver)
+    }
+
+    /// Hold what a lookup found of a callee: the key records and the key agreement delegation of its hint's bundle, or its
+    /// DID document. What is sent to it is sealed to the key they name from now on.
+    ///
+    /// Spec: DHT Hints Profile §5, §7.2, §7.3, §8.1 (the document is authoritative), §10.4 rule 3.
+    pub async fn hold_callee(&mut self, found: &crate::callee::Callee) -> Result<()> {
+        if let Some(hint) = &found.hint {
+            // the record before the delegation, which it verifies
+            self.hold_key_records(&hint.keys);
+            if let Some(ka) = &hint.key_agreement {
+                if !self.hold_key_agreement(ka) {
+                    tracing::debug!("a hint's key agreement delegation did not verify");
+                }
+            }
+        }
+        if let Some(doc) = &found.document {
+            let did = doc.id.clone();
+            let out = self.core.resolved(&did, Ok(doc.clone()), now_s())?;
+            self.dispatch(out).await?;
+        }
+        Ok(())
     }
 
     /// Hold key records (§7.2) as a hint's credential bundle carries them (DHT Hints Profile §5): how many were
@@ -932,7 +987,9 @@ impl Agent {
     }
 
     /// Place a call through the call glue; returns the new session id. With media, the invite goes once the host
-    /// answers the [`MediaRequest::Offer`].
+    /// answers the [`MediaRequest::Offer`]. When the callee's key agreement key was not found and `invite` does not say
+    /// that the user chose clear for this call, nothing is sent and no media asked for: the error is
+    /// [`dsip_endpoint::Error::KeyNotFound`] (§10.4; 2.0, spec-gap 257).
     pub async fn place(&mut self, to: &str, invite: Invite) -> Result<String> {
         let Some(calls) = self.calls.as_mut() else { return Err(crate::Error::NoCalls) };
         let (sid, out) = calls.place(&mut self.core, to, invite, now_s())?;
@@ -945,6 +1002,8 @@ impl Agent {
     /// through it, and the session's envelopes go over it. Our own relay's URL, or a relay that does not bind us within
     /// [`PEER_BIND_S`], places it as [`Agent::place`] does.
     pub async fn place_via(&mut self, to: &str, invite: Invite, relay_url: &str) -> Result<String> {
+        // §10.4 (2.0, spec-gap 257): a call that is not placed says nothing to anybody, their relay included
+        self.core.may_place(to, &invite, now_s())?;
         if relay_url != self.cfg.relay_url {
             if let Err(e) = self.peer(relay_url).await {
                 tracing::warn!("their relay {relay_url} did not bind us ({e}); calling through our own relay");
@@ -1186,6 +1245,7 @@ impl Agent {
                     self.events.push(AgentEvent::Received { message, identity, display_name, payload, refused })
                 }
                 CoreEvent::Rejected { code, detail } => self.events.push(AgentEvent::Rejected(code, detail)),
+                CoreEvent::Bodies { session, sealed } => self.events.push(AgentEvent::Bodies { session, sealed }),
                 CoreEvent::MediaKeys { session, offer_id, answer_id, pq_offer, pq_answer } => {
                     let octets = |pq: Option<String>| pq.and_then(|pq| dsip_webrtc_binding::pq::octets(&pq.into()));
                     let contributions = octets(pq_offer).zip(octets(pq_answer));

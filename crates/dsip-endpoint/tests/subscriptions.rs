@@ -68,7 +68,7 @@ fn a_number_no_receiver_takes_is_not_signed() {
         let claims = vec![json!({"type": "tel", "number": "+15550100", "x": n})];
         let call = Command::PlaceCall { session: session.clone(), to: bob.clone(), invite: Invite { claims, ..Invite::default() } };
         assert!(matches!(alice.command(call, NOW), Err(Error::NumberRange(_))), "{n}");
-        let call = Command::PlaceCall { session, to: bob.clone(), invite: Invite::default() };
+        let call = Command::PlaceCall { session, to: bob.clone(), invite: Invite { clear_without_key: true, ..Default::default() } };
         assert_eq!(sends(&alice.command(call, NOW).unwrap()), ["invite"], "the refused command placed no call");
     }
 }
