@@ -36,7 +36,7 @@ bob() { # log recorder
 echo "════════ 1. Bob is recorded by $REC; Alice accepts (standing policy); a 8 s call"
 recorder "$D/rec" "$D/out1" "$D/1-rec.log" 22
 bob "$D/1-bob.log" "$REC"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" "${MB[@]}" --media tone:440 --recording-accept always \
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") "${MB[@]}" --media tone:440 --recording-accept always \
   --script "sleep 8; hangup; sleep 1; quit" >"$D/1-alice.log" 2>&1 || true
 wait $BP || true; wait $RP || true
 grep -E "⏺" "$D/1-bob.log" | sed 's/^/  bob: /'
@@ -59,7 +59,7 @@ PY
 echo "════════ 2. Alice never accepts: her audio is held, so the recorder receives none of it"
 recorder "$D/rec" "$D/out2" "$D/2-rec.log" 22
 bob "$D/2-bob.log" "$REC"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" "${MB[@]}" --media tone:440 --recording-accept ask \
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") "${MB[@]}" --media tone:440 --recording-accept ask \
   --script "sleep 7; hangup; sleep 1; quit" >"$D/2-alice.log" 2>&1 || true
 wait $BP || true; wait $RP || true
 ALICE=$(did "$D/alice")
@@ -71,7 +71,7 @@ grep -q "sent 0 Opus frames" "$D/2-alice.log" || fail "2: Alice sent audio"
 echo "════════ 3. A declared 'recorder' without dsip.record is refused before any media"
 recorder "$D/fake" "$D/out3" "$D/3-fake.log" 20
 bob "$D/3-bob.log" "$FAKE"
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" "${MB[@]}" --media tone:440 --recording-accept always \
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") "${MB[@]}" --media tone:440 --recording-accept always \
   --script "sleep 6; hangup; sleep 1; quit" >"$D/3-alice.log" 2>&1 || true
 wait $BP || true; wait $RP || true
 grep -E "REFUSED" "$D/3-bob.log" | head -2 | sed 's/^/  bob: /' | cut -c1-160

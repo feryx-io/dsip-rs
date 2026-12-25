@@ -42,6 +42,7 @@ sleep 1.5
 R=wss://127.0.0.1:8459/dsip; CA_R="$DIR/relay/cert.pem"
 $B/dsip identity init --dir "$DIR/oncall" --name "Ann's phone" >/dev/null
 $B/dsip identity init --dir "$DIR/agent-call" --name "Escalation agent" >/dev/null
+$B/dsip identity records --dir "$DIR/oncall" >"$DIR/oncall.key"   # the escalation call is sealed to it (§10.4)
 ONCALL=$(python3 -c "import json;print(json.load(open('$DIR/oncall/identity.json'))['identity'])")
 $B/dsip answer --identity "$DIR/oncall" --relay $R --ca "$CA_R" --script "sleep 240; quit" >"$DIR/oncall.log" 2>&1 &
 wait_for "$DIR/oncall.log" "capabilities|bound|hello" 15
@@ -76,7 +77,7 @@ GW_PID=$!
 $MSG --state "$DIR/dev-n" --identity "$ANN" "${RESOLVER[@]}" --ca "$DIR/ca.pem" <"$DIR/n.in" >"$DIR/n.log" 2>&1 &
 $MSG --state "$DIR/dev-e" --identity "$AGENT" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
   --escalate-min major --escalate-after 12 \
-  --escalate-cmd "$B/dsip call --identity $DIR/agent-call --relay $R --ca $CA_R --to $ONCALL --t-establish 10 --script 'sleep 6; quit' >>$DIR/escalation-call.log 2>&1" \
+  --escalate-cmd "$B/dsip call --identity $DIR/agent-call --relay $R --ca $CA_R --to $ONCALL --key-record $DIR/oncall.key --t-establish 10 --script 'sleep 6; quit' >>$DIR/escalation-call.log 2>&1" \
   <"$DIR/e.in" >"$DIR/e.log" 2>&1 &
 exec 3>"$DIR/g.in"; exec 4>"$DIR/n.in"; exec 5>"$DIR/e.in"
 for x in g n e; do wait_for "$DIR/$x.log" "OK connected" 20; done

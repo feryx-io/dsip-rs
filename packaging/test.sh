@@ -59,7 +59,7 @@ relay_keeps_state() { # tag port ca restart-command logs-command
   local tag=$1 port=$2 ca=$3 restart=$4 logs=$5 url=wss://127.0.0.1:$2/dsip before
   before=$(served "$port")
   $B/dsip answer --identity "$D/bob" --relay "$url" --ca "$ca" --script "sleep 1; quit" >"$D/$tag-bob-0.log" 2>&1
-  $B/dsip call --identity "$D/alice" --relay "$url" --ca "$ca" --to "$BOB" --media none --script "sleep 2; quit" \
+  $B/dsip call --identity "$D/alice" --relay "$url" --ca "$ca" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --media none --script "sleep 2; quit" \
     >"$D/$tag-alice.log" 2>&1 || true
   until_ok 10 sh -c "$logs | grep -q 'queued invite for $BOB'" || fail "$tag: the invite to offline Bob was not queued"
   local starts; starts=$(eval "$logs" | grep -c "listening on")

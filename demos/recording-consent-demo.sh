@@ -28,7 +28,7 @@ bob() { # log args...
 }
 alice() { # log script args...
   local log=$1 script=$2; shift 2
-  $B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --script "$script" "$@" >"$log" 2>&1 || true
+  $B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --script "$script" "$@" >"$log" 2>&1 || true
 }
 
 echo "════════ 1. Bob is recorded by $REC; Alice's client holds her media; she never accepts and hangs up"

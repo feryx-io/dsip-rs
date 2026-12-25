@@ -31,7 +31,7 @@ relay; wait_relay "listening on" 10; CA="$D/relay/cert.pem"
 
 echo "════════ Bob's phone binds once (the relay knows him) and goes offline; Alice calls him"
 $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --script "sleep 1; quit" >"$D/bob-0.log" 2>&1
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --media none --script "sleep 2; quit" >"$D/alice-1.log" 2>&1 || true
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --media none --script "sleep 2; quit" >"$D/alice-1.log" 2>&1 || true
 wait_relay "queued invite for $BOB" 5
 plain | grep -oE "queued invite for .*" | sed 's/^/  /'
 
@@ -46,8 +46,8 @@ echo "  ok: delivered after the restart"
 
 echo "════════ 2. Killed and restarted again: Bob, offline, is still known; Carol, never seen, is not"
 restart 3
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --media none --script "sleep 2; quit" >"$D/alice-2.log" 2>&1 || true
-$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$CAROL" --media none --script "sleep 2; quit" >"$D/alice-3.log" 2>&1 || true
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --media none --script "sleep 2; quit" >"$D/alice-2.log" 2>&1 || true
+$B/dsip call --identity "$D/alice" --relay $R --ca "$CA" --to "$CAROL" --key-record <($B/dsip identity records --dir "$D/carol") --media none --script "sleep 2; quit" >"$D/alice-3.log" 2>&1 || true
 [ "$(plain | grep -c "queued invite for $BOB")" -ge 2 ] || fail "2: the call to Bob was not queued after the restart"
 ! grep -q "unknown-recipient" "$D/alice-2.log" || fail "2: Bob was unknown after the restart"
 grep -q "unknown-recipient" "$D/alice-3.log" || fail "2: Carol, never seen, was not refused"

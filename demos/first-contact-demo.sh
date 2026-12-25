@@ -17,13 +17,13 @@ trap 'kill $RELAY 2>/dev/null || true' EXIT; sleep 1.5; CA="$D/relay/cert.pem"
 echo "════════ 1. bob enforces first contact; carol (unknown) calls → policy.first-contact-required, bob's phone never rings"
 $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --first-contact --auto accept --script "sleep 14; grant; sleep 8; quit" >"$D/bob.log" 2>&1 & P=$!
 sleep 1.5
-$B/dsip call --identity "$D/carol" --relay $R --ca "$CA" --to "$BOB" --script "sleep 3; quit" | grep -E "^(→|←|  ◆|  ⏱|  ──)"
+$B/dsip call --identity "$D/carol" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --script "sleep 3; quit" | grep -E "^(→|←|  ◆|  ⏱|  ──)"
 
 echo; echo "════════ 2. carol introduces herself; bob grants (scripted after a pause); carol holds the grant"
 $B/dsip introduce --identity "$D/carol" --relay $R --ca "$CA" --to "$BOB" --purpose "We met at the mesh-networking meetup" --wait 25 | grep -E "^(→|←|  ◆|·)"
 
 echo; echo "════════ 3. carol calls again — the invite carries the grant id — and bob answers"
-$B/dsip call --identity "$D/carol" --relay $R --ca "$CA" --to "$BOB" --script "sleep 3; hangup; sleep 1; quit" | grep -E "^(→|←|  ◆|  ♫|contacts)"
+$B/dsip call --identity "$D/carol" --relay $R --ca "$CA" --to "$BOB" --key-record <($B/dsip identity records --dir "$D/bob") --script "sleep 3; hangup; sleep 1; quit" | grep -E "^(→|←|  ◆|  ♫|contacts)"
 wait $P
 echo; echo "──── bob's side:"; grep -E "^(policy|→|←|  ◆|  ✉|  ♫)" "$D/bob.log"
 

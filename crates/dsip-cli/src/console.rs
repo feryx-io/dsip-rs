@@ -12,9 +12,10 @@ use tokio::sync::mpsc;
 
 use dsip_core::ulid::Ulid;
 use dsip_media::{Candidate, MediaConfig, MediaEvent, MediaLeg, Source};
-use dsip_transport::{AnswerPolicy, CallCommand, CallEvent, CallsConfig, Invite, MediaRequest, MediaResult};
+use dsip_transport::{AnswerPolicy, CallCommand, CallEvent, CallsConfig, Invite, MediaRequest, MediaResult, RecipientKey};
 use dsip_session::{Emission, LocalEvent, MediaCommand, TimerAction, UiEvent};
 use dsip_transport::agent::{Agent, AgentConfig, AgentEvent};
+use dsip_transport::hints::Lookup;
 use dsip_transport::identity::Identity;
 use dsip_transport::resolver::build_resolver;
 use dsip_transport::tls;
@@ -43,6 +44,12 @@ pub struct ConsoleOpts {
     pub t_ring_local: Option<i64>,
     /// DHT bootstrap peers.
     pub dht: Vec<libp2p::Multiaddr>,
+    /// Hints nodes to look the callee up on.
+    pub hints_nodes: Vec<String>,
+    /// Files of key records to hold.
+    pub key_records: Vec<PathBuf>,
+    /// Place a call whose callee's key was not found, in clear (§10.4).
+    pub clear_without_key: bool,
     /// Publish our reachability hint after binding.
     pub publish_hint: bool,
     /// Hint TTL.
@@ -204,9 +211,17 @@ fn media_enabled(opts: &ConsoleOpts) -> bool {
 
 /// Place a call to `to`: attach a held grant and our number claim; the call glue asks for the media offer.
 ///
-/// Spec: §12.4 (invite), §19.4 (held grant), §16.3 (SDP in the transport descriptor).
+/// Spec: §12.4 (invite), §19.4 (held grant), §16.3 (SDP in the transport descriptor), §10.4 "A key that was not found"
+/// (2.0, spec-gap 257): the flag is the user's choice, made for this run and its one call.
 async fn start_call(agent: &mut Agent, opts: &ConsoleOpts, to: &str) -> Result<String> {
-    let mut invite = Invite::default();
+    let mut invite = Invite { clear_without_key: opts.clear_without_key, ..Default::default() };
+    if !opts.clear_without_key && agent.recipient_key(to) == RecipientKey::NotFound {
+        anyhow::bail!("the key of {to} was not found, so the call cannot be sealed and was not placed   §10.4\n\
+                       \x20 to find it:            --hints-node <url> or --dht <peer>, when the callee publishes a hint\n\
+                       \x20 to give it:            --key-record <file>, as `dsip identity records` prints it\n\
+                       \x20 to call all the same:  --send-clear-without-key (the relays on the way can then read names, network\n\
+                       \x20                        addresses, media descriptions and keypad digits)");
+    }
     if let Some(g) = agent.endpoint().contacts.held_from(to, dsip_transport::now_s()) {
         println!("contacts  holding grant …{} from {} — attached to the invite   §19.4", sid8(&g), short(to));
     }
@@ -424,6 +439,19 @@ fn relay_only_sdp(sdp: String, on: bool) -> String {
     out
 }
 
+/// The key records in `files`, one per line (`dsip identity records`). Spec: §7.2.
+fn read_key_records(files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for f in files {
+        let text = std::fs::read_to_string(f).map_err(|e| anyhow::anyhow!("--key-record {}: {e}", f.display()))?;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            anyhow::ensure!(!dsip_core::did::KeyRecords::from_b64([line]).is_empty(), "--key-record {}: a line that is no key record", f.display());
+            out.push(line.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// A running recorder leg (C§6): stop, pause, and its task.
 type ForkHandle = (tokio::sync::oneshot::Sender<()>, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>);
 
@@ -477,12 +505,29 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
     let dht = if opts.dht.is_empty() { None } else { Some(crate::hints::join(&opts.dht).await?) };
     let mut relay_url = opts.relay.clone();
     // the hint that named the peer's relay: its bundle's key records and key agreement delegation are held below
-    let mut hinted: Option<dsip_dht::record::Hint> = None;
-    if let (Mode::Call { to }, Some(h)) = (&mode, &dht) {
-        if relay_url.is_none() {
-            if let Some(hint) = crate::hints::discover(h, to).await? {
-                relay_url = hint.endpoints.first().map(|e| e.uri.clone());
-                hinted = Some(hint);
+    let mut hinted: Option<Box<dsip_dht::record::Hint>> = None;
+    let key_records = read_key_records(&opts.key_records)?;
+    if let Mode::Call { to } = &mode {
+        // §10.4 (2.0, spec-gap 257): the callee is looked up for its key, also when --relay says where to go
+        // Impl: not when its key record was given; one among the contacts is not known yet, and is asked for once
+        let given = dsip_core::did::KeyRecords::from_b64(key_records.iter().map(String::as_str)).get(to).is_some();
+        if to.starts_with(dsip_core::did::DID_DSIP) && (!given || relay_url.is_none()) {
+            if let Some(h) = &dht {
+                hinted = crate::hints::discover(h, to).await?.map(Box::new);
+            }
+            if hinted.is_none() && !opts.hints_nodes.is_empty() {
+                let ca = opts.ca.as_ref().map(std::fs::read).transpose()?;
+                let client = dsip_transport::hints::HintsClient::new(opts.hints_nodes.clone(), ca.as_deref())?;
+                let found = if given { client.look_up(to, &resolver, dsip_transport::now_s()).await } else { client.look_up_patiently(to, &resolver, dsip_transport::now_s()).await };
+                println!("hints      {}   §8.1 (a hint, not authority), §10.4", match &found {
+                    Lookup::Found(h) => format!("{} seq {} from the hints nodes", h.endpoints.first().map_or("-", |e| e.uri.as_str()), h.seq),
+                    Lookup::NoRecord => "the hints nodes hold no record of the callee".to_string(),
+                    Lookup::Unavailable => "a hints node could not be asked".to_string(),
+                });
+                hinted = found.hint().map(Box::new);
+            }
+            if relay_url.is_none() {
+                relay_url = hinted.as_ref().and_then(|h| dsip_transport::hints::relay_of(h));
             }
         }
     }
@@ -521,14 +566,10 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     agent.set_grant_claims(opts.grant_claims);
-    if let Some(hint) = &hinted {
-        // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
-        // are taken from (§7.2, §7.3): what is sealed to the callee goes to that key
-        agent.hold_key_records(&hint.keys);
-        if let Some(ka) = &hint.key_agreement {
-            agent.hold_key_agreement(ka);
-        }
-    }
+    // DHT Hints Profile §5: the winner's bundle is where the subject's key record and key agreement delegation
+    // are taken from (§7.2, §7.3): what is sealed to the callee goes to that key
+    agent.hold_key_records(&key_records);
+    agent.hold_callee(&dsip_transport::callee::Callee { hint: hinted, document: None }).await?;
     if let Mode::Answer { first_contact, tokens, .. } = &mode {
         if *first_contact {
             println!("policy    first contact required — ungranted invites are rejected policy.first-contact-required   §19.4");
@@ -679,7 +720,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                                     let me = my_identity.clone();
                                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                                     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
+                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, key_records: read_key_records(&opts.key_records)?, clear_without_key: opts.clear_without_key, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
                                         of, me: me.clone(), peer: peer.clone(), backend: opts.media_backend.clone(),
                                         feeds: vec![(me, self_feed), (peer, peer_feed)] };
                                     fork = Some((stop_tx, pause_tx, tokio::spawn(crate::record_fork::run(f, stop_rx, pause_rx))));
@@ -716,6 +757,11 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                         },
                         // B§7.1: this console offers no contribution (pq_media is off), so none is said
                         AgentEvent::MediaKeys(_) => {}
+                        // §10.4 "Who seals" (2.0, spec-gap 257)
+                        AgentEvent::Bodies { session, sealed: true } => println!("  bodies  session …{} sealed: relays route it and cannot read it   §10.4", sid8(&session)),
+                        AgentEvent::Bodies { session, sealed: false } => {
+                            println!("! bodies  session …{} NOT sealed: the relays on the way can read names, addresses and digits   §10.4", sid8(&session))
+                        }
                         AgentEvent::Rejected(code, detail) => println!("✗ inbound rejected: {code} {detail}"),
                         AgentEvent::Reconnected { attempts } => println!("↻ reconnected after {attempts} attempt(s)           §13.2"),
                         AgentEvent::DelegationRenewed { .. } => println!("↻ this device's delegation was renewed for 30 days   §7.4"),
