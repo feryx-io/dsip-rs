@@ -338,8 +338,8 @@ impl Phone {
     }
 
     /// Call `to`, with video when `video` is set and the phone's media has it, although its key was not found: after
-    /// [`Error::KeyNotFound`], when the user was told that the operators of the relays on the way can read what is sent for
-    /// the call and chose to call anyway. The choice is for this one call; the application asks again the next time, and
+    /// [`Error::KeyNotFound`], when the user was told that the operators of the relays on the way can read its
+    /// invite and chose to call anyway. The choice is for this one call; the application asks again the next time, and
     /// never chooses for its user. The key is looked up once more, and a call whose key is found is sealed.
     /// [`Call::bodies_sealed`] says which it is.
     ///

@@ -219,8 +219,8 @@ async fn start_call(agent: &mut Agent, opts: &ConsoleOpts, to: &str) -> Result<S
         anyhow::bail!("the key of {to} was not found, so the call cannot be sealed and was not placed   §10.4\n\
                        \x20 to find it:            --hints-node <url> or --dht <peer>, when the callee publishes a hint\n\
                        \x20 to give it:            --key-record <file>, as `dsip identity records` prints it\n\
-                       \x20 to call all the same:  --send-clear-without-key (the relays on the way can then read names, network\n\
-                       \x20                        addresses, media descriptions and keypad digits)");
+                       \x20 to call all the same:  --send-clear-without-key (the relays on the way can then read the invite:\n\
+                       \x20                        your name, the numbers you present, network addresses, the media offered)");
     }
     if let Some(g) = agent.endpoint().contacts.held_from(to, dsip_transport::now_s()) {
         println!("contacts  holding grant …{} from {} — attached to the invite   §19.4", sid8(&g), short(to));
@@ -720,7 +720,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                                     let me = my_identity.clone();
                                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                                     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, key_records: read_key_records(&opts.key_records)?, clear_without_key: opts.clear_without_key, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
+                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, key_records: key_records.clone(), clear_without_key: opts.clear_without_key, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
                                         of, me: me.clone(), peer: peer.clone(), backend: opts.media_backend.clone(),
                                         feeds: vec![(me, self_feed), (peer, peer_feed)] };
                                     fork = Some((stop_tx, pause_tx, tokio::spawn(crate::record_fork::run(f, stop_rx, pause_rx))));
@@ -760,7 +760,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                         // §10.4 "Who seals" (2.0, spec-gap 257)
                         AgentEvent::Bodies { session, sealed: true } => println!("  bodies  session …{} sealed: relays route it and cannot read it   §10.4", sid8(&session)),
                         AgentEvent::Bodies { session, sealed: false } => {
-                            println!("! bodies  session …{} NOT sealed: the relays on the way can read names, addresses and digits   §10.4", sid8(&session))
+                            println!("! bodies  session …{} NOT sealed: the relays on the way can read the invite (the caller's name, numbers and addresses)   §10.4", sid8(&session))
                         }
                         AgentEvent::Rejected(code, detail) => println!("✗ inbound rejected: {code} {detail}"),
                         AgentEvent::Reconnected { attempts } => println!("↻ reconnected after {attempts} attempt(s)           §13.2"),

@@ -368,8 +368,8 @@ struct ConnOpts {
     /// whose record is given is sealed to its key without a lookup.
     #[arg(long = "key-record")]
     key_records: Vec<PathBuf>,
-    /// Place the call even when the callee's key is not found: the relays on the way can then read what is sent for it
-    /// (names, network addresses, media descriptions, keypad digits). Without this such a call is not placed (§10.4).
+    /// Place the call even when the callee's key is not found: the relays on the way can then read its invite
+    /// (your name, the numbers you present, network addresses, the media offered). Without this such a call is not placed (§10.4).
     #[arg(long)]
     send_clear_without_key: bool,
     /// Publish a signed reachability hint for this identity at the relay we bind to (answer side).

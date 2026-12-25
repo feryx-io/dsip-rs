@@ -29,7 +29,7 @@ recorder() { # identity dir log seconds
 }
 bob() { # log recorder
   $B/dsip answer --identity "$D/bob" --relay $R --ca "$CA" --auto accept --media tone:660 --recorded-by "$2" \
-    --record-device "$D/bob-rec" "${MB[@]}" --script "sleep 13; quit" >"$1" 2>&1 & BP=$!
+    --record-device "$D/bob-rec" --key-record <($B/dsip identity records --dir "$D/rec"; $B/dsip identity records --dir "$D/fake") "${MB[@]}" --script "sleep 13; quit" >"$1" 2>&1 & BP=$!
   for _ in $(seq 50); do grep -q "capabilities" "$1" && break; sleep 0.2; done
 }
 

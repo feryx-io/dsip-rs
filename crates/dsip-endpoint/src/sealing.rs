@@ -2,7 +2,7 @@
 //! from that when the key was not found. Every message of a session goes through the one rule here.
 //!
 //! Spec: §10.4 "Who seals", "A key that was not found" (2.0, spec-gap 257).
-//! Impl: the rule is in [`RecipientKey::absent`] (which DIDs can be said to have no key), `decide` (what is done then) and
+//! Impl: the rule is in `RecipientKey::absent` (which DIDs can be said to have no key), `decide` (what is done then) and
 //! the sessions' choices, and nowhere else; the `key-agreement` vectors' `bodies` check runs these ([`run_vector`]).
 
 use std::collections::HashMap;
