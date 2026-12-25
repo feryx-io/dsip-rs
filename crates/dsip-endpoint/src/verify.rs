@@ -192,7 +192,7 @@ pub fn verify_frame_with(
     ctx.supported = sem.supported.clone();
     // §10.2 (stage 7b): a receiver that states who it is acts only on what is addressed to it
     ctx.addressed_as = sem.addressed_as.clone();
-    // §7.4 "Lifetime" (2.0, spec-gap 231): the rule, unless a service in transition says otherwise
+    // §7.4 "Lifetime" (2.0, spec-gap 231): the rule, unless a component in transition says otherwise
     ctx.delegation_lifetime = sem.delegation_lifetime.clone();
     let mut verified = envelope::verify(&envelope, &ctx, Some(frame))?;
     not_before_start(&verified, seen, now)?;

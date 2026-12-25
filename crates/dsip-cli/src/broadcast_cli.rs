@@ -59,6 +59,7 @@ async fn connect_with(c: &Conn, presence: Option<dsip_transport::PresenceSealing
         presence,
         dialer: None,
         peer_dialer: None,
+        delegation_lifetime: Default::default(),
     };
     let agent = Agent::connect(id, cfg, StaticResolver::default()).await?;
     println!("identity  {}", agent.identity_did());

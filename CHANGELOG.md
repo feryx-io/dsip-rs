@@ -7,6 +7,25 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **A client can go on calling and writing to people who have not updated theirs** (§7.4 "Lifetime", DSIP spec-gap 231). Clients
+  up to v2026.12.20 issue device delegations that last a year, which this release refuses past 30 days. The services had a
+  transition setting for that and the clients had none: an updated client refused whoever was still on an older one, and a
+  conversation the two had stayed broken after both had updated, since the commit that renews a member's delegation was
+  refused with the rest. **Set it in every client released while older ones are in use**, and take it out later:
+  - `dsip-phone`, for apps, needed: `PhoneBuilder::delegation_lifetime(DelegationLifetime::Optional)`, which holds for its
+    hints client too. `dsip-messaging-device`, for apps, needed: `Messenger::set_delegation_lifetime`, at every start before
+    anything else; `HintsClient::with_delegation_lifetime` for the messenger's hints client.
+  - Browser client, for operators, needed: `"delegation_lifetime": "optional"` in `config.json`.
+  - `dsip call` and `answer`, `dsip-msg`, `dsip-gateway`: `--delegation-lifetime optional`.
+  - `dsip-endpoint`: `CoreConfig::delegation_lifetime`. `dsip-transport`: `AgentConfig::delegation_lifetime`,
+    `Records::winner_under`. `dsip-core`: `Context::with_delegation_lifetime`. `dsip-wasm`: `delegation_lifetime` in the
+    endpoint's configuration, `Messenger.set_delegation_lifetime`, and a last argument of `hint_select`.
+  - The default is the rule, everywhere. What a client issues itself lasts 30 days at most either way. With the setting on, a
+    revocation is held for 366 days, as long as a delegation from before the rule can last.
+  - `web/test/upgrade.sh` updates two people one at a time from v2026.12.20, in both browsers; CI runs it.
+
 ### Changed
 
 - **A call to somebody whose key was not found is no longer placed unasked.** What sets a call up (the caller's name and

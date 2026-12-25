@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
+pub use dsip_core::delegation::DelegationLifetime;
 pub use dsip_endpoint::calls::AcceptPolicy;
 pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite, OfferedMedia};
 pub use dsip_transport::agent::AgentConfig;
@@ -763,6 +764,7 @@ pub struct PhoneBuilder {
     seal_presence: bool,
     pq_media: bool,
     grant_claims: GrantClaims,
+    delegation_lifetime: DelegationLifetime,
 }
 
 /// An adjustment to the agent configuration ([`PhoneBuilder::configure`]).
@@ -866,6 +868,15 @@ impl PhoneBuilder {
         self
     }
 
+    /// Whether a peer's delegation that lasts longer than 30 days is accepted (§7.4 "Lifetime"; 2.0, spec-gap 231):
+    /// [`DelegationLifetime::Required`], the rule, when unset. [`DelegationLifetime::Optional`] is for the time clients from
+    /// before the rule are in use, whose delegations last a year: without it the phone and theirs cannot call each other.
+    /// It holds for the hints client of [`PhoneBuilder::hints`] too. An app sets the same on its messaging engine.
+    pub fn delegation_lifetime(mut self, lifetime: DelegationLifetime) -> PhoneBuilder {
+        self.delegation_lifetime = lifetime;
+        self
+    }
+
     /// Adjust the agent configuration the builder made (timers, sealing, first contact) before it connects.
     pub fn configure(mut self, f: impl FnOnce(&mut AgentConfig) + Send + 'static) -> PhoneBuilder {
         self.configure = Some(Box::new(f));
@@ -917,10 +928,13 @@ impl PhoneBuilder {
             // P§12.6: sealing is per audience; the phone publishes only the records with none
             presence: self.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), ..Default::default() }),
             peer_dialer: None,
+            delegation_lifetime: self.delegation_lifetime,
         };
         if let Some(f) = self.configure {
             f(&mut cfg);
         }
+        // one setting for all of the phone, whichever way it was given
+        let lifetime = cfg.delegation_lifetime;
         let mut agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
         agent.set_grant_claims(self.grant_claims);
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
@@ -939,7 +953,7 @@ impl PhoneBuilder {
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
         let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn, self.added)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints, documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
+        Ok(Phone { line, relay_url: home, hints: self.hints.map(|h| h.with_delegation_lifetime(lifetime)), documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
 }

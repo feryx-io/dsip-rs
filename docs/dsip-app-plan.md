@@ -84,6 +84,9 @@ vectors first: a stage that needs protocol waits for its vectors, Python, impl-t
   calls work as before, and a callee registered `granted` sleeps through them, so no app registers `granted` in that
   time. The setting is removed (`Presented`, the default) once those releases are out of use, and `granted` is offered
   from then on.
+  For the same time the app sets `DelegationLifetime::Optional` on its phone (`PhoneBuilder::delegation_lifetime`), its
+  messaging engine (`set_delegation_lifetime`, at every start before it connects) and the messenger's hints client:
+  installed apps up to `v2026.12.20` hold delegations that last a year, which are refused otherwise (§7.4, spec-gap 231).
   What a contact sends after its first grant (a renewal, a changed share or card) is not counted as first contact at the
   mailbox once the app's messenger has listed the grant it follows (M§5.7 `grants_held`, spec-gap 241); the answer to an
   introduction the mailbox enters itself. The messenger knows the grants that came through the mailbox and lists them;

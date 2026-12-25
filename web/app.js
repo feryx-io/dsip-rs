@@ -1066,7 +1066,7 @@ async function discover(did, seconds = 0) {
     // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
     for (const c of body?.credentials || []) if (!credentials.includes(c)) credentials.push(c);
   }
-  const out = hint_select(did, frames, credentials, documents, now());
+  const out = hint_select(did, frames, credentials, documents, now(), delegationLifetime());
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
   if (out.hint) log(`hint for ${short(did)}: ${out.hint.uri} seq ${out.hint.seq}, signed by ${out.hint.signer === did ? 'the subject' : 'delegated device ' + short(out.hint.signer)} — HINT-SOURCED, NOT AUTHORITATIVE (§8.1 rule 6)`, '§8.3');
   else if (frames.length) log(`hint for ${short(did)}: none of ${frames.length} verified`, '§8.3');
@@ -2131,11 +2131,16 @@ function renderPresence(el, v) {
 
 // ---------------------------------------------------------------- boot
 
+/** §7.4 "Lifetime" (spec-gap 231): `optional` while people on a client from before the rule are written to and called:
+ *  their devices' delegations last a year. The operator's `delegation_lifetime`, or the rule. */
+const delegationLifetime = () => (setting('delegation_lifetime') === 'optional' ? 'optional' : 'required');
+
 async function startEngine() {
   // Impl: one call at a time in this client; a second invite is declined user.busy (§15) by the call glue
   // P§12: sealing presence is fixed for the engine's life: `main` and every audience named now (one added reloads)
   engine = new Engine(Endpoint, identity, { first_contact_required: !!settings.first_contact_required, one_call: true,
     recording: settings.recording_accept || 'ask', grant_claims: setting('grant_claims') || 'presented',   // §19.4, spec-gap 242
+    delegation_lifetime: delegationLifetime(),
     seal_presence: !!settings.seal_presence, presence_audiences: Object.keys(settings.presence_audiences || {}) }, now);
   sealing = engine.ep.presence_sealing();
   renderSealing();
@@ -2222,6 +2227,7 @@ async function startMessagingNow() {
   const saved = await store.get(key('messenger'));
   try {
     let m = new Messenger(JSON.stringify(identity), mb.did, mb.uri, saved ? JSON.stringify(saved) : undefined, now());
+    m.set_delegation_lifetime(delegationLifetime());
     if (!m.delegation_ok()) {
       if (!storageKept) { log('messaging needs a delegation with dsip.messaging, and the page loaded again: this window keeps nothing', 'M§4.3'); renderMessages(); return; }
       if (!identity.controller_seed_hex) { log('messaging needs a delegation with dsip.messaging (M§4.3): enrol this device again from the identity file', 'M§4.3'); renderMessages(); return; }

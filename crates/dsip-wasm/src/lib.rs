@@ -408,20 +408,25 @@ pub fn hint_credentials(identity_json: &str, revocations: Option<Vec<String>>, n
     String::from_utf8(credential_bundle(subject, &device, &delegation, key_agreement_of(&id_v)?.as_ref(), &revocations)).map_err(js)
 }
 
+/// The setting a page gives: the rule, unless it says `optional` (§7.4 "Lifetime"; 2.0, spec-gap 231).
+fn lifetime_of(s: Option<&str>) -> dsip_core::delegation::DelegationLifetime {
+    s.and_then(|s| s.parse().ok()).unwrap_or_default()
+}
+
 /// Fold the hint frames a node (or several) returned for `did` down to the winner (§8.3: verified against the
 /// subject DID or its delegation, unexpired, highest `seq`), with every candidate's verdict. `credentials` are the
 /// credential bundles the nodes returned beside the hints (`GET /dsip/v1/hints/<did>`, profile §10): each hint is
 /// verified with the one it names, found by its hash. `documents` is `{did: document}` for `did:web` subjects. What
-/// it returns is a hint: never authority (§8.1 rule 6).
+/// it returns is a hint: never authority (§8.1 rule 6). `delegation_lifetime` is as in the endpoint's configuration.
 #[wasm_bindgen]
-pub fn hint_select(did: &str, frames: Vec<String>, credentials: Vec<String>, documents: Ts<Json>, now: f64) -> Result<Ts<HintSelection>, JsError> {
+pub fn hint_select(did: &str, frames: Vec<String>, credentials: Vec<String>, documents: Ts<Json>, now: f64, delegation_lifetime: Option<String>) -> Result<Ts<HintSelection>, JsError> {
     let mut resolver = StaticResolver::default();
     for d in documents.to_rust()?.0.as_object().map(|o| o.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
         if let Ok(doc) = serde_json::from_value::<dsip_core::did::DidDocument>(d) {
             resolver.insert(doc);
         }
     }
-    let ctx = Context::new(now as i64, &resolver);
+    let ctx = Context::new(now as i64, &resolver).with_delegation_lifetime(lifetime_of(delegation_lifetime.as_deref()));
     // each hint with the bundle it names, found by its hash, and the revocations of every bundle returned (profile §4
     // step 2; 2.0, spec-gap 232)
     let held: Vec<Vec<u8>> = credentials.iter().map(|c| c.clone().into_bytes()).collect();
@@ -566,6 +571,7 @@ impl Endpoint {
             unseal_keys: unseal,
             presence,
             grant_claims: cfgv.grant_claims.as_deref().and_then(|s| s.parse().ok()).unwrap_or_default(),
+            delegation_lifetime: lifetime_of(cfgv.delegation_lifetime.as_deref()),
         };
         let calls = CallsConfig {
             media: true,

@@ -316,6 +316,10 @@ jobs:
         working-directory: web
       - name: the client's headless tests through a local relay and the gateway fixture (Firefox, then Chromium)
         run: web/test/run.sh all
+      - name: people who update one at a time, from the last release whose delegations last a year (both browsers)
+        # Self-verifying: that release's client and services, then these services with the transition settings, then this
+        # client for one of two people and then the other: messages and calls both ways at each step, and nothing lost.
+        run: web/test/upgrade.sh all
 
   packages:
     name: "service packages build, install and run (dsip-node, dsip-relay, dsip-mailbox, dsip-push: static binaries, .debs under systemd, containers; one host)"
