@@ -117,6 +117,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - **A revoked device loses its mailbox at once** (§7.4, M§12.4). Revoking a device in the browser client told the relay and
   not the mailbox, which went on serving the device until its delegation ended.
   - Browser client: the revocation goes to the mailbox too, and every `hello` to it presents this identity's revocations.
+  - Browser client: it reads why a mailbox refuses its `hello`, says so, and stops when the key or the delegation is not
+    accepted. It asked again every fifteen seconds without a word.
   - `dsip-messaging-device`: `Messenger::revoke_device` and `set_revocations`; `dsip-wasm` has the same two. `dsip-messenger`
     presents what `set_revocations` was given.
   - `dsip-mailbox`: a revocation in a `mailbox-config` ends every connection of the device, as one in a `hello` did, not
