@@ -34,6 +34,8 @@ struct Track {
     camera: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// What the far end asks to add, waiting for the person ([`crate::Call::added_media`]).
     added: watch::Sender<Vec<OfferedMedia>>,
+    /// Whether what is sent for the call is sealed ([`crate::Call::bodies_sealed`]).
+    bodies: watch::Sender<Option<bool>>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -217,8 +219,15 @@ impl Runner {
                     call.via = via;
                     call
                 });
-                let _ = reply.send(placed.map_err(Into::into));
+                let _ = reply.send(placed.map_err(|e| match e {
+                    dsip_transport::Error::Core(dsip_endpoint::Error::KeyNotFound(did)) => crate::Error::KeyNotFound(did),
+                    e => e.into(),
+                }));
             }
+            Cmd::KeyWanted { did, reply } => {
+                let _ = reply.send(self.agent.recipient_key(&did) == dsip_endpoint::RecipientKey::NotFound);
+            }
+            Cmd::HoldCallee(found) => self.agent.hold_callee(&found).await?,
             Cmd::Call(c) => {
                 if let dsip_endpoint::CallCommand::AddVideo { session } = &c {
                     // a phone without video has none to add: nothing is sent
@@ -422,11 +431,13 @@ impl Runner {
         let security = std::sync::Arc::<std::sync::Mutex<Option<crate::MediaSecurity>>>::default();
         let camera = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let (added_tx, added) = watch::channel(vec![]);
+        // §10.4: what the call's first message was is known by now for an incoming call, and for one placed without media
+        let (bodies_tx, bodies) = watch::channel(self.agent.bodies_sealed(&session));
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
                                                    video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked),
-                                                   camera: std::sync::Arc::clone(&camera), added: added_tx,
+                                                   camera: std::sync::Arc::clone(&camera), added: added_tx, bodies: bodies_tx,
                                                    pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
-        Call { session, via: None, state: rx, error, heard, video, camera, added, asked, pq, security, line: self.line.clone() }
+        Call { session, via: None, state: rx, error, heard, video, camera, added, bodies, asked, pq, security, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -443,6 +454,12 @@ impl Runner {
                 // ([`crate::Phone::key_agreement`]); the presence keys changed with it ([`Emission::Keys`])
                 AgentEvent::KeyAgreementChanged { .. } => {
                     let _ = self.key_agreement.send(self.agent.key_agreement().cloned());
+                }
+                // §10.4 "Who seals": what an application shows for as long as the call lasts
+                AgentEvent::Bodies { session, sealed } => {
+                    if let Some(t) = self.calls.get(&session) {
+                        t.bodies.send_replace(Some(sealed));
+                    }
                 }
                 AgentEvent::Reply { in_reply_to, frame } => {
                     if let Some(reply) = self.requests.remove(&in_reply_to) {

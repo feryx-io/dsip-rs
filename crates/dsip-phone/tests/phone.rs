@@ -23,6 +23,7 @@ async fn a_call_is_answered_then_hung_up_by_the_caller() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let incoming = within("incoming call", bob.incoming()).await.unwrap();
     assert_eq!(incoming.from, alice.identity());
@@ -41,6 +42,7 @@ async fn the_callee_hangs_up() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let mut theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -60,6 +62,7 @@ async fn a_declined_call_ends_with_the_callees_reason() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     within("incoming call", bob.incoming()).await.unwrap().decline();
     match within("rejection", call.outcome()).await {
@@ -74,6 +77,7 @@ async fn a_ringing_call_is_cancelled() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let mut theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     within("ringing", async {
@@ -93,6 +97,7 @@ async fn a_screening_phone_answers_as_screening() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Screen).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     assert_eq!(within("answer", call.outcome()).await, Outcome::Answered { answered_by: "screening".into() });
 }
@@ -105,6 +110,7 @@ async fn a_call_to_nobody_says_why_and_ends_by_its_timer() {
         .build().await.unwrap();
     let nobody = net.identity("Nobody");
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(&nobody.meta.identity).await.unwrap();
     assert!(matches!(within("the call's end", call.outcome()).await, Outcome::Ended { .. }));
     assert_eq!(call.error().as_deref(), Some("transport.unknown-recipient"));
@@ -116,6 +122,7 @@ async fn closing_a_phone_ends_its_calls() {
     let alice = phone(&net, "Alice", AnswerPolicy::Ring).await;
     let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
     alice.close().await.unwrap();
@@ -134,6 +141,7 @@ async fn two_phones_with_native_audio_hear_each_other() {
     let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).media(media()).answer(AnswerPolicy::Accept)
         .build().await.unwrap();
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -192,6 +200,7 @@ async fn two_phones_mix_sealed_contributions_into_their_media_keys() {
     // §10.4: Alice seals to the key in Bob's key record, which she holds before she calls (a contact's, or a hint's)
     alice.hold_key_records(bobs);
 
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -219,6 +228,7 @@ async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
         let bob = tone_phone(&net, b, callee_pq, AnswerPolicy::Accept).await;
         alice.hold_key_records(bobs);
 
+        alice.hold_key_records(net.key_records());
         let mut call = alice.call(bob.identity()).await.unwrap();
         let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
         assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -230,7 +240,7 @@ async fn a_call_with_one_side_contributing_is_keyed_by_dtls_alone() {
 }
 
 /// B§7.1: a caller that does not hold the callee's key agreement key cannot seal, so it offers no contribution
-/// (one in clear is refused): the call goes in clear and is keyed by DTLS alone.
+/// (one in clear is refused): a call placed in clear by choice is keyed by DTLS alone.
 #[tokio::test]
 async fn without_the_callees_key_nothing_is_sealed_and_no_contribution_is_offered() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -238,7 +248,7 @@ async fn without_the_callees_key_nothing_is_sealed_and_no_contribution_is_offere
     let alice = tone_phone(&net, net.identity("Alice"), true, AnswerPolicy::Ring).await;
     let bob = tone_phone(&net, net.identity("Bob"), true, AnswerPolicy::Accept).await;
 
-    let mut call = alice.call(bob.identity()).await.unwrap();
+    let mut call = alice.call_in_clear(bob.identity(), false).await.unwrap();
     let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
     hear_each_other(&call, &theirs).await;
@@ -288,6 +298,7 @@ async fn calls_go_on_without_turn_when_the_relay_has_none_or_its_server_is_down(
 
     for n in 0..2 {
         let started = std::time::Instant::now();
+        alice.hold_key_records(net.key_records());
         let mut call = alice.call(bob.identity()).await.unwrap();
         let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
         assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -391,6 +402,7 @@ async fn a_call_that_ends_unanswered_leaves_no_media_leg() {
     let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
     let idle = legs.strong_count();
     // declined
+    alice.hold_key_records(net.key_records());
     let mut call = alice.video_call(bob.identity()).await.unwrap();
     let incoming = within("incoming call", bob.incoming()).await.unwrap();
     assert!(legs.strong_count() > idle, "a leg was made for the offer: {:?}", call.state());
@@ -404,6 +416,7 @@ async fn a_call_that_ends_unanswered_leaves_no_media_leg() {
     within("our end", call.ended()).await;
     until("the cancelled call's leg is gone", || legs.strong_count() == idle).await;
     // the phone closed while it rings
+    alice.hold_key_records(net.key_records());
     let mut call = alice.video_call(bob.identity()).await.unwrap();
     let _ringing = within("incoming call", bob.incoming()).await.unwrap();
     alice.close().await.unwrap();
@@ -441,6 +454,7 @@ async fn a_video_call_carries_video_both_ways() {
     let mut bob = video_phone(&net, "Bob", AnswerPolicy::Accept).await;
     let (ca, cb) = (camera(alice.frames.clone()), camera(bob.frames.clone()));
 
+    alice.phone.hold_key_records(net.key_records());
     let mut call = alice.phone.video_call(bob.phone.identity()).await.unwrap();
     let theirs = within("incoming call", bob.phone.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -472,6 +486,7 @@ async fn a_plain_call_between_video_phones_offers_no_video() {
 
     // video is per call (Phone::video_call): a plain call is audio only, so a callee whose answer to video its
     // caller would refuse (dsip-rs before 2026-11-14) is never offered it
+    alice.phone.hold_key_records(net.key_records());
     let mut call = alice.phone.call(bob.phone.identity()).await.unwrap();
     let theirs = within("incoming call", bob.phone.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -509,6 +524,7 @@ async fn video_is_added_to_an_audio_call_under_way() {
     let mut bob = video_phone(&net, "Bob", AnswerPolicy::Accept).await;
     let (ca, cb) = (camera(alice.frames.clone()), camera(bob.frames.clone()));
 
+    alice.phone.hold_key_records(net.key_records());
     let mut call = alice.phone.call(bob.phone.identity()).await.unwrap();
     let theirs = within("incoming call", bob.phone.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -535,6 +551,7 @@ async fn audio_call(net: &Network) -> (VideoPhone, VideoPhone, dsip_phone::Call,
     let alice = video_phone_with(net, "Alice", AnswerPolicy::Ring, AddedMedia::default()).await;
     let bob = video_phone_with(net, "Bob", AnswerPolicy::Accept, AddedMedia::default()).await;
     let cameras = [camera(alice.frames.clone()), camera(bob.frames.clone())];
+    alice.phone.hold_key_records(net.key_records());
     let mut call = alice.phone.call(bob.phone.identity()).await.unwrap();
     let incoming = within("incoming call", bob.phone.incoming()).await.unwrap();
     assert!(!incoming.video(), "an audio call: {:?}", incoming.media);
@@ -615,6 +632,7 @@ async fn a_video_call_says_so_and_answering_it_starts_the_camera_only_when_told(
     let mut bob = video_phone_with(&net, "Bob", AnswerPolicy::Ring, AddedMedia::default()).await;
     let cameras = [camera(alice.frames.clone()), camera(bob.frames.clone())];
     for with_video in [false, true] {
+        alice.phone.hold_key_records(net.key_records());
         let mut call = alice.phone.video_call(bob.phone.identity()).await.unwrap();
         let incoming = within("incoming call", bob.phone.incoming()).await.unwrap();
         assert!(incoming.video());
@@ -647,6 +665,7 @@ async fn video_asked_of_a_phone_without_it_is_refused_and_the_call_goes_on() {
         .media(dsip_phone::Media::Native(dsip_media::MediaConfig { source: dsip_media::Source::Tone { hz: 440.0 }, ..Default::default() }))
         .answer(AnswerPolicy::Accept).build().await.unwrap();
 
+    alice.phone.hold_key_records(net.key_records());
     let mut call = alice.phone.call(bob.identity()).await.unwrap();
     let mut theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -715,6 +734,7 @@ async fn a_call_is_hung_up_while_the_relay_is_away() {
     let dialer = Cut { to: net.dialer(), down: std::sync::Arc::clone(&down), cut: std::sync::Arc::clone(&cut) };
     let alice = Phone::builder().identity(net.identity("Alice")).relay(net.url()).dialer(std::sync::Arc::new(dialer)).build().await.expect("phone");
     let bob = phone(&net, "Bob", AnswerPolicy::Accept).await;
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let mut theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
@@ -730,6 +750,7 @@ async fn a_call_is_hung_up_while_the_relay_is_away() {
     down.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(within("bye at Bob", theirs.ended()).await, "user.hangup");
     // and the phone works as before
+    alice.hold_key_records(net.key_records());
     let mut again = alice.call(bob.identity()).await.unwrap();
     assert!(matches!(within("answer", again.outcome()).await, Outcome::Answered { .. }));
     again.hang_up();
@@ -754,6 +775,7 @@ async fn a_phone_told_the_network_is_back_dials_its_relay_at_once() {
 
     down.store(false, std::sync::atomic::Ordering::Relaxed);
     alice.reconnect_now();
+    alice.hold_key_records(net.key_records());
     let mut call = alice.call(bob.identity()).await.unwrap();
     let answered = tokio::time::timeout(Duration::from_secs(1), call.outcome()).await.expect("bound again within a second of the word");
     assert!(matches!(answered, Outcome::Answered { .. }));

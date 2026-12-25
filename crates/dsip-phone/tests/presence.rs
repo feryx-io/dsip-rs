@@ -533,6 +533,7 @@ async fn a_renewed_grant_admits_past_the_first_ones_end_and_the_watch_goes_on() 
     bob.set_presence(Some("away"));
     let p = until(&alice, bob.identity(), "Bob away, after the first grant's end", |p| p.state == "away").await;
     assert_eq!(p.unreadable, 0);
+    alice.hold_key_records(net.key_records());
     let _call = alice.call(bob.identity()).await.unwrap();
     let incoming = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.incoming()).await.expect("Alice's call").expect("the phone runs");
     assert_eq!(incoming.from, alice.identity());
@@ -595,6 +596,7 @@ async fn a_revoked_grant_is_followed_by_a_new_one_without_an_introduction() {
     bob.set_presence(Some("away"));
     let p = until(&alice, bob.identity(), "Bob away, granted again", |p| p.state == "away").await;
     assert_eq!(p.unreadable, 0, "the new grant's keys open the records sealed after the rotation");
+    alice.hold_key_records(net.key_records());
     let _call = alice.call(bob.identity()).await.unwrap();
     let incoming = tokio::time::timeout(dsip_testkit::TIMEOUT, bob.incoming()).await.expect("Alice's call").expect("the phone runs");
     assert!(matches!(incoming.call.state(), dsip_phone::CallState::Ringing), "admitted by the new grant: {:?}", incoming.call.state());

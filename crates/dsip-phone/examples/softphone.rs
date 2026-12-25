@@ -2,8 +2,10 @@
 //!
 //! ```sh
 //! cargo run -p dsip-cli -- identity init --dir /tmp/alice --name Alice     # an identity directory
-//! cargo run -p dsip-phone --example softphone -- /tmp/alice wss://127.0.0.1:8443/dsip relay/cert.pem [did:dsip:…]
+//! cargo run -p dsip-phone --example softphone -- /tmp/alice wss://127.0.0.1:8443/dsip relay/cert.pem [did:dsip:… http://<hints node>]
 //! ```
+//!
+//! A call is sealed to the callee's key, which the hints node gives (§10.4); one whose key is not found is not placed.
 
 use dsip_phone::{AnswerPolicy, Identity, Media, Outcome, Phone};
 
@@ -15,6 +17,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut phone = Phone::builder().identity(Identity::load(dir.as_ref())?).relay(relay).media(Media::Native(media));
     if let Some(tls) = dsip_transport::tls::client_config(Some(ca.as_ref()))? {
         phone = phone.tls(tls);
+    }
+    if let Some(node) = args.get(5) {
+        phone = phone.hints(dsip_transport::hints::HintsClient::new(vec![node.clone()], None)?);
     }
     let phone = phone.answer(AnswerPolicy::Accept).build().await?;
     println!("{} on {relay}", phone.identity());

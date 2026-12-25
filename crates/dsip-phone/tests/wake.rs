@@ -60,6 +60,7 @@ async fn a_registered_phone_asleep_is_woken_for_a_call_with_a_hint_it_opens() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let alice = phone(&net, "Alice").await;
+    alice.hold_key_records(net.key_records());
     let call = alice.call(&bob_identity).await.expect("placed");
     let p = pushes(&gw, 1).await;
     let data = &p[0]["data"]["dsip-wake"];
@@ -94,7 +95,9 @@ async fn a_phone_registered_for_granted_callers_sleeps_through_the_others() {
     bob.close().await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    carol.hold_key_records(net.key_records());
     let hers = carol.call(&bob_identity).await.expect("placed");
+    alice.hold_key_records(net.key_records());
     let call = alice.call(&bob_identity).await.expect("placed");
     pushes(&gw, 1).await;
     // the same identity's phone, told to omit the signed grant: Bob sleeps through its call, which is held for him
@@ -133,6 +136,7 @@ async fn a_removed_registration_wakes_nothing() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let alice = phone(&net, "Alice").await;
+    alice.hold_key_records(net.key_records());
     let _call = alice.call(&bob_identity).await.expect("placed");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
@@ -158,6 +162,7 @@ async fn a_phone_that_stops_being_woken_by_its_relay_ends_it_at_the_gateway_too(
     bob.close().await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let alice = phone(&net, "Alice").await;
+    alice.hold_key_records(net.key_records());
     let _call = alice.call(&bob_identity).await.expect("placed");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(gw.recorder.pushes().is_empty(), "{:?}", gw.recorder.pushes());
