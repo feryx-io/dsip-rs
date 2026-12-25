@@ -615,6 +615,12 @@ impl Agent {
         self.id.key_records()
     }
 
+    /// How many incoming calls may ring at once from now on; a person's phone needs no more than the default
+    /// ([`dsip_session::RingingLimits`]), a gateway does.
+    pub fn set_ringing_limits(&mut self, limits: dsip_session::RingingLimits) {
+        self.core.endpoint_mut().set_ringing_limits(Some(limits));
+    }
+
     /// Read-only engine access (for printing state).
     pub fn endpoint(&self) -> &Endpoint {
         self.core.endpoint()

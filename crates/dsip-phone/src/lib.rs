@@ -46,7 +46,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 pub use dsip_endpoint::calls::AcceptPolicy;
-pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite};
+pub use dsip_endpoint::{AnswerPolicy, GrantClaims, Invite, OfferedMedia};
 pub use dsip_transport::agent::AgentConfig;
 pub use dsip_transport::conn::Dialer;
 pub use dsip_transport::identity::{Adopted, Identity, KeyAgreement};
@@ -78,6 +78,25 @@ impl Media {
             Media::None => false,
         }
     }
+}
+
+/// What the phone does when the far end adds media to a call under way (video, a shared screen), and whether its own
+/// camera answers an offer of video. What adds nothing (a hold, an ICE restart) is answered as it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AddedMedia {
+    /// Ask: [`Call::added_media`] shows what is offered, for [`Call::accept_media`] or [`Call::decline_media`]. Without
+    /// either it lapses at the time the far end gave it (a minute from this library, §12.8 rule 7), and the call stays
+    /// as it was.
+    #[default]
+    Ask,
+    /// Take it without asking, to receive only.
+    Receive,
+    /// Take it without asking, and send our own video too; an incoming video call that is answered, by policy or by
+    /// [`IncomingCall::accept`], sends it as well. For a phone with nobody at it, or one whose host has asked already.
+    Exchange,
+    /// Decline it.
+    Refuse,
 }
 
 /// Where a call is.
@@ -189,6 +208,11 @@ pub struct ShareEnded {
 enum Cmd {
     Place { to: String, invite: Invite, via: Option<String>, reply: oneshot::Sender<Result<Call>> },
     Call(dsip_endpoint::CallCommand),
+    /// Answer an incoming call, with our own video or without.
+    Answer { session: String, video: bool },
+    /// Take the media the far end's update adds, with our own video or without.
+    TakeMedia { session: String, video: bool },
+    DeclineMedia(String),
     HangUp(String),
     SetPresence(Option<String>),
     Watch { target: String, via: Option<String> },
@@ -695,6 +719,7 @@ pub struct PhoneBuilder {
     answer: AnswerPolicy,
     recording: Option<AcceptPolicy>,
     media: Media,
+    added: AddedMedia,
     configure: Option<Configure>,
     hints: Option<dsip_transport::hints::HintsClient>,
     turn: Option<dsip_transport::turn::TurnClient>,
@@ -748,6 +773,12 @@ impl PhoneBuilder {
     /// The phone's media; none when unset.
     pub fn media(mut self, media: Media) -> PhoneBuilder {
         self.media = media;
+        self
+    }
+
+    /// What happens when the far end adds media to a call under way; [`AddedMedia::Ask`] when unset.
+    pub fn added_media(mut self, policy: AddedMedia) -> PhoneBuilder {
+        self.added = policy;
         self
     }
 
@@ -869,7 +900,7 @@ impl PhoneBuilder {
         let (held_tx, held) = watch::channel(agent.held_grants());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
         let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
-        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn)).run());
+        let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn, self.added)).run());
         Ok(Phone { line, relay_url: home, hints: self.hints, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
                    relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
     }
@@ -883,6 +914,8 @@ pub struct Call {
     error: Arc<std::sync::Mutex<Option<String>>>,
     heard: Arc<std::sync::atomic::AtomicBool>,
     video: Arc<std::sync::atomic::AtomicBool>,
+    camera: Arc<std::sync::atomic::AtomicBool>,
+    added: watch::Receiver<Vec<OfferedMedia>>,
     asked: Arc<std::sync::atomic::AtomicU8>,
     pq: Arc<std::sync::atomic::AtomicBool>,
     security: Arc<std::sync::Mutex<Option<MediaSecurity>>>,
@@ -968,10 +1001,42 @@ impl Call {
         self.video.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Add video to the call, answered with audio only (§12.8, B§5.3): an `update` that re-offers with a video
-    /// section. [`Call::video`] turns true once the far end's answer takes it; [`Call::video_ask`] says where the
-    /// asking is until then. Nothing is sent by a phone without video, for a call not answered, or while another
-    /// update is out (§12.8 rule 2).
+    /// Whether this phone's own video goes out on the call: only after [`Phone::video_call`], [`Call::add_video`],
+    /// [`Call::accept_media_with_video`] or [`IncomingCall::accept_with_video`], or by [`AddedMedia::Exchange`]. A call
+    /// may carry video ([`Call::video`]) that this side only receives (native media only).
+    pub fn sends_video(&self) -> bool {
+        self.camera.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The media the far end asks to add to this call (its `update`, §12.8), now and as that changes: empty while it
+    /// asks nothing, and again once it is answered, has lapsed, or the call has ended. The application shows it and
+    /// calls [`Call::accept_media`], [`Call::accept_media_with_video`] or [`Call::decline_media`]; one that does nothing
+    /// takes nothing. Only with [`AddedMedia::Ask`].
+    pub fn added_media(&self) -> watch::Receiver<Vec<OfferedMedia>> {
+        self.added.clone()
+    }
+
+    /// Take the media the far end asks to add, to receive only: this phone's camera stays off until
+    /// [`Call::add_video`]. Nothing happens when nothing is asked any more.
+    pub fn accept_media(&self) {
+        self.line.send(Cmd::TakeMedia { session: self.session.clone(), video: false });
+    }
+
+    /// Take the media the far end asks to add, and send this phone's video too.
+    pub fn accept_media_with_video(&self) {
+        self.line.send(Cmd::TakeMedia { session: self.session.clone(), video: true });
+    }
+
+    /// Decline the media the far end asks to add: the call goes on as it was (§12.8 rule 5).
+    pub fn decline_media(&self) {
+        self.line.send(Cmd::DeclineMedia(self.session.clone()));
+    }
+
+    /// Add this phone's video to the call, answered with audio only or watched so far (§12.8, B§5.3): an `update` that
+    /// re-offers with a video section that sends. [`Call::video`] turns true once the far end's answer takes it; [`Call::video_ask`] says where the
+    /// asking is until then (the far end may put it to a person, who has a minute). Nothing is sent by a phone without
+    /// video, for a call not answered, or while another update is out, the far end's included (§12.8 rule 2:
+    /// [`Call::added_media`]).
     pub fn add_video(&self) {
         self.line.send(Cmd::Call(dsip_endpoint::CallCommand::AddVideo { session: self.session.clone() }));
     }
@@ -1037,12 +1102,26 @@ pub struct IncomingCall {
     pub from: String,
     /// The caller's display name: a claim, not verified (§18.2).
     pub display_name: Option<String>,
+    /// The media the call offers, as the caller says: `audio`, and `video` for a video call.
+    pub media: Vec<OfferedMedia>,
 }
 
 impl IncomingCall {
-    /// Answer (`answered_by` `user`).
+    /// Whether it is a video call: say so before it is answered.
+    pub fn video(&self) -> bool {
+        self.media.iter().any(|m| m.media == "video")
+    }
+
+    /// Answer (`answered_by` `user`). The video of a video call is received; this phone's own stays off
+    /// ([`IncomingCall::accept_with_video`], or [`Call::add_video`] later).
     pub fn accept(self) -> Call {
-        self.call.command(dsip_endpoint::CallCommand::Accept { session: self.call.session.clone() });
+        self.call.line.send(Cmd::Answer { session: self.call.session.clone(), video: false });
+        self.call
+    }
+
+    /// Answer, and send this phone's video too when the call offers video.
+    pub fn accept_with_video(self) -> Call {
+        self.call.line.send(Cmd::Answer { session: self.call.session.clone(), video: true });
         self.call
     }
 

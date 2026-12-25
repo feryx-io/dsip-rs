@@ -9,6 +9,38 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
+  far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
+  declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call
+  or a message can leave behind.
+  - `dsip-phone`, for apps, needed: show what the far end asks to add (`Call::added_media`, a watch) and answer it with
+    `Call::accept_media`, `accept_media_with_video` or `decline_media`. An app that does nothing takes nothing: the
+    request lapses after a minute and the call stays as it was. `PhoneBuilder::added_media` decides without asking:
+    `AddedMedia::Receive`, `Exchange` (as before: both ways) or `Refuse`; `Ask` when unset.
+  - `dsip-phone`, for apps, needed: `IncomingCall::accept` on a video call no longer starts this phone's camera; use
+    `IncomingCall::accept_with_video`, or `Call::add_video` later. `IncomingCall::media` and `IncomingCall::video()` say
+    what the call offers: show it before it is answered. A phone that answers by policy sends its video only with
+    `AddedMedia::Exchange`. `Call::sends_video()` says whether this phone's own video goes out; `Call::video()` is true
+    also for a call it only watches.
+  - `Call::add_video` on a call that is only watched turns the camera on. An answer may take a minute: `VideoAsk::Asked`
+    until then. While the far end's request waits, or before the call is answered, it does nothing.
+  - `dsip-endpoint`: `CallEvent::UpdateOffered` has `adds`, the media (`OfferedMedia`) the update adds; one with none is
+    to be answered as it comes. `CallCommand::RejectUpdate` says `user.declined` when it adds media, `media.unsupported`
+    otherwise. An update that adds media may be answered for 60 s, any other for 30 s (`Command::Update` has `validity`).
+    The descriptors of an offer or answer say the direction its SDP has, and an answer's follow the live sections of
+    the offer, also when one that is off stands between them (B§2.1). `MediaRequest::Close` now comes for every call
+    whose host was asked for an offer or answer, once, also when the call was never answered.
+  - `dsip-media`: `MediaLeg::add_video` gives a section that only receives a source; `MediaLeg::drop_camera`.
+  - Bounds, each explained where it is defined: 16 calls ringing at once, 8 of them from people who are no contacts and 4
+    from one identity (more are rejected `endpoint.unavailable`; `Agent::set_ringing_limits`, 512 in `dsip-gateway`);
+    ended sessions for 5 minutes and 1,000 at most; 256 introductions waiting, 4 of one identity; the links and keys of
+    512 devices, 16 of one identity; 100 ICE candidates of each side per description. The oldest that nobody waits for
+    goes first, never a call that is up. Contact files load as before.
+  - `dsip-core`: `Context` has `seen`, a store of ids asked in place (`SeenStore`); code that builds a `Context` without
+    `Context::new` adds `seen: None`.
+  - Browser client: the incoming screen says when a call offers video, with "Answer with my video" beside "Answer";
+    accepting their video leaves the camera off; the camera goes off again when the far side does not take it, and the
+    microphone when the call ended while the browser was asking for it.
 - **What the browser client fetches from addresses others name is bounded.** DID documents, attachments, ratchet trees,
   hints, numbers and `/turn` are asked over `https` only, without following a redirect, without cookies or a referrer,
   within a time limit and up to a size; the numbers are in `web/README.md`.

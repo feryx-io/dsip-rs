@@ -9,7 +9,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::envelope::sign;
 use dsip_core::keys::KeyPair;
 use dsip_endpoint::{AnswerPolicy, CallCommand, CallEvent, CallOut, Calls, CallsConfig, Core, CoreConfig, CoreEvent, IdentityKeys, Invite,
-                    MediaRequest, MediaResult};
+                    MediaRequest, MediaResult, OfferedMedia};
 use dsip_endpoint::calls::AcceptPolicy;
 use dsip_session::SessionState;
 use serde_json::{json, Value};
@@ -253,7 +253,7 @@ fn screening_answers_without_sending_then_escalates_with_a_re_offer() {
     assert_eq!(b.sent_of("update")[0]["answered_by"], "user", "§14.4 step 3");
     pump(&mut a, &mut b);
     let update = b.sent_of("update")[0]["id"].as_str().unwrap().to_string();
-    assert!(a.events.contains(&CallEvent::UpdateOffered { session: sid.clone(), id: update.clone() }), "{:?}", a.events);
+    assert!(a.events.contains(&CallEvent::UpdateOffered { session: sid.clone(), id: update.clone(), adds: vec![] }), "{:?}", a.events);
     a.command(CallCommand::AnswerUpdate { session: sid.clone() });
     assert!(a.media.iter().any(|m| matches!(m, MediaRequest::Answer { screening: false, .. })), "{:?}", a.media);
     assert_eq!(a.sent_of("answer").last().unwrap()["in_reply_to"], update.as_str());
@@ -343,11 +343,11 @@ fn an_update_never_answered_lapses_at_its_expiry_and_its_late_answer_brings_a_ne
     a.result(MediaResult::Offer { session: sid.clone(), sdp: sdp_with_video("actpass") });
     pump(&mut a, &mut b);
     // §12.8 rule 7: a second before its expires_at the update is outstanding still
-    tick(&mut a, NOW + 29);
+    tick(&mut a, NOW + 59);
     assert!(!a.media.contains(&MediaRequest::Rollback { session: sid.clone() }), "{:?}", a.media);
     assert!(a.core.endpoint().session(&sid).unwrap().renegotiating());
     // at it, it is treated as rejected: the offer is discarded (B§5.2) and the call goes on as it was
-    tick(&mut a, NOW + 30);
+    tick(&mut a, NOW + 60);
     assert_eq!(a.media.last(), Some(&MediaRequest::Rollback { session: sid.clone() }));
     assert_eq!(a.state(&sid), Some(SessionState::Active));
     assert!(!a.core.endpoint().session(&sid).unwrap().renegotiating());
@@ -383,10 +383,10 @@ fn an_update_not_answered_by_its_expiry_can_no_longer_be_answered() {
     a.result(MediaResult::Offer { session: sid.clone(), sdp: sdp_with_video("actpass") });
     let id = a.sent_of("update")[0]["id"].as_str().unwrap().to_string();
     pump(&mut a, &mut b);
-    tick(&mut b, NOW + 29);
+    tick(&mut b, NOW + 59);
     assert!(!b.events.iter().any(|e| matches!(e, CallEvent::UpdateLapsed { .. })), "{:?}", b.events);
     // §12.8 rule 7: at the update's expires_at the application is told, and an answer is no longer made
-    tick(&mut b, NOW + 30);
+    tick(&mut b, NOW + 60);
     assert_eq!(b.events.last(), Some(&CallEvent::UpdateLapsed { session: sid.clone(), id }));
     let asked = b.media.len();
     b.command(CallCommand::AnswerUpdate { session: sid.clone() });
@@ -409,7 +409,7 @@ fn two_updates_at_once_leave_one_and_the_loser_discards_its_offer() {
     assert!(!winner.events.iter().any(|e| matches!(e, CallEvent::UpdateOffered { .. })), "{:?}", winner.events);
     assert!(!winner.media.contains(&MediaRequest::Rollback { session: sid.clone() }));
     assert!(loser.media.contains(&MediaRequest::Rollback { session: sid.clone() }), "{:?}", loser.media);
-    assert_eq!(loser.events.last(), Some(&CallEvent::UpdateOffered { session: sid.clone(), id }));
+    assert_eq!(loser.events.last(), Some(&CallEvent::UpdateOffered { session: sid.clone(), id, adds: vec![] }));
     assert_eq!(loser.sent_of("reject").len(), 0);
     assert_eq!(winner.sent_of("reject").last().map(|r| r["reason"].clone()), Some(json!("session.glare")));
 }
@@ -701,4 +701,259 @@ fn a_bye_addressed_to_another_receiver_is_dropped() {
         deliver(&mut a, &frame);
         assert_eq!(a.state(&sid), Some(SessionState::Ended), "addressed to {}", if to_identity { "the identity" } else { "the device" });
     }
+}
+
+/// An `info` with `n` candidates that `b` signs in `sid`, whatever its own glue would send.
+fn candidates_from(b: &mut Side, sid: &str, n: usize, end: bool) -> String {
+    let list: Vec<Value> = (0..n).map(|i| json!({"candidate": format!("candidate:{i} 1 udp 1 192.0.2.1 {} typ host", 1024 + i), "sdp_mid": "0"})).collect();
+    let data = json!({"candidates": list, "end_of_candidates": end});
+    let out = b.core.command(dsip_endpoint::Command::Info { session: sid.into(), data }, NOW).unwrap();
+    out.into_iter().find_map(|e| match e { CoreEvent::Send { frame, .. } => Some(frame), _ => None }).expect("an info")
+}
+
+/// How many remote candidates `a`'s media was handed.
+fn handed(a: &Side) -> usize {
+    a.media.iter().map(|m| match m { MediaRequest::RemoteCandidates { candidates, .. } => candidates.len(), _ => 0 }).sum()
+}
+
+#[test]
+fn the_other_sides_candidates_are_handed_on_up_to_a_number_and_to_their_end() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    for _ in 0..5 {
+        let f = candidates_from(&mut b, &sid, 40, false);
+        deliver(&mut a, &f);
+    }
+    assert_eq!(handed(&a), 100);
+    // a new description of theirs starts a new count, and its end ends it (B§4.2)
+    a.command(CallCommand::Update { session: sid.clone() });
+    pump(&mut a, &mut b);
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    pump(&mut a, &mut b);
+    let before = handed(&a);
+    for (n, end) in [(3, false), (2, true), (7, false), (0, true)] {
+        let f = candidates_from(&mut b, &sid, n, end);
+        deliver(&mut a, &f);
+    }
+    assert_eq!(handed(&a) - before, 5, "B§4.2: what comes after the end is ignored");
+}
+
+#[test]
+fn our_own_candidates_wait_up_to_a_number() {
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    let c = |i: usize| json!({"candidate": format!("candidate:{i} 1 udp 1 192.0.2.1 9 typ host"), "sdp_mid": "0"});
+    a.result(MediaResult::Candidates { session: sid.clone(), candidates: (0..500).map(c).collect() });
+    a.result(MediaResult::Candidate { session: sid.clone(), candidate: Some(c(501)) });
+    a.result(MediaResult::Candidate { session: sid.clone(), candidate: None });
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Accept { session: sid });
+    pump(&mut a, &mut b);
+    let info = &a.sent_of("info")[0]["data"];
+    assert_eq!(info["candidates"].as_array().map(Vec::len), Some(100));
+    assert_eq!(info["end_of_candidates"], true, "the end is said all the same");
+}
+
+/// How many times `side`'s host was told to close the leg of `sid`.
+fn closed(side: &Side, sid: &str) -> usize {
+    side.media.iter().filter(|m| matches!(m, MediaRequest::Close { session } if session == sid)).count()
+}
+
+#[test]
+fn a_call_that_ends_unanswered_closes_the_legs_made_for_it() {
+    // declined: the caller made a leg for its offer, the callee none
+    let (mut a, mut b) = pair(AnswerPolicy::Decline);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 0), "declined: {:?}", a.media);
+    // cancelled while it rings
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.command(CallCommand::Cancel { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 0), "cancelled: {:?}", a.media);
+    // never answered: the caller's timers end it (§12.9)
+    let (mut a, b) = pair(AnswerPolicy::Ring);
+    let sid = place(&mut a, &b);
+    for s in [40, 200, 400] {
+        tick(&mut a, NOW + s);
+    }
+    assert_eq!(a.state(&sid).filter(|s| *s != SessionState::Ended), None);
+    assert_eq!(closed(&a, &sid), 1, "timed out: {:?}", a.media);
+}
+
+#[test]
+fn a_call_cancelled_while_its_answer_is_made_closes_the_callees_leg() {
+    let (mut a, mut b) = pair(AnswerPolicy::Ring);
+    b.auto_media = false;
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Accept { session: sid.clone() });
+    assert!(matches!(b.media.last(), Some(MediaRequest::Answer { .. })));
+    a.command(CallCommand::Cancel { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!(closed(&b, &sid), 1, "{:?}", b.media);
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: sdp("active", "sendrecv") });
+    assert!(b.sent_of("answer").is_empty(), "a late SDP answer answers nothing");
+}
+
+#[test]
+fn an_answered_call_closes_both_legs_once_however_it_ends() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Hangup { session: sid.clone() });
+    pump(&mut a, &mut b);
+    for s in [1, 400] {
+        tick(&mut a, NOW + s);
+        tick(&mut b, NOW + s);
+    }
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 1));
+}
+
+#[test]
+fn a_recording_declined_in_an_answer_ends_the_call_and_closes_its_leg() {
+    let mut a = Side::new(1, "Alice", CallsConfig { recording: AcceptPolicy::Never, ..Default::default() }, CoreConfig::default());
+    let mut b = Side::new(2, "Bob", CallsConfig { answer: AnswerPolicy::Accept, ..Default::default() }, CoreConfig::default());
+    b.core.set_recording(Some(json!({"state": "on", "recorder": b.did()})));
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    assert_eq!(a.sent_of("bye").first().map(|r| r["reason"].clone()), Some(json!(dsip_recording::DECLINED)), "{:?}", a.sent_types());
+    assert_eq!((closed(&a, &sid), closed(&b, &sid)), (1, 1));
+    assert!(!a.media.iter().any(|m| matches!(m, MediaRequest::ApplyAnswer { .. })), "the leg of a call that ended is given nothing: {:?}", a.media);
+}
+
+/// `b`'s host was told of an update: what it adds, as `type`s.
+fn added(b: &Side) -> Vec<Vec<String>> {
+    b.events.iter().filter_map(|e| match e {
+        CallEvent::UpdateOffered { adds, .. } => Some(adds.iter().map(|m| m.media.clone()).collect()),
+        _ => None,
+    }).collect()
+}
+
+/// `from` re-offers with video, by `cmd`; the far end's host is asked.
+fn offers_video(from: &mut Side, to: &mut Side, cmd: CallCommand, sid: &str) {
+    from.auto_media = false;
+    from.command(cmd);
+    from.result(MediaResult::Offer { session: sid.into(), sdp: sdp_with_video("actpass") });
+    pump(from, to);
+}
+
+/// The SDP of a leg that receives video and sends none.
+fn sdp_watching(setup: &str) -> String {
+    let (audio, video) = { let s = sdp_with_video(setup); let i = s.find("m=video").unwrap(); (s[..i].to_string(), s[i..].to_string()) };
+    audio + &video.replace("a=sendrecv", "a=recvonly")
+}
+
+#[test]
+fn an_update_says_what_it_adds_to_the_call() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    // a re-offer of what the call has adds nothing
+    a.command(CallCommand::Update { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!(added(&b), vec![Vec::<String>::new()]);
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    pump(&mut a, &mut b);
+    let plain = a.sent_of("update")[0].clone();
+    assert_eq!(plain["expires_at"].as_i64().unwrap() - plain["issued_at"].as_i64().unwrap(), 30, "§12.9's default");
+    // video is new, and a person is given a minute to say (§12.8 rule 7)
+    offers_video(&mut a, &mut b, CallCommand::AddVideo { session: sid.clone() }, &sid);
+    assert_eq!(added(&b).last().unwrap(), &vec!["video".to_string()]);
+    let update = a.sent_of("update")[1].clone();
+    assert_eq!(update["expires_at"].as_i64().unwrap() - update["issued_at"].as_i64().unwrap(), 60);
+    // refused, it is new again the next time
+    b.command(CallCommand::RejectUpdate { session: sid.clone() });
+    assert_eq!(b.sent_of("reject").last().map(|r| r["reason"].clone()), Some(json!("user.declined")));
+    pump(&mut a, &mut b);
+    assert_eq!(a.state(&sid), Some(SessionState::Active), "§12.8 rule 5");
+    assert_eq!(a.media.last(), Some(&MediaRequest::Rollback { session: sid.clone() }));
+    offers_video(&mut a, &mut b, CallCommand::AddVideo { session: sid.clone() }, &sid);
+    assert_eq!(added(&b).last().unwrap(), &vec!["video".to_string()]);
+    // taken, to be watched only: the descriptor says what the SDP says (B§2.1), or the far end would refuse it
+    b.auto_media = false;
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: sdp_watching("active") });
+    let answer = b.sent_of("answer").last().unwrap().clone();
+    assert_eq!(answer["media"][1]["direction"], "recvonly", "{answer}");
+    pump(&mut a, &mut b);
+    assert!(a.media.iter().any(|m| matches!(m, MediaRequest::ApplyAnswer { sdp, .. } if sdp.contains("m=video 9"))), "{:?}", a.media);
+    // the call has video now: a re-offer that keeps it adds nothing, whichever side sends it, and says that this side
+    // only watches
+    offers_video(&mut a, &mut b, CallCommand::Update { session: sid.clone() }, &sid);
+    assert_eq!(added(&b).last().unwrap(), &Vec::<String>::new());
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: sdp_watching("active") });
+    pump(&mut a, &mut b);
+    b.command(CallCommand::Update { session: sid.clone() });
+    b.result(MediaResult::Offer { session: sid.clone(), sdp: sdp_watching("actpass") });
+    assert_eq!(b.sent_of("update")[0]["media"][1]["direction"], "recvonly");
+    pump(&mut a, &mut b);
+    assert_eq!(added(&a), vec![Vec::<String>::new()], "what we offered ourselves is not new to us");
+}
+
+/// An SDP with a section that is off between the audio and the video, as a browser writes one it stopped.
+fn with_a_dead_section(sdp: &str) -> String {
+    sdp.replace("m=video 9", "m=video 0 UDP/TLS/RTP/SAVPF 120\r\na=inactive\r\nm=video 9")
+}
+
+#[test]
+fn an_offer_with_a_section_that_is_off_is_answered_by_its_live_sections() {
+    // B§2.1: `media[i]` is the i-th section that is not off, in the offer as in the answer
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    (a.auto_media, b.auto_media) = (false, false);
+    a.command(CallCommand::AddVideo { session: sid.clone() });
+    a.result(MediaResult::Offer { session: sid.clone(), sdp: with_a_dead_section(&sdp_with_video("actpass")) });
+    pump(&mut a, &mut b);
+    assert_eq!(added(&b), vec![vec!["video".to_string()]]);
+    b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: with_a_dead_section(&sdp_watching("active")) });
+    let answer = b.sent_of("answer").last().unwrap().clone();
+    assert_eq!(answer["media"].as_array().map(Vec::len), Some(2), "{answer}");
+    assert_eq!((&answer["media"][1]["type"], &answer["media"][1]["direction"]), (&json!("video"), &json!("recvonly")));
+    pump(&mut a, &mut b);
+    assert_eq!((a.state(&sid), b.state(&sid)), (Some(SessionState::Active), Some(SessionState::Active)));
+    // both know the call has video now
+    a.command(CallCommand::Update { session: sid.clone() });
+    a.result(MediaResult::Offer { session: sid.clone(), sdp: with_a_dead_section(&sdp_with_video("actpass")) });
+    pump(&mut a, &mut b);
+    assert_eq!(added(&b).last().unwrap(), &Vec::<String>::new());
+}
+
+#[test]
+fn a_screened_caller_is_not_asked_about_what_its_own_call_offered() {
+    // §14.4 step 3: a video call answered for real after screening
+    let (mut a, mut b) = pair(AnswerPolicy::Screen);
+    a.auto_media = false;
+    let patch = dsip_endpoint::InvitePatch { video: Some(true), ..Default::default() };
+    let (sid, out) = a.calls.place(&mut a.core, &b.did(), Invite { patch, ..Default::default() }, NOW).unwrap();
+    a.take(out);
+    a.result(MediaResult::Offer { session: sid.clone(), sdp: sdp_with_video("actpass") });
+    b.auto_media = false;
+    pump(&mut a, &mut b);
+    let refused = sdp("active", "recvonly") + "m=video 0 UDP/TLS/RTP/SAVPF 96\r\n";
+    b.result(MediaResult::Answer { session: sid.clone(), sdp: refused });
+    pump(&mut a, &mut b);
+    assert_eq!(a.state(&sid), Some(SessionState::Active));
+    offers_video(&mut b, &mut a, CallCommand::Escalate { session: sid.clone() }, &sid);
+    assert_eq!(added(&a), vec![Vec::<String>::new()]);
+    // an audio call it is asked about
+    let (mut a, mut b) = pair(AnswerPolicy::Screen);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    offers_video(&mut b, &mut a, CallCommand::Escalate { session: sid.clone() }, &sid);
+    assert_eq!(added(&a), vec![vec!["video".to_string()]]);
+}
+
+#[test]
+fn what_an_offer_carries_is_read_from_its_descriptors() {
+    let of = |v: Value| OfferedMedia::of(&v);
+    let screen = json!({"media": [{"type": "audio", "direction": "sendrecv"}, {"type": "video", "purpose": "screen", "direction": "sendonly"}]});
+    assert_eq!(of(screen), vec![OfferedMedia { media: "audio".into(), purpose: None }, OfferedMedia { media: "video".into(), purpose: Some("screen".into()) }]);
+    assert!(of(json!({})).is_empty());
 }

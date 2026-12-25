@@ -33,7 +33,7 @@ use dsip_core::version::{version_block, Supported};
 use dsip_core::wire::holds_only_integers;
 use dsip_session::endpoint::Grant;
 use dsip_session::event::SendMsg;
-use dsip_session::{DropReason, Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig};
+use dsip_session::{DropReason, Emission, Endpoint, EndpointConfig, Event, LocalEvent, Message, PresenceKeys, PresenceKeysConfig, SessionState};
 
 use crate::error::{Error, Result};
 use crate::verify::{verify_frame_with, SeenIds};
@@ -286,6 +286,24 @@ pub struct ContactFile {
     pub replay_ids: Vec<(String, i64)>,
 }
 
+/// Devices of others whose link, delegations and key records are held at once. A person talks to a few hundred people;
+/// at the bound the devices heard from longest ago give way, and are known again by the next thing they send. A device
+/// in a call, and those of the identities the first-contact state names, stay whatever the number.
+pub const PEERS_KEPT: usize = 512;
+/// Of these, devices of one identity: a phone, a computer and a tablet, replaced a few times over.
+pub const PEERS_PER_IDENTITY: usize = 16;
+/// Delegations held of one device: the one it presents, and earlier ones that may end later.
+const DELEGATIONS_PER_DEVICE: usize = 4;
+/// Key records given by the host ([`Core::hold_key_records`]) that are held at once: those of the callees it looked up
+/// last. One that is needed ([`PEERS_KEPT`] says which are) stays.
+pub const GIVEN_RECORDS_KEPT: usize = 1_024;
+/// Offers held of one call: the invite's, which a late answer of another device is checked against, the update that is
+/// outstanding, and one before it whose answer may still come (§12.8 rule 7).
+const OFFERS_PER_CALL: usize = 3;
+/// Seconds between two passes over the introductions received ([`dsip_session::endpoint::Contacts::forget_introductions`]):
+/// they are kept for days, so a pass each second would look at the same ones again.
+const INTRODUCTIONS_SWEEP_S: i64 = 60;
+
 /// How many replay ids [`Core::replay_ids`] gives; past it the ones to be forgotten first are left out.
 const REPLAY_IDS_KEPT: usize = 10_000;
 
@@ -357,6 +375,36 @@ pub enum CoreEvent {
         /// The DID.
         did: String,
     },
+}
+
+/// How many entries [`Core::holdings`] found of each kind.
+///
+/// Spec: none (infrastructure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Holdings {
+    /// Sessions, ended ones included.
+    pub sessions: usize,
+    /// Offers, ours and theirs.
+    pub offers: usize,
+    /// Devices whose identity is known.
+    pub links: usize,
+    /// Delegations of other devices.
+    pub delegations: usize,
+    /// Key records.
+    pub key_records: usize,
+    /// Revocations.
+    pub revocations: usize,
+    /// Introductions waiting for this user's answer.
+    pub requests: usize,
+}
+
+/// A device this core heard from.
+struct Peer {
+    /// Whom it acted for then.
+    identity: String,
+    /// When it was last heard from, as a count of the frames taken.
+    heard: u64,
 }
 
 /// A frame held until the documents it needs arrive.
@@ -443,6 +491,9 @@ pub enum Command {
         id: String,
         /// Optional role-transition signal (§14.4).
         answered_by: Option<String>,
+        /// Seconds the update may be answered in (§12.8 rule 7); §12.9's 30 when `None`. Longer for one a person at the
+        /// far end has to say yes to.
+        validity: Option<i64>,
         /// The SDP re-offer (§16.3).
         sdp: Option<String>,
     },
@@ -493,14 +544,31 @@ pub struct Core {
     seen: SeenIds,
     /// Offers by session id (invite) or update id, ours and theirs.
     offers: HashMap<String, Value>,
+    /// The keys in `offers` of each session, its invite's first: they go with it.
+    session_offers: HashMap<String, Vec<String>>,
     /// Signed grants held, by id, compact (§19.4; presented as credentials, M§14.2).
     grant_frames: std::collections::BTreeMap<String, String>,
     /// Ids of the `subscribe`s we signed, newest last (bounded): a `reject` or `error` naming one in `session` answers
     /// our subscription (§9.3), not a §12 session.
     subscriptions: std::collections::VecDeque<String>,
-    peer_delegations: Vec<Envelope>,
-    /// `delegation-revocation` records this endpoint holds (§7.4, v0.8): applied to every verification.
+    /// Verified delegations of other devices, by device.
+    peer_delegations: BTreeMap<String, Vec<Envelope>>,
+    /// The devices heard from ([`PEERS_KEPT`]).
+    peers: HashMap<String, Peer>,
+    /// Frames taken, for [`Peer::heard`].
+    heard: u64,
+    /// The DIDs of peers whose key record came with what they sent: the record goes when the peer is forgotten. One
+    /// the host gave does not.
+    learned: std::collections::HashSet<String>,
+    /// The DIDs of the key records the host gave, the latest last.
+    given: std::collections::VecDeque<String>,
+    /// When the introductions received were last gone through.
+    introductions_swept: i64,
+    /// `delegation-revocation` records this endpoint holds (§7.4, v0.8): applied to every verification of what is about
+    /// their subject.
     revocations: Vec<Envelope>,
+    /// The subject of each of `revocations`, in the same order: a frame is verified with those about its delegations.
+    revocation_subjects: Vec<String>,
     pending_sdp: Option<String>,
     /// B§7.1: [`CoreEvent::MediaKeys`] made while a message was built, sent on after it.
     media_keys: Vec<CoreEvent>,
@@ -597,6 +665,7 @@ impl Core {
         });
         let clock = Arc::new(AtomicI64::new(now));
         let mut ep = Endpoint::new(c);
+        ep.set_ringing_limits(Some(dsip_session::RingingLimits::default()));
         {
             // P§12.5: a re-grant's id, a ULID of the time it is issued (its `issued_at`)
             let (clock, counter) = (clock.clone(), AtomicU64::new(0));
@@ -617,10 +686,17 @@ impl Core {
             ep,
             seen: SeenIds::default(),
             offers: HashMap::new(),
+            session_offers: HashMap::new(),
             grant_frames: Default::default(),
             subscriptions: Default::default(),
-            peer_delegations: vec![],
+            peer_delegations: BTreeMap::new(),
+            peers: HashMap::new(),
+            heard: 0,
+            learned: Default::default(),
+            given: Default::default(),
+            introductions_swept: now,
             revocations: vec![],
+            revocation_subjects: vec![],
             pending_sdp: None,
             media_keys: vec![],
             media_keyed: BTreeSet::new(),
@@ -640,6 +716,19 @@ impl Core {
             authority: None,
             issued_before: BTreeMap::new(),
             withdrawn: BTreeMap::new(),
+        }
+    }
+
+    /// How much this core keeps for calls and for the peers it heard from, for a host's diagnostics.
+    pub fn holdings(&self) -> Holdings {
+        Holdings {
+            sessions: self.ep.session_count(),
+            offers: self.offers.len(),
+            links: self.ep.identities().len(),
+            delegations: self.peer_delegations.values().map(Vec::len).sum(),
+            key_records: self.resolver.records().len(),
+            revocations: self.revocations.len(),
+            requests: self.ep.contacts.requests.len(),
         }
     }
 
@@ -719,17 +808,150 @@ impl Core {
         vec![self.keys.device.record_b64()]
     }
 
-    /// Hold the key records a verified envelope presented, in its header and in the headers of its delegations:
-    /// later envelopes of the same peers verify without them, and what is sealed to a `did:dsip` goes to its `#ka`.
+    /// Hold the key record of `did`, a peer, from those it presented: its later envelopes verify without it, and what
+    /// is sealed to a `did:dsip` goes to its `#ka`. A record of anybody else that came along is not held.
     ///
     /// Spec: §7.2 — a record counts for the DID it hashes to, whoever carried it.
-    fn learn_records(&mut self, header: &dsip_core::envelope::ProtectedHeader) {
-        self.resolver.insert_records(&header.key_records());
-        for d in header.delegation_envelopes() {
-            if let Some(h) = dsip_core::b64::decode(&d.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok()) {
-                self.resolver.insert_records(&h.key_records());
+    fn learn_record(&mut self, did: &str, presented: &dsip_core::did::KeyRecords) {
+        if self.resolver.records().get(did).is_none() {
+            if let Some(record) = presented.get(did) {
+                self.resolver.insert_record(record);
+                self.learned.insert(did.to_string());
             }
         }
+    }
+
+    /// Note that `device`, acting for `identity`, sent something that verified, and hold its delegation's revocations
+    /// and records as a peer's from now on.
+    fn heard_from(&mut self, device: &str, identity: &str) {
+        self.heard += 1;
+        let peer = Peer { identity: identity.to_string(), heard: self.heard };
+        let before = self.peers.insert(device.to_string(), peer);
+        if let Some(before) = before.filter(|b| b.identity != identity) {
+            self.forget_identity(&before.identity);
+        }
+    }
+
+    /// The DIDs whose records, links and delegations stay whatever else is heard: the identities the first-contact
+    /// state names, those introduced to us or by us, and the other side of every session that has not ended.
+    fn needed(&self) -> std::collections::HashSet<&str> {
+        let mut dids: std::collections::HashSet<&str> = self.contact_identities().collect();
+        dids.extend(self.ep.contacts.requests.values().map(|(_, device)| device.as_str()));
+        dids.extend(self.ep.live_peers());
+        dids.insert(self.keys.identity.as_str());
+        dids
+    }
+
+    /// Whether `device` or the identity it acted for is among the [`Core::needed`].
+    fn is_needed(&self, device: &str) -> bool {
+        let needed = self.needed();
+        needed.contains(device) || self.peers.get(device).is_some_and(|p| needed.contains(p.identity.as_str()))
+    }
+
+    /// Know nothing of the peer `device` any more.
+    fn forget_peer(&mut self, device: &str) {
+        let Some(peer) = self.peers.remove(device) else { return };
+        self.peer_delegations.remove(device);
+        self.ep.forget_link(device);
+        self.forget_identity(&peer.identity);
+        self.forget_identity(device);
+    }
+
+    /// Drop the key record learned of `did` and the revocations of its devices, unless a peer or a contact has it.
+    fn forget_identity(&mut self, did: &str) {
+        if self.peers.contains_key(did) || self.peers.values().any(|p| p.identity == did) || self.needed().contains(did) {
+            return;
+        }
+        if self.learned.remove(did) {
+            self.resolver.remove_record(did);
+        }
+        if self.revocation_subjects.iter().any(|s| s == did) {
+            self.revocations.retain(|r| dsip_core::delegation::revocation_unchecked(r).is_some_and(|v| v.subject != did));
+            self.index_revocations();
+        }
+    }
+
+    /// Keep the peers within [`PEERS_PER_IDENTITY`], for `identity`, and [`PEERS_KEPT`].
+    fn bound_peers(&mut self, identity: &str) {
+        let of_identity = self.peers.values().filter(|p| p.identity == identity).count();
+        if of_identity > PEERS_PER_IDENTITY {
+            let live = self.ep.live_peers();
+            let mut theirs: Vec<(u64, String)> = self
+                .peers
+                .iter()
+                .filter(|(device, p)| p.identity == identity && !live.contains(device.as_str()))
+                .map(|(device, p)| (p.heard, device.clone()))
+                .collect();
+            theirs.sort_unstable();
+            for (_, device) in theirs.iter().take(of_identity - PEERS_PER_IDENTITY) {
+                self.forget_peer(device);
+            }
+        }
+        if self.peers.len() > PEERS_KEPT {
+            let needed = self.needed();
+            let mut others: Vec<(u64, String)> = self
+                .peers
+                .iter()
+                .filter(|(device, p)| !needed.contains(device.as_str()) && !needed.contains(p.identity.as_str()))
+                .map(|(device, p)| (p.heard, device.clone()))
+                .collect();
+            others.sort_unstable();
+            // an eighth more than it takes, so that not every new peer goes through them all
+            for (_, device) in others.iter().take(self.peers.len() - PEERS_KEPT + PEERS_KEPT / 8) {
+                self.forget_peer(device);
+            }
+        }
+    }
+
+    fn index_revocations(&mut self) {
+        self.revocation_subjects =
+            self.revocations.iter().map(|r| dsip_core::delegation::revocation_unchecked(r).map(|v| v.subject).unwrap_or_default()).collect();
+    }
+
+    /// The revocations held that are about one of `subjects`.
+    fn revocations_of(&self, subjects: &[String]) -> Vec<Envelope> {
+        self.revocation_subjects.iter().zip(&self.revocations).filter(|(s, _)| subjects.contains(s)).map(|(_, r)| r.clone()).collect()
+    }
+
+    /// The delegations held of the device that signed `frame`, and the revocations held that could cover one of them or
+    /// one the frame presents: what else is held can make no difference to it.
+    fn held_about(&self, frame: &str) -> (Vec<Envelope>, Vec<Envelope>) {
+        let Some(header) = Envelope::from_frame(frame).ok().and_then(|e| header_of(&e)) else { return (vec![], vec![]) };
+        let device = header.kid.split('#').next().unwrap_or("");
+        let delegations = self.peer_delegations.get(device).cloned().unwrap_or_default();
+        let subjects: Vec<String> =
+            header.delegation_envelopes().iter().chain(&delegations).filter_map(|d| dsip_core::delegation::names(d).map(|(subject, _)| subject)).collect();
+        let revocations = self.revocations_of(&subjects);
+        (delegations, revocations)
+    }
+
+    /// Hold `offer`, made in `session` and answered under `key`. An offer held is not replaced by another's.
+    fn keep_offer(&mut self, session: &str, key: &str, offer: Value) {
+        let keys = self.session_offers.entry(session.to_string()).or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+            if keys.len() > OFFERS_PER_CALL {
+                let gone = keys.remove(1); // the invite's, the first, stays
+                self.offers.remove(&gone);
+                self.media_keyed.remove(&gone);
+            }
+        }
+        self.offers.insert(key.to_string(), offer);
+    }
+
+    /// The offers of the sessions that ended go: a late answer to one is ended by the engine without them.
+    fn forget_offers(&mut self) {
+        let (ep, offers, keyed) = (&self.ep, &mut self.offers, &mut self.media_keyed);
+        self.session_offers.retain(|session, keys| {
+            let live = ep.session(session).is_some_and(|s| s.state != SessionState::Ended);
+            if !live {
+                for k in keys {
+                    offers.remove(k);
+                    keyed.remove(k);
+                }
+            }
+            live
+        });
     }
 
     /// Hold key records (§7.2), unpadded base64url, as a hint's credential bundle carries them (DHT Hints Profile
@@ -739,7 +961,25 @@ impl Core {
     ///
     /// Spec: §7.2, §7.3.
     pub fn hold_key_records(&mut self, records: &[String]) -> usize {
-        records.iter().filter(|r| dsip_core::b64::decode(r).and_then(|raw| self.resolver.insert_record(&raw)).is_some()).count()
+        let mut held = 0;
+        for raw in records.iter().filter_map(|r| dsip_core::b64::decode(r)) {
+            let had = self.resolver.records().len();
+            let Some(did) = self.resolver.insert_record(&raw) else { continue };
+            held += 1;
+            if self.resolver.records().len() > had {
+                self.given.push_back(did);
+            }
+        }
+        while self.given.len() > GIVEN_RECORDS_KEPT {
+            let Some(did) = self.given.pop_front() else { break };
+            let peer = self.peers.contains_key(&did) || self.peers.values().any(|p| p.identity == did);
+            if !peer && !self.needed().contains(did.as_str()) {
+                self.resolver.remove_record(&did);
+            } else {
+                self.learned.insert(did); // from now on it goes with the peer
+            }
+        }
+        held
     }
 
     /// Hold another identity's key agreement delegation, when it verifies, its expiry aside (as a hint carries it): what
@@ -935,6 +1175,9 @@ impl Core {
     /// and the identities of the devices whose links this endpoint holds; at most
     /// [`dsip_core::delegation::KEPT_REVOCATIONS_PER_SUBJECT`] are kept of one subject. The section sets neither.
     fn keep_presented(&mut self, presented: &[Envelope], sender: &str) {
+        if presented.is_empty() {
+            return;
+        }
         let linked: BTreeSet<String> = self.ep.identities().values().cloned().collect();
         let own = self.keys.identity.clone();
         let mut held = self.revocations.clone();
@@ -942,6 +1185,7 @@ impl Core {
         dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s), self.ep.now, DelegationLifetime::Required);
         // one evicted for a newer goes; each newly kept ends the links it covers
         self.revocations.retain(|r| held.contains(r));
+        self.index_revocations();
         for r in held.into_iter().filter(|r| !before.contains(r)) {
             self.hold_revocation(r);
         }
@@ -955,11 +1199,14 @@ impl Core {
     pub fn hold_revocation(&mut self, rev: Envelope) {
         dsip_core::delegation::forget_ended(&mut self.revocations, self.ep.now, DelegationLifetime::Required);
         dsip_core::delegation::keep_handed(&mut self.revocations, &rev, self.ep.now, DelegationLifetime::Required);
+        self.index_revocations();
+        // it covers delegations of the one device it names
+        let Some(device) = dsip_core::delegation::revocation_unchecked(&rev).map(|r| r.device) else { return };
+        let held = self.peer_delegations.remove(&device).unwrap_or_default();
         let covered: Vec<bool> = {
             let ctx = Context::new(self.ep.now, &self.resolver);
             let none = dsip_core::did::KeyRecords::new();
-            self.peer_delegations
-                .iter()
+            held.iter()
                 .map(|d| match (dsip_core::delegation::names(d), dsip_core::delegation::times(d)) {
                     (Some((subject, device)), Some((issued_at, _))) => dsip_core::delegation::revokes(&rev, &subject, &device, issued_at, &ctx, &none),
                     _ => false,
@@ -968,7 +1215,7 @@ impl Core {
         };
         let mut ended = BTreeSet::new();
         let mut kept = vec![];
-        for (d, covered) in std::mem::take(&mut self.peer_delegations).into_iter().zip(covered) {
+        for (d, covered) in held.into_iter().zip(covered) {
             match (covered, dsip_core::delegation::names(&d)) {
                 (true, Some(pair)) => {
                     ended.insert(pair);
@@ -976,11 +1223,9 @@ impl Core {
                 _ => kept.push(d),
             }
         }
-        self.peer_delegations = kept;
         for (subject, device) in ended {
             // a delegation issued after `revoked_at` re-enrolls the device (§7.4): the link then lasts as long as it
-            let later = self
-                .peer_delegations
+            let later = kept
                 .iter()
                 .filter(|d| dsip_core::delegation::names(d).is_some_and(|(s, dev)| s == subject && dev == device))
                 .filter_map(|d| dsip_core::delegation::times(d).map(|(_, expires_at)| expires_at))
@@ -990,9 +1235,13 @@ impl Core {
                 None => self.ep.end_link(&device),
             }
         }
+        if !kept.is_empty() {
+            self.peer_delegations.insert(device, kept);
+        }
     }
 
-    /// Verify `d`, a delegation of another device, with the documents, key records and revocations held, and record
+    /// Verify `d`, a delegation of another device, with the documents, key records and revocations held, and with
+    /// `carried`, the key records of the envelope that presented it (§7.2), and record
     /// the link from its device to its subject for as long as the delegation lasts; hold the delegation with the
     /// link. Returns the subject when the link was made or renewed.
     ///
@@ -1000,11 +1249,11 @@ impl Core {
     /// record of whose device a peer is keeps the `expires_at` of the delegation it verified, and ends then.
     /// Impl (DSIP spec-gap 234): of several delegations that verify for one device and one identity, the link lasts
     /// as long as the one that ends last ([`dsip_core::delegation::binding_until`]).
-    fn learn_link(&mut self, d: &Envelope, now: i64) -> Option<String> {
+    fn learn_link(&mut self, d: &Envelope, carried: &dsip_core::did::KeyRecords, now: i64) -> Option<String> {
         let (subject, device) = dsip_core::delegation::names(d)?;
         let mut ctx = Context::new(now, &self.resolver);
-        ctx.revocations = self.revocations.clone();
-        if !dsip_core::delegation::verify_delegation(d, &subject, &device, &ctx).ok() {
+        ctx.revocations = self.revocations_of(std::slice::from_ref(&subject));
+        if !dsip_core::delegation::verify_delegation_at(d, &subject, &device, dsip_core::delegation::SIGNALING_CAPABILITY, &ctx, carried, now).ok() {
             return None;
         }
         let (_, expires_at) = dsip_core::delegation::times(d)?;
@@ -1013,27 +1262,25 @@ impl Core {
             _ => expires_at,
         };
         self.ep.learn_link(&device, &subject, until);
-        if !self.peer_delegations.contains(d) {
+        let held = self.peer_delegations.entry(device).or_default();
+        if !held.contains(d) {
             // the delegations that ran out go as the new one comes
-            self.peer_delegations.retain(|x| dsip_core::delegation::times(x).is_some_and(|(_, e)| e > now));
-            self.peer_delegations.push(d.clone());
+            held.retain(|x| dsip_core::delegation::times(x).is_some_and(|(_, e)| e > now));
+            if held.len() >= DELEGATIONS_PER_DEVICE {
+                held.remove(0);
+            }
+            held.push(d.clone());
         }
         Some(subject)
-    }
-
-    /// Hold the key records a delegation's own header presents (§7.2).
-    fn learn_records_of(&mut self, d: &Envelope) {
-        if let Some(h) = dsip_core::b64::decode(&d.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok()) {
-            self.resolver.insert_records(&h.key_records());
-        }
     }
 
     /// Whether `device` presented a delegation, verified now, that grants `capability` (e.g. `dsip.record`,
     /// Recording Profile C§6: the recording party checks its recorder before sending media).
     pub fn peer_has_capability(&self, device: &str, capability: &str, now: i64) -> bool {
         let mut ctx = Context::new(now, &self.resolver);
-        ctx.revocations = self.revocations.clone();
-        self.peer_delegations.iter().any(|d| {
+        let held = self.peer_delegations.get(device).map(Vec::as_slice).unwrap_or_default();
+        ctx.revocations = self.revocations_of(&held.iter().filter_map(|d| dsip_core::delegation::names(d).map(|(s, _)| s)).collect::<Vec<_>>());
+        held.iter().any(|d| {
             dsip_core::delegation::names(d).is_some_and(|(subject, dev)| {
                 dev == device && dsip_core::delegation::verify_delegation_for(d, &subject, &dev, capability, &ctx).ok()
             })
@@ -1163,8 +1410,11 @@ impl Core {
             self.hold_revocation(r);
         }
         for d in file.peer_delegations.iter().filter_map(|c| Envelope::from_compact(c)) {
-            self.learn_records_of(&d);
-            self.learn_link(&d, now);
+            let carried = header_of(&d).map(|h| h.key_records()).unwrap_or_default();
+            if let (Some(subject), Some((_, device))) = (self.learn_link(&d, &carried, now), dsip_core::delegation::names(&d)) {
+                self.learn_record(&subject, &carried);
+                self.heard_from(&device, &subject);
+            }
         }
     }
 
@@ -1191,7 +1441,8 @@ impl Core {
             // §7.4 (2.0, spec-gap 234): the delegations the links came from, while they last
             peer_delegations: self
                 .peer_delegations
-                .iter()
+                .values()
+                .flatten()
                 .filter(|d| dsip_core::delegation::times(d).is_some_and(|(_, expires_at)| expires_at > self.ep.now))
                 .map(|d| format!("{}.{}.{}", d.protected, d.payload, d.signature))
                 .collect(),
@@ -1240,12 +1491,17 @@ impl Core {
 
     /// The identities the first-contact state names.
     fn known_identities(&self) -> BTreeSet<&str> {
+        self.contact_identities().chain(self.ep.identities().values().map(String::as_str)).collect()
+    }
+
+    /// The identities the contacts, the grants and the introductions either way name.
+    fn contact_identities(&self) -> impl Iterator<Item = &str> {
         let c = &self.ep.contacts;
         let grants = c.grants_issued.values().chain(c.grants_held.values()).map(|g| g.identity.as_str());
         let withdrawn = self.withdrawn.values().map(|w| w.grantee.as_str());
         let asked = c.requests.values().map(|(who, _)| who.as_str()).chain(c.pending_sent.values().map(|p| p.as_str()));
         let revoked = c.grants_revoked.values().map(|g| g.identity.as_str());
-        grants.chain(revoked).chain(withdrawn).chain(asked).chain(c.allow.iter().map(String::as_str)).chain(self.ep.identities().values().map(String::as_str)).collect()
+        grants.chain(revoked).chain(withdrawn).chain(asked).chain(c.allow.iter().map(String::as_str))
     }
 
     /// The ids tracked for the replay window, each with when it may be forgotten, for a host that keeps them across a
@@ -1298,7 +1554,12 @@ impl Core {
             return Ok(out);
         }
         let em = self.ep.step(&Event::Advance { advance: delta });
-        self.ep.contacts.forget_introductions(now);
+        if now - self.introductions_swept >= INTRODUCTIONS_SWEEP_S || self.ep.contacts.introductions_seen.len() > dsip_session::endpoint::INTRODUCTIONS_KEPT {
+            self.introductions_swept = now;
+            self.ep.contacts.forget_introductions(now);
+        }
+        self.ep.forget_sessions();
+        self.forget_offers();
         out.extend(self.handle(em, now)?);
         // Frames that waited too long are verified with what the core holds.
         let (late, waiting): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held).into_iter().partition(|h| now - h.since >= RESOLVE_WAIT_S);
@@ -1419,9 +1680,9 @@ impl Core {
                 self.pending_sdp = sdp;
                 LocalEvent::Accept { session, answered_by }
             }
-            Command::Update { session, id, answered_by, sdp } => {
+            Command::Update { session, id, answered_by, validity, sdp } => {
                 self.pending_sdp = sdp;
-                LocalEvent::Update { session, id, answered_by, validity: None }
+                LocalEvent::Update { session, id, answered_by, validity }
             }
             Command::AnswerUpdate { session, in_reply_to, answered_by, sdp } => {
                 self.pending_sdp = sdp;
@@ -1433,7 +1694,10 @@ impl Core {
             }
             Command::Engine(ev) => ev,
         };
-        self.issued_before = self.ep.contacts.grants_issued.clone();
+        // an event about a session issues and revokes no grant
+        if ev.session().is_empty() {
+            self.issued_before = self.ep.contacts.grants_issued.clone();
+        }
         let em = self.ep.step(&Event::Local(ev));
         let handled = self.handle(em, now);
         self.pending_sdp = None;
@@ -1461,7 +1725,8 @@ impl Core {
     pub fn verify_record(&self, frame: &str, now: i64) -> Option<(Value, String)> {
         let mut seen = crate::verify::SeenIds::default();
         let sem = dsip_schema::SemanticContext { supported: self.supported.clone(), ..Default::default() };
-        let inbound = verify_frame_with(frame, now, &self.resolver, &self.peer_delegations, &self.revocations, &mut seen, &sem).ok()?;
+        let (delegations, revocations) = self.held_about(frame);
+        let inbound = verify_frame_with(frame, now, &self.resolver, &delegations, &revocations, &mut seen, &sem).ok()?;
         let signer = inbound.verified.signer_did.clone();
         let ctx = Context::new(now, &self.resolver);
         let identity = inbound
@@ -1939,7 +2204,8 @@ impl Core {
             addressed_as: Some(vec![self.keys.device.did(), self.keys.identity.clone()]),
             ..Default::default()
         };
-        let inbound = match verify_frame_with(frame, now, &self.resolver, &self.peer_delegations, &self.revocations, &mut self.seen, &sem) {
+        let (delegations, revocations) = self.held_about(frame);
+        let inbound = match verify_frame_with(frame, now, &self.resolver, &delegations, &revocations, &mut self.seen, &sem) {
             Ok(i) => i,
             Err(v) => {
                 // Spec: §12.4 — an invalid invite gets "Send `error` or silently drop per policy".
@@ -1953,25 +2219,46 @@ impl Core {
         // Learn the signer's identity from a presented delegation, verified against the signer.
         let signer = inbound.verified.signer_did.clone();
         let mut identity = inbound.verified.identity.clone();
-        // §7.2: hold the key records the verified envelope presented
-        self.learn_records(&inbound.verified.header);
+        let known = self.peers.contains_key(&signer);
         // §7.4 "Presented alongside" (2.0, spec-gap 232): and the revocations it presented, which it was verified with
         self.keep_presented(&inbound.verified.revocations, &inbound.verified.identity);
         // §7.4 (2.0, spec-gap 234): with how long each lasts; one a held revocation covers links nothing
+        let mut presented = inbound.verified.header.key_records();
         for d in &inbound.verified.header.delegation_envelopes() {
             if dsip_core::delegation::names(d).is_some_and(|(_, device)| device == signer) {
-                if let Some(subject) = self.learn_link(d, now) {
+                if let Some(h) = header_of(d) {
+                    presented.extend(&h.key_records());
+                }
+                if let Some(subject) = self.learn_link(d, &presented, now) {
                     identity = subject;
                 }
             }
         }
+        // §7.2: hold the key records the peer presented, its own and its identity's
+        for did in [&signer, &identity] {
+            self.learn_record(did, &presented);
+        }
+        self.heard_from(&signer, &identity);
+        let (out, turned_away) = self.act_on(inbound, p, &identity, frame, out, now)?;
+        if turned_away && !known && !self.is_needed(&signer) {
+            // what a refused message names is not kept: only its id is (§12.9), and the ended session (§12.4)
+            self.forget_peer(&signer);
+        } else {
+            self.bound_peers(&identity);
+        }
+        Ok(out)
+    }
+
+    /// Act on a verified message `p` of `identity`. Beside what comes of it, whether it was turned away: refused by
+    /// the engine, an invite that opened no call, or an answer that answers no offer of ours.
+    fn act_on(&mut self, inbound: crate::verify::Inbound, p: Value, identity: &str, frame: &str, mut out: Vec<CoreEvent>, now: i64) -> Result<(Vec<CoreEvent>, bool)> {
         // Check 9: an answer must select from the offer we hold.
         if p["type"] == "answer" {
             let key = p.get("in_reply_to").and_then(Value::as_str).or(p.get("session").and_then(Value::as_str)).unwrap_or("");
             if let Some(offer) = self.offers.get(key) {
                 if !dsip_schema::selection_is_subset(&p, offer) {
                     out.push(CoreEvent::Rejected { code: "selection-not-subset".into(), detail: key.into() });
-                    return Ok(out);
+                    return Ok((out, true));
                 }
             }
         }
@@ -1979,9 +2266,6 @@ impl Core {
         // present — Impl: a signalling-only endpoint (no media stack) sends the descriptor without
         // `sdp`; a media-enabled host treats that absence as `media.offer-required` itself.
         let binding_failure = self.binding_check(&p, &inbound.sealed);
-        if p["type"] == "invite" || p["type"] == "update" {
-            self.offers.insert(p["id"].as_str().unwrap_or("").to_string(), json!({"media": p["media"], "transports": p["transports"], "offer_id": p["id"]}));
-        }
         if p["type"] == "answer" && binding_failure.is_none() {
             // B§7.1: the answer to our offer passed; its contribution and ours say how the keys are derived
             let key = p.get("in_reply_to").and_then(Value::as_str).or(p.get("session").and_then(Value::as_str)).unwrap_or("").to_string();
@@ -2007,6 +2291,22 @@ impl Core {
             && !matches!(msg.msg_type.as_str(), "publish" | "unpublish" | "subscribe" | "notify" | "hello" | "reachability-hint" | "provenance" | "key-rotation" | "presence" | "grant-revocation");
         // Broadcast/subscription traffic (§9.3, §22) is handled by the host, not the §12 engine.
         let em = session_scoped.then(|| self.ep.step(&Event::Recv { recv: msg.clone() }));
+        // The offer is held once the engine took the message it came with: the invite of a call that is offered, or the
+        // update that is now the session's outstanding one (§12.8 rule 2).
+        let taken = match msg.msg_type.as_str() {
+            "invite" => self.ep.session(&msg.id).is_some_and(|s| s.state == SessionState::Offered),
+            "update" => msg.session.as_ref().and_then(|sid| self.ep.session(sid)).is_some_and(|s| s.outstanding.as_ref().is_some_and(|o| o.id == msg.id)),
+            _ => false,
+        };
+        if taken && !self.offers.contains_key(&msg.id) {
+            let offer = json!({"media": p["media"], "transports": p["transports"], "offer_id": p["id"]});
+            self.keep_offer(msg.session_id(), &msg.id, offer);
+        }
+        if msg.msg_type == "introduction" {
+            if let Some((from, _)) = self.ep.contacts.requests.get(&msg.id).cloned() {
+                self.ep.forget_requests(&from);
+            }
+        }
         // §12.2: what the engine refused (a sender that is no party to the session, a message its state does not
         // admit, a late answer it ended) is not acted on by a host either: no description, candidate or consent
         // of it is applied
@@ -2018,7 +2318,7 @@ impl Core {
                 _ => false,
             })
         });
-        out.push(CoreEvent::Received { message: msg.clone(), identity, display_name, payload: p, refused });
+        out.push(CoreEvent::Received { message: msg.clone(), identity: identity.to_string(), display_name, payload: p, refused });
         if let Some(em) = em {
             if msg.msg_type == "grant" && self.ep.contacts.grants_held.contains_key(&msg.id) {
                 // §19.4: the grantee holds the signed grant — the bytes as received, for presenting as a credential
@@ -2045,7 +2345,8 @@ impl Core {
                 out.extend(self.handle(em, now)?);
             }
         }
-        Ok(out)
+        let opened_no_call = msg.msg_type == "invite" && self.ep.session(&msg.id).is_none_or(|s| s.state == SessionState::Ended);
+        Ok((out, refused || opened_no_call))
     }
 
     /// WebRTC Media Binding checks on an inbound offer or answer that carries SDP:
@@ -2157,6 +2458,12 @@ impl Core {
                 .collect();
             media.push(json!({"type": "video", "direction": "sendrecv", "codecs": codecs}));
         }
+        // B§2.1: a descriptor's direction is its section's (a side that only watches offers its video `recvonly`)
+        if let Some(sdp) = self.pending_sdp.as_deref().and_then(dsip_webrtc_binding::parse_sdp) {
+            for (m, s) in media.iter_mut().zip(sdp.sections.iter().filter(|s| s.port != 0)).filter(|(m, s)| m["type"] == s.kind.as_str()) {
+                m["direction"] = section_direction(&sdp, s).into();
+            }
+        }
         json!({"media": media, "transports": [self.transport()]})
     }
 
@@ -2165,19 +2472,23 @@ impl Core {
     /// *i*-th non-rejected section, its codec one the SDP maps); without, the first codec offered.
     fn selection(offer: &Value, screening: bool, sdp: Option<String>) -> Value {
         let answer = sdp.as_deref().and_then(dsip_webrtc_binding::parse_sdp);
+        let live = live_sections(offer.pointer("/transports/0/sdp").and_then(Value::as_str));
         let mut media = vec![];
         for (i, m) in offer["media"].as_array().into_iter().flatten().enumerate() {
             if screening && m["type"] != "audio" {
                 continue;
             }
-            let section = answer.as_ref().and_then(|a| a.sections.get(i));
+            let section = answer.as_ref().and_then(|a| a.sections.get(section_of(&live, i)));
             // B§2.1: a refused section has no descriptor in the answer
             if section.is_some_and(|s| s.port == 0) {
                 continue;
             }
             // §14.2 subset rule: an offered sendonly is answered recvonly and vice versa (C§6: a recorder receives)
+            // B§2.1: the direction is the one the answer's section has, when there is one
             let direction = if screening {
                 "recvonly"
+            } else if let (Some(a), Some(s)) = (&answer, section) {
+                section_direction(a, s)
             } else {
                 match m["direction"].as_str().unwrap_or("sendrecv") {
                     "sendonly" => "recvonly",
@@ -2253,7 +2564,7 @@ impl Core {
             "invite" => {
                 let video = self.invite_patch.as_ref().and_then(|p| p.video).unwrap_or(self.cfg.video);
                 let offer = self.media_offer(video);
-                self.offers.insert(session.clone(), offer.clone());
+                self.keep_offer(&session, &session, offer.clone());
                 // §19.4, W§5.1 "Whose call" (2.0, spec-gap 242): beside the id in `grant`, the signed grant the invite is
                 // sent under, so a relay that keeps no record of grants can wake a callee that asks for one. In clear, as
                 // `grant` is: the relay reads it (§10.4 seals neither).
@@ -2278,7 +2589,7 @@ impl Core {
                     if let Some(d) = patch.destination {
                         p["destination"] = d; // N§4.1: a tel URI for the gateway named by `to`
                     }
-                    self.offers.insert(session.clone(), json!({"media": p["media"], "transports": p["transports"]}));
+                    self.keep_offer(&session, &session, json!({"media": p["media"], "transports": p["transports"]}));
                 }
             }
             "progress" => {
@@ -2311,7 +2622,7 @@ impl Core {
                 // endpoint offers video.
                 let video = self.pending_sdp.as_deref().map_or(self.cfg.video, carries_video);
                 let offer = self.media_offer(video);
-                self.offers.insert(id.clone(), offer.clone());
+                self.keep_offer(&session, &id, offer.clone());
                 p["media"] = offer["media"].clone();
                 p["transports"] = offer["transports"].clone();
                 if let Some(ab) = &m.answered_by {
@@ -2328,6 +2639,10 @@ impl Core {
             if let Some(r) = &self.recording {
                 p["recording"] = r.clone(); // C§3: the sender's side, signed with the envelope
             }
+        }
+        if m.msg_type == "update" {
+            // §12.8 rule 7: the envelope expires when the engine lets the update lapse
+            ttl = self.ep.session(&session).map_or(ttl, |s| s.update_expires_at.saturating_sub(now)).max(1);
         }
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
@@ -2387,9 +2702,32 @@ impl Core {
     }
 }
 
+/// The direction of an SDP section: its own, else the session's, else `sendrecv` (RFC 8866 §6.7).
+fn section_direction<'a>(sdp: &'a dsip_webrtc_binding::Sdp, section: &'a dsip_webrtc_binding::Section) -> &'a str {
+    section.direction().or_else(|| sdp.session_direction()).unwrap_or("sendrecv")
+}
+
+/// Where the live sections of an offer's SDP are: B§2.1's `media[i]` is the *i*-th of them. An offer may keep a section
+/// that is off (port 0) between two that are not, and its answer has the same sections in the same places. Empty
+/// without a readable SDP.
+pub(crate) fn live_sections(offer: Option<&str>) -> Vec<usize> {
+    let sdp = offer.and_then(dsip_webrtc_binding::parse_sdp);
+    sdp.iter().flat_map(|s| s.sections.iter().enumerate()).filter(|(_, s)| s.port != 0).map(|(i, _)| i).collect()
+}
+
+/// The place in the SDP of the section `media[i]` describes; `i` itself when the offer had no SDP that says.
+pub(crate) fn section_of(live: &[usize], i: usize) -> usize {
+    live.get(i).copied().unwrap_or(i)
+}
+
 /// Whether an SDP offer or answer carries video: an `m=video` section with a port (B§2.1: port 0 is a refused one).
 pub(crate) fn carries_video(sdp: &str) -> bool {
     sdp.lines().any(|l| l.strip_prefix("m=video ").is_some_and(|rest| !rest.starts_with("0 ")))
+}
+
+/// The protected header of `env`, when it is one.
+fn header_of(env: &Envelope) -> Option<dsip_core::envelope::ProtectedHeader> {
+    dsip_core::b64::decode(&env.protected).and_then(|raw| dsip_core::envelope::ProtectedHeader::parse(&raw).ok())
 }
 
 /// The grantor of a grant we hold.

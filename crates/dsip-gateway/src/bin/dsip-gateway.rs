@@ -131,6 +131,9 @@ async fn main() -> Result<()> {
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     agent.set_grant_claims(opts.grant_claims);
+    // Every call to the PSTN waits here while the other leg rings: a trunk's worth of them, and of one identity (a
+    // company's, with many callers) more than a person's phone lets ring.
+    agent.set_ringing_limits(dsip_session::RingingLimits { total: 512, strangers: 512, per_identity: 64 });
     let my_did = agent.identity_did().to_string();
     println!("DSIP leg  on {}  relay {}   §13.2 hello bound", opts.relay, agent.relay().did);
     let trunk = opts.sip_peer.clone();
