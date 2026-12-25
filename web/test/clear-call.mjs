@@ -50,6 +50,14 @@ try {
   alice = await unpublished(browser, 'Alice');
   bob = await unpublished(browser, 'Bob');
   carol = await person(browser, 'Carol');
+  // the page asks about its contacts for their presence too: until step 5 it hears nothing of Carol
+  let carolAt = 'away', refused = 0;
+  await alice.ctx.route(`**/dsip/v1/hints/${encodeURIComponent(carol.did)}`, (r) => {
+    if (carolAt === 'away') return r.abort();
+    if (carolAt === 'there') return r.continue();
+    carolAt = 'there'; refused++;
+    return r.fulfill({ status: 429, headers: { 'retry-after': '1' }, body: 'rate-limited' });
+  });
   await addContact(alice, NOBODY); await addContact(alice, bob); await addContact(alice, carol);
 
   // 1. asked before anything is sent
@@ -112,13 +120,12 @@ try {
   await idle(alice); await idle(bob);
 
   // 5. a refusal for a moment is not the end of the lookup
-  let refused = 0;
-  await alice.ctx.route(`**/dsip/v1/hints/${encodeURIComponent(carol.did)}`, (r) => (refused++ ? r.continue() : r.fulfill({ status: 429, headers: { 'retry-after': '1' }, body: 'rate-limited' })));
+  carolAt = 'busy';
   await alice.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 20000 });
   await rowButton(alice, carol, 'Call');
   await shown(carol, 'view-incoming');
   const [toCarol] = invites(alice.sent, carol.did);
-  check('5: the node refused once and was asked again; the invite is sealed', refused === 2 && !!toCarol?.sealed && !toCarol.transports, `${refused} question(s)`);
+  check('5: the node refused once and was asked again; the invite is sealed', refused === 1 && !!toCarol?.sealed && !toCarol.transports && /: 429 from [^]*: 1 record/.test(await alice.page.textContent('#log')));
   await carol.page.click('#btn-accept');
   for (const p of [alice, carol]) await until(p.page, () => window.dsip.state() === 'ACTIVE' && window.dsip.sealed() === true);
   check('5: no notice on a sealed call', !(await visible(alice, 'call-clear')) && !(await visible(carol, 'call-clear')));
