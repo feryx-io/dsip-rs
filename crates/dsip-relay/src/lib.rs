@@ -61,18 +61,19 @@ use dsip_session::fork::{Known, Queued, RelayAction, RelayEvent};
 use dsip_session::{Emission, Message, Relay};
 use dsip_transport::conn::ws_config;
 use dsip_transport::resolver::{Fetches, Over, WebDocuments};
+use dsip_transport::revocations::Revocations;
 use dsip_transport::verify::{verify_frame_with, Inbound, SeenIds};
 use dsip_transport::liveness::{Due, Liveness};
 use dsip_transport::{now_s, HELLO_TIMEOUT_S};
 
 mod error;
-pub mod limits;
 mod outbox;
-mod revocations;
 mod status;
 
 /// The admin commands the status port answers (`dsip-relay admin …`: `bindings`).
 pub use status::ADMIN_COMMANDS;
+/// The limits on what one device, address and identity may take ([`RelayConfig::rates`], [`RelayConfig::connections`]).
+pub use dsip_transport::limits;
 pub mod store;
 pub mod wake;
 pub mod www;
@@ -266,7 +267,7 @@ impl RelayServer {
         let (mut seen, mut intro_log, mut intro_inbox) = (SeenIds::starting_at(now), HashMap::new(), HashMap::new());
         let (mut records, mut statements, mut presence_frames) = (HashMap::new(), HashMap::new(), HashMap::new());
         let (mut queue_store, mut unsaved, mut last_seen) = (None, Unsaved::default(), HashMap::new());
-        let mut revocations = revocations::Revocations::restored(vec![], now, cfg.delegation_lifetime);
+        let mut revocations = Revocations::restored(vec![], now, cfg.delegation_lifetime);
         match kept {
             None => tracing::warn!("no store: nothing is held for offline recipients, and offline_retention_s is 0 (§13.3)"),
             Some((store, held)) => {
@@ -295,7 +296,7 @@ impl RelayServer {
                 seen = SeenIds::from_entries(held.seen.into_iter().filter(|(_, forget_at)| *forget_at >= now).collect());
                 seen.follow_new();
                 (intro_inbox, intro_log) = held.intro_rate.into_iter().partition(|(key, _)| key.starts_with(TO));
-                revocations = revocations::Revocations::restored(held.revocations, now, cfg.delegation_lifetime);
+                revocations = Revocations::restored(held.revocations, now, cfg.delegation_lifetime);
                 authority.follow_changes();
                 let (live, ended): (Vec<store::AuthorityRow>, Vec<_>) = held.authority.into_iter().partition(|r| r.kept.until() > now);
                 unsaved.authority = ended.iter().map(|r| (r.kept.key(), None)).collect(); // their rows go with the next write
@@ -770,7 +771,7 @@ struct State {
     /// `delegation-revocation` records handed to this relay (§7.4, v0.8; spec-gap 57): applied to every later
     /// `hello` and frame. A `did:dsip` identity has no document, so this is where its revocations reach the relay.
     /// They are in the store too, and outlast a restart (§12.9; 2.0, spec-gap 235).
-    revocations: revocations::Revocations,
+    revocations: Revocations,
     /// Counters and the sessions followed for the status page (`--status-listen`).
     stats: status::Stats,
 }

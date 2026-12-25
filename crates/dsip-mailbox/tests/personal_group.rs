@@ -13,6 +13,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
+use dsip_mailbox::service::HubFor;
 use dsip_mailbox::{wire, MailboxConfig, MailboxServer};
 use dsip_messaging_device::commits::{self, Change};
 use dsip_mls::{authenticate_key_package, Device};
@@ -99,6 +100,7 @@ async fn the_hub_of_a_personal_group_orders_no_commit_that_adds_another_identity
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = MailboxConfig::new(dir.clone(), "https://mailbox.invalid/blobs".into());
     cfg.serve_any = Some(8);
+    cfg.hub_for = HubFor::Any; // the devices deposit before any owner operation enrols them (M§4.1)
     let server = MailboxServer::open(cfg).unwrap();
     let hub = server.did().to_string();
     let (bob, alice) = (KeyPair::generate(), KeyPair::generate());

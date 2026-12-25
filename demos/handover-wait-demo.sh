@@ -39,7 +39,7 @@ for x in a b c; do
 done
 for x in a b c; do wait_for "$DIR/mbx-$x.log" "mailbox did:dsip" 20; done
 MBX_B=$(cat "$DIR/mbx-b/service.did")
-$MBX --state "$DIR/mbx-h" --listen 127.0.0.1:${PORT[h]} --owner "${ID[h]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
+$MBX --state "$DIR/mbx-h" --hub-for any --listen 127.0.0.1:${PORT[h]} --owner "${ID[h]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
   --drop-fanout-to "$MBX_B" >"$DIR/mbx-h.log" 2>&1 &
 PID_h=$!
 wait_for "$DIR/mbx-h.log" "mailbox did:dsip" 20

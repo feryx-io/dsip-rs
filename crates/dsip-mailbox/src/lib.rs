@@ -19,6 +19,8 @@
 
 mod db;
 pub mod http;
+mod kept;
+mod outbox;
 pub mod service;
 pub mod store;
 

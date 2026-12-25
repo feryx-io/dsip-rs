@@ -34,7 +34,8 @@ wait_for() { # file pattern seconds
 echo "=== three member mailboxes and a hub service"
 declare -A PORT=([a]=9561 [b]=9562 [c]=9563 [h]=9564) ID=([a]=$ALICE [b]=$BOB [c]=$CAROL [h]=did:web:hub.example) NAME=([a]=alice [b]=bob [c]=carol)
 for x in a b c h; do
-  $MBX --state "$DIR/mbx-$x" --listen 127.0.0.1:${PORT[$x]} --owner "${ID[$x]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
+  HUB_FOR=(); [ $x = h ] && HUB_FOR=(--hub-for any)   # it serves none of the members
+  $MBX --state "$DIR/mbx-$x" "${HUB_FOR[@]}" --listen 127.0.0.1:${PORT[$x]} --owner "${ID[$x]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
     >"$DIR/mbx-$x.log" 2>&1 &
   eval "PID_$x=$!"
 done

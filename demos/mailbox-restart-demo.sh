@@ -86,16 +86,26 @@ import json, os, sqlite3, sys
 d = sys.argv[1]
 db = sqlite3.connect(os.path.join(d, "mailbox.sqlite"))
 state = {"format": 2, "owners": {}, "hubs": {}, "views": {}}
-for key, text in db.execute("SELECT key, value FROM parts"):
+# owners first: the documents of their KeyPackages and hub endpoints go into theirs, and into the one the service had
+for key, text in db.execute("SELECT key, value FROM parts ORDER BY key LIKE 'owner/%' DESC, key"):
     kind, _, rest = key.partition("/")
     v = json.loads(text)
     if kind == "owner":
-        state["owners"][rest] = {"mailbox": v["mailbox"], "store": {"items": {}, "key_packages": v["key_packages"], "last_resort": v["last_resort"]}}
-    elif kind in ("hub", "view"):
-        state[kind + "s"][rest] = v
-    else:
-        state[key] = v
+        state["owners"][rest] = {"mailbox": v["mailbox"], "store": {"items": {}, "key_packages": {}, "last_resort": {}}}
+    elif kind == "kp":
+        rest, _, n = rest.rpartition("/")
+        owner, _, device = rest.partition("/")
+        store = state["owners"][owner]["store"]
+        if int(n) < 0:
+            store["last_resort"][device] = v
+        else:
+            store["key_packages"].setdefault(device, []).append((int(n), v))
+    elif kind == "hub_refs":
+        state.setdefault("hub_refs", {}).update(v)
+    elif not rest:
+        state[key] = v   # Bob's mailbox is the hub of nothing: the rest is empty
 for o in state["owners"].values():
+    o["store"]["key_packages"] = {d: [b for _, b in sorted(of)] for d, of in o["store"]["key_packages"].items()}
     o["mailbox"]["items"] = []
 for owner, cursor, record, item in db.execute("SELECT owner, cursor, record, item FROM items ORDER BY n"):
     state["owners"][owner]["mailbox"]["items"].append(json.loads(record))

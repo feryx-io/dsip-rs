@@ -32,7 +32,8 @@ wait_for() { # file pattern seconds
 echo "=== three member mailboxes and a hub service"
 declare -A PORT=([a]=9601 [b]=9602 [c]=9603 [h]=9604) ID=([a]=$ALICE [b]=$BOB [c]=$CAROL [h]=did:web:hub.example) NAME=([a]=alice [b]=bob [c]=carol)
 for x in a b c h; do
-  $MBX --state "$DIR/mbx-$x" --listen 127.0.0.1:${PORT[$x]} --owner "${ID[$x]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
+  HUB_FOR=(); [ $x = h ] && HUB_FOR=(--hub-for any)   # it serves none of the members
+  $MBX --state "$DIR/mbx-$x" "${HUB_FOR[@]}" --listen 127.0.0.1:${PORT[$x]} --owner "${ID[$x]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
     >"$DIR/mbx-$x.log" 2>&1 &
   eval "PID_$x=$!"
 done
@@ -81,7 +82,7 @@ echo "send And this one waits behind it" >&3
 wait_for "$DIR/a.log" "^PENDING [A-Z0-9]+ queued$" 10
 
 echo "=== the hub service is back: the head's retry is accepted and the rest follows in order"
-$MBX --state "$DIR/mbx-h" --listen 127.0.0.1:${PORT[h]} --owner "${ID[h]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
+$MBX --state "$DIR/mbx-h" --hub-for any --listen 127.0.0.1:${PORT[h]} --owner "${ID[h]}" "${RESOLVER[@]}" --ca "$DIR/ca.pem" \
   >>"$DIR/mbx-h.log" 2>&1 &
 for _ in $(seq 300); do [ "$(grep -c "^SENT-AFTER-OUTAGE " "$DIR/a.log")" -ge 2 ] && break; sleep 0.2; done
 sent=$(grep -c "^SENT-AFTER-OUTAGE " "$DIR/a.log" || true)
