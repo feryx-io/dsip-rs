@@ -9,6 +9,34 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A call to somebody whose key was not found is no longer placed unasked.** What sets a call up (the caller's name and
+  numbers, network addresses, the media offered) is sealed to the callee's key agreement key (§10.4). When that key was not
+  found, the invite went out in clear without a word. It is now not sent, unless the user chooses so for that one call
+  (2.0, spec-gap 257). A callee known to have no such key (a `did:web` whose document names none) is called as before.
+  - `dsip-phone`, for apps, needed: `Phone::call` and `video_call` give `Error::KeyNotFound(did)`, with nothing sent. Ask
+    the user: call again to look again, `Phone::call_in_clear(to, video)` when they choose it, for that call only.
+    Without a hints node (`PhoneBuilder::hints`) or the callee's key record (`Phone::hold_key_records`), every call to a
+    `did:dsip` ends this way.
+  - `dsip-phone`, for apps, needed: `Call::bodies_sealed()`, a watch: show a notice while it is `Some(false)`.
+  - `dsip-phone` fetches the DID document of a `did:web` callee before the call, so that the call is sealed to the key it
+    names; it did not before, and such calls went out in clear.
+  - `dsip-endpoint`: `Core::recipient_key(did, now)` says `RecipientKey::Held`, `None` or `NotFound`; `Invite` has
+    `clear_without_key`; placing a call gives `Error::KeyNotFound` before anything is signed, or media asked for.
+    `CoreEvent::Bodies` and `Core::bodies_sealed` say whether a session's bodies are sealed; `sealing` holds the rule.
+  - `dsip-transport`: `HintsClient::look_up` tells a found hint from no record and from no answer (`Lookup`), and
+    `look_up_patiently` asks again after `429`, `502`, `503`, `504` and no answer, for 8 seconds in all, honoring
+    `Retry-After`; `lookup` is as it was. `callee::look_up` gets what a call needs. `Agent` passes on `recipient_key`,
+    `bodies_sealed` and `AgentEvent::Bodies`; `Agent::place` and `place_via` give the same error.
+  - `dsip-wasm`: `Endpoint.recipient_key(did, now)` (`held`, `none`, `not-found`), `Endpoint.bodies_sealed(session)`, the
+    `bodies` event, and `clear_without_key` in `place`'s invite and in `place_call`.
+  - `dsip-testkit`: a `Device` holds the key records of the identities its network made when it calls; `Network::key_records`
+    gives them for a phone.
+  - Browser client: when the key was not found a dialog says so before anything is sent, with "Try again", "Call anyway"
+    and "Cancel"; the call screen of a call whose start was not sealed says that for as long as it lasts.
+  - `dsip call`: `--hints-node` and `--key-record` give it the callee's key, `dsip identity records` prints an identity's;
+    without one it ends with an error, or calls in clear with `--send-clear-without-key`.
+  - For operators: `dsip-gateway` answers a call to a DSIP user whose key was not found with SIP `503`. It looks keys up
+    on its `--tn-node`s; `--send-clear-without-key` sends such calls in clear, off by default.
 - **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
   far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
   declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call
