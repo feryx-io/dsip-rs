@@ -2,7 +2,7 @@
 // taken out, a store in clear from before moved whole whatever moment the page goes away, the identity and the messages
 // there after a reload, a record that does not decrypt left alone, and a window that cannot keep a key writing nothing.
 // Run by test/run.sh.
-import { launch, openPage, person, enrolled, ready, until, addContact, rowButton, checker, dump, sleep, submit, URL as ORIGIN, which } from './lib.mjs';
+import { launch, openPage, person, enrolled, ready, until, addContact, rowButton, checker, dump, sleep, submit, URL as ORIGIN, which, saved } from './lib.mjs';
 
 const check = checker();
 const browser = await launch();
@@ -71,6 +71,8 @@ try {
   const alice = await person(browser, 'Alice'), bob = await person(browser, 'Bob');
   people.push(alice, bob);
   await bound(alice); await bound(bob);
+  // his mailbox has KeyPackages to give once they are uploaded, after his personal group is made (M§5.5)
+  await until(bob.page, () => /◇ key_packages_uploaded/.test(document.getElementById('log').textContent), null, 30000);
   await addContact(alice, { name: 'Bob of the contact list', did: bob.did });
   await rowButton(alice, bob, 'Introduce');
   await submit(alice.page, 'introduce-form');
@@ -84,7 +86,7 @@ try {
   await alice.page.click('nav button[data-view=settings]');
   await alice.page.click('#btn-contact-link');
   await until(alice.page, () => window.dsip.links().length === 1);
-  await alice.page.evaluate(() => window.dsip.saved());
+  await saved(alice.page);
   await sleep(500);
   const was = await records(alice.page);
   const secrets = [was.identity.controller_seed_hex, was.identity.device_seed_hex, was.links[0].token, 'Bob of the contact list', 'the words Alice wrote', 'seed_hex', alice.did];
@@ -144,11 +146,11 @@ try {
   check('and Bob reads what she sends', await hears(bob, 'and back'));
 
   // 3. a reload; and the write of her messages failing: nothing leaves that was not stored
-  await alice.page.evaluate(() => window.dsip.saved());
+  await saved(alice.page);
   await alice.page.reload();
   await ready(alice.page); await bound(alice);
   check('a reload keeps the identity and the messages', (await alice.page.evaluate(() => window.dsip.identity())) === alice.did && (await thread(alice)).join() === 'the words Alice wrote,after the move,and back', JSON.stringify(await thread(alice)));
-  await alice.page.evaluate(() => window.dsip.saved());
+  await saved(alice.page);
   await alice.page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (v, k) { if (k === 'messenger' && window.__full !== false) throw new DOMException('the disk is full', 'QuotaExceededError'); return put.call(this, v, k); };
@@ -166,7 +168,7 @@ try {
 
   // 4. the client before, run again on this browser: it cannot open the store, so it writes an identity of its own to
   //    localStorage; and a page of it that is still open holds the move up
-  await alice.page.evaluate(() => window.dsip.saved());
+  await saved(alice.page);
   await alice.page.goto(BLANK);
   check('the client before cannot open the encrypted store', (await alice.page.evaluate(() => new Promise((ok) => { const q = indexedDB.open('dsip', 1); q.onsuccess = () => ok('opened'); q.onerror = () => ok(q.error.name); }))) === 'VersionError');
   await alice.page.evaluate(() => { localStorage.setItem('dsip.identity', '{"identity":"did:dsip:other","controller_seed_hex":"0ther"}'); localStorage.setItem('dsip.purposes', '{"x":{"purpose":"theirs"}}'); });
@@ -190,7 +192,7 @@ try {
   // 5. a record that does not decrypt: said, left as it is, and no identity is made in its place
   const dora = await person(browser, 'Dora'); people.push(dora);
   await bound(dora);
-  await dora.page.evaluate(() => window.dsip.saved());
+  await saved(dora.page);
   await dora.page.goto(BLANK);
   await tamper(dora.page, 'sealed', 'messenger', 'flip');
   const messenger = async () => JSON.stringify((await raw(dora.page)).stores.sealed.messenger), kept = await messenger();

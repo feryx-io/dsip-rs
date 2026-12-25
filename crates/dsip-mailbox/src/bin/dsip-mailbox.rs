@@ -10,9 +10,11 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 
-use dsip_mailbox::service::blob_endpoint;
+use dsip_mailbox::service::{blob_endpoint, HubFor};
 use dsip_mailbox::{MailboxConfig, MailboxServer};
+use dsip_transport::limits::{ConnectionLimits, RateLimits};
 use dsip_transport::logging::LogTo;
+use dsip_transport::outbound::PrivateAddresses;
 use dsip_transport::tls;
 
 #[derive(Parser)]
@@ -58,11 +60,12 @@ struct Args {
     /// PEM certificates trusted, besides the public web PKI, for fetching `did:web` documents (a private CA).
     #[arg(long)]
     did_web_ca: Option<PathBuf>,
-    /// Whether the hosts others name to this service, a `did:web`'s and a push gateway's, may have private or loopback
-    /// addresses: `allow` on a private network, `refuse` otherwise. Unset: `allow` when `--did-web-ca` is given, `refuse`
-    /// when not. The gateways given with `--wake-gateway` may have any address.
+    /// Whether the hosts others name to this service, a `did:web`'s, a push gateway's and the mailboxes and hubs it connects
+    /// to or fetches blobs from, may have private or loopback addresses: `allow` on a private network, `refuse` otherwise.
+    /// Unset: `allow` when `--did-web-ca` is given (for the mailboxes and hubs, that or `--ca`), `refuse` when not. The
+    /// gateways given with `--wake-gateway`, and the hints nodes, may have any address.
     #[arg(long, value_enum)]
-    private_addresses: Option<dsip_transport::outbound::PrivateAddresses>,
+    private_addresses: Option<PrivateAddresses>,
     /// Trust anchor for dialling peer mailboxes.
     #[arg(long)]
     ca: Option<PathBuf>,
@@ -150,9 +153,71 @@ struct Args {
     /// spec-gap 231): such a delegation is then judged as before the rule, and counted in the log.
     #[arg(long, default_value_t)]
     delegation_lifetime: dsip_core::delegation::DelegationLifetime,
+    /// Whom this service is a hub for: `served`, groups that a device of an identity it serves brings here and groups that
+    /// move here with a member it serves, or `any`, a hub for the groups of other mailboxes' identities too. A group it is
+    /// the hub of already stays.
+    #[arg(long, value_enum, default_value_t)]
+    hub_for: HubFor,
+    /// How many groups may be hubbed here for one identity; past it the next is refused `mailbox.quota-exceeded`. One that
+    /// moved away does not count. 0: no limit.
+    #[arg(long, default_value_t = defaults().max_hub_groups_per_identity)]
+    max_hub_groups_per_identity: usize,
+    /// How many devices a group hubbed here may have; what would make it more is refused `policy.blocked`. 0: no limit.
+    #[arg(long, default_value_t = defaults().max_group_devices)]
+    max_group_devices: usize,
+    /// How many bytes may wait for members' mailboxes in the groups hubbed here for one identity; past it a deposit to one of
+    /// them is refused `mailbox.quota-exceeded`, and the sender keeps it. 0: no limit.
+    #[arg(long, default_value_t = defaults().hub_quota_bytes)]
+    hub_quota_bytes: i64,
+    /// The same for one group. An eighth more is left to commits. 0: no limit.
+    #[arg(long, default_value_t = defaults().hub_group_bytes)]
+    hub_group_bytes: i64,
+    /// How many bytes of blobs may be on disk, of all identities together; past it an upload is refused
+    /// `mailbox.quota-exceeded`. Set it to what the disk has for them. 0: no limit.
+    #[arg(long, default_value_t = defaults().blob_disk_bytes)]
+    blob_disk_bytes: i64,
+    /// How many frames a minute one device may send, all of a minute's at once if it likes; past it its connection is read no
+    /// faster than that. A deposit that another mailbox forwards for such a device is refused `mailbox.quota-exceeded` until
+    /// there is room, and the device keeps it. 0: no limit.
+    #[arg(long, default_value_t = defaults().rates.envelopes_per_minute)]
+    envelopes_per_minute: u32,
+    /// How many devices' worth all the devices of one identity may send together. 0: no such limit.
+    #[arg(long, default_value_t = defaults().rates.identity_factor)]
+    identity_rate_factor: u32,
+    /// How many devices' worth a hub may send whose groups identities here have joined, or a mailbox that forwards the
+    /// deposits of members of groups hubbed here. 0: no limit.
+    #[arg(long, default_value_t = defaults().service_rate_factor)]
+    service_rate_factor: u32,
+    /// How often in an hour one identity may fetch the KeyPackages of another; past it the fetch is refused
+    /// `transport.rate-limited`. 0: no limit.
+    #[arg(long, default_value_t = defaults().key_package_fetches_per_hour)]
+    key_package_fetches_per_hour: u32,
+    /// How many connections may be open at once, of any kind. 0: no limit.
+    #[arg(long, default_value_t = defaults().connections.total)]
+    max_connections: usize,
+    /// How many connections from one public address (an IPv6 /64 is one) may be open that have not said `hello`: in the TLS
+    /// handshake, or for a blob. 0: no limit.
+    #[arg(long, default_value_t = defaults().connections.unbound_per_address)]
+    max_unbound_per_address: usize,
+    /// How many bound connections one public address may have. A hub of an earlier release has one for each of its members
+    /// that is served here. 0: no limit.
+    #[arg(long, default_value_t = defaults().connections.bound_per_address)]
+    max_bound_per_address: usize,
+    /// How many devices of one identity may be bound at once. 0: no limit.
+    #[arg(long, default_value_t = defaults().connections.devices_per_identity)]
+    max_devices_per_identity: usize,
+    /// How many bytes may wait to be written to one connection; past it the connection is closed, and the device gets what
+    /// is stored when it syncs again. 0: no limit.
+    #[arg(long, default_value_t = defaults().send_queue_bytes)]
+    send_queue_bytes: usize,
     /// Where log lines go: `auto` is journald under systemd, standard error elsewhere. `RUST_LOG` filters.
     #[arg(long, value_enum, default_value_t)]
     log: LogTo,
+}
+
+/// The library's defaults, which are this binary's.
+fn defaults() -> MailboxConfig {
+    MailboxConfig::new(PathBuf::new(), String::new())
 }
 
 #[tokio::main]
@@ -198,6 +263,24 @@ async fn main() -> Result<ExitCode> {
     cfg.serve_uris = args.serve_uri.clone();
     cfg.hello_uri = args.hello_uri;
     cfg.delegation_lifetime = args.delegation_lifetime;
+    // a CA of the operator's own, for either kind of host, is what a private network has
+    cfg.private_addresses = args.private_addresses.or(args.did_web_ca.is_some().then_some(PrivateAddresses::Allow));
+    cfg.hub_for = args.hub_for;
+    cfg.max_hub_groups_per_identity = args.max_hub_groups_per_identity;
+    cfg.max_group_devices = args.max_group_devices;
+    cfg.hub_quota_bytes = args.hub_quota_bytes;
+    cfg.hub_group_bytes = args.hub_group_bytes;
+    cfg.blob_disk_bytes = args.blob_disk_bytes;
+    cfg.rates = RateLimits { envelopes_per_minute: args.envelopes_per_minute, invites_per_minute: 0, identity_factor: args.identity_rate_factor };
+    cfg.service_rate_factor = args.service_rate_factor;
+    cfg.key_package_fetches_per_hour = args.key_package_fetches_per_hour;
+    cfg.connections = ConnectionLimits {
+        total: args.max_connections,
+        unbound_per_address: args.max_unbound_per_address,
+        bound_per_address: args.max_bound_per_address,
+        devices_per_identity: args.max_devices_per_identity,
+    };
+    cfg.send_queue_bytes = args.send_queue_bytes;
     if args.wake {
         // a gateway's document: the --resolver-file documents, then (unless fetching is off) its did:web document
         let files = dsip_transport::resolver::build_resolver(&cfg.resolver_files, &[]).await?;

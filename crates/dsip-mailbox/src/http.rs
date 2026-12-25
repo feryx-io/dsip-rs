@@ -9,6 +9,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -109,14 +110,34 @@ pub async fn classify<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> std::
     Ok(First::Http(Request { method, path, headers, body_start, stream }))
 }
 
-/// Read exactly `len` body bytes, starting from those that came with the head.
-pub async fn read_body<S: AsyncRead + Unpin>(req: &mut Request<S>, len: usize) -> std::io::Result<Vec<u8>> {
-    let mut body = std::mem::take(&mut req.body_start);
-    body.truncate(len);
-    let mut rest = vec![0u8; len - body.len()];
-    req.stream.read_exact(&mut rest).await?;
-    body.extend(rest);
-    Ok(body)
+/// `io`, given up with an error when it takes longer than `time`.
+async fn within<T>(time: Duration, io: impl std::future::Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(time, io).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// Read exactly `len` body bytes, starting from those that came with the head, and hand them on in pieces. An error when
+/// nothing comes for as long as `still`.
+pub async fn read_body<S: AsyncRead + Unpin>(
+    req: &mut Request<S>,
+    len: u64,
+    still: Duration,
+    mut take: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut start = std::mem::take(&mut req.body_start);
+    start.truncate(usize::try_from(len).unwrap_or(usize::MAX));
+    take(&start)?;
+    let mut left = len - start.len() as u64;
+    let mut piece = vec![0u8; PIECE];
+    while left > 0 {
+        let most = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = within(still, req.stream.read(&mut piece[..most])).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        take(&piece[..n])?;
+        left -= n as u64;
+    }
+    Ok(())
 }
 
 /// The CORS headers every blob-endpoint response carries (a page served by a relay fetches across origins).
@@ -130,6 +151,37 @@ pub async fn preflight<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result
 
 /// Write one response and close the connection.
 pub async fn respond<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    within(WRITE_TIME, async {
+        stream.write_all(head(status, content_type, body.len() as u64).as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await
+    })
+    .await
+}
+
+/// Answer `200` with the bytes of `file`, a piece at a time, and close the connection. An error when the far end takes
+/// nothing for as long as `still`.
+pub async fn respond_file<S: AsyncWrite + Unpin>(stream: &mut S, mut file: std::fs::File, still: Duration) -> std::io::Result<()> {
+    let mut left = file.metadata()?.len();
+    within(still, stream.write_all(head(200, "application/octet-stream", left).as_bytes())).await?;
+    let mut piece = vec![0u8; PIECE];
+    while left > 0 {
+        let n = std::io::Read::read(&mut file, &mut piece)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        within(still, stream.write_all(&piece[..n])).await?;
+        left = left.saturating_sub(n as u64);
+    }
+    within(still, stream.shutdown()).await
+}
+
+/// How much of a body is held in memory at a time.
+const PIECE: usize = 65_536;
+/// How long the far end may take over an answer.
+const WRITE_TIME: Duration = Duration::from_secs(30);
+
+fn head(status: u16, content_type: &str, len: u64) -> String {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -139,15 +191,14 @@ pub async fn respond<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, content
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Error",
     };
     // A browser client is served from another origin (its relay's); the blob endpoint answers it (M§5.6, M§8.4 rule 5:
     // a capability URL, the ciphertext useless without the key the content carries), so CORS allows every origin.
-    let hdr = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{CORS}Connection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.shutdown().await
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\n{CORS}Connection: close\r\n\r\n"
+    )
 }

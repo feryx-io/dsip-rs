@@ -5,7 +5,7 @@
 // The clock is not moved: the device's delegation is issued again as of sixteen days ago (`backdateDelegation`), as
 // a device that has held it that long has it.
 import { readFile } from 'node:fs/promises';
-import { launch, person, ready, until, checker, dump, sleep, logOf } from './lib.mjs';
+import { launch, person, ready, until, checker, dump, sleep, logOf, saved } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
 const NODE = process.env.NODE_URL;
@@ -66,7 +66,7 @@ try {
   check('an Update puts the renewed delegation in its leaf (M§6.2 "Renewal")', followed, JSON.stringify(await page.evaluate(() => window.dsip.leavesToRenew())));
 
   // kept with the identity: after a reload the device binds to its relay and its mailbox under the renewed delegation
-  await page.evaluate(() => window.dsip.saved());   // the Messenger's state with the merged commit is stored
+  await saved(page);   // the Messenger's state with the merged commit is stored
   await page.reload();
   await ready(page);
   await until(page, (d) => window.dsip.mailbox() === d, MAILBOX_A_DID);

@@ -34,6 +34,8 @@ const reaches = async (p, sha, state, ms = 20000) => { for (let i = 0; i < ms / 
 try {
   alice = await person(browser, 'Alice'); bob = await person(browser, 'Bob');
   await bound(alice); await bound(bob);
+  // his mailbox has KeyPackages to give once they are uploaded, after his personal group is made (M§5.5)
+  await until(bob.page, () => /◇ key_packages_uploaded/.test(document.getElementById('log').textContent), null, 30000);
   await addContact(alice, bob);
   await rowButton(alice, bob, 'Introduce');
   await submit(alice.page, 'introduce-form');

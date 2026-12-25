@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::checks::{check_external_join, check_roster_change, check_standalone_proposal};
 
 /// Hub state for one group.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Hub {
     now: i64,
     kind: String,
@@ -60,6 +60,9 @@ pub struct Hub {
     /// acknowledged (spec-gap 119).
     #[serde(default)]
     waiting: BTreeMap<String, i64>,
+    /// The digests entered since [`Hub::saved`]: not state.
+    #[serde(skip)]
+    new_digests: Vec<String>,
 }
 
 /// The retention bound a hub uses when its context names none.
@@ -106,6 +109,7 @@ impl Hub {
             unregistered: BTreeSet::new(),
             retention: ctx["mls_retention_s"].as_i64().unwrap_or(MLS_RETENTION_S),
             waiting: BTreeMap::new(),
+            new_digests: vec![],
         }
     }
 
@@ -187,6 +191,108 @@ impl Hub {
             h.start_clock(&i);
         }
         Some(h)
+    }
+
+    /// [`Hub::full_state`] with `digests` empty, for a host that saves each by itself ([`Hub::ordered`]): they are the
+    /// one part of the state that grows with every message. [`Hub::from_full_state`] takes it, and [`Hub::enter`] each.
+    ///
+    /// Spec: none (infrastructure). Impl: the class of a `seq` is needed while the `seq` is queued; the others go here.
+    pub fn full_state_without_digests(&mut self) -> Value {
+        let queued = self.queued_seqs();
+        self.seq_class.retain(|seq, _| queued.contains(seq));
+        let digests = std::mem::take(&mut self.digests);
+        let v = self.full_state();
+        self.digests = digests;
+        v
+    }
+
+    /// The messages ordered since [`Hub::saved`]: digest and `seq`.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn ordered(&self) -> impl Iterator<Item = (&String, i64)> {
+        self.new_digests.iter().filter_map(|d| Some((d, *self.digests.get(d)?)))
+    }
+
+    /// The host has saved [`Hub::ordered`].
+    ///
+    /// Spec: none (infrastructure).
+    pub fn saved(&mut self) {
+        self.new_digests.clear();
+    }
+
+    /// Count every digest held as entered since the last save: a host that has a state whole and saves it apart, once.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn all_ordered(&mut self) {
+        self.new_digests = self.digests.keys().cloned().collect();
+    }
+
+    /// Enter a message the host had saved by itself.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn enter(&mut self, digest: &str, seq: i64) {
+        self.digests.insert(digest.to_string(), seq);
+    }
+
+    /// Forget the digest of a message: the same bytes, deposited again, are then a new item.
+    ///
+    /// Spec: M§9.3 (a hub remembers them for `mls_retention_s` at the least). Impl: when, is the host's to say; this
+    /// machine does not know how old one is.
+    pub fn forget(&mut self, digest: &str) {
+        self.digests.remove(digest);
+    }
+
+    /// This hub as it is, for [`Hub::roll_back`], without what it need not copy.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn checkpoint(&mut self) -> Hub {
+        let digests = std::mem::take(&mut self.digests);
+        let was = self.clone();
+        self.digests = digests;
+        was
+    }
+
+    /// Be as at `was`, a [`Hub::checkpoint`] of this hub since which nothing was saved: what was ordered since is undone.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn roll_back(&mut self, was: Hub) {
+        let mut digests = std::mem::take(&mut self.digests);
+        for d in self.new_digests.iter().skip(was.new_digests.len()) {
+            digests.remove(d);
+        }
+        *self = was;
+        self.digests = digests;
+    }
+
+    /// Whether the welcome of the commit at `seq` still waits for `identity`'s mailbox.
+    ///
+    /// Spec: M§6.5 rule 5.
+    pub fn welcome_waits(&self, identity: &str, seq: i64) -> bool {
+        self.welcomes.get(identity).is_some_and(|q| q.contains(&seq))
+    }
+
+    /// The identities with a leaf in the group, and how many devices there are in all.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn members(&self) -> (impl Iterator<Item = &String>, usize) {
+        (self.roster.keys(), self.roster.values().map(BTreeSet::len).sum())
+    }
+
+    /// Whether `device` has a leaf here under `identity`.
+    ///
+    /// Spec: M§6.5 rule 1 (2.0, spec-gap 223: of the device).
+    pub fn is_member(&self, identity: &str, device: &str) -> bool {
+        self.roster.get(identity).is_some_and(|devs| devs.contains(device))
+    }
+
+    /// Whether a message with this digest was ordered here (M§9.3): deposited again, it is answered as a duplicate.
+    pub fn has_ordered(&self, digest: &str) -> bool {
+        self.digests.contains_key(digest)
+    }
+
+    /// The owner of a personal group, when the hub was told (M§7.1).
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
     }
 
     /// The head of every unacknowledged fan-out queue, to be sent again.
@@ -470,7 +576,9 @@ impl Hub {
         let seq = self.next_seq;
         self.next_seq += 1;
         let class = s(&d["class"]);
-        self.digests.insert(s(&d["digest"]), seq);
+        let digest = s(&d["digest"]);
+        self.new_digests.push(digest.clone());
+        self.digests.insert(digest, seq);
         self.seq_class.insert(seq, class.clone());
         let mut out = vec![json!({"accepted": {"to": d["device"], "in_reply_to": d["id"], "seq": seq}})];
         for i in targets {
@@ -580,6 +688,31 @@ mod tests {
         assert!(r.step(&json!({"advance": 99})).is_empty());
         let out = r.step(&json!({"advance": 1}));
         assert!(out.iter().any(|e| e["dropped"]["identity"] == "b"), "{out:?}");
+    }
+
+    #[test]
+    fn what_was_ordered_is_saved_by_itself_and_a_roll_back_undoes_it() {
+        let mut h = Hub::new(&json!({"now": 1000, "kind": "group", "epoch": 1, "roster": {"a": ["da"], "b": ["db"]}}));
+        let app = |n: i64| json!({"deposit": {"id": "x", "device": "da", "identity": "a", "class": "application", "epoch": 1, "digest": format!("d{n}")}});
+        h.step(&app(1));
+        let was = h.checkpoint();
+        h.step(&app(2));
+        h.roll_back(was);
+        assert_eq!(h.ordered().collect::<Vec<_>>(), [(&"d1".to_string(), 1)]);
+        assert_eq!(h.step(&app(1))[0]["accepted"]["duplicate"], true);
+        assert_eq!(h.step(&app(2))[0], json!({"accepted": {"to": "da", "in_reply_to": "x", "seq": 2}}), "as if it had not come");
+        for i in ["a", "b"] {
+            h.step(&json!({"ack": {"identity": i, "seq": 1}}));
+        }
+        let saved = h.full_state_without_digests();
+        assert_eq!((&saved["digests"], &saved["seq_class"]), (&json!({}), &json!({"2": "application"})));
+        h.saved();
+        assert_eq!(h.ordered().count(), 0);
+        let mut again = Hub::from_full_state(&saved).unwrap();
+        again.enter("d1", 1);
+        assert_eq!(again.step(&app(1))[0]["accepted"]["duplicate"], true);
+        again.forget("d1");
+        assert_eq!(again.step(&app(1))[0]["accepted"]["seq"], 3);
     }
 
     #[test]
