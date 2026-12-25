@@ -69,7 +69,8 @@ pub struct Config {
     /// The device key: signs everything on the wire.
     pub device: KeyPair,
     /// The identity's delegation to the device (§7.4), presented in every `hello`. It lasts 30 days at most (2.0,
-    /// spec-gap 231): the host gives each renewal to [`Messenger::set_delegation`].
+    /// spec-gap 231): the host gives each renewal to [`Messenger::set_delegation`]. One that another device of the
+    /// identity sent (M§12.3, spec-gap 256) the messenger takes itself, and holds here from then on.
     pub delegation: Envelope,
     /// The device's mailbox: `(DID, wss URI)` ([`mailbox_of`]).
     pub mailbox: (String, String),
@@ -450,6 +451,7 @@ impl<S: Store> Messenger<S> {
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
+        mx.follow_delegation();
         mx.refresh_docs();
         mx.queue_trees(); // a welcome that waited for its tree when the device last stopped (M§6.4)
         Ok(mx)
@@ -711,6 +713,8 @@ impl<S: Store> Messenger<S> {
         if self.conn.is_some() {
             return Ok(());
         }
+        // M§12.3 (2.0, spec-gap 256): a renewal kept until its time, which has come: this hello presents it
+        self.take_kept_renewals(host).await;
         let params = ConnectParams {
             url: self.cfg.mailbox.1.clone(),
             tls: self.tls.clone(),
@@ -1075,13 +1079,47 @@ impl<S: Store> Messenger<S> {
     /// While bound, the next [`Messenger::tick`] says `hello` again on the connection with the renewal, so that the
     /// device's access lasts as long as the new delegation and not only as long as the one it bound with.
     ///
+    /// A host that follows its phone's delegation may hand over the one held already: nothing is done then.
+    ///
     /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) and "What a delegation made lasts as long as the delegation" (2.0,
     /// spec-gap 234: a device renews by sending `hello` again with its new delegation); M§4.3; M§6.2 "Renewal".
     pub fn set_delegation(&mut self, delegation: Envelope) -> Result<()> {
+        if delegation == self.cfg.delegation && delegation == *self.m.delegation() {
+            return Ok(());
+        }
         self.m.set_delegation(&delegation.frame())?;
         self.cfg.delegation = delegation;
         self.hello_due = self.conn.is_some();
         Ok(())
+    }
+
+    /// Present the delegation the engine holds, when it took a renewal from another device of the identity: in the next
+    /// `hello`, which is said again on the connection there is.
+    ///
+    /// Spec: M§12.3 "After" (2.0, spec-gap 256).
+    fn follow_delegation(&mut self) {
+        if self.cfg.delegation != *self.m.delegation() {
+            self.cfg.delegation = self.m.delegation().clone();
+            self.hello_due = self.conn.is_some();
+        }
+    }
+
+    /// Take a renewal that was ahead of this device's clock and is no longer ([`Engine::take_kept_renewals`]), bound or
+    /// not: a delegation that ran out meanwhile binds nowhere.
+    ///
+    /// Spec: M§12.3 "Receiving" (2.0, spec-gap 256).
+    async fn take_kept_renewals(&mut self, host: &mut impl Host<S>) {
+        let out = self.m.take_kept_renewals(Self::now());
+        if out.is_empty() {
+            return;
+        }
+        self.follow_delegation();
+        for e in out {
+            host.output(&self.m, Output::Event(e)).await;
+        }
+        if let Err(e) = self.save(host) {
+            host.output(&self.m, Output::Error(e.to_string())).await;
+        }
     }
 
     /// Say `hello` again to the mailbox with the delegation held now (§7.4, §13.2; 2.0, spec-gap 234). A mailbox
@@ -1108,6 +1146,7 @@ impl<S: Store> Messenger<S> {
     /// (spec-gap 106); the engine's clock waits while there is no connection. Call once a second.
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
         self.retry_grants(host).await;
+        self.take_kept_renewals(host).await;
         if self.hello_due {
             self.hello_again().await;
         }
@@ -1160,7 +1199,14 @@ impl<S: Store> Messenger<S> {
     }
 
     /// Act on what the engine emitted: frames to the mailbox, syncs, work queued, the rest to the host.
+    ///
+    /// A renewed delegation for another device is saved before it goes: whether another is sent depends on it (M§12.3
+    /// "Once"; 2.0, spec-gap 256).
     pub async fn handle(&mut self, host: &mut impl Host<S>, out: Vec<Event>) -> Result<()> {
+        self.follow_delegation();
+        if out.iter().any(|e| matches!(e, Event::Ui(Ui::DelegationRenewalSent { .. }))) {
+            self.save(host)?;
+        }
         for e in out {
             match e {
                 Event::Send { send } => {

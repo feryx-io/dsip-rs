@@ -51,6 +51,16 @@ pub fn renewal_due_at(issued_at: i64, expires_at: i64) -> i64 {
     issued_at.saturating_add(expires_at.saturating_sub(issued_at) / 2)
 }
 
+/// From when a device that cannot renew its delegation itself tells its user that it runs out: its last week.
+///
+/// Spec: M§12.3 (2.0, spec-gap 256) — a device that holds no controller key and has had no renewal by the last week of
+/// its delegation SHOULD tell its user that a device holding the key has to come online.
+/// Impl: not before half its lifetime, when no sibling would have renewed it yet: a delegation issued for less than two
+/// weeks.
+pub fn renewal_warning_at(issued_at: i64, expires_at: i64) -> i64 {
+    renewal_due_at(issued_at, expires_at).max(expires_at.saturating_sub(604_800))
+}
+
 /// `(issued_at, expires_at)` of a delegation, without verifying it; `None` when either is not an integer.
 ///
 /// Spec: §7.4.
@@ -235,6 +245,25 @@ pub fn issue(
     let payload = delegation_payload(subject, device, issued_at, expires_at, capabilities, mls_key);
     let keys = if subject == issuer.did() { vec![issuer.record_b64()] } else { vec![] };
     crate::envelope::sign_presenting(&crate::envelope::encode_payload(&payload), issuer, kid, vec![], keys)
+}
+
+/// The renewal of `held` that `issuer`, a key of its subject, issues at `now` under `kid`: the same subject, device,
+/// capabilities and `mls_key`, for D-Delegation, the longest. `None` when `held` names no one, or was issued at `now` or
+/// later: a renewal is newer than what it renews and never issued ahead of the clock.
+///
+/// Spec: §7.4 "Lifetime"; M§12.3 "What" (2.0, spec-gap 256).
+/// Impl: `issued_at` is a minute before `now`, as for every delegation issued here, so that a device whose clock is
+/// a little behind finds it live; less when `held` was issued since.
+pub fn renewal_of(held: &Envelope, issuer: &crate::keys::KeyPair, kid: &str, now: i64) -> Option<Envelope> {
+    let (subject, device) = names(held)?;
+    let (issued, _) = times(held)?;
+    if issued >= now {
+        return None;
+    }
+    let caps = capabilities(held);
+    let caps: Vec<&str> = caps.iter().map(String::as_str).collect();
+    let at = (now - 60).max(issued + 1);
+    Some(issue(issuer, kid, &subject, &device, &caps, mls_key(held).as_deref(), at, longest_expiry(at)))
 }
 
 /// The `mls_key` rule: on a delegation whose `capabilities` hold `dsip.messaging`, `mls_key` is the unpadded
@@ -732,6 +761,9 @@ mod lifetime_tests {
     fn renewal_is_due_at_half_a_delegations_lifetime() {
         assert_eq!(renewal_due_at(1_000, 1_000 + DELEGATION_MAX_LIFETIME_S), 1_000 + 1_296_000);
         assert_eq!(renewal_due_at(1_000, 1_000 + 7 * 86_400), 1_000 + 302_400);
+        // M§12.3 (2.0, spec-gap 256): the warning of a device that cannot renew
+        assert_eq!(renewal_warning_at(1_000, 1_000 + DELEGATION_MAX_LIFETIME_S), 1_000 + 23 * 86_400);
+        assert_eq!(renewal_warning_at(1_000, 1_000 + 4 * 86_400), 1_000 + 2 * 86_400, "a short one: at half its lifetime");
         let (_, _, d) = delegated(NOW - 60, longest_expiry(NOW - 60));
         assert_eq!(times(&d), Some((NOW - 60, NOW - 60 + DELEGATION_MAX_LIFETIME_S)));
     }

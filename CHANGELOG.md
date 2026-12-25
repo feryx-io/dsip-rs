@@ -9,6 +9,31 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **A device that holds the identity's key renews the delegations of the identity's other devices** (§7.4, M§12.3, DSIP
+  spec-gap 256). A delegation lasts 30 days at most, and a device added by pairing holds no controller key: it stopped then,
+  unless it was enrolled again. Now a sibling that holds the key sends it the next delegation in the personal group, in the
+  new object `delegation-renewal`, from half the lifetime of the one before, unasked and one at a time for a device.
+  - `dsip-messaging`: the object's schema, refused outside the personal group; new `delegation_renewal` (the
+    `delegation-renewal` and `delegation-renewal-send` vectors). `dsip-mls`: `leaf_delegations`, `leaf_standing_at`.
+    `dsip-core`: `delegation::{renewal_of, renewal_warning_at}`.
+  - `dsip-messaging-device`: with the controller key in the identity it is opened with, the engine looks at the personal
+    group's leaves once it has caught up with its mailbox and on its ticks, and sends what is due (`Ui::DelegationRenewalSent`,
+    which a client shows its user). None goes to a device that is revoked or whose delegation has run out. The device a
+    renewal names takes it (`Ui::DelegationRenewed`), uploads new KeyPackages and commits an Update in every group; one
+    issued ahead of its clock is kept and taken at its time (`Ui::DelegationRenewalWaiting`, `Engine::take_kept_renewals`).
+    `Engine::delegation` is the delegation held. The state keeps all of it; one saved before opens.
+  - `dsip-messenger`: `hello` is said again to the mailbox with the renewal, and `Config::delegation` follows. A renewal is
+    saved before it is sent.
+  - **`Identity::adopt_delegation` takes the delegation issued later, not the one that ends later**, and the one held already
+    without an error. `Agent::adopt_delegation` is followed by `AgentEvent::DelegationRenewed`. `dsip-phone`:
+    `Phone::adopt_delegation`, which an app gives what `Engine::delegation` holds after `Ui::DelegationRenewed`, and at start.
+  - `DelegationExpiring`, of the agent and of the engine, comes from the last week on where the device does not hold the
+    key (from half the lifetime, and a day after it, before): it asks for a device that holds the key to come online.
+  - `dsip-msg` and the browser client do the same. `dsip-wasm`: `adopt_delegation`, `Messenger::delegation`,
+    `Messenger::take_kept_renewals`, `warn_at` in `delegation_status`.
+  - Configuration: no new keys. Order of deployment: none; a client from before ignores the object. Every device of an
+    identity needs this before the services it uses refuse delegations that last longer than 30 days.
+  - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,352); the build needs its `delegation-renewal` schema.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.

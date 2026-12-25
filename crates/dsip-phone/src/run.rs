@@ -248,6 +248,9 @@ impl Runner {
             Cmd::AdoptKeyAgreement { key, reply } => {
                 let _ = reply.send(self.agent.adopt_key_agreement(*key).await.map_err(Into::into));
             }
+            Cmd::AdoptDelegation { delegation, reply } => {
+                let _ = reply.send(self.agent.adopt_delegation(*delegation).map_err(Into::into));
+            }
             Cmd::HoldKeyRecords(records) => {
                 self.agent.hold_key_records(&records);
             }

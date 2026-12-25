@@ -198,6 +198,7 @@ enum Cmd {
     RevokeDevice { device: String, reason: String, reply: oneshot::Sender<Result<dsip_core::envelope::Envelope>> },
     GrantDelivered(String),
     AdoptKeyAgreement { key: Box<KeyAgreement>, reply: oneshot::Sender<Result<Adopted>> },
+    AdoptDelegation { delegation: Box<dsip_core::envelope::Envelope>, reply: oneshot::Sender<Result<()>> },
     HoldKeyAgreement(serde_json::Value),
     HoldKeyRecords(Vec<String>),
     Revoke { identity: String, reply: oneshot::Sender<Result<usize>> },
@@ -287,10 +288,10 @@ impl Phone {
     /// it to its relay from then on. A host that carries the delegation elsewhere follows this: its reachability
     /// hint's credential bundle and hint schedule (W§4.5: a schedule is replaced when the bundle its hints name
     /// changes), and its messaging device (`dsip-messenger`'s `Messenger::set_delegation`). A phone that does not
-    /// hold the identity key cannot renew: it logs a warning once a day from half the delegation's lifetime on, and
-    /// its relay refuses it once the delegation has run out.
+    /// hold the identity key is given its renewals ([`Phone::adopt_delegation`]); without one it logs a warning once a
+    /// day in the delegation's last week, and its relay refuses it once the delegation has run out.
     ///
-    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§12.3 (2.0, spec-gap 256).
     pub fn delegation(&self) -> watch::Receiver<dsip_core::envelope::Envelope> {
         self.delegation.clone()
     }
@@ -442,6 +443,21 @@ impl Phone {
     pub async fn adopt_key_agreement(&self, key: KeyAgreement) -> Result<Adopted> {
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::AdoptKeyAgreement { key: Box::new(key), reply }) {
+            return Err(Error::Closed);
+        }
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// Hold `delegation`, a renewal of this device's delegation that another device of the identity issued, in place of
+    /// the one held: kept in the identity directory, presented in every header from now on and in a new `hello` to the
+    /// relay, so that the binding lasts as long as the renewal; [`Phone::delegation`] then shows it. An app gives it what
+    /// its messaging device took from the personal group: `Engine::delegation` at `Ui::DelegationRenewed`
+    /// (`dsip-messenger`). The one held already changes nothing; one issued earlier is an error, and the one held stays.
+    ///
+    /// Spec: M§12.3 "After" (2.0, spec-gap 256); §7.4, §13.2.
+    pub async fn adopt_delegation(&self, delegation: dsip_core::envelope::Envelope) -> Result<()> {
+        let (reply, answer) = oneshot::channel();
+        if !self.line.send(Cmd::AdoptDelegation { delegation: Box::new(delegation), reply }) {
             return Err(Error::Closed);
         }
         answer.await.map_err(|_| Error::Closed)?
