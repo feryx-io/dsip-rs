@@ -701,7 +701,11 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                             // expires the leg with the invite and tells the caller (§12.7 rule 6, spec-gap 132)
                             CallEvent::Silent { .. } => println!("  ☎  invite received — staying silent (--auto silent)"),
                             CallEvent::NoOffer { .. } => println!("  media   caller offered no SDP; answering without media"),
-                            CallEvent::UpdateOffered { .. } => println!("  ☎  update offered — type answer-update / reject-update"),
+                            CallEvent::UpdateOffered { adds, .. } => {
+                                let new: Vec<&str> = adds.iter().map(|m| m.purpose.as_deref().unwrap_or(&m.media)).collect();
+                                let new = if new.is_empty() { String::new() } else { format!(" (adds {})", new.join(", ")) };
+                                println!("  ☎  update offered{new} — type answer-update / reject-update");
+                            }
                             CallEvent::Recording { emission, .. } => print_recording(&emission),
                             CallEvent::RecordingHeld { .. } => {
                                 println!("  ⏺  holding our media until you accept — type accept-recording / decline-recording   C§4")

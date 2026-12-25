@@ -271,9 +271,9 @@ impl ForgeLeg {
 
     /// Add a video section to a leg made without one (B§5.3): the next [`ForgeLeg::create_offer`] offers it, the next
     /// [`ForgeLeg::accept_offer`] takes one offered. A leg already sending sends the camera once the section is
-    /// negotiated. No-op if it has one.
+    /// negotiated. A section that only receives is given `cfg`'s source; one that sends is left as it is.
     pub async fn add_video(&mut self, cfg: VideoConfig) -> Result<()> {
-        if self.video().is_some() {
+        if self.video().is_some_and(|v| v.cfg.source.is_some() || cfg.source.is_none()) {
             return Ok(());
         }
         self.pc.lock().await.set_video(Some(forge_video(&cfg)));
@@ -292,6 +292,15 @@ impl ForgeLeg {
         if let Some(v) = self.video.lock().unwrap_or_else(|e| e.into_inner()).take() {
             v.gone.send_replace(true);
         }
+    }
+
+    /// Go on receiving video and send none ([`crate::MediaLeg::drop_camera`]).
+    pub async fn drop_camera(&mut self) {
+        let Some(v) = self.video().filter(|v| v.cfg.source.is_some()) else { return };
+        let cfg = VideoConfig { source: None, ..v.cfg.clone() };
+        self.pc.lock().await.set_video(Some(forge_video(&cfg)));
+        *self.video.lock().unwrap_or_else(|e| e.into_inner()) = Some(Video::new(cfg));
+        v.gone.send_replace(true);
     }
 
     /// Discard the offer made and not answered (B§5.2): the far end refused the update, or lost to ours (§12.8).
@@ -410,7 +419,15 @@ impl ForgeLeg {
     }
 }
 
-/// The video sender, once the section is negotiated and the transport exists.
+/// The video sender for the host's frames, once a section on which this side sends is negotiated: a leg that receives
+/// only, and offers to send too, sends nothing before the answer (§14.1).
+async fn camera_sender(pc: &Mutex<PeerConnection>) -> Option<VideoSender> {
+    let pc = pc.lock().await;
+    matches!(pc.negotiated_video()?.direction, Direction::SendRecv | Direction::SendOnly).then(|| pc.video_sender().ok()).flatten()
+}
+
+/// The video sender, once the section is negotiated and the transport exists: for feedback, which a leg that only
+/// receives sends too.
 async fn video_sender(pc: &Mutex<PeerConnection>) -> Option<VideoSender> {
     pc.lock().await.video_sender().ok()
 }
@@ -445,7 +462,7 @@ async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<
             continue;
         }
         if sender.is_none() {
-            sender = video_sender(&pc).await;
+            sender = camera_sender(&pc).await;
         }
         let Some(s) = sender.as_ref() else {
             tracing::trace!("video frame dropped: no video section negotiated");

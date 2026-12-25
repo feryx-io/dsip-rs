@@ -146,6 +146,16 @@ impl KeyRecords {
         out
     }
 
+    /// How many records are held.
+    pub fn len(&self) -> usize {
+        self.by_did.len()
+    }
+
+    /// Hold the record of `did` no longer.
+    pub fn remove(&mut self, did: &str) {
+        self.by_did.remove(did);
+    }
+
     /// The record of `did`, if held. The DID is looked up as the string it is (§7.2, spec-gap 246).
     pub fn get(&self, did: &str) -> Option<&[u8]> {
         self.by_did.get(did).map(Vec::as_slice)
@@ -455,6 +465,11 @@ impl StaticResolver {
     /// Hold every record of `records`.
     pub fn insert_records(&mut self, records: &KeyRecords) {
         self.records.extend(records);
+    }
+
+    /// Hold the key record of `did` no longer.
+    pub fn remove_record(&mut self, did: &str) {
+        self.records.remove(did);
     }
 
     /// The key records held.

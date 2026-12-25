@@ -159,6 +159,7 @@ pub fn scheduled_hint(hint: &Value, ctx: &Context, bundles: &[Vec<u8>]) -> Optio
         resolver: ctx.resolver,
         delegations: ctx.delegations.clone(),
         seen_ids: Default::default(),
+        seen: None,
         supported: ctx.supported.clone(),
         revocations: ctx.revocations.clone(),
         key_records: ctx.key_records.clone(),

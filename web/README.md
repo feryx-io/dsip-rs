@@ -326,7 +326,8 @@ page: `test/page.sh` appends it to a copy of `app.js`, which relay A of `run.sh`
 `packaging/build.sh dsip-web` releases it, for `headers.mjs`. `call.mjs`: two identities are made, one adds the other as a contact
 and calls, the incoming screen shows the caller's basis and that the identity is unknown, the call is answered, both
 sides are ACTIVE on one session and receive RTP, no frame is refused by the relay, hangup ends both, a second call is
-declined, a video call carries video both ways, the identity is exported and imported into a third browser, and a
+declined, a video call carries video both ways when answered with video and one way when not, video added to an audio
+call waits for a yes, a call that ends early leaves no microphone on, the identity is exported and imported into a third browser, and a
 reload keeps identity and contacts. `first-contact.mjs`: a stranger's call is refused until introduced, the request
 shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link asks before anything is sent or stored
 and then grants at once, an

@@ -52,7 +52,7 @@ try {
 
   // a call with video: the camera and the microphone, the ICE servers from /turn, the peer connection
   await rowButton(alice, bob, 'Video');
-  await bob.page.click('#btn-accept', { timeout: 30000 });
+  await bob.page.click('#btn-accept-video', { timeout: 30000 });
   check('a call: both sides ACTIVE', await says(alice, '#call-state', /^ACTIVE$/) && await says(bob, '#call-state', /^ACTIVE$/));
   check('its media flows', await says(alice, '#log', /webrtc: connected/) && await says(bob, '#log', /webrtc: connected/));
   await alice.page.click('#btn-hangup');

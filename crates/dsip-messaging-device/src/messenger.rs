@@ -2615,7 +2615,7 @@ impl<S: Store> Messenger<S> {
             // §10.2 (stage 7b; 2.0, spec-gap 219): a device acts only on what is addressed to it or to its identity;
             // anything else is dropped with no reply, reported as rejected (`misdirected`)
             let mut ctx = Context::new(now_i, &self.resolver).addressed_as([self.keys.device.did(), self.keys.identity.clone()]);
-            ctx.seen_ids = self.seen.set();
+            ctx.seen = Some(&self.seen);
             ctx.supported = self.supported.clone();
             match verify_frame(frame, &ctx) {
                 Ok(i) => i,
