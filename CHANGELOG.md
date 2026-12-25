@@ -156,6 +156,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     fetched by the client, so such an identity cannot be verified in it unless its document is held (Settings). A page
     served from a loopback host still asks loopback hosts.
   - For operators: a hints node or a relay's `/turn` that answers with a redirect is not followed.
+- **Dependencies updated within their versions**: `tokio`, `quinn-proto`, `quinn-udp`, `url`, `rustix`, `curve25519-dalek` 5,
+  `hickory` 0.26, `serde`, and `chacha20` and `pin-project-lite`, whose locked releases had been withdrawn.
 - **The client's origin tells the browser what the page may do.** Everything the relay answers over HTTP now carries a
   `Content-Security-Policy` made for the browser client (its own script and WebAssembly only, nothing inline, no frames;
   connections over `https:` and `wss:` anywhere, since relays, mailboxes and `did:web` documents are), with
