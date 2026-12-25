@@ -319,7 +319,7 @@ function renderRecording() {
     $(`${id}-choices`).classList.toggle('hidden', !rec?.pending);
   }
   const blocked = !!rec?.pending;   // C§4: a callee never answers before accepting
-  $('btn-accept').disabled = blocked; $('btn-screen').disabled = blocked;
+  for (const id of ['btn-accept', 'btn-accept-video', 'btn-screen']) $(id).disabled = blocked;
 }
 
 /** P§12: whether this device seals, as the engine says (it cannot without the identity's key agreement secret). */
@@ -654,6 +654,9 @@ function ringing(sid) {
   const known = contacts.some((c) => c.did === r.identity);
   $('in-contact').textContent = granted ? 'you granted this identity contact (§19.4)' : known ? 'in your contacts, no grant' : '⚠ unknown identity: not in your contacts, no grant';
   $('in-contact').className = granted || known ? 'small' : 'small warn';
+  const video = offersVideo(p);
+  $('in-media').textContent = video ? 'a video call: answering shows you theirs; your camera stays off unless you answer with video' : '';
+  $('btn-accept-video').classList.toggle('hidden', !video);
   $('in-policy').textContent = p.policy ? 'their policy: ' + Object.entries(p.policy).map(([k, v]) => `${k}=${v}`).join(', ') : '';
   $('in-downgrade').classList.add('hidden');
   $('view-incoming').classList.remove('hidden');
@@ -670,9 +673,17 @@ async function onCall(e) {
     return;
   }
   if (!call || ![e.session, e.old].includes(call.sid)) return;
-  if (e.event === 'update_offered') { call.pendingUpdate = e.id; renderCall(); }
+  if (e.event === 'update_offered') {
+    // what adds nothing to the call (a hold, an ICE restart, an answer for real after screening) is answered as it
+    // comes; what adds media waits for the person
+    if (!e.adds.length) { await engine.call('answer_update', call.sid); renderCall(); return; }
+    call.pendingUpdate = e.id;
+    const what = e.adds.map((m) => (m.purpose ? `${m.media} (${m.purpose})` : m.media)).join(' and ');
+    notify(`They offer to add ${what} to the call. Nothing is taken until you accept, and your camera stays off.`);
+    renderCall();
+  }
   // §12.8 rule 7: not answered by its expires_at, their update can no longer be
-  if (e.event === 'update_lapsed' && call.pendingUpdate === e.id) { call.pendingUpdate = null; renderCall(); }
+  if (e.event === 'update_lapsed' && call.pendingUpdate === e.id) { call.pendingUpdate = null; notify('Their offer to add video has lapsed; the call goes on as it was.'); renderCall(); }
   if (e.event === 'no_offer') log('the caller offered no SDP: answered without media', '§16.3');
   if (e.event === 'recording') {
     const x = e.emission, r = x.render;
@@ -686,6 +697,9 @@ async function onCall(e) {
   if (e.event === 'sending_resumed') { log('media: sending resumed', 'C§4'); renderRecording(); }
 }
 
+/** Whether an opened invite offers video (§14.2). */
+function offersVideo(offer) { return !!offer?.media?.some((m) => m.type === 'video'); }
+
 /** Media work the call glue asks for (B§2–B§6, §12.12, §14.1, §14.4, C§4): SDP for offers and answers is handed
  *  back to it; local candidates go to it as they are gathered, and it sends them once the call is ACTIVE. */
 async function onMediaRequest(m) {
@@ -698,8 +712,9 @@ async function onMediaRequest(m) {
           await openLeg(leg);
           await leg.media.capture(!!leg.video);
         } else if (m.add_source) {
-          // §14.4 step 3: the screening leg was receive-only; our source joins and the re-offer says answered_by user
-          await leg.media.unscreen(!!leg.offer?.media?.some((x) => x.type === 'video'));
+          // §14.4 step 3: the screening leg was receive-only; our source joins and the re-offer says answered_by user.
+          // The camera stays off: "Add video" turns it on
+          await leg.media.unscreen(false);
           leg.screening = false; $('call-mode').textContent = '';
         }
         $('local').srcObject = leg.media.localStream;
@@ -712,12 +727,11 @@ async function onMediaRequest(m) {
         break;
       }
       case 'answer': {
-        const wantVideo = /(^|\n)m=video /.test(m.offer);
         if (!leg.media) {
           await openLeg(leg);
           leg.screening = m.screening;
-          if (!m.screening) { await leg.media.capture(wantVideo); $('local').srcObject = leg.media.localStream; }
-        } else if (wantVideo && !leg.screening) { await leg.media.addVideo(); $('local').srcObject = leg.media.localStream; }
+          if (!m.screening) { await leg.media.capture(!!leg.camera && offersVideo(leg.offer)); $('local').srcObject = leg.media.localStream; }
+        }
         const sdp = await leg.media.answer(m.offer, m.screening || leg.screening);
         await engine.media({ kind: 'answer', session: m.session, sdp });
         legAnswerSdp(m.session, sdp);
@@ -1139,10 +1153,12 @@ async function publishReachabilityOnce() {
   clearTimeout(hintTimer); hintTimer = setTimeout(publishReachability, (HINT_TTL_S * 2 / 3) * 1000);
 }
 
-async function accept(screening) {
+/** Answer: `screening` sends nothing (§14.4); `video` turns the camera on, for a video call. */
+async function accept(screening, video = false) {
   if (!call || call.role !== 'responder') return;
   if (engine.recording(call.sid)?.pending) return notify('accept or decline being recorded first (C§4)');
   call.answered = true;
+  call.camera = video;
   $('view-incoming').classList.add('hidden');
   $('call-peer-name').textContent = nameOf(call.peer) || '';
   $('call-peer-did').textContent = call.peer;
@@ -1194,6 +1210,7 @@ async function sendUpdate(escalate) {
   renderCall();
 }
 
+/** Take the media they offer to add, to receive it: our camera stays off until "Add video". */
 async function answerUpdate() {
   if (!call?.pendingUpdate || !call.media) return;
   call.pendingUpdate = null;
@@ -3204,6 +3221,7 @@ async function boot() {
   $('btn-voicemail').onclick = leaveVoicemail;
   $('btn-contact-link').onclick = newContactLink;
   $('btn-accept').onclick = () => accept(false);
+  $('btn-accept-video').onclick = () => accept(false, true);
   $('btn-screen').onclick = () => accept(true);
   $('btn-decline').onclick = decline;
   $('btn-hangup').onclick = hangup;

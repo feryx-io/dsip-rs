@@ -491,6 +491,9 @@ pub enum Command {
         id: String,
         /// Optional role-transition signal (§14.4).
         answered_by: Option<String>,
+        /// Seconds the update may be answered in (§12.8 rule 7); §12.9's 30 when `None`. Longer for one a person at the
+        /// far end has to say yes to.
+        validity: Option<i64>,
         /// The SDP re-offer (§16.3).
         sdp: Option<String>,
     },
@@ -1677,9 +1680,9 @@ impl Core {
                 self.pending_sdp = sdp;
                 LocalEvent::Accept { session, answered_by }
             }
-            Command::Update { session, id, answered_by, sdp } => {
+            Command::Update { session, id, answered_by, validity, sdp } => {
                 self.pending_sdp = sdp;
-                LocalEvent::Update { session, id, answered_by, validity: None }
+                LocalEvent::Update { session, id, answered_by, validity }
             }
             Command::AnswerUpdate { session, in_reply_to, answered_by, sdp } => {
                 self.pending_sdp = sdp;
@@ -2455,6 +2458,12 @@ impl Core {
                 .collect();
             media.push(json!({"type": "video", "direction": "sendrecv", "codecs": codecs}));
         }
+        // B§2.1: a descriptor's direction is its section's (a side that only watches offers its video `recvonly`)
+        if let Some(sdp) = self.pending_sdp.as_deref().and_then(dsip_webrtc_binding::parse_sdp) {
+            for (m, s) in media.iter_mut().zip(sdp.sections.iter().filter(|s| s.port != 0)).filter(|(m, s)| m["type"] == s.kind.as_str()) {
+                m["direction"] = section_direction(&sdp, s).into();
+            }
+        }
         json!({"media": media, "transports": [self.transport()]})
     }
 
@@ -2463,19 +2472,23 @@ impl Core {
     /// *i*-th non-rejected section, its codec one the SDP maps); without, the first codec offered.
     fn selection(offer: &Value, screening: bool, sdp: Option<String>) -> Value {
         let answer = sdp.as_deref().and_then(dsip_webrtc_binding::parse_sdp);
+        let live = live_sections(offer.pointer("/transports/0/sdp").and_then(Value::as_str));
         let mut media = vec![];
         for (i, m) in offer["media"].as_array().into_iter().flatten().enumerate() {
             if screening && m["type"] != "audio" {
                 continue;
             }
-            let section = answer.as_ref().and_then(|a| a.sections.get(i));
+            let section = answer.as_ref().and_then(|a| a.sections.get(section_of(&live, i)));
             // B§2.1: a refused section has no descriptor in the answer
             if section.is_some_and(|s| s.port == 0) {
                 continue;
             }
             // §14.2 subset rule: an offered sendonly is answered recvonly and vice versa (C§6: a recorder receives)
+            // B§2.1: the direction is the one the answer's section has, when there is one
             let direction = if screening {
                 "recvonly"
+            } else if let (Some(a), Some(s)) = (&answer, section) {
+                section_direction(a, s)
             } else {
                 match m["direction"].as_str().unwrap_or("sendrecv") {
                     "sendonly" => "recvonly",
@@ -2627,6 +2640,10 @@ impl Core {
                 p["recording"] = r.clone(); // C§3: the sender's side, signed with the envelope
             }
         }
+        if m.msg_type == "update" {
+            // §12.8 rule 7: the envelope expires when the engine lets the update lapse
+            ttl = self.ep.session(&session).map_or(ttl, |s| s.update_expires_at.saturating_sub(now)).max(1);
+        }
         p["issued_at"] = now.into();
         p["expires_at"] = (now + ttl).into();
         // §10.4 (spec-gap 218): every sealable field is sealed to the DID in `to` whenever its key agreement key
@@ -2683,6 +2700,24 @@ impl Core {
             }
         }
     }
+}
+
+/// The direction of an SDP section: its own, else the session's, else `sendrecv` (RFC 8866 §6.7).
+fn section_direction<'a>(sdp: &'a dsip_webrtc_binding::Sdp, section: &'a dsip_webrtc_binding::Section) -> &'a str {
+    section.direction().or_else(|| sdp.session_direction()).unwrap_or("sendrecv")
+}
+
+/// Where the live sections of an offer's SDP are: B§2.1's `media[i]` is the *i*-th of them. An offer may keep a section
+/// that is off (port 0) between two that are not, and its answer has the same sections in the same places. Empty
+/// without a readable SDP.
+pub(crate) fn live_sections(offer: Option<&str>) -> Vec<usize> {
+    let sdp = offer.and_then(dsip_webrtc_binding::parse_sdp);
+    sdp.iter().flat_map(|s| s.sections.iter().enumerate()).filter(|(_, s)| s.port != 0).map(|(i, _)| i).collect()
+}
+
+/// The place in the SDP of the section `media[i]` describes; `i` itself when the offer had no SDP that says.
+pub(crate) fn section_of(live: &[usize], i: usize) -> usize {
+    live.get(i).copied().unwrap_or(i)
 }
 
 /// Whether an SDP offer or answer carries video: an `m=video` section with a port (B§2.1: port 0 is a refused one).

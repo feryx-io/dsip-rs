@@ -22,6 +22,6 @@ pub mod error;
 pub mod hello;
 pub mod verify;
 
-pub use calls::{AnswerPolicy, CallCommand, CallEvent, CallOut, Calls, CallsConfig, MediaRequest, MediaResult};
+pub use calls::{AnswerPolicy, CallCommand, CallEvent, CallOut, Calls, CallsConfig, MediaRequest, MediaResult, OfferedMedia};
 pub use error::{Error, Result};
 pub use core::{Command, ContactFile, Core, CoreConfig, CoreEvent, GrantClaims, Holdings, IdentityKeys, Invite, InvitePatch, PresenceSealing};

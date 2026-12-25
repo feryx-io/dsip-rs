@@ -13,7 +13,7 @@ use dsip_session::{Emission, Role, SessionState, UiEvent};
 use dsip_transport::agent::{Agent, AgentEvent};
 
 use crate::presence::Presence;
-use crate::{Call, CallState, Cmd, IncomingCall, IssuedGrant, Line, Media, Result};
+use crate::{AddedMedia, Call, CallState, Cmd, IncomingCall, IssuedGrant, Line, Media, OfferedMedia, Result};
 
 /// One call the handles follow.
 struct Track {
@@ -29,6 +29,11 @@ struct Track {
     /// What the leg's DTLS handshake negotiated, once its SRTP keys are installed ([`crate::Call::media_security`]).
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     security: std::sync::Arc<std::sync::Mutex<Option<crate::MediaSecurity>>>,
+    /// This side's own video goes out ([`crate::Call::sends_video`]).
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    camera: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the far end asks to add, waiting for the person ([`crate::Call::added_media`]).
+    added: watch::Sender<Vec<OfferedMedia>>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -47,6 +52,8 @@ pub(crate) struct Runner {
     held: watch::Sender<Vec<(String, String)>>,
     held_ids: Vec<String>,
     calls: HashMap<String, Track>,
+    /// What to do with media the far end adds ([`crate::PhoneBuilder::added_media`]).
+    on_added: AddedMedia,
     presence: Presence,
     /// Requests to our relay waiting on its answer, by id (W§4.2).
     requests: HashMap<String, tokio::sync::oneshot::Sender<Result<dsip_transport::wake::Answer>>>,
@@ -91,12 +98,12 @@ impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
                       Followed { presence, ended, delegation, key_agreement, held }: Followed,
-                      (media, turn): (Media, Option<dsip_transport::turn::TurnClient>)) -> Runner {
+                      (media, turn, on_added): (Media, Option<dsip_transport::turn::TurnClient>, AddedMedia)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
         Runner {
             #[cfg(feature = "media")]
-            legs: legs::Legs::new(media, turn, line.wake.clone()),
+            legs: legs::Legs::new(media, turn, line.wake.clone(), on_added == AddedMedia::Exchange),
             agent,
             cmds,
             line,
@@ -107,6 +114,7 @@ impl Runner {
             held,
             held_ids: vec![],
             calls: HashMap::new(),
+            on_added,
             presence: Presence::new(presence, ended),
             requests: HashMap::new(),
             ticker: None,
@@ -217,14 +225,33 @@ impl Runner {
                     if !self.has_video() {
                         return Ok(());
                     }
+                    let Some(t) = self.calls.get(session) else { return Ok(()) };
+                    // §12.8 rule 2: one update at a time, and none before the answer
+                    let free = self.agent.endpoint().session(session).is_some_and(|s| s.state == SessionState::Active && s.outstanding.is_none());
+                    if !free {
+                        return Ok(());
+                    }
+                    t.asked.store(crate::VideoAsk::Asked as u8, std::sync::atomic::Ordering::Relaxed);
+                    self.wants_camera(session, true);
+                }
+                // the host answers the far end's update itself: it is asked no more
+                if let CallCommand::AnswerUpdate { session } | CallCommand::RejectUpdate { session } = &c {
                     if let Some(t) = self.calls.get(session) {
-                        t.asked.store(crate::VideoAsk::Asked as u8, std::sync::atomic::Ordering::Relaxed);
+                        t.added.send_replace(vec![]);
                     }
                 }
                 if let Err(e) = self.agent.call(c).await {
                     tracing::warn!("call command: {e}");
                 }
             }
+            Cmd::Answer { session, video } => {
+                self.wants_camera(&session, video);
+                if let Err(e) = self.agent.call(CallCommand::Accept { session }).await {
+                    tracing::warn!("answering: {e}");
+                }
+            }
+            Cmd::TakeMedia { session, video } => self.settle_added(session, Some(video)).await,
+            Cmd::DeclineMedia(session) => self.settle_added(session, None).await,
             Cmd::HangUp(session) => self.hang_up(session).await,
             Cmd::SetPresence(state) => self.presence.set(&mut self.agent, state).await,
             Cmd::Watch { target, via } => self.presence.watch(&mut self.agent, target, via),
@@ -393,10 +420,13 @@ impl Runner {
         let asked = std::sync::Arc::<std::sync::atomic::AtomicU8>::default();
         let pq = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let security = std::sync::Arc::<std::sync::Mutex<Option<crate::MediaSecurity>>>::default();
+        let camera = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let (added_tx, added) = watch::channel(vec![]);
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
                                                    video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked),
+                                                   camera: std::sync::Arc::clone(&camera), added: added_tx,
                                                    pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
-        Call { session, via: None, state: rx, error, heard, video, asked, pq, security, line: self.line.clone() }
+        Call { session, via: None, state: rx, error, heard, video, camera, added, asked, pq, security, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -421,7 +451,7 @@ impl Runner {
                 }
                 // §12.2: a message the engine refused says nothing about the call it names
                 AgentEvent::Received { refused: true, .. } => {}
-                AgentEvent::Received { message, identity, display_name, .. } => {
+                AgentEvent::Received { message, identity, display_name, payload, .. } => {
                     if message.msg_type == "grant" {
                         self.presence.granted(&self.agent);
                     }
@@ -449,7 +479,7 @@ impl Runner {
                             && self.agent.endpoint().session(&sid).is_some_and(|s| s.role == Role::Responder) =>
                         {
                             let call = self.track(sid, CallState::Ringing);
-                            let _ = self.incoming.send(IncomingCall { call, from: identity, display_name });
+                            let _ = self.incoming.send(IncomingCall { call, from: identity, display_name, media: OfferedMedia::of(&payload) });
                         }
                         _ => {}
                     }
@@ -465,12 +495,24 @@ impl Runner {
                 }
                 AgentEvent::Emission(Emission::Ui(UiEvent::Ended { reason })) => b.ended.push_back(reason),
                 AgentEvent::Emission(Emission::Ui(UiEvent::Answered { answered_by })) => b.answered.push_back(answered_by),
-                // Impl: the far end's update is answered as it comes, the host's choice as the answer policy is: what
-                // this phone can take of it its answer selects (a video section it has no video for is refused,
-                // B§2.1), and whether its own camera then sends is the application's to say.
-                AgentEvent::Call(dsip_endpoint::CallEvent::UpdateOffered { session, .. }) => {
-                    if let Err(e) = self.agent.call(CallCommand::AnswerUpdate { session }).await {
-                        tracing::warn!("answering an update: {e}");
+                // Impl: an update that adds no media is answered as it comes, and so is one that adds what this
+                // phone's media cannot take: its answer refuses that section (B§2.1), and there is nothing to ask.
+                AgentEvent::Call(dsip_endpoint::CallEvent::UpdateOffered { session, adds, .. }) => {
+                    let policy = if adds.is_empty() || !self.takes_added() { AddedMedia::Receive } else { self.on_added };
+                    match policy {
+                        AddedMedia::Ask => {
+                            if let Some(t) = self.calls.get(&session) {
+                                t.added.send_replace(adds);
+                            }
+                        }
+                        AddedMedia::Refuse => self.added(session, None).await,
+                        AddedMedia::Receive => self.added(session, Some(false)).await,
+                        AddedMedia::Exchange => self.added(session, Some(true)).await,
+                    }
+                }
+                AgentEvent::Call(dsip_endpoint::CallEvent::UpdateLapsed { session, .. }) => {
+                    if let Some(t) = self.calls.get(&session) {
+                        t.added.send_replace(vec![]);
                     }
                 }
                 // B§7.1: asked for only with native media ([`crate::PhoneBuilder::post_quantum_media`])
@@ -533,8 +575,46 @@ impl Runner {
             }
         }
         for sid in over {
-            self.calls.remove(&sid);
+            if let Some(t) = self.calls.remove(&sid) {
+                t.added.send_replace(vec![]);
+            }
         }
+    }
+
+    /// The person's word on the media the far end asked to add: taken, with our video or without, or declined. Said
+    /// too late, or of nothing, it is let go.
+    async fn settle_added(&mut self, session: String, take: Option<bool>) {
+        let Some(t) = self.calls.get(&session) else { return };
+        if t.added.send_replace(vec![]).is_empty() {
+            return;
+        }
+        self.added(session, take).await;
+    }
+
+    async fn added(&mut self, session: String, take: Option<bool>) {
+        if let Some(video) = take {
+            self.wants_camera(&session, video);
+        }
+        let cmd = if take.is_some() { CallCommand::AnswerUpdate { session } } else { CallCommand::RejectUpdate { session } };
+        if let Err(e) = self.agent.call(cmd).await {
+            tracing::warn!("answering an update: {e}");
+        }
+    }
+
+    /// Whether our own video goes with the next offer or answer in `session`.
+    #[cfg_attr(not(feature = "media"), allow(unused_variables))]
+    fn wants_camera(&mut self, session: &str, wanted: bool) {
+        #[cfg(feature = "media")]
+        self.legs.wants_camera(session, wanted);
+    }
+
+    /// Whether media the far end adds is a question for the person: not for native media that has no video to take it
+    /// with. A host that carries the media itself is asked.
+    fn takes_added(&self) -> bool {
+        #[cfg(feature = "media")]
+        return self.legs.has_video() || !self.legs.native();
+        #[cfg(not(feature = "media"))]
+        true
     }
 
     /// End `session` as its state allows: hang up once answered, decline as the callee, cancel as the caller.
@@ -556,6 +636,7 @@ impl Runner {
         #[cfg(feature = "media")]
         self.legs.close_all().await;
         for (_, t) in self.calls.drain() {
+            t.added.send_replace(vec![]);
             t.state.send_replace(CallState::Ended { reason: reason.into() });
         }
     }
@@ -574,6 +655,8 @@ impl Runner {
         // whether the call carries video: its leg has a video section, and the offer answered or the answer to ours
         // has it (B§2.1: a refused section has port 0). A re-offer on a call under way changes nothing until it is
         // answered (§12.8 rule 1); one refused leaves the call as it was (rule 5).
+        let rollback = matches!(req, MediaRequest::Rollback { .. });
+        let session = media_session(&req);
         let video = match &req {
             MediaRequest::Offer { session, .. }
                 if !self.agent.endpoint().session(session).is_some_and(|x| x.state == SessionState::Active) =>
@@ -591,12 +674,14 @@ impl Runner {
             if let Some(t) = self.calls.get(&session) {
                 t.video.store(on, Relaxed);
                 // what was asked for is settled: taken, or not
-                if on {
-                    t.asked.store(crate::VideoAsk::No as u8, Relaxed);
-                } else if settles && t.asked.load(Relaxed) == crate::VideoAsk::Asked as u8 {
-                    t.asked.store(crate::VideoAsk::Refused as u8, Relaxed);
+                if settles && t.asked.load(Relaxed) == crate::VideoAsk::Asked as u8 {
+                    let settled = if on && !rollback { crate::VideoAsk::No } else { crate::VideoAsk::Refused };
+                    t.asked.store(settled as u8, Relaxed);
                 }
             }
+        }
+        if let Some(t) = session.as_ref().and_then(|s| self.calls.get(s).map(|t| (s, t))) {
+            t.1.camera.store(self.legs.camera(t.0), Relaxed);
         }
         Ok(())
     }
@@ -614,14 +699,17 @@ mod legs {
     //!
     //! Spec: §16.3 (SDP in `transports[0].sdp`), §14.4 (a screening leg sends nothing; escalation adds the source),
     //! §12.12 (local candidates for signed `info`, remote ones from it), §14.1 (send only once told).
+    //!
+    //! Impl: our own video goes out only on a leg the person started it on: by placing a video call, or by asking for
+    //! it ([`Legs::wants_camera`]) before the offer or answer. Any other video section only receives.
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     use tokio::sync::{mpsc, Notify};
 
     use dsip_endpoint::{MediaRequest, MediaResult};
-    use dsip_media::{Candidate, MediaConfig, MediaEvent, MediaLeg, Source, TurnConfig};
+    use dsip_media::{Candidate, MediaConfig, MediaEvent, MediaLeg, Source, TurnConfig, VideoConfig};
     use dsip_transport::agent::Agent;
     use dsip_transport::turn::{TurnClient, TurnCredentials};
 
@@ -632,10 +720,20 @@ mod legs {
         screening: bool,
         /// Whether it allocates on a TURN server.
         turn: bool,
-        /// Whether it has a video section.
+        /// Whether it has a video section, and whether our own video goes out on it.
         video: bool,
-        /// Its video section was added for the offer now out: a refusal takes it away again (B§5.2).
-        added_video: bool,
+        camera: bool,
+        /// What the offer now out added to it: a refusal takes that away again (B§5.2).
+        added: Option<Added>,
+    }
+
+    /// What an offer of ours added to a leg.
+    #[derive(Clone, Copy)]
+    enum Added {
+        /// Its video section.
+        Section,
+        /// Our own video, on a section that only received.
+        Camera,
     }
 
     /// Whether an SDP offer or answer carries video: an `m=video` section with a port (B§2.1; port 0 is a refused one).
@@ -664,6 +762,10 @@ mod legs {
         /// Until when (unix seconds) calls go without TURN: its server did not answer in time.
         turn_down_until: i64,
         legs: HashMap<String, Leg>,
+        /// Every answer to an offer of video sends ours too ([`crate::AddedMedia::Exchange`]).
+        exchange: bool,
+        /// The sessions whose next offer or answer sends our own video.
+        wanted: HashSet<String>,
         tx: mpsc::UnboundedSender<(String, MediaEvent)>,
         rx: mpsc::UnboundedReceiver<(String, MediaEvent)>,
         wake: Arc<Notify>,
@@ -680,13 +782,13 @@ mod legs {
         /// Seconds calls go without TURN after its server did not answer.
         const TURN_DOWN_S: i64 = 300;
 
-        pub(super) fn new(media: Media, turn: Option<TurnClient>, wake: Arc<Notify>) -> Legs {
+        pub(super) fn new(media: Media, turn: Option<TurnClient>, wake: Arc<Notify>, exchange: bool) -> Legs {
             let cfg = match media {
                 Media::Native(c) => Some(c),
                 Media::None => None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
-            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), tx, rx, wake }
+            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), exchange, wanted: HashSet::new(), tx, rx, wake }
         }
 
         /// B§7.1: tell `keys.session`'s leg how its SRTP keys are derived; a leg that waits for this
@@ -720,16 +822,47 @@ mod legs {
             self.cfg.as_ref().is_some_and(|c| c.video.is_some())
         }
 
+        /// Whether the legs are ours: the phone has native media.
+        pub(super) fn native(&self) -> bool {
+            self.cfg.is_some()
+        }
+
+        /// Whether the next offer or answer in `session` sends our own video.
+        pub(super) fn wants_camera(&mut self, session: &str, wanted: bool) {
+            if wanted {
+                self.wanted.insert(session.into());
+            } else {
+                self.wanted.remove(session);
+            }
+        }
+
+        /// Whether our own video goes out on `session`'s leg, as far as the far end takes it.
+        pub(super) fn camera(&self, session: &str) -> bool {
+            self.legs.get(session).is_some_and(|l| l.camera && l.added.is_none())
+        }
+
+        /// The video section a leg gets: with our own video only when `camera`; none when it would neither send nor
+        /// receive.
+        fn section(&self, camera: bool) -> Option<VideoConfig> {
+            let mut v = self.cfg.as_ref()?.video.clone()?;
+            if !camera {
+                v.source = None;
+            }
+            (v.source.is_some() || v.sink.is_some()).then_some(v)
+        }
+
         /// Whether `session`'s leg has a video section.
         pub(super) fn video(&self, session: &str) -> bool {
             self.legs.get(session).is_some_and(|l| l.video)
         }
 
         /// Make a leg for `session`, its events forwarded to the phone's task: with a video section only for a call
-        /// whose offer carries video (B§2.1: the SDP matches the descriptors), and only if the phone has video.
-        async fn open(&mut self, session: &str, screening: bool, video: bool) -> Result<()> {
+        /// whose offer carries video (B§2.1: the SDP matches the descriptors), and only if the phone has video; sending
+        /// ours only with `camera`.
+        async fn open(&mut self, session: &str, screening: bool, video: bool, camera: bool) -> Result<()> {
+            let section = self.section(camera);
             let Some(cfg) = &self.cfg else { return Ok(()) };
-            let mut cfg = cfg.clone();
+            let mut cfg = MediaConfig { video: section, ..cfg.clone() };
             if screening {
                 cfg.source = Source::None;
             }
@@ -737,6 +870,7 @@ mod legs {
                 cfg.video = None;
             }
             let video = cfg.video.is_some();
+            let camera = cfg.video.as_ref().is_some_and(|v| v.source.is_some());
             cfg.turn.extend(self.turn_servers().await);
             let turn = !cfg.turn.is_empty();
             let mut leg = MediaLeg::new(cfg).await?;
@@ -750,7 +884,7 @@ mod legs {
                     wake.notify_one();
                 }
             });
-            if let Some(old) = self.legs.insert(session.into(), Leg { leg, screening, turn, video, added_video: false }) {
+            if let Some(old) = self.legs.insert(session.into(), Leg { leg, screening, turn, video, camera, added: None }) {
                 old.leg.close().await;
             }
             Ok(())
@@ -780,7 +914,7 @@ mod legs {
         /// fails, is made again without it, and calls go without TURN for [`Self::TURN_DOWN_S`].
         async fn describe(&mut self, session: &str, what: Describe<'_>) -> Result<String> {
             let Some(l) = self.legs.get(session) else { return Err(crate::Error::Missing("media leg")) };
-            let (turn, screening, video) = (l.turn, l.screening, l.video);
+            let (turn, screening, video, camera, added) = (l.turn, l.screening, l.video, l.camera, l.added);
             if !turn {
                 return Ok(ask(&l.leg, &what).await?);
             }
@@ -791,8 +925,9 @@ mod legs {
             };
             tracing::warn!("TURN: {why}; calls go without it for {} s", Self::TURN_DOWN_S);
             self.turn_down_until = dsip_transport::now_s() + Self::TURN_DOWN_S;
-            self.open(session, screening, video).await?;
-            let l = self.legs.get(session).expect("opened");
+            self.open(session, screening, video, camera).await?;
+            let Some(l) = self.legs.get_mut(session) else { return Err(crate::Error::Missing("media leg")) };
+            l.added = added;
             Ok(ask(&l.leg, &what).await?)
         }
 
@@ -800,31 +935,38 @@ mod legs {
             match req {
                 MediaRequest::Offer { session, add_source, video } => {
                     if !self.legs.contains_key(&session) {
-                        self.open(&session, false, video).await?;
+                        // a video call placed: the person started it with video
+                        self.open(&session, false, video, true).await?;
                     }
                     let source = self.cfg.as_ref().map(|c| c.source.clone());
-                    let mine = self.cfg.as_ref().and_then(|c| c.video.clone());
+                    let camera = self.wanted.remove(&session);
+                    let mine = self.section(camera);
                     let Some(l) = self.legs.get_mut(&session) else { return Ok(()) };
                     if let (true, Some(source)) = (add_source, source) {
                         l.leg.add_source(source).await?; // §14.4 step 3
                         l.screening = false;
                     }
-                    // B§5.3: video added to a call under way is a section appended to its leg
-                    if let (true, false, false, Some(v)) = (video, l.video, l.screening, mine) {
+                    // B§5.3: video added to a call under way is a section appended to its leg, or our own video on the
+                    // section that received the far end's
+                    if let (true, false, Some(v)) = (video && (!l.video || camera && !l.camera), l.screening, mine) {
+                        let added = if l.video { Added::Camera } else { Added::Section };
+                        let sends = v.source.is_some();
                         l.leg.add_video(v).await?;
-                        (l.video, l.added_video) = (true, true);
+                        (l.video, l.camera, l.added) = (true, sends, Some(added));
                     }
                     let sdp = self.describe(&session, Describe::Offer).await?;
                     agent.media(MediaResult::Offer { session, sdp }).await?;
                 }
                 MediaRequest::Answer { session, offer, screening } => {
+                    let camera = self.wanted.remove(&session) || self.exchange;
                     if self.legs.get(&session).is_none_or(|l| screening && !l.screening) {
-                        self.open(&session, screening, offers_video(&offer)).await?;
+                        self.open(&session, screening, offers_video(&offer), camera).await?;
                     }
-                    let mine = self.cfg.as_ref().and_then(|c| c.video.clone());
+                    let mine = self.section(camera);
                     let Some(l) = self.legs.get_mut(&session) else { return Ok(()) };
                     // B§5.3: the far end adds video to the call; a phone with video takes it
                     if let (true, false, false, Some(v)) = (offers_video(&offer), l.video, l.screening, mine) {
+                        l.camera = v.source.is_some();
                         l.leg.add_video(v).await?;
                         l.video = true;
                     }
@@ -834,16 +976,23 @@ mod legs {
                 MediaRequest::ApplyAnswer { session, sdp } => {
                     if let Some(l) = self.legs.get_mut(&session) {
                         l.leg.set_answer(&sdp).await?;
-                        l.added_video = false;
+                        l.added = None;
                     }
                 }
                 MediaRequest::Rollback { session } => {
                     // B§5.2: the update was refused; the leg is as it was last negotiated
                     if let Some(l) = self.legs.get_mut(&session) {
                         l.leg.rollback().await;
-                        if std::mem::take(&mut l.added_video) {
-                            l.leg.drop_video().await;
-                            l.video = false;
+                        match l.added.take() {
+                            Some(Added::Section) => {
+                                l.leg.drop_video().await;
+                                (l.video, l.camera) = (false, false);
+                            }
+                            Some(Added::Camera) => {
+                                l.leg.drop_camera().await;
+                                l.camera = false;
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -872,6 +1021,7 @@ mod legs {
 
         /// Close `session`'s leg, if it has one.
         pub(super) async fn close(&mut self, session: &str) {
+            self.wanted.remove(session);
             if let Some(l) = self.legs.remove(session) {
                 l.leg.close().await;
             }

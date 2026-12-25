@@ -20,6 +20,12 @@ use crate::error::Result;
 
 pub use dsip_recording::AcceptPolicy;
 
+/// Seconds an `update` that adds media may be answered in: a person has to look at the screen and decide.
+///
+/// Impl: §12.8 leaves the length to the sender when the receiver needs a person's consent (more than 300 s is NOT
+/// RECOMMENDED); §12.9's default of 30 s is short for a phone held to the ear, and longer than a minute would hold up
+/// every other change to the call (rule 2).
+pub const ADDED_MEDIA_VALIDITY_S: i64 = 60;
 /// Seconds a call rings while it waits on the user.
 pub const RING_TIMEOUT_S: i64 = 120;
 /// ICE candidates kept of one side of a call: of the other side's, for each description it sent, handed on to the
@@ -174,6 +180,53 @@ pub enum MediaResult {
     },
 }
 
+/// One media section an offer carries, as its descriptor names it (§14.2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "ts", derive(tsify::Tsify))]
+pub struct OfferedMedia {
+    /// The descriptor's `type`: `audio`, `video`, or another registered one.
+    pub media: String,
+    /// The descriptor's `purpose`, when it says one (a shared screen, a sign-language interpreter).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", tsify(optional))]
+    pub purpose: Option<String>,
+}
+
+impl OfferedMedia {
+    /// What the `media` of an opened `invite`, `update` or `answer` payload carries, in its order.
+    pub fn of(payload: &Value) -> Vec<OfferedMedia> {
+        let text = |m: &Value, k: &str| m[k].as_str().map(String::from);
+        payload["media"].as_array().into_iter().flatten()
+            .filter_map(|m| text(m, "type").map(|media| OfferedMedia { media, purpose: text(m, "purpose") }))
+            .collect()
+    }
+
+    fn plain(media: &str) -> OfferedMedia {
+        OfferedMedia { media: media.into(), purpose: None }
+    }
+}
+
+/// What `offered` has beyond `agreed`, section by section: a second video beside an agreed one is new.
+fn beyond(offered: &[OfferedMedia], agreed: &[OfferedMedia]) -> Vec<OfferedMedia> {
+    let mut left = agreed.to_vec();
+    let new = |m: &&OfferedMedia| match left.iter().position(|a| a == *m) {
+        Some(i) => {
+            left.swap_remove(i);
+            false
+        }
+        None => true,
+    };
+    offered.iter().filter(new).cloned().collect()
+}
+
+/// What an answer of ours with `sdp` takes of `offered`: not a section it refuses with port 0 (B§2.1), and audio
+/// alone while screening (§14.4).
+fn taken(offered: &[OfferedMedia], live: &[usize], sdp: Option<&str>, screening: bool) -> Vec<OfferedMedia> {
+    let answer = sdp.and_then(dsip_webrtc_binding::parse_sdp);
+    let refused = |i: usize| answer.as_ref().and_then(|a| a.sections.get(crate::core::section_of(live, i))).is_some_and(|s| s.port == 0);
+    offered.iter().enumerate().filter(|(i, m)| !refused(*i) && (!screening || m.media == "audio")).map(|(_, m)| m.clone()).collect()
+}
+
 /// Something about a call the application shows or acts on.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[cfg_attr(feature = "ts", derive(tsify::Tsify))]
@@ -195,12 +248,21 @@ pub enum CallEvent {
         /// Session id.
         session: String,
     },
-    /// The peer sent an `update`: [`CallCommand::AnswerUpdate`] or [`CallCommand::RejectUpdate`].
+    /// The peer sent an `update`: [`CallCommand::AnswerUpdate`] or [`CallCommand::RejectUpdate`]. One that adds
+    /// nothing (a hold, an ICE restart, a recording declared) a host answers as it comes; one with `adds` it puts to
+    /// the person, whose yes it is to give. Not answered by its `expires_at`, it lapses ([`CallEvent::UpdateLapsed`]):
+    /// the call stays as it was.
+    ///
+    /// Impl: sections are compared, by `type` and `purpose`, with those the last offer and answer agreed on; a side
+    /// that is being screened agreed to all its own `invite` offered (§14.4: the `update` that answers it for real
+    /// brings no more). A changed direction of an agreed section is no addition: whether we send is our own choice.
     UpdateOffered {
         /// Session id.
         session: String,
         /// The update id.
         id: String,
+        /// The media it adds to what the call has: `video` on an audio call, a shared screen.
+        adds: Vec<OfferedMedia>,
     },
     /// The peer's `update` was not answered by its `expires_at` and can no longer be (§12.8 rule 7).
     UpdateLapsed {
@@ -322,7 +384,11 @@ pub enum CallCommand {
         /// Session id.
         session: String,
     },
-    /// Reject the peer's outstanding update (`media.unsupported`).
+    /// Reject the peer's outstanding update: the call goes on as it was (§12.8 rule 5).
+    ///
+    /// Impl: §15 has no reason for a person who does not want the media an update adds: `user.declined`, the token of a
+    /// person's no to a session, says it best, and the session goes on (rule 5, whatever the token). An update that
+    /// adds nothing is refused `media.unsupported` (B§5.4).
     RejectUpdate {
         /// Session id.
         session: String,
@@ -359,6 +425,13 @@ struct Call {
     placed: Option<(String, Invite)>,
     remote_offer: Option<String>,
     pending_update: Option<String>,
+    /// The media of the other side's offer now waiting for our answer, and what of it is new to the call.
+    offered: Vec<OfferedMedia>,
+    /// Where the sections of `offered` are in that offer's SDP.
+    offered_at: Vec<usize>,
+    adds: Vec<OfferedMedia>,
+    /// The media both sides agreed on last.
+    agreed: Vec<OfferedMedia>,
     candidates: Vec<Option<Value>>,
     consent: dsip_recording::Consent,
     /// An automatic answer held until the recording is accepted (C§4): `answered_by`.
@@ -401,6 +474,10 @@ impl Call {
             placed: None,
             remote_offer: None,
             pending_update: None,
+            offered: vec![],
+            offered_at: vec![],
+            adds: vec![],
+            agreed: vec![],
             candidates: vec![],
             consent: dsip_recording::Consent::new(callee, policy),
             deferred: None,
@@ -568,6 +645,8 @@ impl Calls {
         if msg_type == "invite" && offered {
             let mut call = Call::new(true, self.cfg.recording);
             call.remote_offer = remote_sdp.clone();
+            call.offered = OfferedMedia::of(payload);
+            call.offered_at = crate::core::live_sections(call.remote_offer.as_deref());
             self.calls.insert(sid.to_string(), call);
         }
         let Some(call) = self.calls.get_mut(sid) else { return Ok(out) };
@@ -646,10 +725,13 @@ impl Calls {
                     out.push(CallOut::Media(MediaRequest::Rollback { session: sid.to_string() }));
                 }
                 call.pending_update = Some(id.to_string());
+                call.offered_at = crate::core::live_sections(remote_sdp.as_deref());
                 if media {
                     call.remote_offer = remote_sdp;
                 }
-                out.push(CallOut::Call(CallEvent::UpdateOffered { session: sid.to_string(), id: id.to_string() }));
+                call.offered = OfferedMedia::of(payload);
+                call.adds = beyond(&call.offered, &call.agreed);
+                out.push(CallOut::Call(CallEvent::UpdateOffered { session: sid.to_string(), id: id.to_string(), adds: call.adds.clone() }));
             }
             // §12.8 rule 5: our update refused; the session, and the media, stay as they were
             "reject" | "error" if call.updating && core.endpoint().session(sid).is_some_and(|s| s.state == SessionState::Active && s.outstanding.is_none()) => {
@@ -670,6 +752,12 @@ impl Calls {
                 }
             }
             "answer" => {
+                call.agreed = OfferedMedia::of(payload);
+                if payload["answered_by"] == "screening" && !call.updating {
+                    // §14.4: what our invite offered is what the answer for real may bring
+                    let video = call.video || call.placed.as_ref().is_some_and(|(_, i)| i.patch.video == Some(true));
+                    call.agreed = [Some("audio"), video.then_some("video")].into_iter().flatten().map(OfferedMedia::plain).collect();
+                }
                 call.updating = false;
                 call.update_out = None;
                 call.described();
@@ -761,6 +849,9 @@ impl Calls {
     /// Answer now: a session still OFFERED is alerted first (§12.4: a callee answers from ALERTING).
     fn accept(&mut self, core: &mut Core, session: String, answered_by: String, sdp: Option<String>, now: i64) -> Result<Vec<CallOut>> {
         let mut out = vec![];
+        if let Some(call) = self.calls.get_mut(&session) {
+            call.agreed = taken(&call.offered, &call.offered_at, sdp.as_deref(), answered_by == "screening");
+        }
         if core.endpoint().session(&session).map(|s| s.state) == Some(SessionState::Offered) {
             out.extend(self.local(core, LocalEvent::Alert { session: session.clone(), ring_timeout: Some(AUTO_RING_TIMEOUT_S) }, now)?);
         }
@@ -800,9 +891,14 @@ impl Calls {
                     Awaiting::Update { answered_by } => {
                         let id = core.new_id(now);
                         call.update_out = Some(id.clone());
-                        Command::Update { session, id, answered_by: answered_by.map(String::from), sdp }
+                        let adds_video = call.video && !call.agreed.contains(&OfferedMedia::plain("video"));
+                        let validity = adds_video.then_some(ADDED_MEDIA_VALIDITY_S);
+                        Command::Update { session, id, answered_by: answered_by.map(String::from), validity, sdp }
                     }
-                    Awaiting::AnswerUpdate { in_reply_to } => Command::AnswerUpdate { session, in_reply_to, answered_by: Some("user".into()), sdp },
+                    Awaiting::AnswerUpdate { in_reply_to } => {
+                        call.agreed = taken(&call.offered, &call.offered_at, sdp.as_deref(), false);
+                        Command::AnswerUpdate { session, in_reply_to, answered_by: Some("user".into()), sdp }
+                    }
                 };
                 self.run(core, cmd, now)
             }
@@ -825,7 +921,7 @@ impl Calls {
             return Ok(vec![CallOut::Media(MediaRequest::Offer { session, add_source: escalate, video })]);
         }
         let id = core.new_id(now);
-        self.run(core, Command::Update { session, id, answered_by: answered_by.map(String::from), sdp: None }, now)
+        self.run(core, Command::Update { session, id, answered_by: answered_by.map(String::from), validity: None, sdp: None }, now)
     }
 
     /// Do what the application asks of a call.
@@ -861,11 +957,14 @@ impl Calls {
                     call.described();
                     return Ok(vec![CallOut::Media(MediaRequest::Answer { session, offer, screening: false })]);
                 }
+                call.agreed = call.offered.clone();
                 self.run(core, Command::AnswerUpdate { session, in_reply_to, answered_by: Some("user".into()), sdp: None }, now)
             }
             CallCommand::RejectUpdate { session } => {
-                let Some(in_reply_to) = self.calls.get_mut(&session).and_then(|c| c.pending_update.take()) else { return Ok(vec![]) };
-                self.local(core, LocalEvent::RejectUpdate { session, in_reply_to, reason: "media.unsupported".into() }, now)
+                let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
+                let Some(in_reply_to) = call.pending_update.take() else { return Ok(vec![]) };
+                let reason = if call.adds.is_empty() { "media.unsupported" } else { "user.declined" };
+                self.local(core, LocalEvent::RejectUpdate { session, in_reply_to, reason: reason.into() }, now)
             }
             CallCommand::AcceptRecording { session } => {
                 let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
