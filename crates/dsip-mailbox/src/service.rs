@@ -533,21 +533,30 @@ impl Service {
         let kept = self.revocations.present(presented, &|s| subjects.contains(s), now);
         for r in kept {
             tracing::info!("delegation of {} revoked by {} (presented)", r.device, r.subject);
-            if self.bound_as.get(&r.device) == Some(&r.subject) {
-                self.hello_until.remove(&r.device);
-                self.bound_as.remove(&r.device);
-                for tx in [self.bound.remove(&r.device), self.standby.remove(&r.device)].into_iter().flatten() {
-                    tx.close();
-                }
-                if let Some(o) = self.owned.get_mut(&r.subject) {
-                    o.mailbox.quietly().step(&json!({"unbind": {"device": r.device}}));
-                }
-                tracing::info!("closed the binding of {}: delegation-revoked", r.device);
+            self.end_revoked(&r.device, &r.subject, now);
+        }
+    }
+
+    /// End what `device` has here as a device of `subject`, whose revocation of it is held: every connection it has, live or
+    /// not, what links it to the identity, and its wake registration. It is told nothing, and its next `hello` is refused.
+    ///
+    /// Spec: §7.4 (a service that is handed a revocation for a device it has bound MUST end that binding at once), M§12.4,
+    /// W§4.3.
+    fn end_revoked(&mut self, device: &str, subject: &str, now: i64) {
+        if self.bound_as.get(device).is_some_and(|of| of == subject) {
+            self.hello_until.remove(device);
+            self.bound_as.remove(device);
+            for tx in [self.bound.remove(device), self.standby.remove(device)].into_iter().flatten() {
+                tx.close();
             }
-            let Service { wakes, key, .. } = self;
-            if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(&r.device) == Some(r.subject.as_str())) {
-                w.revoked(&r.device, key, now); // W§4.3
+            if let Some(o) = self.owned.get_mut(subject) {
+                o.mailbox.quietly().step(&json!({"unbind": {"device": device}}));
             }
+            tracing::info!("closed the binding of {device}: delegation-revoked");
+        }
+        let Service { wakes, key, .. } = self;
+        if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(device) == Some(subject)) {
+            w.revoked(device, key, now);
         }
     }
 
@@ -1945,6 +1954,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(tls: http::Prefixed<S>, servic
         end = read => end,
         _ = outgoing.over() => Err(Error::NotRead),
     };
+    // when too much waits there is nothing more to write either, and the writer may be the one to notice
+    let result = if tx.not_read() { Err(Error::NotRead) } else { result };
     drop(outgoing); // nothing more is sent to it
     let mut st = service.lock().await;
     if matches!(result, Err(Error::NotRead)) {
@@ -2719,12 +2730,6 @@ fn dispatch(
                 }
             }
             if !revoked_devices.is_empty() {
-                let Service { wakes, key, .. } = &mut *st;
-                if let Some(w) = wakes.as_mut() {
-                    for d in &revoked_devices {
-                        w.revoked(d, key, now); // W§4.3
-                    }
-                }
                 e["revoked_devices"] = json!(&revoked_devices);
             }
             let emissions = st.step(&identity, &json!({"config": e}));
@@ -2747,6 +2752,10 @@ fn dispatch(
                 }
             }
             st.close_bindings(&emissions);
+            // the machine closes a device that synced live; a connection beside it, or one that did not, ends here
+            for d in &revoked_devices {
+                st.end_revoked(d, &identity, now);
+            }
             st.mailbox_out(&identity, emissions, now)
         }
         "hello" => {

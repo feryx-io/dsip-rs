@@ -789,6 +789,36 @@ impl Authority {
         }
     }
 
+    /// How many revocations the identity that holds most has here, and which it is.
+    fn most_revocations(&self) -> Option<(usize, String)> {
+        let mut held: HashMap<&str, usize> = HashMap::new();
+        for (identity, _) in self.revoked.keys() {
+            *held.entry(identity).or_default() += 1;
+        }
+        held.into_iter().map(|(identity, n)| (n, identity.to_string())).max()
+    }
+
+    /// Whether [`Authority::make_room_for_revocation`] would make room: an identity holds more than one.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn revocation_can_give_way(&self) -> bool {
+        self.most_revocations().is_some_and(|(n, _)| n > 1)
+    }
+
+    /// Drop one revocation of the identity that holds most, the one whose grant ends first.
+    ///
+    /// Spec: §19.4 (the authority keeps a revocation until the grant's `valid_until`). Impl (DSIP spec-gap 235): a host
+    /// that bounds what it holds of all identities calls this at its bound, so that those with many do not leave the
+    /// others none; an identity with a single one never loses it.
+    pub fn make_room_for_revocation(&mut self) {
+        let Some((_, identity)) = self.most_revocations().filter(|(n, _)| *n > 1) else { return };
+        let first = self.revoked.iter().filter(|((i, _), _)| *i == identity).map(|((_, g), t)| (*t, g.clone())).min();
+        if let Some((_, grant)) = first {
+            self.revoked.remove(&(identity.clone(), grant.clone()));
+            self.touch(|| KeptKey::Revocation(identity, grant));
+        }
+    }
+
     /// Keep at most [`REVOCATIONS_PER_IDENTITY`] of `identity`'s revocations: the ones whose grants end first go.
     fn bound_revocations(&mut self, identity: &str) {
         let mut own: Vec<(i64, String)> = self.revoked.iter().filter(|((i, _), _)| i == identity).map(|((_, g), t)| (*t, g.clone())).collect();
@@ -1175,4 +1205,33 @@ impl Authority {
 /// Abbreviate a verified full payload into the authority's message view (it reads the payload directly).
 pub fn message_of(m: &Message) -> Value {
     serde_json::to_value(m).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At a host's bound on all revocations, the identity with most gives up the one whose grant ends first, and one with a
+    /// single revocation keeps it. Spec: §19.4; DSIP spec-gap 235.
+    #[test]
+    fn at_the_hosts_bound_who_holds_most_gives_one_up() {
+        let mut a = Authority::new(NOW, HashMap::new());
+        let revoke = |a: &mut Authority, identity: &str, grant: &str, until: i64| {
+            a.learn_identity(&format!("{identity}-device"), identity);
+            a.recv_value(&json!({"type": "grant-revocation", "from": format!("{identity}-device"), "grant": grant, "valid_until": until}));
+        };
+        revoke(&mut a, "alice", "g1", NOW + 10);
+        assert!(!a.revocation_can_give_way(), "nobody loses the only one it has");
+        a.make_room_for_revocation();
+        assert!(a.grant_revoked("alice", "g1"));
+        for (grant, until) in [("m1", 300), ("m2", 200), ("m3", 400)] {
+            revoke(&mut a, "mallory", grant, NOW + until);
+        }
+        assert!(a.revocation_can_give_way());
+        a.make_room_for_revocation();
+        assert_eq!(a.revocations_held(), 3);
+        assert!(!a.grant_revoked("mallory", "m2") && a.grant_revoked("mallory", "m1") && a.grant_revoked("alice", "g1"));
+    }
+
+    const NOW: i64 = 1_790_000_000;
 }

@@ -1826,6 +1826,7 @@ async function revoke(device) {
   await store.set(key('devices'), devices);
   engine.ep.hold_revocation(frame);
   relay.send(frame);
+  if (messenger) await driveMailbox(messenger.revoke_device(frame, now()));   // M§12.4: the mailbox ends that device's binding too
   log(`→ delegation-revocation of ${short(device)} (${reason}) to the relay; held here`, '§7.4');
   notify(`device ${short(device)} revoked: the relay ends its binding and refuses its next hello`);
   renderDevices();
@@ -2234,6 +2235,7 @@ async function startMessagingNow() {
     m.set_read_disclosed(!!settings.read_disclosed, now());
     if (settings.hub_timeout_s) m.set_hub_timeout(settings.hub_timeout_s);   // M§9.4: the device's own threshold
     if (settings.gap_timeout_s) m.set_gap_timeout(settings.gap_timeout_s);   // M§6.5: RECOMMENDED 300 s
+    m.set_revocations(revoked.map((r) => r.frame).filter((f) => !!f));   // §7.4: every hello to the mailbox presents them
     messenger = m;
   } catch (e) { log(`messaging not started: ${e.message || e}`, 'M§4'); renderMessages(); return; }
   takeDelegation().catch(delegationNotTaken);   // M§12.3: one a reload kept from the identity

@@ -731,3 +731,26 @@ fn a_rotation_record_that_arrives_after_the_document_says_why_and_when() {
     let out = w.net.caught_up(&mut w.phone);
     assert_eq!(deposits(&out).len(), 1, "{out:?}");
 }
+
+/// A revocation the host made goes to the mailbox in a `mailbox-config`, again at the next binding while it is not answered,
+/// and every `hello` presents it. Spec: §7.4 "Presented alongside", M§12.4.
+#[test]
+fn a_revocation_of_a_sibling_goes_to_the_mailbox_and_with_every_hello() {
+    let mut w = world(29 * DAY, 29 * DAY);
+    let (alice, lost) = (key("alice"), key("alice-laptop"));
+    let now = w.net.now;
+    let dsip = dsip_core::version::version_block(&dsip_core::version::Supported::all_known(), &[]);
+    let id = dsip_core::ulid::Ulid::generate_at(now as u64 * 1000).to_string();
+    let rev = sign(&dsip_core::delegation::revocation_payload(dsip, &id, &alice.did(), &lost.did(), now, "lost", now), &alice, &alice.kid());
+    let carries = |frame: &str| {
+        let p = wire::payload_of(&Envelope::from_frame(frame).unwrap()).unwrap();
+        p["type"] == "mailbox-config" && p["subject"] == json!(alice.did()) && p["revoked_delegations"] == json!([compact(&rev)])
+    };
+    let out = events(vec![w.phone.m.revoke_device(rev.clone(), now as f64)]);
+    assert!(out[0]["send"].as_str().is_some_and(carries), "{out:?}");
+    let again = w.phone.m.on_bound(now as f64);
+    assert_eq!(again.iter().filter(|f| carries(f)).count(), 1, "not answered: sent again");
+    let hello = Envelope::from_frame(&w.phone.m.hello_frame("wss://mbx.example/dsip", now as f64)).unwrap();
+    let header: Value = serde_json::from_slice(&dsip_core::b64::decode(&hello.protected).unwrap()).unwrap();
+    assert_eq!(header["revocations"], json!([serde_json::to_value(&rev).unwrap()]));
+}

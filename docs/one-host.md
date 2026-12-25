@@ -115,13 +115,13 @@ services whose files changed:
 | `/etc/dsip-relay/client.json` | the client's defaults: this origin as its hints node, this mailbox with its service DID |
 | `/etc/systemd/system/dsip-relay.service.d/one-host.conf` | port 443's capability |
 | `/etc/dsip-mailbox/mailbox.toml` | the mailbox on 9443 under the same certificate, whom it serves |
-| `/etc/dsip-node/config.toml` | only `trust_x_forwarded_for = true`; bootstrap nodes and ports are yours to edit |
+| `/etc/dsip-node/config.toml` | only `trust_x_forwarded_for = true`, and `delegation_lifetime` for `--older-clients`; bootstrap nodes and ports are yours to edit |
 | `/etc/turnserver.conf`, `/etc/dsip-relay/turn.secret` | coturn with the TURN REST API's shared secret (`--coturn`) |
 | `/var/lib/dsip-relay/turn.secret` | the secret's copy the relay reads: its `DynamicUser` cannot read root's |
 | `/etc/letsencrypt/renewal-hooks/deploy/dsip-one-host` | a renewal of the name's certificate installs it into both services |
 
 Edit the scripts' options rather than these files: the next `configure` rewrites them. The hints node's config is the
-exception, where `configure` changes one key. With a TURN server elsewhere, give `--turn-uri turn:<host>:3478
+exception, where `configure` changes only those keys. With a TURN server elsewhere, give `--turn-uri turn:<host>:3478
 --turn-secret-file <its secret>` instead of `--coturn`, and give that server the same limits: the block from
 `allowed-peer-ip` to `max-port` in `configure`.
 
@@ -130,6 +130,13 @@ link-local, loopback and multicast peers, so that nobody reaches this host's own
 TURN credentials to whoever asks; each client address (an IPv4 address, an IPv6 /64) may hold 24 allocations at a time
 (`user-quota`), of 8 Mbit/s each way (`max-bps`, in bytes). A call takes one or a few, and everyone behind one address
 shares the 24.
+
+Clients reach the relay and the mailbox under `--name`, or a `--host` name, on the ports given: both services accept a
+`hello` only when it names one of those addresses (`serve_uri`, §13.2). A client that dials another one, such as an
+IP address or a second DNS name, is refused `transport.misdirected`; give that name with `--host`.
+
+While people still have clients of release `v2026.12.20` or earlier, add `--older-clients`: the relay, the mailbox, the
+hints node and the client served here then take what those clients send. Run `configure` without it once they are gone.
 
 A host set up before the relayed ports went up to 49999 must open 49160–49999/udp in its firewall **before** the next
 `configure` or `./init`: a call relayed on a closed port has no media.
@@ -154,7 +161,9 @@ The relay, the mailbox and the hints node share one network namespace, held by a
 the ports, so they reach each other on 127.0.0.1 exactly as on a host, and a restarted service keeps its network.
 coturn runs on the host's network. State lives in the volumes `dsip_dsip-relay`, `dsip_dsip-mailbox` and
 `dsip_dsip-node`. `init` writes `./tls`, `./turn.secret`, `./turnserver.conf` and `./client.json`; mailbox owners go
-in `mailbox.toml`, other hints nodes in `node.toml`, then `./init` again.
+in `mailbox.toml`, other hints nodes in `node.toml`, then `./init` again. The addresses clients dial are taken from
+`.env`; for clients of `v2026.12.20` or earlier set `DSIP_OLDER_CLIENTS=1` there and uncomment `hello_uri` and
+`delegation_lifetime` in `relay.toml`, `mailbox.toml` and `node.toml`.
 
 ## 6. Checking it
 

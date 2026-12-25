@@ -128,6 +128,21 @@ sd "${CONFIGURE[@]}" >"$D/configure-again.log" 2>&1 || { cat "$D/configure-again
 ! grep -q '^wrote\|^restarted' "$D/configure-again.log" || { cat "$D/configure-again.log"; fail "configure again changed something"; }
 [ "$(pids)" = "$before" ] || fail "configure again restarted a service: $before -> $(pids)"
 echo "debs: configure again changes nothing and restarts nothing"
+# a hello is held to the addresses clients dial; --older-clients eases that and is taken back without it
+grep -q '^serve_uri = \["wss://dsip.test:443/dsip"\]' <(sd cat /etc/dsip-relay/relay.toml) || fail "relay.toml names no serve_uri"
+grep -q '^serve_uri = \["wss://dsip.test:9443/dsip"\]' <(sd cat /etc/dsip-mailbox/mailbox.toml) || fail "mailbox.toml names no serve_uri"
+settings() { sd sh -c 'cat /etc/dsip-relay/relay.toml /etc/dsip-mailbox/mailbox.toml /etc/dsip-node/config.toml /etc/dsip-relay/client.json' | grep -c '^ *"*\(hello_uri\|delegation_lifetime\)"* *[=:] *"optional"' || true; }
+sd cp /etc/dsip-node/config.toml /root/node.before
+sd "${CONFIGURE[@]}" --older-clients >"$D/configure-older.log" 2>&1 || { cat "$D/configure-older.log"; fail "configure --older-clients failed"; }
+[ "$(settings)" = 6 ] || fail "--older-clients wrote $(settings) of 6 settings"
+until_ok 30 get $SR /config.json || fail "the relay did not come back with --older-clients"
+[ "$(get $SR /config.json | json 'd["delegation_lifetime"], d["grant_claims"]')" = "optional omitted" ] || fail "/config.json without --older-clients' keys"
+sd "${CONFIGURE[@]}" >"$D/configure-back.log" 2>&1 || { cat "$D/configure-back.log"; fail "configure (back) failed"; }
+[ "$(settings)" = 0 ] || fail "configure without --older-clients left $(settings) settings"
+sd cmp /root/node.before /etc/dsip-node/config.toml || fail "the hints node's config is not as it was"
+until_ok 30 get $SR /dsip/v1/node || fail "the services did not come back"
+before=$(pids)
+echo "debs: serve_uri set; --older-clients writes the transition settings, and is taken back"
 # certbot's renewal: the new pair in live/<name>/, then the deploy hooks with RENEWED_LINEAGE
 docker cp "$D/tls-renewed/." $SD:/etc/letsencrypt/live/$NAME/
 sd env RENEWED_LINEAGE=/etc/letsencrypt/live/other.example /etc/letsencrypt/renewal-hooks/deploy/dsip-one-host

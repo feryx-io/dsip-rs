@@ -1175,12 +1175,18 @@ impl State {
         queued + of.map_or_else(|| self.unsent.total(), |i| self.unsent.of(i))
     }
 
-    /// Bytes held for attempts under way: the invites a device that binds now would be sent, and the rejects an outcome is
-    /// chosen from. From every sender, or `of` one identity.
+    /// Bytes of the invites held for attempts under way, which a device that binds now would be sent. From every sender, or
+    /// `of` one identity.
     fn attempt_bytes(&self, of: Option<&str>) -> usize {
         let queued: HashSet<&str> = self.tracker.inbox.values().flatten().map(|q| q.message.id.as_str()).collect();
         let invites = self.frames.iter().filter(|(id, _)| !queued.contains(id.as_str())).map(|(_, h)| h);
-        invites.chain(self.reject_frames.values()).filter(|h| of.is_none_or(|i| h.identity == i)).map(|h| h.frame.len()).sum()
+        invites.filter(|h| of.is_none_or(|i| h.identity == i)).map(|h| h.frame.len()).sum()
+    }
+
+    /// Bytes of the rejects held for attempts under way, which an outcome is chosen from. From every sender, or `of` one
+    /// identity.
+    fn reject_bytes(&self, of: Option<&str>) -> usize {
+        self.reject_frames.values().filter(|h| of.is_none_or(|i| h.identity == i)).map(|h| h.frame.len()).sum()
     }
 
     /// Bytes of the publications held and the statements about them: every publisher's, or `of` one.
@@ -1656,7 +1662,14 @@ impl State {
                     // The frame in hand, or the invite of an attempt under way for a leg added to it (§12.7 rule 3)
                     let in_hand = inbound.filter(|inb| id.as_deref().is_none_or(|id| inb.verified.payload["id"] == id));
                     let stored = || id.as_ref().and_then(|id| self.frames.get(id)).map(|h| h.frame.clone());
-                    let Some(frame) = in_hand.map(|inb| inb.frame.clone()).or_else(stored) else { continue };
+                    let Some(frame) = in_hand.map(|inb| inb.frame.clone()).or_else(stored) else {
+                        if msg_type == "invite" {
+                            // not kept, for want of room: this device is sent nothing, and the attempt does not wait for it
+                            let em = self.tracker.step(&RelayEvent::Relay(RelayAction::LegExpired { session: id.unwrap_or_else(|| sid.to_string()), leg }));
+                            self.apply(em, None, None, sid);
+                        }
+                        continue;
+                    };
                     tracing::info!("{msg_type} {} → leg {leg}", id.as_deref().unwrap_or(sid));
                     if !self.deliver(&leg, &frame) {
                         self.hold_for(&leg, &frame, in_hand.and(sender));
@@ -1808,10 +1821,13 @@ impl State {
         }
         // An attempt's frames are kept while it is under way: the invite for a device that binds meanwhile (§12.7 rule 3),
         // whether or not this relay holds anything for offline recipients, and a leg's reject, which may become the
-        // outcome (rule 6). They have a budget of their own.
+        // outcome (rule 6). Each has a budget of its own.
+        // Impl: an invite past its budget still goes to the devices that are bound, and is only not kept: what others hold
+        // here must not stop a call to somebody who is there. A device that binds meanwhile is then no leg of it.
+        let keep_invite = t == "invite" && (bounded || self.no_room(|of| self.attempt_bytes(of), sender_identity, size).is_none());
         let may_be_outcome = t == "reject" && self.tracker.outcome_may_come_from(&sid, sender);
-        if may_be_outcome || (t == "invite" && !bounded) {
-            if let Some(why) = self.no_room(|of| self.attempt_bytes(of), sender_identity, size) {
+        if may_be_outcome {
+            if let Some(why) = self.no_room(|of| self.reject_bytes(of), sender_identity, size) {
                 return self.refuse(sender, &id, why);
             }
         }
@@ -1843,6 +1859,11 @@ impl State {
             self.authority.learn_identity(sender, sender_identity);
             let em = self.authority.advance_to(now_s());
             self.apply_authority(em);
+            if t == "grant-revocation" && self.authority.revocations_held() >= GRANT_REVOCATIONS
+                && !self.authority.grant_revoked(sender_identity, p["grant"].as_str().unwrap_or(""))
+            {
+                self.authority.make_room_for_revocation();
+            }
             let em = self.authority.recv_value(&m);
             // the signed frame is kept only of what the authority took, and before the notifies that carry it are made
             let frame = || inbound.frame.clone();
@@ -1870,7 +1891,7 @@ impl State {
             self.gives_way(to.clone(), &introduction);
         }
         let queued = em.iter().any(|e| matches!(e, Emission::Queue { .. }));
-        if queued || (t == "invite" && self.tracker.may_add_legs(&id)) {
+        if queued || (keep_invite && self.tracker.may_add_legs(&id)) {
             self.frames.insert(id.clone(), held());
         }
         self.apply(em, Some(sender), Some(inbound), &sid);
@@ -1920,9 +1941,11 @@ impl State {
                 let new = p["expires_in"] != 0 && !own().any(|s| s.target == field("target") && s.events == events);
                 (new && own().count() >= SUBSCRIPTIONS_PER_DEVICE).then_some("too many subscriptions of this device")
             }
-            // Impl: a revocation that is held is never dropped to make room (the grant would admit again)
+            // Impl: past the bound the identity that holds most gives one up ([`Authority::make_room_for_revocation`]); only
+            // when none has two is there no room
             "grant-revocation" => {
-                (a.revocations_held() >= GRANT_REVOCATIONS && !a.grant_revoked(sender_identity, field("grant"))).then_some("this relay holds too many revocations")
+                (a.revocations_held() >= GRANT_REVOCATIONS && !a.grant_revoked(sender_identity, field("grant")) && !a.revocation_can_give_way())
+                    .then_some("this relay holds too many revocations")
             }
             _ => None,
         }
