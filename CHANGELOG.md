@@ -146,6 +146,26 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Browser client: the incoming screen says when a call offers video, with "Answer with my video" beside "Answer";
     accepting their video leaves the camera off; the camera goes off again when the far side does not take it, and the
     microphone when the call ended while the browser was asking for it.
+- **A revoked device loses its mailbox at once** (§7.4, M§12.4). Revoking a device in the browser client told the relay and
+  not the mailbox, which went on serving the device until its delegation ended.
+  - Browser client: the revocation goes to the mailbox too, and every `hello` to it presents this identity's revocations.
+  - Browser client: it reads why a mailbox refuses its `hello`, says so, and stops when the key or the delegation is not
+    accepted. It asked again every fifteen seconds without a word.
+  - `dsip-messaging-device`: `Messenger::revoke_device` and `set_revocations`; `dsip-wasm` has the same two. `dsip-messenger`
+    presents what `set_revocations` was given.
+  - `dsip-mailbox`: a revocation in a `mailbox-config` ends every connection of the device, as one in a `hello` did, not
+    only the one that had synced live.
+  - `dsip-mailbox`: a connection closed because its device did not read is always counted as that; now and then it was
+    logged as an ordinary close.
+- **`dsip-relay` keeps taking calls and revocations when it is full.** An invite past the memory set aside for calls under way
+  is delivered to the devices that are there, and only not kept for one that binds later; it was refused. At the bound on
+  grant revocations the identity that holds most gives up the one whose grant ends first (`dsip-broadcast`:
+  `Authority::make_room_for_revocation`); every new one was refused.
+- **The one-host recipe sets `serve_uri`.** For operators, before running `configure` or `./init` again: the relay and the
+  mailbox then accept clients only under `--name` or a `--host` name, on the ports given (`docs/one-host.md`). Clients that
+  dial an IP address or another name are refused.
+  - `configure --older-clients`, and `DSIP_OLDER_CLIENTS` with compose, write the settings that let clients of `v2026.12.20`
+    or earlier go on working; without it they are taken back.
 - **What the browser client fetches from addresses others name is bounded.** DID documents, attachments, ratchet trees,
   hints, numbers and `/turn` are asked over `https` only, without following a redirect, without cookies or a referrer,
   within a time limit and up to a size; the numbers are in `web/README.md`.

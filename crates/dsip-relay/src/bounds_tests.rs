@@ -346,7 +346,7 @@ async fn one_sender_does_not_fill_the_store_for_the_others() {
 }
 
 #[tokio::test]
-async fn attempts_have_a_budget_and_an_invite_beyond_it_is_refused() {
+async fn an_invite_beyond_the_budget_reaches_who_is_there_and_is_not_kept() {
     let (alice, bob) = (keys(1), keys(2));
     let size = invite(&mut core(&alice), &bob.identity).frame().len();
     let relay = relay(RelayConfig { queue_budget_bytes: size * 3 / 2, ..RelayConfig::default() });
@@ -356,9 +356,17 @@ async fn attempts_have_a_budget_and_an_invite_beyond_it_is_refused() {
     assert_eq!(next(&mut b).await["type"], "invite");
     let second = invite(&mut alice, &bob.identity);
     a.send(&second).await.unwrap();
-    let p = next(&mut a).await;
-    assert_eq!((&p["reason"], &p["in_reply_to"]), (&json!("transport.routing-refused"), &json!(id_of(&second))));
-    assert!(all(&mut b).await.is_empty());
+    assert_eq!(next(&mut b).await["id"], id_of(&second), "what others hold here stops no call to somebody who is there");
+    // a device that binds now is sent the call that was kept, and is no leg of the other: its end does not wait for it
+    let mut desk = bind(&relay, &another(2, 91)).await;
+    assert_eq!(all(&mut desk).await.len(), 1);
+    let mut bob = core(&bob);
+    let no = signed(&mut bob, json!({"type": "reject", "to": alice.keys().device.did(), "session": id_of(&second), "reason": "user.declined"}));
+    b.send(&no).await.unwrap();
+    assert_eq!(next(&mut a).await["id"], id_of(&no), "the attempt's outcome, at once");
+    let st = relay.state.lock().await;
+    assert_eq!(st.frames.keys().cloned().collect::<Vec<_>>().len(), 1);
+    assert!(!st.frames.contains_key(&id_of(&second)));
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ state = "/var/lib/dsip-relay"
 status_listen = "127.0.0.1:9101"        # docker compose exec dsip-relay dsip-relay admin --config /etc/dsip-relay/relay.toml bindings
 cert = "/tls/fullchain.pem"             # ./tls, installed by ./init --certificate; SIGHUP reloads it
 key = "/tls/privkey.pem"
-# serve_uri = ["wss://example.com/dsip"]   # the URI clients dial: a hello is accepted only when it names it (§13.2)
+# serve_uri, the URI clients dial, comes from .env (compose.yaml): a hello is accepted only when it names it (§13.2)
 # hello_uri = "optional"                         # while clients that name no uri in their hello are in use
 # delegation_lifetime = "optional"               # while clients whose device delegation lasts longer than 30 days are in use
 www = "/www"                            # ./www: the dsip-web tarball, unpacked

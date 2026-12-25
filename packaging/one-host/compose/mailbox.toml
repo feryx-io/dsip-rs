@@ -5,7 +5,7 @@ listen = "0.0.0.0:9443"
 status_listen = "127.0.0.1:9102"        # docker compose exec dsip-mailbox dsip-mailbox admin --config /etc/dsip-mailbox/mailbox.toml enrolments
 cert = "/tls/fullchain.pem"
 key = "/tls/privkey.pem"
-# serve_uri = ["wss://example.com:9443/dsip"]   # the URI clients dial: a hello is accepted only when it names it (§13.2)
+# serve_uri, the URI clients dial, comes from .env (compose.yaml): a hello is accepted only when it names it (§13.2)
 # hello_uri = "optional"                         # while clients that name no uri in their hello are in use
 # delegation_lifetime = "optional"               # while clients whose device delegation lasts longer than 30 days are in use
 # owner = ["did:web:example.com"]       # identities whose documents name this mailbox

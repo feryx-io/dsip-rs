@@ -41,7 +41,7 @@ use dsip_core::envelope::{Context, Envelope};
 use dsip_core::keys::KeyPair;
 use dsip_core::version::Supported;
 use dsip_schema::own_key_agreement::{self, KeyAgreement};
-use dsip_endpoint::hello::{client_hello, verify_relay_hello, RelayHello};
+use dsip_endpoint::hello::{client_hello_presenting, verify_relay_hello, RelayHello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::IdentityKeys;
 use crate::commits::{self, Answer, Change, Synced};
@@ -359,6 +359,8 @@ pub struct Messenger<S: Store = MemoryStore> {
     supported: Supported,
     /// Hello ids sent and not yet answered: one per connection being opened (§20.5 anti-splicing).
     hello_ids: BTreeSet<String>,
+    /// This identity's `delegation-revocation` records, which a `hello` presents (§7.4). The host's to keep.
+    revocations: Vec<Envelope>,
     counter: u64,
     convs: BTreeMap<String, Conv>,
     /// Content and receipts of the sync being processed, per group (M§10.2 decides per batch).
@@ -584,6 +586,7 @@ impl<S: Store> Messenger<S> {
             seen: SeenIds::from_entries(serde_json::from_value(st["seen"].clone()).unwrap_or_default()),
             supported: Supported::all_known(),
             hello_ids: BTreeSet::new(),
+            revocations: vec![],
             counter: 0,
             convs: BTreeMap::new(),
             batch: receipts::Batch::default(),
@@ -1968,11 +1971,42 @@ impl<S: Store> Messenger<S> {
     }
 
     /// The client `hello` to send first on a connection to the mailbox dialled at `url`, which it names as its `uri`
-    /// (§13.2, M§4.3); one per connection.
+    /// (§13.2, M§4.3); one per connection. It presents this identity's revocations ([`Messenger::set_revocations`]).
     pub fn hello_frame(&mut self, url: &str, now: f64) -> String {
         let id = self.fresh_id(now as i64);
         self.hello_ids.insert(id.clone());
-        client_hello(&self.keys, &self.supported, &id, url, now as i64).frame()
+        let revocations = self.presented_revocations(now as i64);
+        client_hello_presenting(&self.keys, &self.supported, &id, url, now as i64, &revocations).frame()
+    }
+
+    /// This identity's `delegation-revocation` records the host holds, in place of those said before. Every `hello` from
+    /// here on presents them, so that the mailbox ends the revoked devices' bindings and refuses their next. They are not
+    /// part of [`Messenger::state`]: the host says them at each start, before the first `hello`.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232), M§4.3.
+    pub fn set_revocations(&mut self, held: Vec<Envelope>) {
+        self.revocations = held;
+    }
+
+    /// Those of [`Messenger::set_revocations`] that a `hello` presents at `now` (`presentable_revocations`): none for an
+    /// identity with a DID document, which publishes them there.
+    ///
+    /// Spec: §7.4 "Presented alongside" (2.0, spec-gap 232).
+    pub fn presented_revocations(&self, now: i64) -> Vec<Envelope> {
+        dsip_endpoint::core::presentable_revocations(&self.keys.identity, &self.revocations, now)
+    }
+
+    /// Hand the mailbox `revocation`, just made for a device of this identity: the `mailbox-config` that carries it, sent
+    /// again at the next binding while it is not answered, after which the mailbox has ended that device's binding,
+    /// registration and KeyPackages. It is held as [`Messenger::set_revocations`] holds the others.
+    ///
+    /// Spec: M§12.4, M§5.7 (`revoked_delegations`, spec-gap 57).
+    pub fn revoke_device(&mut self, revocation: Envelope, now: f64) -> Event {
+        let compact = format!("{}.{}.{}", revocation.protected, revocation.payload, revocation.signature);
+        if !self.revocations.contains(&revocation) {
+            self.revocations.push(revocation);
+        }
+        Event::send(self.config_env(json!({"subject": self.keys.identity, "revoked_delegations": [compact]}), now as i64).frame())
     }
 
     /// Verify a service's `hello` (must echo one of ours, §20.5): its DID and capabilities, or the reject code

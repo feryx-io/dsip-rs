@@ -57,7 +57,12 @@ export class Relay {
     ws.onmessage = async (ev) => {
       if (!this.bound) {
         const r = this.engine.relay_hello(ev.data, this.now());   // the Endpoint's or the Messenger's: one shape
-        if (r.ok === false) { this.on.refused?.(r); ws.close(); return; }
+        if (r.ok === false) {
+          // a mailbox says why it refuses a hello in an `error` (M§4.3), where a relay says it in its close frame
+          const why = refusal(ev.data);
+          if (why) this.refusedFor(why); else this.on.refused?.(r);
+          ws.close(); return;
+        }
         this.bound = true; this.backoff = 1000; this.rejected = null;
         this.on.bound?.(r);
         return;
@@ -75,15 +80,22 @@ export class Relay {
     ws.onclose = (ev) => {
       const was = this.bound; this.bound = false; this.ws = null; this.helloAgainSent = false;
       // The relay refuses a hello by closing with the reason in the close frame (`transport.hello-rejected: <code>`).
-      // A hello refused for who signed it (FINAL_REJECTIONS) will not verify next time either: stop reconnecting and
-      // tell the app.
       const rejected = /^transport\.hello-rejected: (.*)$/.exec(ev.reason || '');
-      if (rejected) { this.rejected = rejected[1]; this.on.rejected?.(rejected[1]); if (FINAL_REJECTIONS.has(rejected[1])) this.closedByUs = true; }
+      if (rejected) this.refusedFor(rejected[1]);
       this.on.closed?.(was);
       // a close() between now and the retry cancels it: a replaced connection must not come back
       if (!this.closedByUs) { this.retry = setTimeout(() => { this.retry = null; if (!this.closedByUs) this.connect(); }, this.backoff); this.backoff = Math.min(this.backoff * 2, 15000); }
     };
     ws.onerror = () => {};
+  }
+
+  /** Our hello was refused, `code` says why. One refused for who signed it (FINAL_REJECTIONS) will not verify next time
+   *  either: stop reconnecting, and tell the app.
+   *  @param {string} code */
+  refusedFor(code) {
+    this.rejected = code;
+    if (FINAL_REJECTIONS.has(code)) this.closedByUs = true;
+    this.on.rejected?.(code);
   }
 
   /** @param {string} frame */
@@ -95,6 +107,8 @@ export class Relay {
    *  nothing, and the binding stays as it was. Nothing is sent on a socket that is not bound: its next hello presents
    *  the delegation anyway. */
   helloAgain() {
+    // one that stopped because of the delegation before says its first hello with this one
+    if (this.closedByUs && this.rejected && !this.ws) { this.connect(); return true; }
     if (!this.bound || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     this.ws.send(this.engine.hello_frame(this.url, this.now()));
     this.helloAgainSent = true;
@@ -114,9 +128,24 @@ export class Relay {
  *  @param {unknown} frame
  *  @returns {string | null} */
 function payloadType(frame) {
+  const t = unverified(frame)?.type;
+  return typeof t === 'string' ? t : null;
+}
+
+/** Why a server refuses our hello, from its `error` (`transport.hello-rejected`, the code in `detail`). Not verified, as a
+ *  close frame's reason is not: it only stops a connection the server has refused anyway. `null` for anything else.
+ *  @param {unknown} frame
+ *  @returns {string | null} */
+function refusal(frame) {
+  const p = unverified(frame);
+  return p?.type === 'error' && p.reason === 'transport.hello-rejected' && typeof p.detail === 'string' ? p.detail : null;
+}
+
+/** @param {unknown} frame
+ *  @returns {Record<string, unknown> | null} */
+function unverified(frame) {
   try {
     const b64 = String(JSON.parse(String(frame)).payload).replace(/-/g, '+').replace(/_/g, '/');
-    const t = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)))).type;
-    return typeof t === 'string' ? t : null;
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
   } catch { return null; }
 }

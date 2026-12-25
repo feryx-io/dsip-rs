@@ -124,6 +124,11 @@ impl Outbox {
         self.0.waiting().end != End::Open
     }
 
+    /// Whether the connection was ended because its far end does not read.
+    pub(crate) fn not_read(&self) -> bool {
+        self.0.waiting().end == End::NotRead
+    }
+
     /// Whether `other` is the same connection's.
     pub(crate) fn same(&self, other: &Outbox) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -195,7 +200,7 @@ mod tests {
         out.send("1".into());
         assert!(out.is_closed());
         end.over().await;
-        assert!(end.next().await.is_none());
+        assert!(end.next().await.is_none() && out.not_read(), "nothing more to write, and not an ordinary close");
     }
 
     #[tokio::test]
