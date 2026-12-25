@@ -145,7 +145,7 @@ async fn mailbox(dir: &std::path::Path, name: &str, tls: &tokio_rustls::TlsAccep
     let mut cfg = MailboxConfig::new(dir.join(name), uri.replace("wss://", "https://").replace("/dsip", "/blobs"));
     cfg.serve_any = Some(16);
     if !copies {
-        cfg.max_blob_bytes = 1; // no blob is as small: the mailbox fetches none, and what the source is asked is the device's
+        cfg.max_blob_bytes = 30; // two bytes sealed: no file sent here is as small, so the mailbox fetches none, and what the source is asked is the device's
     }
     cfg.hints_nodes = vec![hints.to_string()];
     cfg.ca = Some(dir.join("cert.pem"));
@@ -233,18 +233,23 @@ async fn pump(d: &mut Device, what: &str, seconds: u64, done: impl Fn(&Ears) -> 
 impl World {
     /// Alice sends a file whose content names `uri` and declares `size` (`None`: what it has); the bytes stored.
     async fn send_file(&mut self, uri: &str, plain: &[u8], size: Option<u64>) -> Vec<u8> {
-        let now = now_s();
         let sealed = blob::seal_blob(&[9; 32], &[1; 12], plain);
         let key = dsip_core::b64::encode(&[9; 32]);
         let up = blob::Uploaded { uri, sha256: &sealed.sha256, size: size.unwrap_or(sealed.bytes.len() as u64), key: &key, content_type: "application/pdf" };
+        self.send_uploaded(&up).await;
+        sealed.bytes
+    }
+
+    /// Alice sends the file at `up`.
+    async fn send_uploaded(&mut self, up: &blob::Uploaded<'_>) {
+        let now = now_s();
         let mx = &mut self.alice.0;
         let id = mx.engine_mut().new_id(now as f64);
         let conversation = mx.engine().conversations(now as f64).into_iter().find(|c| c.group == self.group).unwrap().conversation;
-        let object = blob::attachment_content(&id, &conversation, &self.alice.2, now, "file", Some("plan.pdf"), &up, None);
+        let object = blob::attachment_content(&id, &conversation, &self.alice.2, now, "file", Some("plan.pdf"), up, None);
         let frame = mx.engine_mut().send(&self.group, &object, now as f64).unwrap().send;
         Box::pin(mx.send_frame(&mut self.alice.1, &frame)).await.unwrap();
         Box::pin(mx.settle(&mut self.alice.1)).await;
-        sealed.bytes
     }
 
     async fn say(&mut self, text: &str) {
@@ -323,12 +328,11 @@ async fn an_address_that_is_not_public_is_asked_only_when_it_is_our_mailbox() {
     assert_eq!(w.bob.1.rejected, [(uri, "not a public address".to_string())]);
     assert!(w.source.asked().is_empty());
     // his own mailbox is on this machine too, and that is his to say
-    let sha = blob::seal_blob(&[9; 32], &[1; 12], b"at his own").sha256;
-    std::fs::write(w.dir.join("mailbox-b/blobs").join(&sha), blob::seal_blob(&[9; 32], &[1; 12], b"at his own").bytes).unwrap();
-    let own = format!("{}/blobs/{sha}", w.mailbox_b);
-    Box::pin(w.send_file(&own, b"at his own", None)).await;
+    let up = Box::pin(w.bob.0.upload_blob(b"ok", "application/pdf")).await.unwrap();
+    Box::pin(w.send_uploaded(&up.uploaded())).await;
     pump(&mut w.bob, "Bob opens it", 20, |e| !e.opened.is_empty()).await;
-    assert_eq!(w.bob.1.opened[0].1, own);
+    assert_eq!(w.bob.1.opened[0].1, up.uri);
+    assert!(up.uri.starts_with(&w.mailbox_b), "{}", up.uri);
 }
 
 #[tokio::test(flavor = "multi_thread")]
