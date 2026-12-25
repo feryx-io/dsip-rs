@@ -1,7 +1,7 @@
-//! The `delegation-revocation` records the relay holds, by subject, and which of them changed since the store last took
+//! The `delegation-revocation` records a service holds, by subject, and which of them changed since its store last took
 //! them.
 //!
-//! Spec: §7.4 (a revocation handed to the relay or presented alongside counts in every later verification), §12.9 "What
+//! Spec: §7.4 (a revocation handed to the service or presented alongside counts in every later verification), §12.9 "What
 //! survives a restart" (2.0, spec-gap 235).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use dsip_core::delegation::{self, DelegationLifetime, Revocation};
 use dsip_core::envelope::{Envelope, ProtectedHeader};
 
-/// How many records the relay holds of all subjects together, about 55 MB. Impl (DSIP spec-gap 235): at the bound a
+/// How many records a service holds of all subjects together, about 55 MB. Impl (DSIP spec-gap 235): at the bound a
 /// record of a subject that has none here is not kept, and those held stay; the binding it covers still ends.
-pub(crate) const REVOCATIONS_HELD: usize = 10_000;
+pub const REVOCATIONS_HELD: usize = 10_000;
 
 /// The records held (§7.4).
-#[derive(Default)]
-pub(crate) struct Revocations {
+#[derive(Debug, Default)]
+pub struct Revocations {
     held: BTreeMap<String, Vec<Envelope>>,
     count: usize,
     /// Subjects whose records changed since [`Revocations::take_changes`].
@@ -25,25 +25,40 @@ pub(crate) struct Revocations {
 
 impl Revocations {
     /// Those the store held, without the ones that have ended.
-    pub(crate) fn restored(rows: Vec<(String, Vec<Envelope>)>, now: i64, mode: DelegationLifetime) -> Revocations {
+    pub fn restored(rows: Vec<(String, Vec<Envelope>)>, now: i64, mode: DelegationLifetime) -> Revocations {
         let count = rows.iter().map(|(_, of)| of.len()).sum();
         let mut out = Revocations { held: rows.into_iter().collect(), count, changed: BTreeSet::new(), mode };
         out.forget_ended(now);
         out
     }
 
+    /// The subjects a record is held of.
+    pub fn subjects(&self) -> impl Iterator<Item = &String> {
+        self.held.keys()
+    }
+
+    /// All of them.
+    pub fn all(&self) -> Vec<Envelope> {
+        self.held.values().flatten().cloned().collect()
+    }
+
+    /// Whether none is held.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     /// How many are held.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.count
     }
 
     /// Those of `subject`.
-    pub(crate) fn of(&self, subject: &str) -> Vec<Envelope> {
+    pub fn of(&self, subject: &str) -> Vec<Envelope> {
         self.held.get(subject).cloned().unwrap_or_default()
     }
 
     /// Those that can count when `env` is verified: of the subjects of the delegations it presents.
-    pub(crate) fn about(&self, env: &Envelope) -> Vec<Envelope> {
+    pub fn about(&self, env: &Envelope) -> Vec<Envelope> {
         let header = dsip_core::b64::decode(&env.protected).and_then(|raw| ProtectedHeader::parse(&raw).ok());
         let subjects: BTreeSet<String> = header
             .iter()
@@ -55,20 +70,29 @@ impl Revocations {
     }
 
     /// [`Revocations::about`] the envelope in `frame`.
-    pub(crate) fn about_frame(&self, frame: &str) -> Vec<Envelope> {
+    pub fn about_frame(&self, frame: &str) -> Vec<Envelope> {
         Envelope::from_frame(frame).map(|e| self.about(&e)).unwrap_or_default()
     }
 
-    /// Hold `rev`, a record its subject signed that was handed to the relay as a frame. Whether it is newly held.
-    pub(crate) fn hand(&mut self, rev: &Envelope, now: i64) -> bool {
+    /// Hold `rev`, a record its subject signed that was handed to the service. Whether it is newly held.
+    pub fn hand(&mut self, rev: &Envelope, now: i64) -> bool {
         let mode = self.mode;
         let Some(r) = delegation::revocation_unchecked(rev) else { return false };
         self.with(&r.subject, |of| delegation::keep_handed(of, rev, now, mode)).unwrap_or(false)
     }
 
+    /// [`Revocations::hand`], of an identity the service serves: held however many there are, since those identities are as
+    /// many as its operator lets in and nobody else keeps the record for them.
+    pub fn hand_of_served(&mut self, rev: &Envelope, now: i64) -> bool {
+        if let Some(r) = delegation::revocation_unchecked(rev) {
+            self.held.entry(r.subject).or_default();
+        }
+        self.hand(rev, now)
+    }
+
     /// Hold those of `presented` whose subject `dealt_with` accepts ([`delegation::keep_presented`]). Returns the ones
     /// newly held.
-    pub(crate) fn present(&mut self, presented: &[Envelope], dealt_with: &dyn Fn(&str) -> bool, now: i64) -> Vec<Revocation> {
+    pub fn present(&mut self, presented: &[Envelope], dealt_with: &dyn Fn(&str) -> bool, now: i64) -> Vec<Revocation> {
         let mode = self.mode;
         let mut kept = vec![];
         for p in presented {
@@ -98,7 +122,7 @@ impl Revocations {
     }
 
     /// Drop those no longer held at `now` ([`delegation::held_until`]).
-    pub(crate) fn forget_ended(&mut self, now: i64) {
+    pub fn forget_ended(&mut self, now: i64) {
         let Revocations { held, count, changed, mode } = self;
         held.retain(|subject, of| {
             let before = of.len();
@@ -111,7 +135,7 @@ impl Revocations {
     }
 
     /// The subjects whose records changed since this was last asked.
-    pub(crate) fn take_changes(&mut self) -> BTreeSet<String> {
+    pub fn take_changes(&mut self) -> BTreeSet<String> {
         std::mem::take(&mut self.changed)
     }
 }

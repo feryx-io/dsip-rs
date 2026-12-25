@@ -33,10 +33,11 @@ own web hosts, not this one; their documents name this host's relay (`wss://dsip
 (`wss://dsip.example.com:9443/dsip`) as endpoints.
 
 The relay and the mailbox fetch those documents over HTTPS on port 443 (or the port the DID names), directly: allow both
-outgoing TCP to the internet, for a proxy set in their environment is not used. They ask public addresses only. A `did:web`
-host, or a push gateway a device registers with, whose name resolves on this machine to a private or loopback address (a
-split-horizon DNS, an `/etc/hosts` line such as Debian's `127.0.1.1` for the host's own name) is not asked unless
-`private_addresses = "allow"` is in `relay.toml` and `mailbox.toml`. The log then says `has no public address`.
+outgoing TCP to the internet, for a proxy set in their environment is not used. They ask public addresses only. A
+`did:web` host, a push gateway a device registers with, or another mailbox or hub (on the port its URI names), whose
+name resolves on this machine to a private or loopback address (a split-horizon DNS, an `/etc/hosts` line such as
+Debian's `127.0.1.1` for the host's own name) is not asked unless `private_addresses = "allow"` is in `relay.toml` and
+`mailbox.toml`. The log then says `has no public address`.
 
 The hints node's API is not published on its own port. Clients reach it at `https://<name>/dsip/v1/`; the relay passes
 each one's address to the node as `X-Forwarded-For`, which the node trusts from loopback only, so its per-client limit
@@ -169,6 +170,12 @@ contacts and call; a call between two networks that block each other's media is 
   `max_bound_per_address` to 0. `max_connections` (20,000) stays below the process's open files (65,536 in the packaged
   unit). `curl -s http://127.0.0.1:9101/status` shows the limits in force, and under `connections` and `totals.refused`
   whether anyone meets one.
+- **Limits of the mailbox:** `/usr/share/doc/dsip-mailbox/config.example.toml` lists them. Look at three before an update
+  that brings them. `blob_disk_bytes` (100 GiB) is what the blobs of all owners may take: set it to what the disk has for
+  them. The mailbox is a hub only for its own owners' groups (`hub_for = "any"` for others too). Behind a TCP
+  forwarder with a public address of its own, set `max_unbound_per_address` and `max_bound_per_address` to 0, as for the
+  relay. `curl -s http://127.0.0.1:9102/status` shows the limits, and under `connections` and `totals.refused` whether
+  anyone meets one.
 - **Backups:** the state directories `/var/lib/dsip-relay` (the relay's key and its queue), `/var/lib/dsip-mailbox`
   (the service key, `mailbox.sqlite` and blobs) and `/var/lib/dsip-node`, or the three volumes. The mailbox's service
   key is its DID: losing it means every enrolled identity enrols again.
