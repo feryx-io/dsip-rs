@@ -1548,7 +1548,7 @@ impl Endpoint {
         let mut s = Session::new(sid, Role::Responder, SessionState::Ended, from);
         s.close(self.now);
         s.refused = true;
-        self.sessions.insert(sid.into(), s);
+        self.sessions.entry(sid.into()).or_insert(s); // a session held stays as it is (§12.4; 2.0, spec-gap 259)
     }
 
     /// Whether `identity` is one this endpoint knows: on the allowlist, or a live grant between us.
@@ -1580,23 +1580,6 @@ impl Endpoint {
     fn recv_invite(&mut self, m: &Message) {
         let sid = m.id.clone();
         let from_identity = self.identity_of(&m.from).to_string();
-        if self.cfg.first_contact_required
-            && !self.contacts.allow.contains(&from_identity)
-            && !self.contacts.admits(&from_identity, self.now)
-        {
-            // §19.4: an invite from an identity holding no grant (and matching no allow policy) is rejected with
-            // policy.first-contact-required. §12.4 responder: "Policy: auto-reject → send reject → ENDED" — no alerting.
-            self.send_simple("reject", &m.from, &sid, Some("policy.first-contact-required"));
-            self.refuse_session(&sid, &m.from);
-            return;
-        }
-        if !self.sessions.contains_key(&sid) && !self.room_to_ring(&from_identity) {
-            // §12.4: refused by policy, as above. Impl: `endpoint.unavailable` ("resource limits", §15); not
-            // `endpoint.busy`, which says there is a call.
-            self.send_simple("reject", &m.from, &sid, Some("endpoint.unavailable"));
-            self.refuse_session(&sid, &m.from);
-            return;
-        }
         // §12.6 glare: an outbound invite to the identity this invite comes from
         // Every live attempt of ours to that identity is a rival; the smallest id of all the invites wins.
         let mut rivals: Vec<Session> = self
@@ -1610,16 +1593,33 @@ impl Endpoint {
             .cloned()
             .collect();
         rivals.sort_by(|a, b| a.id.cmp(&b.id));
-        if rivals.is_empty() {
-            if let Some(existing) = self.sessions.get(&sid) {
-                if existing.state == SessionState::Ended {
-                    self.emit(Emission::Drop(DropReason::EndedSession));
-                } else {
-                    let probe = Message { session: Some(sid.clone()), ..m.clone() };
-                    self.error(&probe, "session.invalid-state");
-                }
-                return;
+        // §12.4 (2.0, spec-gap 259): an invite for a session held opens none, whoever sent it. It is judged before anything
+        // that refuses an invite, since the record of a refusal would replace the session held. An id equal to a rival's is glare.
+        if let Some(held) = self.sessions.get(&sid).filter(|_| rivals.iter().all(|r| r.id != sid)) {
+            if held.state == SessionState::Ended {
+                self.emit(Emission::Drop(DropReason::EndedSession));
+            } else {
+                let probe = Message { session: Some(sid.clone()), ..m.clone() };
+                self.error(&probe, "session.invalid-state");
             }
+            return;
+        }
+        if self.cfg.first_contact_required
+            && !self.contacts.allow.contains(&from_identity)
+            && !self.contacts.admits(&from_identity, self.now)
+        {
+            // §19.4: an invite from an identity holding no grant (and matching no allow policy) is rejected with
+            // policy.first-contact-required. §12.4 responder: "Policy: auto-reject → send reject → ENDED" — no alerting.
+            self.send_simple("reject", &m.from, &sid, Some("policy.first-contact-required"));
+            self.refuse_session(&sid, &m.from);
+            return;
+        }
+        if rivals.iter().all(|r| r.id != sid) && !self.room_to_ring(&from_identity) {
+            // §12.4: refused by policy, as above. Impl: `endpoint.unavailable` ("resource limits", §15); not
+            // `endpoint.busy`, which says there is a call.
+            self.send_simple("reject", &m.from, &sid, Some("endpoint.unavailable"));
+            self.refuse_session(&sid, &m.from);
+            return;
         }
         if let Some(first) = rivals.first().map(|g| g.id.clone()) {
             if first < sid {

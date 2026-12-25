@@ -2334,13 +2334,6 @@ impl Core {
         // present — Impl: a signalling-only endpoint (no media stack) sends the descriptor without
         // `sdp`; a media-enabled host treats that absence as `media.offer-required` itself.
         let binding_failure = self.binding_check(&p, &inbound.sealed);
-        if p["type"] == "answer" && binding_failure.is_none() {
-            // B§7.1: the answer to our offer passed; its contribution and ours say how the keys are derived
-            let key = p.get("in_reply_to").and_then(Value::as_str).or(p.get("session").and_then(Value::as_str)).unwrap_or("").to_string();
-            if let Some(ev) = self.media_keys_for(&key, &p) {
-                out.push(ev);
-            }
-        }
         let mut msg = Message::from_payload(&p).ok_or(Error::PayloadShape("not a session message"))?;
         // P§12.3: a grant's presence keys, opened with the identity's secret; the engine learns their ids
         let mut opened = None;
@@ -2386,6 +2379,14 @@ impl Core {
                 _ => false,
             })
         });
+        if msg.msg_type == "answer" && binding_failure.is_none() && !refused {
+            // B§7.1: the answer to our offer passed, and the engine took it: one from no party to the session must not
+            // decide the keys. Its contribution and ours say how they are derived.
+            let key = msg.in_reply_to.clone().or_else(|| msg.session.clone()).unwrap_or_default();
+            if let Some(ev) = self.media_keys_for(&key, &p) {
+                out.push(ev);
+            }
+        }
         // §10.4 (2.0, spec-gap 257): how the message's bodies came, said before the message itself
         let live = self.ep.session(msg.session_id()).is_some_and(|s| s.state != SessionState::Ended);
         if let Some(sealed) = crate::sealing::arrived_sealed(&p, &inbound.sealed).filter(|_| live && !refused) {
