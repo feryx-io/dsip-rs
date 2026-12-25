@@ -11,7 +11,7 @@
 // re-encrypted into it and arrives; the thread keeps the dead group's history; replies flow.
 import { spawn } from 'node:child_process';
 import { readFileSync, appendFileSync, rmSync, existsSync } from 'node:fs';
-import { launch, person, ready, until, addContact, rowButton, checker, dump, logOf, sleep, submit } from './lib.mjs';
+import { launch, person, ready, until, addContact, rowButton, checker, dump, logOf, sleep, submit, saved } from './lib.mjs';
 
 const { MAILBOX_A_DID, MAILBOX_B, MAILBOX_B_DID, FIXTURE, MAILBOX_BIN, NODE_URL } = process.env;
 const MBX_C = '127.0.0.1:9445';
@@ -112,7 +112,7 @@ try {
   await say(bob, bNew.group, 'got it in the new group');
   await until(alice.page, (g) => window.dsip.thread(g).some((m) => m.object.text === 'got it in the new group'), aNew.group, 20000);
   check('Alice: Bob\'s reply arrives in the successor', true);
-  await alice.page.evaluate(() => window.dsip.saved());   // the reply is in storage before the page goes
+  await saved(alice.page);   // the reply is in storage before the page goes
   await alice.page.reload();
   await ready(alice.page);
   await mailboxBound(alice, MAILBOX_A_DID);

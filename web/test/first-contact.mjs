@@ -1,6 +1,6 @@
 // Headless first-contact test (stage 2): a stranger's call is refused until introduced; introductions, requests with
 // their purpose, grants, screening with escalation, a contact link that grants at once, and an ignored introduction.
-import { launch, person, ready, until, state, logOf, addContact, rowButton, checker, dump, which, submit, sleep, URL } from './lib.mjs';
+import { launch, person, ready, until, state, logOf, addContact, rowButton, checker, dump, which, submit, sleep, URL, saved } from './lib.mjs';
 
 const check = checker();
 const browser = await launch();
@@ -162,7 +162,7 @@ try {
   await until(bob.page, () => window.dsip.requests().length === 1);
   // the request is in storage once drawn (its purpose stored) and the contact file's write has finished
   await until(bob.page, () => document.getElementById('request-list').textContent.includes('Old friend'));
-  await bob.page.evaluate(() => window.dsip.saved());
+  await saved(bob.page);
   await bob.page.reload();
   await ready(bob.page);
   check('Bob: the request survives a reload with its purpose', (await bob.page.evaluate(() => window.dsip.requests())).length === 1 && (await bob.page.textContent('#request-list')).includes('Old friend'));

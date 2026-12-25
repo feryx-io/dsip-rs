@@ -29,7 +29,11 @@ export async function launch() {
     return ctx;
   };
   const close = browser.close.bind(browser);
-  browser.close = () => Promise.race([close(), sleep(15000).then(() => console.log('  the browser did not close within 15 s'))]);
+  browser.close = async () => {
+    let timer;
+    const late = new Promise((r) => { timer = setTimeout(() => r(console.log('  the browser did not close within 15 s')), 15000); });
+    await Promise.race([close(), late]).finally(() => clearTimeout(timer));
+  };
   process.once('SIGTERM', stopped);
   return browser;
 }
@@ -43,6 +47,9 @@ function start() {
     'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true,
     'media.peerconnection.ice.obfuscate_host_addresses': false, 'network.websocket.allowInsecureFromHTTPS': true,
     'media.autoplay.default': 0, 'media.autoplay.blocking_policy': 0,
+    // The relay sends Cross-Origin-Opener-Policy, for which Firefox loads the page in another process; Playwright then misses
+    // the load of some pages (7 of 219; none of 252 with this). The header is still sent, and Chromium still acts on it.
+    'browser.tabs.remote.useCrossOriginOpenerPolicy': false,
   } });
 }
 
@@ -262,6 +269,17 @@ export async function ready(page) {
 }
 
 export const until = (page, fn, arg = null, timeout = 20000) => page.waitForFunction(fn, arg, { timeout });
+/** Until what `page` has asked to be stored so far is stored. Impl: the page keeps the promise and the test asks whether it is
+ *  done. Handed to `evaluate`, Chromium at times drops it unsettled ("Promise was collected", which Playwright words as a
+ *  navigation) while the page goes on and its next one settles. */
+export async function saved(page) {
+  const n = await page.evaluate(() => {
+    const w = /** @type {any} */ (window), at = (w.savedAsked = (w.savedAsked || 0) + 1);
+    (w.savedWaits ??= []).push(w.dsip.saved().then(() => { w.savedDone = Math.max(w.savedDone || 0, at); }));
+    return at;
+  });
+  await until(page, (at) => (/** @type {any} */ (window).savedDone || 0) >= at, n);
+}
 export const state = (p) => p.page.evaluate(() => window.dsip.state());
 export const logOf = (p) => p.page.textContent('#log');
 
