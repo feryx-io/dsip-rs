@@ -34,6 +34,48 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Configuration: no new keys. Order of deployment: none; a client from before ignores the object. Every device of an
     identity needs this before the services it uses refuse delegations that last longer than 30 days.
   - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,352); the build needs its `delegation-renewal` schema.
+- **What the browser client fetches from addresses others name is bounded.** DID documents, attachments, ratchet trees,
+  hints, numbers and `/turn` are asked over `https` only, without following a redirect, without cookies or a referrer,
+  within a time limit and up to a size; the numbers are in `web/README.md`.
+  - An attachment that lies neither at your mailbox nor at the conversation's hub, or in a conversation with nobody you
+    know, is no longer fetched when the message is shown: the message names the host and the size, with a button. One
+    declared larger than 32 MiB is not opened.
+  - A `did:web` under an IP address, `localhost`, a name without a dot, `.local`, `.internal` or `.home.arpa` is not
+    fetched by the client, so such an identity cannot be verified in it unless its document is held (Settings). A page
+    served from a loopback host still asks loopback hosts.
+  - For operators: a hints node or a relay's `/turn` that answers with a redirect is not followed.
+- **The client's origin tells the browser what the page may do.** Everything the relay answers over HTTP now carries a
+  `Content-Security-Policy` made for the browser client (its own script and WebAssembly only, nothing inline, no frames;
+  connections over `https:` and `wss:` anywhere, since relays, mailboxes and `did:web` documents are), with
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin` and a
+  `Permissions-Policy` that keeps the camera, the microphone and the screen to the origin. Answers passed on from the hints
+  node carry them too.
+  - For operators: a page of your own under `www` is held to the same policy (no inline script or style, nothing loaded
+    from elsewhere), and no page can be shown in another site's frame. An HTTP proxy in front must pass the headers on.
+  - The client in a browser reaches a hints node over `https:` only; an `http://` one on the loopback, set by hand, is
+    refused now. Use `node_proxy`.
+  - New key `hsts_max_age` (`--hsts-max-age`, seconds; `configure --hsts-max-age` on one host): `Strict-Transport-Security`,
+    off by default. See `docs/one-host.md` before turning it on.
+  - `dsip-relay`: `www::Routes` has `hsts_max_age_s`; `www::BROWSER_POLICY`.
+- **The browser client keeps its records encrypted.** The identity with its keys, messages, contacts, links and settings
+  are stored in IndexedDB under AES-256-GCM, with a key the browser makes and does not hand to script. `web/README.md`,
+  "What the browser keeps", says what that protects and what it does not (script on the origin, a copy of the whole
+  profile).
+  - For someone using it: nothing to do. At the first load the records in clear are moved; other tabs with the earlier
+    client have to be closed, and the page says so. Export the identity (Settings) if you have not.
+  - A window that cannot keep a key (some private windows) now stores nothing and says so; before, the identity was
+    written to localStorage in clear.
+  - A record that cannot be read is reported and left as it is; no new identity takes its place. A write that fails is
+    reported, and what depends on it is not sent.
+  - For operators: going back to an earlier client is not a downgrade path for its users. The earlier page cannot open the
+    store and shows the welcome screen; the records stay, and are there again when this client is served.
+- **A contact link asks first.** Opening one shows the identity's whole DID and the name the link suggests, to be changed;
+  the contact is added and the introduction sent only when the person agrees. A link does not change the name of a contact
+  there is already. Before, opening it did both at once.
+- **A contact's status is shown as text.** The label of an audience in a contact's row was put into the page as markup.
+- **`window.dsip` is gone from the client as served.** It was there for the headless tests, which now add it to a copy of
+  the page (`web/test/page.sh`); `packaging/build.sh dsip-web` refuses to make a release with it. A script of your own
+  that used it has nothing to call.
 - **A mailbox bounds what one device, identity, address or other mailbox takes of it** (M§4.4, M§5.5, M§5.6, M§6.5,
   M§14.3). `dsip-mailbox`; nothing on the wire is new. Each key is a flag too, and `0` turns a limit off.
   - To check before upgrading:

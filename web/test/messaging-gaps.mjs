@@ -5,7 +5,7 @@
 // conversation carries on, the lost message gone. (2) Bob sends from an epoch Alice has moved two past before his
 // message reaches her (her socket keeps it back while she rekeys twice): she cannot decrypt it. The item is rolled
 // back and committed as handled (spec-gaps 44, 138), so it is acknowledged, never redelivered, even after a reload.
-import { launch, person, ready, until, addContact, rowButton, checker, dump, logOf, submit, holdItems, heldCount, sleep } from './lib.mjs';
+import { launch, person, ready, until, addContact, rowButton, checker, dump, logOf, submit, holdItems, heldCount, sleep, saved } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
 const check = checker();
@@ -96,7 +96,7 @@ try {
   check('Alice: the message could not be processed (MLS keeps one past epoch, M§6.5 rule 3)', !(await texts(alice, aConv.group)).includes('from an old epoch'));
   check('Alice: rolled back and committed as handled, not an error (spec-gaps 44, 138)', !/✗ messaging error/.test(await logOf(alice)), (await logOf(alice)).split('\n').filter((l) => /✗/.test(l)).join(' // '));
   // the page logs the item before the state that handled it is in storage: a reload in between would get it again
-  await alice.page.evaluate(() => window.dsip.saved());
+  await saved(alice.page);
   await alice.page.reload();
   await ready(alice.page);
   await mailboxBound(alice, MAILBOX_A_DID);

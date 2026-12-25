@@ -19,7 +19,8 @@
 // stored together at each step, before what the step made is sent).
 
 import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, replace_key_agreement, adopt_key_agreement, key_agreement_due, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
-import { store } from './host/store.js';
+import { store, Unreadable } from './host/store.js';
+import { ask, Refused, Turns, DOCUMENT_S, DOCUMENT_MAX_BYTES, ANSWER_S, ANSWER_MAX_BYTES, BLOB_S, BLOB_MAX_BYTES } from './host/outbound.js';
 import { Engine } from './host/engine.js';
 import { Relay, FINAL_REJECTIONS } from './host/relay.js';
 import { Media } from './host/media.js';
@@ -82,7 +83,7 @@ let relayInfo = null;
 let purposes = {};    // introduction id → {purpose, basis}: what a request shows (the engine keeps only the ids)
 let grantAudiences = {};   // grant id we issued → its presence audience (P§6): the engine keeps scope and valid_until only
 let links = [];       // contact links issued here: {token, url, created}
-let onBound = null;   // one action deferred until the relay is bound (a contact link opened before connecting)
+let onBound = null;   // one action deferred until the relay is bound (a contact link agreed to before connecting)
 let peerKeys = {};    // {did: {keys, key_agreement}}: what verified hints said of a peer's keys (profile §5), kept across reloads
 let devices = [];     // {device, enrolled?}: this identity's devices as this browser knows them (no registry for did:dsip)
 let revoked = [];     // {device, reason, at, frame}: revocations this identity issued here (§7.4)
@@ -183,11 +184,12 @@ function renderContactRows(rows) {
     const li = document.createElement('li');
     li.dataset.did = c.did;
     // the badge sits under the name in a cell of fixed width: a presence change never moves the buttons under a click
-    li.innerHTML = `<span class="who"><span class="name"></span><span class="presence"></span></span><code class="did"></code><span class="muted small num"></span><span class="status">${status}</span>`;
+    li.innerHTML = `<span class="who"><span class="name"></span><span class="presence"></span></span><code class="did"></code><span class="muted small num"></span><span class="status"></span>`;
     li.querySelector('.name').textContent = c.name || '(unnamed)';
     renderPresence(li.querySelector('.presence'), presence);
     li.querySelector('.did').textContent = c.did;
     li.querySelector('.num').textContent = (c.numbers || []).join(' ');
+    li.querySelector('.status').textContent = status;
     const b = (text, cls, fn) => { const x = document.createElement('button'); x.textContent = text; if (cls) x.className = cls; x.onclick = fn; return x; };
     li.append(b('Call', 'primary', () => placeCall(c.did, false)), b('Video', '', () => placeCall(c.did, true)),
       b('Message', '', () => messagePeer(c.did)), b('Introduce', '', () => introduce(c.did)));
@@ -436,6 +438,7 @@ async function addDocument(text) {
 /** Rehome to did:web (§7.2): the same keys under a hosted name; the delegation is re-signed under `<did>#key-1`. */
 async function useDidWeb(did) {
   did = did.trim();
+  if (!mayReload()) return;
   if (!/^did:web:[a-z0-9.%:-]+$/i.test(did)) return alert('a did:web DID looks like did:web:alice.example (or did:web:host:path)');
   identity = JSON.parse(rehome(JSON.stringify(identity), did, now()));
   await store.set(key('identity'), identity);
@@ -497,12 +500,61 @@ function renderRelay(text, state) {
 
 let lastPersist = Promise.resolve();
 /** The Messenger's steps, one after another ([`driveMailbox`]): each stores the Messenger's state, then sends. It
- *  settles once every step asked for so far is done, and never rejects (for tests: `window.dsip.saved`). */
+ *  settles once every step asked for so far is done, and never rejects (for the tests: test/hook.js `saved`). */
 let messengerQueue = Promise.resolve();
-/** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. */
+/** The engine's contact file to storage; the write in flight is kept so a caller can wait for it. One that fails is said
+ *  by [`notStored`], and the next one writes all of it again. */
 function persist() {
-  lastPersist = store.set(key('engine.contacts'), engine.contactsFile());
+  lastPersist = store.set(key('engine.contacts'), engine.contactsFile()).catch(() => {});
   return lastPersist;
+}
+
+/** Something about what this browser keeps that the person has to know: over whatever screen is up, until dismissed. */
+function pageNote(text) { $('page-note-text').textContent = text; $('page-note').classList.toggle('hidden', !text); if (text) log(text); }
+
+let storageKept = true;      // false: this window keeps nothing past the page (host/store.js)
+let notStoredSaid = false;
+/** A write to storage failed (it is full, or was closed). Said once: the next write may succeed. */
+function notStored(e) {
+  log(`✗ not stored: ${e?.message || e}`);
+  if (notStoredSaid) return;
+  notStoredSaid = true;
+  pageNote(`This browser could not store what changed (${e?.message || e}). Messages are not sent until it can: make room for this site, and export your identity (Settings) if you have not.`);
+}
+
+/** Open the storage and say what the person has to know of it. */
+async function openStorage() {
+  $('page-note-ok').onclick = () => $('page-note').classList.add('hidden');
+  const s = await store.open({
+    blocked: () => pageNote('DSIP is open in another tab, in the version from before an update. Close that tab to go on here.'),
+    failing: notStored,
+  });
+  pageNote('');
+  storageKept = s.kept;
+  if (!s.kept) {
+    pageNote('This window cannot keep keys safely (a private window often cannot), so nothing is stored: your identity, contacts and messages here are gone when the page is closed or loaded again. Export your identity (Settings) to keep it.'
+      + (s.clear ? ' What an earlier version of DSIP stored here, not encrypted, is still there.' : ' If you have used DSIP in this browser before, what it keeps is not lost: open it in an ordinary window.'));
+  } else if (s.clear) log(`what this browser kept is encrypted now: ${s.clear} record(s), and the copies in clear are removed`);
+  if (s.aside.some((n) => /\.identity$/.test(n))) pageNote('An earlier version of this page ran here after this one and made another identity. The one this browser had before is in use; the other was set aside, encrypted.');
+  if (s.aside.length) log(`${s.aside.length} record(s) that an earlier version of this page wrote after this one were set aside, not used: ${s.aside.join(', ')}`);
+}
+
+/** Whether the page may load itself again to put a change into effect: not where that would forget the identity. */
+function mayReload() {
+  if (storageKept) return true;
+  alert('That takes effect when the page loads again, and this window keeps nothing: your identity here would be gone. Export it first, and open DSIP in an ordinary window.');
+  if (identity && engine) renderSettings();
+  return false;
+}
+
+/** The page could not start. When what this browser keeps does not read, nothing is made in its place. */
+function cannotStart(e) {
+  if (e instanceof Unreadable) {
+    $('unreadable-text').textContent = `Record: ${e.message}.`;
+    show('unreadable');
+    log(`✗ what this browser keeps cannot be read: ${e.message}; nothing was changed`);
+  }
+  throw e;
 }
 
 function renderLinks() {
@@ -690,14 +742,27 @@ async function onMediaRequest(m) {
   renderCall();
 }
 
+/** Turns for the documents that frames ask for: a contact's have their own, so that strangers' cannot take them.
+ *  Impl: what a stranger's frame may cost is few requests, each to a host of its own; a person's contacts may all need
+ *  theirs at once after a start. */
+const documentHosts = { busy: new Set(), failed: new Map() };
+const contactDocuments = new Turns(4, 60, documentHosts), otherDocuments = new Turns(2, 20, documentHosts);
+
 /** §8.4: a did:web signer whose document is not held: fetched from where the DID says it is served, and held from
- *  then on (§8.1: the document is the authority for its DID). The frame that needed it waits meanwhile. */
+ *  then on (§8.1: the document is the authority for its DID). The frame that needed it waits meanwhile.
+ *
+ *  Impl: the engine asks only when a document could change what comes of a frame: one that is addressed here, has not
+ *  expired and is signed as it says; under "require first contact" an `invite` only of an identity already admitted, and
+ *  an `introduction` of anybody (§19.4), which is how a stranger's document comes to be fetched. That is bounded, by
+ *  `Turns` and by the host having to be a public one. A document that is not fetched is one that is not held: the frame
+ *  is verified without it, and refused. */
 async function resolveDid(did) {
   let text = '', err = '';
   const url = didWebUrl(did);
   try {
-    const r = await fetch(url);
-    if (r.ok) text = await r.text(); else err = `HTTP ${r.status}`;
+    const turns = contacts.some((c) => c.did === did) ? contactDocuments : otherDocuments;
+    const r = await turns.take(new URL(url).host, () => ask(url, { max: DOCUMENT_MAX_BYTES, seconds: DOCUMENT_S, publicOnly: true }));
+    if (r.status === 200) text = r.text(); else err = `HTTP ${r.status}`;
   } catch (e) { err = e.message || String(e); }
   log(text ? `resolved ${did} from ${url}` : `could not resolve ${did} from ${url}: ${err}`, '§8.4');
   await engine.resolved(did, text, err);
@@ -775,9 +840,9 @@ async function iceServers() {
   if (served.ice) return served.ice;
   if (ice && now() < ice.until - ice.ttl / 2) return ice.servers;
   try {
-    const r = await fetch(`${httpOrigin(relayUrl())}/turn`);
+    const r = await ask(`${httpOrigin(relayUrl())}/turn`, { max: ANSWER_MAX_BYTES, seconds: ANSWER_S });
     if (!r.ok) { ice = { servers: [], until: now() + 300, ttl: 600 }; log(`no TURN credentials at the relay's origin (${r.status}): host candidates only`, 'B§'); return []; }
-    const t = await r.json();
+    const t = r.json();
     ice = { servers: t.iceServers || [], until: now() + (t.ttl || 600), ttl: t.ttl || 600 };
     log(`TURN credentials from the relay's origin: ${ice.servers.map((s) => [].concat(s.urls).join(' ')).join('; ')}, valid ${ice.ttl} s`, 'B§');
   } catch (e) { ice = { servers: [], until: now() + 60, ttl: 120 }; log(`the relay's origin did not answer /turn: ${e.message}`, 'B§'); }
@@ -866,8 +931,8 @@ async function callNumber(input) {
     const bindings = [];
     for (const n of nodes) {
       try {
-        const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/tn/${encodeURIComponent(tn)}`);
-        if (r.ok) for (const b of (await r.json()).bindings || []) if (!bindings.includes(b)) bindings.push(b);
+        const r = await ask(`${n.replace(/\/$/, '')}/dsip/v1/tn/${encodeURIComponent(tn)}`, { max: ANSWER_MAX_BYTES, seconds: ANSWER_S });
+        if (r.ok) for (const b of r.json().bindings || []) if (!bindings.includes(b)) bindings.push(b);
         log(`number ${tn}: ${r.ok ? `${bindings.length} binding(s)` : `${r.status}`} from ${n} (hints tier)`, 'N§6');
       } catch (e) { log(`number ${tn}: ${n} did not answer (${e.message})`, 'N§6'); }
     }
@@ -895,8 +960,8 @@ async function discover(did) {
   const t0 = performance.now();
   for (const n of nodes) {
     try {
-      const r = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`);
-      const body = r.ok ? await r.json() : {};
+      const r = await ask(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`, { max: ANSWER_MAX_BYTES, seconds: ANSWER_S });
+      const body = r.ok ? r.json() : {};
       const got = body.hints || [];
       for (const f of got) if (!frames.includes(f)) frames.push(f);
       // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
@@ -1048,15 +1113,16 @@ async function publishReachabilityOnce() {
   const frame = hint_frame(JSON.stringify(identity), engine.newId(), endpoints, HINT_TTL_S, at, revocations);
   for (const n of nodesInEffect()) {
     try {
-      const post = () => fetch(`${n.replace(/\/$/, '')}/dsip/v1/hints`, { method: 'POST', body: frame, headers: { 'content-type': 'text/plain' } });
+      const put = (path, body) => ask(`${n.replace(/\/$/, '')}/dsip/v1/${path}`, { max: ANSWER_MAX_BYTES, seconds: ANSWER_S, method: 'POST', body, headers: { 'content-type': 'text/plain' } });
+      const post = () => put('hints', frame);
       let r = await post();
       if (r.status === 424) {
         // 2.0 (profile §2.1, §10): the node does not hold the credential bundle the hint names: post it, then the hint
-        const c = await fetch(`${n.replace(/\/$/, '')}/dsip/v1/credentials`, { method: 'POST', body: hint_credentials(JSON.stringify(identity), revocations, at), headers: { 'content-type': 'text/plain' } });
+        const c = await put('credentials', hint_credentials(JSON.stringify(identity), revocations, at));
         log(`credential bundle posted → ${n}: ${c.status}`, 'profile §2.1');
         r = await post();
       }
-      const text = r.status === 202 ? `accepted (${(await r.json()).acknowledged ?? '?'} peer(s) acknowledged)` : r.status === 409 ? 'a held record wins (§8.3)' : `${r.status} ${(await r.text()).slice(0, 80)}`;
+      const text = r.status === 202 ? `accepted (${r.json().acknowledged ?? '?'} peer(s) acknowledged)` : r.status === 409 ? 'a held record wins (§8.3)' : `${r.status} ${r.text().slice(0, 80)}`;
       log(`hint published → ${n}: ${uri}${endpoints.length > 1 ? ' + mailbox' : ''} seq ${seq} for ${HINT_TTL_S} s: ${text}`, '§8.3 · profile §10');
     } catch (e) { log(`hint not published: ${n} did not answer (${e.message})`, '§8.5'); }
   }
@@ -1319,21 +1385,10 @@ async function holdDelegation(next, what) {
   if (mailboxConn?.helloAgain()) log('→ hello        again to the mailbox, with the renewed delegation', '§7.4 · M§4.3');
 }
 
-/** For the tests: this device without the identity key, its delegation issued as of `days` ago and carried in its leaves,
- *  as a device that joined that long ago is to a sibling that holds the key (M§12.3). */
-async function agedWithoutKey(days) {
-  const id = JSON.parse(redelegate(JSON.stringify(identity), now() - days * 86400));
-  delete id.controller_seed_hex;
-  identity = id;
-  await store.set(key('identity'), identity);
-  engine?.ep.set_delegation(identity.delegation);
-  messenger.set_delegation(identity.delegation);
-  return identity.delegation;
-}
-
 /** Make this identity a record-keeper: its device re-delegated with `dsip.record` (C§5, C§9). */
 async function becomeRecordKeeper() {
   if (!identity.controller_seed_hex) return notify('only a device holding the identity key can re-delegate itself (§7.4)');
+  if (!mayReload()) return;
   identity = JSON.parse(redelegate(JSON.stringify(identity), now(), 'dsip.record'));
   await store.set(key('identity'), identity);
   // C§5: a recorder is never in its identity's personal group, so its messaging starts afresh: no group made before
@@ -1485,11 +1540,52 @@ function releasePeerRelay(r) {
 
 // ---------------------------------------------------------------- contacts
 
+/** Why `did` cannot be a contact, or null. */
+function notAContact(did) {
+  if (!/^did:(dsip|web):/.test(did)) return 'a DID starts with did:dsip: or did:web:';
+  if (did.startsWith('did:dsip:') && !DID_DSIP_SPELLING.test(did)) return 'a did:dsip is did:dsip: and 52 characters of a–z and 2–7 (§7.2)';
+  if (did === identity.identity) return 'that is you';
+  return null;
+}
+
+/** The contact link this page was opened with (§19.4), taken out of the address bar so that loading the page again, or
+ *  sharing its address, does not open it once more; null when there is none. */
+function takeContactLink() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has('contact')) return null;
+  history.replaceState(null, '', location.pathname + (slot ? `?as=${encodeURIComponent(slot)}` : ''));
+  if (!params.get('contact') || !params.get('token')) return null;
+  return { to: didFromInput(params.get('contact')), token: params.get('token'), name: (params.get('name') || '').trim().slice(0, 80) };
+}
+
+/** Ask before a contact link does anything. The DID is shown whole. The name is whoever made the link's word: it is
+ *  offered for a new contact, to be changed, and never replaces the name a contact has. Agreed, the contact is added and
+ *  our introduction goes out with the link's token, once the relay is bound. */
+function askContactLink({ to, token, name }) {
+  const problem = notAContact(to);
+  if (problem) { pageNote(`The contact link does not work: ${problem}.`); return; }
+  const known = contacts.find((c) => c.did === to);
+  $('link-did').textContent = to;
+  $('link-known').textContent = known ? `Already in your contacts as ${known.name ? `“${known.name}”` : 'a contact without a name'}; that stays as it is.` : '';
+  $('link-known').classList.toggle('hidden', !known);
+  $('link-name-row').classList.toggle('hidden', !!known);
+  $('link-name').value = name;
+  $('link-suggested').textContent = name ? 'the link suggests this name; nobody has checked it, change it to what you call them' : 'what you call them';
+  $('link-ask').classList.remove('hidden');
+  $('link-no').onclick = () => { $('link-ask').classList.add('hidden'); log('contact link not used: nothing sent, nothing stored', '§19.4'); };
+  $('link-ask').onsubmit = async (e) => {
+    e.preventDefault();
+    $('link-ask').classList.add('hidden');
+    await addContact(contacts.some((c) => c.did === to) ? '' : $('link-name').value, to);
+    const send = () => sendIntroduction(to, 'opened your contact link', token);
+    if (relay?.bound) await send(); else onBound = send;
+  };
+}
+
 async function addContact(name, did, number = '') {
   did = didFromInput(did);
-  if (!/^did:(dsip|web):/.test(did)) return notify('a DID starts with did:dsip: or did:web:');
-  if (did.startsWith('did:dsip:') && !DID_DSIP_SPELLING.test(did)) return notify('a did:dsip is did:dsip: and 52 characters of a–z and 2–7 (§7.2)');
-  if (did === identity.identity) return notify('that is you');
+  const problem = notAContact(did);
+  if (problem) return notify(problem);
   number = number.trim();
   if (number && !/^\+[1-9][0-9]{1,14}$/.test(number)) return notify('a number is E.164: +15551234567');
   const existing = contacts.find((c) => c.did === did);
@@ -1572,12 +1668,15 @@ async function upgradeFrom1() {
   return null;
 }
 
-async function importFromText(text) {
+/** Enrol this browser from an identity file's text. `done` puts it into effect: the page loads again, or, where nothing
+ *  runs yet (the welcome screen), goes on. */
+async function importFromText(text, done = null) {
+  if (!done && !mayReload()) return;
   const pass = prompt('Passphrase of the identity file:');
   if (pass === null) return;
   try {
     await enrol(await importIdentity(text, pass));
-    location.reload();
+    if (done) done(); else location.reload();
   } catch (err) { alert(err.message); }
 }
 
@@ -1782,12 +1881,14 @@ function presenceRefused(reason, retryAfter, audience) {
 
 /** The user set an audience's state (`null` removes the audience: its record lapses at its expires_at). P§6. */
 async function audienceSet(name, state) {
+  // P§12.6: sealing holds the audiences named when the engine started; a new one starts it again, sealed too
+  const again = state && sealing?.sealed && !(name in (sealing.audiences || {}));
+  if (again && !mayReload()) return;
   const all = { ...(settings.presence_audiences || {}) };
   if (state) all[name] = state; else delete all[name];
   settings.presence_audiences = all;
   await saveSettings();
-  // P§12.6: sealing holds the audiences named when the engine started; a new one starts it again, sealed too
-  if (state && sealing?.sealed && !(name in (sealing.audiences || {}))) { location.reload(); return; }
+  if (again) { location.reload(); return; }
   presenceSend(engine.ep.presence_set_for(name, state || null, now()));
   if (!state) log(`presence audience ${name} removed: no more records for it; the last lapses at its expires_at`, 'P§6');
   renderAudiences();
@@ -1999,7 +2100,10 @@ function giveHeldGrants() {
 let messagingStart = null;   // a restart asked for twice in quick succession (relay and mailbox settings) starts once
 function startMessaging() {
   clearTimeout(messagingStart);
-  messagingStart = setTimeout(() => { messagingStart = null; startMessagingNow().catch((e) => log(`messaging: ${e.message || e}`, 'M§4')); }, 50);
+  messagingStart = setTimeout(() => { messagingStart = null; startMessagingNow().catch((e) => {
+    log(`messaging: ${e.message || e}`, 'M§4');
+    if (e instanceof Unreadable) pageNote(`Messages are off: what this browser keeps of them cannot be read (${e.message}). Nothing was changed or replaced.`);
+  }); }, 50);
 }
 
 async function startMessagingNow() {
@@ -2013,6 +2117,7 @@ async function startMessagingNow() {
   try {
     let m = new Messenger(JSON.stringify(identity), mb.did, mb.uri, saved ? JSON.stringify(saved) : undefined, now());
     if (!m.delegation_ok()) {
+      if (!storageKept) { log('messaging needs a delegation with dsip.messaging, and the page loaded again: this window keeps nothing', 'M§4.3'); renderMessages(); return; }
       if (!identity.controller_seed_hex) { log('messaging needs a delegation with dsip.messaging (M§4.3): enrol this device again from the identity file', 'M§4.3'); renderMessages(); return; }
       identity = JSON.parse(redelegate(JSON.stringify(identity), now()));
       await store.set(key('identity'), identity);
@@ -2206,15 +2311,17 @@ async function uploadTrees() {
 const treeFetching = new Set();                  // SHA-256 of the ratchet trees being fetched
 
 /** Fetch a ratchet tree a welcome or a GroupInfo named (M§6.4): the Messenger checks its SHA-256 and size before MLS
- *  sees it. A source with nothing to serve is tried again as a content blob's is (M§8.4, spec-gap 106). */
+ *  sees it. A source with nothing to serve is tried again as a content blob's is (M§8.4, spec-gap 106).
+ *  Impl: the item's `uri` is the committer's mailbox until ours has its copy (spec-gap 210), and without the tree there is
+ *  no conversation to ask the person in: it is fetched from there, if that is a public host or one in use already. */
 async function fetchTree(f, attempt = 1) {
   const m = messenger;
   treeFetching.add(f.sha256);
   let tried;
   try {
-    const r = await fetch(f.uri);
-    if (r.ok) {
-      const bytes = await r.arrayBuffer();
+    const r = await ask(f.uri, { max: Math.min(f.size || BLOB_MAX_BYTES, BLOB_MAX_BYTES), seconds: BLOB_S, publicOnly: !mailboxOrigins().includes(originOf(f.uri)) });
+    if (r.status === 200) {
+      const bytes = r.bytes;
       treeFetching.delete(f.sha256);
       if (m !== messenger) return;
       log(`ratchet tree of ${short(f.group)} fetched from ${f.uri} (${bytes.byteLength} B)`, 'M§6.4');
@@ -2222,7 +2329,7 @@ async function fetchTree(f, attempt = 1) {
     }
     tried = m.blob_tried(f.uri, r.status, '');
     log(`ratchet tree source ${f.uri}: ${r.status}`, 'M§6.4');
-  } catch (e) { tried = m.blob_tried(f.uri, 0, ''); log(`ratchet tree source ${f.uri}: ${e.message}`, 'M§6.4'); }
+  } catch (e) { tried = m.blob_tried(f.uri, answeredOther(e) ? 200 : 0, ''); log(`ratchet tree source ${f.uri}: ${e.message}`, 'M§6.4'); }
   if (m !== messenger) { treeFetching.delete(f.sha256); return; }
   const d = m.blob_fetch_decision({ blob: { sha256: f.sha256, size: f.size } }, [tried], attempt);
   if (d.action === 'retry') {
@@ -2725,20 +2832,79 @@ async function sendVoice(gid, blob, durationMs, purpose = 'voice-message', sessi
   log(`${purpose === 'voicemail' ? `voicemail for call ${short(session)}` : 'voice message'} sent: ${Math.round(durationMs / 1000)} s, ${content_type}, the key in the content and never on the mailbox`, 'M§8.2 · M§8.4');
 }
 
-/** Fetch and open a content's blob (M§8.4 rules 6–7): the sources the pinned rule orders (our mailbox's copy first),
- *  each verified by size and SHA-256 before it is decrypted; a source with nothing to serve is tried again as the pinned
- *  decision says (spec-gap 106). */
+/** `https://host:port` of an `https:` or `wss:` address, '' when it is none. */
+function originOf(uri) { try { return new URL(String(uri).replace(/^wss:/i, 'https:')).origin; } catch { return ''; } }
+
+/** The origins of the mailboxes this page uses anyway: ours, its blob endpoint, and the hub of `conv`. */
+function mailboxOrigins(conv = null) {
+  return [mailboxOf()?.uri, blobEndpoint(), conv?.hub?.uri].map((u) => (u ? originOf(u) : '')).filter(Boolean);
+}
+
+/** A source answered with something longer than the blob is: other bytes (M§8.4 rule 7), which it would serve again. */
+const answeredOther = (e) => e instanceof Refused && e.kind === 'too-long';
+
+/** Whether attachments in the conversation of `gid` are fetched without asking: it has a contact in it, somebody we
+ *  granted contact, or something we wrote. */
+function conversationKnown(gid) {
+  const conv = conversationOf(gid);
+  if (!conv) return false;
+  if (conv.kind === 'personal') return true;
+  const granted = Object.values(JSON.parse(engine.contactsFile()).grants_issued || {}).map((g) => g.identity);
+  return conv.members.some((d) => d !== identity.identity && (contacts.some((c) => c.did === d) || granted.includes(d)))
+    || /** @type {TimelineEntry[]} */ (messenger.timeline(conv.group)).some((x) => x.mine);
+}
+/** The conversation of the group `gid`, or the one that continues it (M§7.5). */
+function conversationOf(gid) { return messenger.conversations(now()).find((c) => c.group === gid || c.predecessors?.includes(gid)); }
+
+const blobsAllowed = new Set();   // content ids whose blob the person asked for, wherever it lies
+
+/** Where the blob of `m` is fetched from now, in order, and the sources that wait for the person (`others`).
+ *
+ *  Spec: M§8.4 rule 2: a sender stores a blob at its own primary mailbox; rule 6: a member's mailbox takes a copy, and its
+ *  devices "then fetch only from their own mailbox", falling back to the content's `uri`; rule 5: our copy's address is
+ *  `{blob_endpoint}/{sha256}`.
+ *  Impl: nothing says how a device would know that a `uri` is at the sender's mailbox, and the sender writes it: fetching
+ *  it tells a host of the sender's choosing where and when this person reads. So without asking only the mailboxes in use
+ *  are asked, ours for its copy whether or not the item says there is one yet (`guessed`: it does not). */
+function blobSources(gid, m) {
+  const sources = messenger.blob_sources(m.object, m.blobs || null), sha = m.object.blob.sha256;
+  const own = blobEndpoint() && /^[0-9a-f]{64}$/.test(sha) ? `${blobEndpoint().replace(/\/$/, '')}/${sha}` : null;
+  const guessed = own && !sources.includes(own) ? own : null;
+  if (guessed) sources.unshift(guessed);
+  const used = mailboxOrigins(conversationOf(gid));
+  if (blobsAllowed.has(m.object.id)) return { from: sources, others: [], guessed };
+  if (!m.mine && !conversationKnown(gid)) return { from: [], others: sources, guessed };
+  return { from: sources.filter((u) => used.includes(originOf(u))), others: sources.filter((u) => !used.includes(originOf(u))), guessed };
+}
+
+/** Fetch and open a content's blob (M§8.4 rules 6–7): the sources of [`blobSources`], each verified by size and SHA-256
+ *  before it is decrypted; a source with nothing to serve is tried again as the pinned decision says (spec-gap 106). A
+ *  source elsewhere waits for the person: `ask` is its host, shown with a button. */
 async function fetchBlob(gid, m, attempt = 1) {
-  const id = m.object.id;
-  if (media[id] && media[id].state !== 'retry') return;
-  media[id] = { state: 'fetching', attempt };
-  const sources = messenger.blob_sources(m.object, m.blobs || null);
+  const id = m.object.id, size = m.object.blob.size;
+  if (media[id] && (media[id].state !== 'retry' || media[id].attempt !== attempt)) return;
+  if (size > BLOB_MAX_BYTES) {
+    media[id] = { state: 'failed', why: `${bytesText(size)}, more than this page opens (${bytesText(BLOB_MAX_BYTES)})` };
+    log(`blob for ${short(id)} not fetched: ${media[id].why}`, 'M§8.4'); renderMessages(); return;
+  }
+  const { from, others, guessed } = blobSources(gid, m);
+  const elsewhere = others.length ? originOf(others[others.length - 1]).replace(/^https:\/\//, '') : '';
+  if (!from.length && !blobsAllowed.has(id)) {
+    // our mailbox's endpoint is known once it is bound: until then its copy cannot be asked for
+    const waits = !mailboxInfo && mailboxOf() && conversationKnown(gid);
+    media[id] = { state: 'ask', ask: elsewhere, bound: !waits, known: conversationKnown(gid) };
+    if (!waits) log(`blob for ${short(id)} (${bytesText(size)}) lies at ${elsewhere}: not fetched before you ask for it`, 'M§8.4');
+    renderMessages(); return;
+  }
+  media[id] = { state: 'fetching', attempt, ask: elsewhere };
   const tried = [];
-  for (const uri of sources) {
+  for (const uri of from) {
     try {
-      const r = await fetch(uri);
-      if (!r.ok) { tried.push(messenger.blob_tried(uri, r.status, '')); log(`blob source ${uri}: ${r.status}`, 'M§8.4'); continue; }
-      const stored = await r.arrayBuffer();
+      const r = await ask(uri, { max: size || BLOB_MAX_BYTES, seconds: BLOB_S });
+      // no copy where the item names none says nothing of the sources it names, once those are asked too
+      if (r.status !== 200 && uri === guessed && from.length > 1) continue;
+      if (r.status !== 200) { tried.push(messenger.blob_tried(uri, r.status, '')); log(`blob source ${uri}: ${r.status}`, 'M§8.4'); continue; }
+      const stored = r.bytes;
       try {
         const plain = messenger.open_blob(m.object, b64u.encode(stored));
         const url = URL.createObjectURL(new Blob([b64u.decode(plain)], { type: m.object.blob?.content_type || 'audio/webm' }));
@@ -2747,16 +2913,31 @@ async function fetchBlob(gid, m, attempt = 1) {
         renderMessages();
         return;
       } catch (why) { tried.push(messenger.blob_tried(uri, 200, b64u.encode(stored))); log(`blob source ${uri}: ${why}`, 'M§8.4 rule 7'); }
-    } catch (e) { tried.push(messenger.blob_tried(uri, 0, '')); log(`blob source ${uri}: ${e.message}`, 'M§8.4'); }
+    } catch (e) { tried.push(messenger.blob_tried(uri, answeredOther(e) ? 200 : 0, '')); log(`blob source ${uri}: ${e.message}`, 'M§8.4'); }
   }
+  if (media[id]?.attempt !== attempt || media[id].state !== 'fetching') return;   // asked for meanwhile: that fetch goes on
   const d = messenger.blob_fetch_decision(m.object, tried, attempt);
   if (d.action === 'retry') {
     const delay = messenger.blob_retry_delay_s(attempt) * 1000;
-    media[id] = { state: 'retry', attempt: attempt + 1 };
+    media[id] = { state: 'retry', attempt: attempt + 1, ask: elsewhere };
     log(`blob for ${short(id)}: nothing served yet, trying again in ${delay / 1000} s (attempt ${attempt})`, 'spec-gap 106');
     setTimeout(() => fetchBlob(gid, m, attempt + 1), delay);
+    renderMessages();
+  } else if (elsewhere) {
+    media[id] = { state: 'ask', ask: elsewhere, bound: true, known: true };
+    log(`blob for ${short(id)}: our mailbox has no copy; it lies at ${elsewhere}, not fetched before you ask for it`, 'M§8.4'); renderMessages();
   } else { const why = 'reason' in d ? d.reason : d.action; media[id] = { state: 'failed', why }; log(`blob for ${short(id)} given up: ${why}`, 'M§8.4'); renderMessages(); }
 }
+
+/** The person asked for the blob of `m`: fetched from every source it has. */
+function askedForBlob(gid, m) {
+  blobsAllowed.add(m.object.id);
+  delete media[m.object.id];
+  fetchBlob(gid, m);
+  renderMessages();
+}
+
+const bytesText = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1000)} kB`);
 
 async function sendText(text) {
   if (!messenger || !activeConv || !text.trim()) return;
@@ -2903,8 +3084,16 @@ function renderMessages() {
           st.el = a;
         }
         text.append(st.el);
+      } else if (st?.ask && st.state !== 'fetching') {
+        // it lies at a host that is none of our mailboxes: shown with its size, fetched when the person asks
+        text.textContent = `(voice message at ${st.ask}, ${bytesText(m.object.blob.size)}${st.state === 'retry' ? '; waiting for your mailbox\'s copy' : ''}) `;
+        const go = document.createElement('button'); go.type = 'button'; go.className = 'fetch'; go.textContent = `Load from ${st.ask}`;
+        go.onclick = () => askedForBlob(m.group, m);
+        text.append(go);
       } else text.textContent = st?.state === 'failed' ? `(voice message: ${st.why})` : '(voice message, fetching…)';
       text.append(` ${Math.round((m.object.duration_ms || 0) / 1000)} s${m.object.purpose === 'voicemail' ? ` voicemail${m.object.session ? ` for call ${short(m.object.session)}` : ''}` : ''}`);
+      // what waited only for our mailbox to bind, or for somebody here to become a contact, is taken up again
+      if (st?.state === 'ask' && ((!st.bound && mailboxInfo) || (!st.known && conversationKnown(m.group)))) { delete media[id]; setTimeout(() => fetchBlob(m.group, m), 0); }
       if (!st) setTimeout(() => fetchBlob(m.group, m), 0);
     } else d.querySelector('.text').textContent = m.object.text || `(${m.object.kind})`;
     d.querySelector('.seq').textContent = m.seq == null ? 'pending' : `#${m.seq}${m.mine && m.delivered && Object.keys(m.delivered).length ? ' ✓✓' : ''}`;
@@ -2927,8 +3116,9 @@ function renderMessages() {
   }
 }
 
-(async () => {
+async function boot() {
   await init();
+  await openStorage();
   settings = (await store.get(key('settings'))) || {};
   if (settings.tn_nodes && !settings.nodes) { settings.nodes = settings.tn_nodes; delete settings.tn_nodes; }   // stage 4's name
   try {
@@ -2962,21 +3152,19 @@ function renderMessages() {
         identity = JSON.parse(create_identity(null, null, $('welcome-name').value.trim(), now()));
         await store.set(key('identity'), identity); resolve();
       };
+      // an enrolled browser goes on as it would after loading again, with what the file brought
       $('welcome-import').onclick = () => $('import-file').click();
-      $('import-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await importFromText(await f.text()); };
+      $('import-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await importFromText(await f.text(), resolve); };
     });
+    identity = await store.get(key('identity'));
+    devices = (await store.get(key('devices'))) || [];
+    revoked = (await store.get(key('revoked'))) || [];
   }
 
   if (!devices.some((d) => d.device === identity.device)) { devices.unshift({ device: identity.device, enrolled: Math.floor(now()) }); await store.set(key('devices'), devices); }
   renderHeader();
   renderSettings();
-  const params = new URLSearchParams(location.search);
-  if (params.get('contact') && params.get('token')) {
-    // a contact link: add them, and introduce ourselves with the single-use token once the relay is bound
-    const to = params.get('contact'), token = params.get('token'), name = params.get('name') || '';
-    history.replaceState(null, '', location.pathname + (slot ? `?as=${slot}` : ''));
-    onBound = async () => { await addContact(name, to); await sendIntroduction(to, `opened your contact link`, token); };
-  }
+  const link = takeContactLink();
   // §7.4 "Lifetime": a delegation due for renewal is renewed before this device binds anywhere, and hourly after
   await renewDelegation();
   setInterval(() => { renewDelegation().catch((e) => log(`delegation: ${e.message || e}`, '§7.4')); }, 3600 * 1000);
@@ -2984,6 +3172,7 @@ function renderMessages() {
   renderContacts();
   renderLinks();
   show('contacts');
+  if (link) askContactLink(link);
   log(`identity ${identity.identity}`, '§7.3');
   log(`device   ${identity.device} (delegated, §7.4)`);
 
@@ -3029,10 +3218,10 @@ function renderMessages() {
   $('btn-escalate').onclick = () => sendUpdate(true);
   $('btn-answer-update').onclick = answerUpdate;
   $('btn-reject-update').onclick = rejectUpdate;
-  $('set-name-save').onclick = async () => { identity.display_name = $('set-name').value.trim(); await store.set(key('identity'), identity); location.reload(); };
-  $('set-first-contact').onchange = async (e) => { settings.first_contact_required = e.target.checked; await saveSettings(); location.reload(); };
-  $('set-seal-presence').onchange = async (e) => { settings.seal_presence = e.target.checked; await saveSettings(); location.reload(); };
-  $('set-recording-accept').onchange = async (e) => { settings.recording_accept = e.target.value; await saveSettings(); location.reload(); };
+  $('set-name-save').onclick = async () => { if (!mayReload()) return; identity.display_name = $('set-name').value.trim(); await store.set(key('identity'), identity); location.reload(); };
+  $('set-first-contact').onchange = async (e) => { if (!mayReload()) return; settings.first_contact_required = e.target.checked; await saveSettings(); location.reload(); };
+  $('set-seal-presence').onchange = async (e) => { if (!mayReload()) return; settings.seal_presence = e.target.checked; await saveSettings(); location.reload(); };
+  $('set-recording-accept').onchange = async (e) => { if (!mayReload()) return; settings.recording_accept = e.target.value; await saveSettings(); location.reload(); };
   $('presence-select').onchange = async (e) => { settings.presence = e.target.value || null; await saveSettings(); presenceSet(settings.presence); };
   $('audience-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -3071,139 +3260,7 @@ function renderMessages() {
   };
   $('btn-import').onclick = () => $('import-file').click();
   $('import-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await importFromText(await f.text()); };
+}
 
-  // Test and automation surface (the headless test drives the screens through the DOM; this exposes state only).
-  /** @type {any} */ (window).dsip = {
-    identity: () => identity.identity,
-    state: () => (call ? engine.state(call.sid) || 'PREPARING' : null),   // null = no call; PREPARING = media being set up, no session yet
-    session: () => call?.sid || null,
-    recording: () => (call?.sid ? engine.recording(call.sid) : null),
-    recordingText: () => $('call-recording-text').textContent || $('in-recording-text').textContent,
-    holding: () => !!call?.media?.holding,
-    relay: () => relayInfo?.did || null,
-    rebuildContacts: () => { shownContacts = null; renderContacts(); },   // tests: the rows rebuilt as when another row changes
-    inboundPackets: () => (call?.media ? call.media.inboundPackets() : Promise.resolve(0)),
-    remoteKinds: () => ($('remote').srcObject ? $('remote').srcObject.getTracks().map((t) => t.kind).sort() : []),
-    exportIdentity: (pass) => exportIdentity(identity, pass),
-    importIdentity: async (text, pass) => (await enrol(await importIdentity(text, pass))).identity,
-    device: () => identity.device,
-    devices: () => devices.map((d) => d.device),
-    revoked: () => revoked.map((r) => r.device),
-    relayText: () => $('relay-status').textContent,
-    addDocument,
-    didDocument: () => JSON.stringify(ownDocument()),
-    useDidWeb,
-    setBinding: saveBinding,
-    setNumbers: async ({ gateway, nodes, policy }) => { settings.gateway = gateway === null ? null : gateway || undefined; if (nodes !== undefined) settings.nodes = nodes; settings.tn_policy = policy ? JSON.parse(policy) : undefined; await saveSettings(); renderSettings(); },
-    setNetwork: async ({ relay: url, ice: servers, nodes, publish }) => {
-      if (url !== undefined) settings.relay = url || undefined;
-      if (servers !== undefined) settings.ice = servers || undefined;
-      if (nodes !== undefined) settings.nodes = nodes;
-      if (publish !== undefined) settings.publish_hint = publish;
-      await saveSettings(); ice = null; renderSettings(); connect();
-    },
-    served: () => served,
-    network: () => $('network-effective').textContent,
-    iceServers,
-    discover,
-    callRelay: () => (call && callRelays.get(call.sid)?.url) || null,
-    callRelays: () => [...callRelays.values()].map((r) => r.url),
-    route: () => $('call-route').textContent,
-    mediaPath: () => (call?.media ? call.media.path() : Promise.resolve(null)),
-    bindingStatus,
-    callNumber,
-    numberLine: () => $('call-number-line').textContent,
-    inNumbers: () => $('in-numbers').textContent,
-    inWarning: () => $('in-tn-warning').textContent,
-    downgrade: () => $('call-downgrade').textContent,
-    contacts: () => contacts.map((c) => c.did),
-    presence: (did) => presenceShown.get(did) || null,
-    watchPresence: (did) => presenceWatch(did),   // subscribe now, not at the next tick (a test after a grant)
-    presenceBadge: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.presence').textContent || null,
-    setPresence: async (state) => { settings.presence = state || null; $('presence-select').value = state || ''; await saveSettings(); presenceSet(settings.presence); },
-    setAudience: (name, state) => audienceSet(name, state || null),
-    audiences: () => ({ ...(settings.presence_audiences || {}) }),
-    // §7.3 (2.0, spec-gap 236): the key agreement key this device holds, by its delegation; null while it is the identity's own
-    keyAgreement: () => { const k = identity.key_agreement; return k ? { key: payloadOf(k.delegation).key, withheld: Object.keys(k.withheld || {}), due: Object.keys(k.due || {}) } : null; },
-    changeStoredIdentity: async (change) => { const id = structuredClone(identity); change(id); await store.set(key('identity'), id); },   // what a stop may leave, for the next load
-    peerKeyAgreement: (did) => { const c = peerKeys[did]?.key_agreement; return c ? payloadOf(typeof c === 'string' ? c : JSON.stringify(c)).key : null; },
-    sealing: () => sealing,                                   // P§12: {sealed, audiences: {label: tag}, reason?}
-    setSealPresence: async (on) => { settings.seal_presence = !!on; await saveSettings(); },   // applies at the next load
-    contactStatus: (did) => [...document.querySelectorAll('#contact-list li')].find((li) => li.querySelector('.did').textContent === did)?.querySelector('.status').textContent || null,
-    requests: () => engine.requests(),
-    messageRequests: () => (messenger ? messenger.requests() : {}),   // M§14.1: introductions delivered through the mailbox
-    // resolves once the latest contact-file write is in storage and every step of the Messenger asked for so far is
-    // done: its state stored, then its frames sent
-    saved: () => Promise.all([lastPersist, messengerQueue]).then(() => {}),
-    links: () => links.map((l) => l.url),
-    note: () => $('call-note').textContent,
-    mode: () => $('call-mode').textContent,
-    // messaging (stage 6)
-    mailbox: () => mailboxInfo?.did || null,
-    mailboxText: () => $('mailbox-status').textContent,
-    setMailbox: async (m) => { settings.mailbox = m === null ? null : m || undefined; await saveSettings(); renderSettings(); startMessaging(); },
-    conversations: () => (messenger ? messenger.conversations(now()) : []),
-    thread: (gid) => (messenger ? messenger.thread(gid || activeConv) : []),
-    activeConversation: () => activeConv,
-    openConversation: (gid) => { activeConv = gid; renderMessages(); },
-    messagePeer,
-    sendText,
-    setRecordKeeper,
-    becomeRecordKeeper,
-    // delegation renewal (§7.4 "Lifetime"): the status, a renewal now if one is due, and, for the tests, this
-    // device's delegation issued again as of `days` ago, as a device that has held it that long has it
-    delegation: () => identity.delegation,
-    delegationStatus: () => JSON.parse(delegation_status(JSON.stringify(identity), now())),
-    renewDelegation,
-    leavesToRenew: () => (messenger ? messenger.leaves_to_renew() : []),
-    backdateDelegation: async (days) => {
-      identity = JSON.parse(redelegate(JSON.stringify(identity), now() - days * 86400));
-      await store.set(key('identity'), identity);
-      engine?.ep.set_delegation(identity.delegation);
-      // not given to the messenger: its leaves keep the delegation they have, so the only Update that follows is
-      // the one for the renewal under test (an aged delegation would itself be a renewal to the messenger)
-      return identity.delegation;
-    },
-    agedWithoutKey,
-    isRecorder: () => !!messenger?.is_recorder(),
-    records: () => (messenger ? messenger.records() : []),
-    heldRecords: () => (messenger ? messenger.held_records() : 0),
-    acceptRecording,
-    leaveConversation,
-    createGroup,
-    addMember,
-    removeMember,
-    moveHub,
-    rosterLog: (gid) => (messenger ? messenger.roster_log(gid || activeConv) : []),
-    rosterLines: () => [...document.querySelectorAll('#thread .msg.roster')].map((d) => d.textContent),
-    personalGroup: () => messenger?.personal() || null,
-    messengerSaved: () => store.get(key('messenger')),
-    readMarks: (gid) => (messenger ? messenger.read_marks(gid || activeConv) : {}),
-    setReadDisclosed: async (v) => { settings.read_disclosed = !!v; await saveSettings(); messenger?.set_read_disclosed(!!v, now()); renderSettings(); },
-    reconcileDevices,
-    archiveKeys: () => (messenger ? messenger.archive_keys() : []),
-    addDevice: async (did) => { if (!devices.some((d) => d.device === did)) devices.push({ device: did }); await store.set(key('devices'), devices); renderDevices(); return reconcileDevices(); },
-    // voice and blobs (round 2B)
-    recordVoice: async (ms) => { await toggleVoice(); await new Promise((r) => setTimeout(r, ms)); const done = new Promise((r) => { const t = setInterval(() => { if (!recorder && lastVoice) { clearInterval(t); r(); } }, 100); }); await toggleVoice(); await done; return lastVoice; },
-    lastVoice: () => lastVoice,
-    // voicemail and call history (round 2C)
-    voicemailOffered: () => pendingVoicemail,
-    leaveVoicemail: async (ms) => { await leaveVoicemail(); await new Promise((r) => setTimeout(r, ms)); lastVoice = null; await leaveVoicemail(); await until(() => lastVoice, 30000); return lastVoice; },
-    calls: () => messenger.calls(),
-    // external join (round 2C)
-    available: () => messenger.available(),
-    // successor groups (round 2D)
-    setHubTimeout: async (s) => { settings.hub_timeout_s = s; await saveSettings(); messenger?.set_hub_timeout(s); },
-    setGapTimeout: async (s) => { settings.gap_timeout_s = s; await saveSettings(); messenger?.set_gap_timeout(s); },
-    rekey,
-    outages: () => messenger.outages(),
-    joinAvailable,
-    timeline: (gid) => messenger.timeline(gid || activeConv),
-    media: (id) => (media[id] ? { state: media[id].state, from: media[id].from, size: media[id].size, why: media[id].why } : null),
-    playAudio: async (id) => { const a = /** @type {HTMLAudioElement | null} */ (document.querySelector(`audio[data-id="${id}"]`)); if (!a) return false; await a.play().catch(() => {}); return true; },
-    blobEndpoint,
-    // a release of this identity at its mailbox (spec-gap 237)
-    releaseMailbox: () => mailboxRelease(true),
-    releaseAt: () => messenger?.release_at() ?? null,
-  };
-})();
+/** Settled once the page is up (test/hook.js, which the headless suites append to this file, waits for it). */
+const booted = boot().catch(cannotStart);

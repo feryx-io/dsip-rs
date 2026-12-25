@@ -29,6 +29,18 @@
 
 <main>
 
+<div id="page-note" class="note hidden"><span id="page-note-text" class="warn"></span> <button type="button" id="page-note-ok">OK</button></div>
+
+<!-- what this browser keeps does not decrypt: said, and nothing is made in its place -->
+<section id="view-unreadable" class="view hidden">
+  <h2>What this browser keeps cannot be read</h2>
+  <p id="unreadable-text" class="warn"></p>
+  <p>Your identity and messages are stored in this browser, encrypted, and something in that store no longer opens. It was
+  left as it is, and no new identity was made. Load the page again, and update the browser if it was moved here from a newer one.</p>
+  <p>If it stays like this, clear this site's data in the browser's settings and use your identity's file, or another device
+  that holds it, to make this browser one of your devices again.</p>
+</section>
+
 <!-- first run: the identity is made here, and the person is told what it is -->
 <section id="view-welcome" class="view hidden">
   <h2>Your identity</h2>
@@ -50,6 +62,17 @@
 
 <section id="view-contacts" class="view hidden">
   <h2>Contacts</h2>
+  <!-- a contact link was opened: nothing is sent or stored before the person agrees -->
+  <form id="link-ask" class="note hidden">
+    <div><strong>You opened a contact link.</strong> It asks you to introduce yourself to this identity:</div>
+    <div class="row"><code id="link-did" class="did"></code></div>
+    <div id="link-known" class="row hidden"></div>
+    <div id="link-name-row" class="row"><label>name</label><input id="link-name" maxlength="80"> <span id="link-suggested" class="muted small"></span></div>
+    <p class="muted small">If you agree, it is added to your contacts and gets a signed introduction from you: your identity, your
+    name, and the link's token, which grants you contact at once (§19.4). Agree only if you know who gave you the link.
+    Until then nothing is sent and nothing is stored.</p>
+    <div class="row"><button type="submit" class="primary">Add and introduce me</button> <button type="button" id="link-no">Not now</button></div>
+  </form>
   <form id="contact-add" class="row">
     <input id="contact-name" placeholder="name" maxlength="80">
     <input id="contact-did" placeholder="did:dsip:… or did:web:…" size="52">

@@ -4,7 +4,7 @@
 // another tag, and Alice's grant is followed, so she reads him as before. The second browser is given the new key in
 // the personal group; the third is not. A change made while the relay is away is finished once it binds again, after a
 // reload too. Run by test/run.sh.
-import { launch, person, enrolled, ready, until, checker, dump, addContact, rowButton, submit, which } from './lib.mjs';
+import { launch, person, enrolled, ready, until, checker, dump, addContact, rowButton, submit, which, saved } from './lib.mjs';
 
 const PASS = 'correct horse battery';
 const check = checker();
@@ -93,7 +93,7 @@ try {
     String(await alice.page.evaluate((d) => window.dsip.peerKeyAgreement(d), bob.did)));
 
   // M§12.4 (2.0, spec-gap 251): the second browser's page stopped before its identity took what its messaging device held
-  await bob2.page.evaluate(() => window.dsip.saved());
+  await saved(bob2.page);
   await bob2.page.evaluate(() => window.dsip.changeStoredIdentity((id) => { delete id.key_agreement; }));
   await bob2.page.reload();
   await ready(bob2.page);
@@ -107,7 +107,7 @@ try {
   await revoke(bob, await device(bob2), 'retired');
   await until(bob.page, (k) => window.dsip.keyAgreement().key !== k, now1.key);
   const now2 = await key(bob);
-  await bob.page.evaluate(() => window.dsip.saved());
+  await saved(bob.page);
   await bob.page.reload();
   await bob.page.waitForSelector('#view-contacts:not(.hidden)');
   await bob.page.evaluate((u) => window.dsip.setNetwork({ relay: u }), relayUrl);
@@ -122,7 +122,7 @@ try {
   // M§12.4: a page that stopped between taking a key and replacing it once more: an unaccounted device in what is stored.
   // The relay may put off a record of a page loaded again this soon (P§9 `policy.rate-limited`); the page sends it later
   const other = await device(alice);
-  await bob.page.evaluate(() => window.dsip.saved());
+  await saved(bob.page);
   await bob.page.evaluate((d) => window.dsip.changeStoredIdentity((id) => { id.key_agreement.due = { [d]: Math.floor(Date.now() / 1000) }; }), other);
   await bob.page.reload();
   await ready(bob.page);
@@ -130,7 +130,7 @@ try {
   const now3 = await key(bob);
   check('a key left due to be replaced is replaced at the next start, and accounts for the device',
     now3.key !== now2.key && now3.withheld.includes(other) && now3.withheld.includes(lost) && now3.due.length === 0, JSON.stringify(now3));
-  await bob.page.evaluate(() => window.dsip.saved());
+  await saved(bob.page);
   await bob.page.reload();
   await ready(bob.page);
   await until(bob.page, () => !!window.dsip.mailbox());

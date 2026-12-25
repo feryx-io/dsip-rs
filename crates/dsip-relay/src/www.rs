@@ -15,6 +15,9 @@
 //! `base64(HMAC-SHA1(secret, username))`. Impl: `<name>` is `dsip-` and a tag of the client's address, so that
 //! coturn's `user-quota`, which counts by that name, holds for each client and not for all of them together; the tag
 //! is keyed, so coturn's log does not name the address by it.
+//! Impl: every answer carries the same headers for the browser ([`BROWSER_POLICY`]): what the client's page may load and
+//! run, and that no other page may frame it. They fit the page of `web/`; a page of the operator's own in the same
+//! directory is under them too.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -56,6 +59,24 @@ impl Turn {
     }
 }
 
+/// What every answer of this origin tells a browser. The page runs its own script and its own WebAssembly, nothing
+/// inline and nothing from elsewhere; it has no plugin, worker, frame or `<base>`, sends no form (its forms are handled by
+/// the script), and is framed by nobody. What it connects to is not known here: any relay and mailbox over `wss:`, and
+/// over `https:` a hints node, a mailbox's blobs, another relay's `/turn`, and `did:web` documents wherever their
+/// identities host them. TURN and media are WebRTC's, which this does not govern; `blob:` is a voice message once opened.
+/// The camera, the microphone and the screen are for this origin only.
+///
+/// Spec: none (infrastructure).
+pub const BROWSER_POLICY: &str = concat!(
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: wss:; ",
+    "media-src blob:; object-src 'none'; worker-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; ",
+    "frame-ancestors 'none'\r\n",
+    "X-Content-Type-Options: nosniff\r\n",
+    "Referrer-Policy: no-referrer\r\n",
+    "Cross-Origin-Opener-Policy: same-origin\r\n",
+    "Permissions-Policy: camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()\r\n",
+);
+
 /// What the origin answers besides the WebSocket.
 #[derive(Default)]
 pub struct Routes {
@@ -67,9 +88,21 @@ pub struct Routes {
     pub turn: Option<Turn>,
     /// `/dsip/v1/*` is forwarded to this hints node (`host:port`, plain HTTP).
     pub node_proxy: Option<String>,
+    /// Seconds of `Strict-Transport-Security` in every answer: how long a browser that has seen it reaches this host over
+    /// TLS only, on every port, and accepts no certificate it cannot check. 0 sends none. Impl: the operator's to turn
+    /// on, since the relay cannot tell whether all that runs under its name is ready for it, nor take it back.
+    pub hsts_max_age_s: u64,
 }
 
 impl Routes {
+    /// The headers of every answer: [`BROWSER_POLICY`], and `Strict-Transport-Security` when the operator asked for it.
+    fn browser_headers(&self) -> String {
+        match self.hsts_max_age_s {
+            0 => BROWSER_POLICY.to_string(),
+            s => format!("{BROWSER_POLICY}Strict-Transport-Security: max-age={s}\r\n"),
+        }
+    }
+
     /// Short-lived TURN credentials for the client at `client`:
     /// `{"iceServers":[{urls, username, credential}], "ttl": s}`.
     pub fn turn_credentials(&self, now: i64, client: std::net::IpAddr) -> Option<Value> {
@@ -151,10 +184,11 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> std::io::R
 
 /// Answer `status` with a line of text and be done. Any origin may read it, as with everything a node answers (DHT Hints
 /// Profile §10), so that a page can tell what went wrong.
-async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, body: &str) -> std::io::Result<()> {
+async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, routes: &Routes, status: &str, body: &str) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n",
+        body.len(),
+        routes.browser_headers()
     );
     send(stream, head.as_bytes()).await?;
     send(stream, body.as_bytes()).await?;
@@ -163,7 +197,7 @@ async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, body: &str)
 }
 
 /// Answer with the file at `path`, read piece by piece off the async workers.
-async fn file<S: AsyncWrite + Unpin>(stream: &mut S, path: PathBuf, ctype: &str) -> std::io::Result<()> {
+async fn file<S: AsyncWrite + Unpin>(stream: &mut S, routes: &Routes, path: PathBuf, ctype: &str) -> std::io::Result<()> {
     let blocking = |e: tokio::task::JoinError| std::io::Error::other(e);
     let open = move || {
         let f = std::fs::File::open(path)?;
@@ -171,9 +205,10 @@ async fn file<S: AsyncWrite + Unpin>(stream: &mut S, path: PathBuf, ctype: &str)
         if m.is_file() { Ok((f, m.len())) } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) }
     };
     let Ok((mut f, len)) = tokio::task::spawn_blocking(open).await.map_err(blocking)? else {
-        return answer(stream, "404 Not Found", "not found").await;
+        return answer(stream, routes, "404 Not Found", "not found").await;
     };
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    let policy = routes.browser_headers();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\n{policy}Connection: close\r\n\r\n");
     send(stream, head.as_bytes()).await?;
     let mut left = len;
     while left > 0 {
@@ -213,7 +248,7 @@ pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: 
         }
     };
     let Some(body_at) = within(Duration::from_secs(10), "no request head in time", read).await? else {
-        return answer(&mut stream, "431 Request Header Fields Too Large", "request head too large").await.map(|()| First::Served);
+        return answer(&mut stream, routes, "431 Request Header Fields Too Large", "request head too large").await.map(|()| First::Served);
     };
     let text = String::from_utf8_lossy(&head[..body_at]).to_string();
     let is_ws = text.lines().any(|l| {
@@ -227,7 +262,7 @@ pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: 
     let path = target.split('?').next().unwrap_or("/");
     if path.starts_with("/dsip/v1/") {
         if let Some(upstream) = &routes.node_proxy {
-            return proxy(&mut stream, upstream, &text, &head[body_at..], client).await.map(|()| First::Served);
+            return proxy(&mut stream, routes, upstream, &text, &head[body_at..], client).await.map(|()| First::Served);
         }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -241,7 +276,7 @@ pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: 
             None => ("404 Not Found", "text/plain", b"no turn".to_vec()),
         },
         _ => match routes.www.as_deref().and_then(|w| resolve(w, path)) {
-            Some((p, ct)) => return file(&mut stream, p, ct).await.map(|()| First::Served),
+            Some((p, ct)) => return file(&mut stream, routes, p, ct).await.map(|()| First::Served),
             None => ("404 Not Found", "text/plain", b"not found".to_vec()),
         },
     };
@@ -249,8 +284,9 @@ pub async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, routes: 
     // node answers (profile §10); the files are the page itself and need no CORS
     let cors = if matches!(path, "/config.json" | "/turn") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cors}Connection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cors}{}Connection: close\r\n\r\n",
+        body.len(),
+        routes.browser_headers()
     );
     send(&mut stream, hdr.as_bytes()).await?;
     send(&mut stream, &body).await?;
@@ -315,26 +351,33 @@ fn body_length(head: &str) -> Result<usize, &'static str> {
 }
 
 /// Forward one request (`text` its head, `body` what was read past it) to the hints node, if it is one the node serves,
-/// and copy the answer back.
+/// and copy the answer back, with this origin's headers for the browser added.
 ///
 /// Impl: HTTP/1.1 with `Connection: close` both ways, so neither side needs to parse past the headers: the node
 /// answers one request and closes, and the client sees the answer end with the connection. The node is sent a head made
 /// here, with the few headers that can matter to it, and exactly the body announced.
-async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, upstream: &str, text: &str, body: &[u8], client: std::net::IpAddr) -> std::io::Result<()> {
+async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    routes: &Routes,
+    upstream: &str,
+    text: &str,
+    body: &[u8],
+    client: std::net::IpAddr,
+) -> std::io::Result<()> {
     let mut line = text.lines().next().unwrap_or("").split_whitespace();
     let (method, target) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
     let Some(methods) = node_methods(target.split('?').next().unwrap_or("")) else {
-        return answer(stream, "404 Not Found", "not found").await;
+        return answer(stream, routes, "404 Not Found", "not found").await;
     };
     let Some((method, most)) = methods.iter().find(|(m, _)| *m == method) else {
-        return answer(stream, "405 Method Not Allowed", "method not allowed").await;
+        return answer(stream, routes, "405 Method Not Allowed", "method not allowed").await;
     };
     let length = match body_length(text) {
         Ok(n) => n,
-        Err(status) => return answer(stream, status, "the length of the body is not clear").await,
+        Err(status) => return answer(stream, routes, status, "the length of the body is not clear").await,
     };
     if length > *most {
-        return answer(stream, "413 Content Too Large", &format!("a body here has at most {most} bytes")).await;
+        return answer(stream, routes, "413 Content Too Large", &format!("a body here has at most {most} bytes")).await;
     }
     let mut body = body[..body.len().min(length)].to_vec();
     let have = body.len();
@@ -355,25 +398,39 @@ async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, upstream: &str
     request.extend_from_slice(&body);
     let mut up = match within(NODE_CONNECT, "no connection in time", tokio::net::TcpStream::connect(upstream)).await {
         Ok(s) => s,
-        Err(e) => return answer(stream, "502 Bad Gateway", &format!("hints node unreachable: {e}")).await,
+        Err(e) => return answer(stream, routes, "502 Bad Gateway", &format!("hints node unreachable: {e}")).await,
     };
     let mut buf = vec![0u8; 16_384];
-    let mut answered = false;
-    let first = async {
+    // the answer's first line, and what was read with it: this origin's headers go in after it
+    let mut first = Vec::new();
+    let line = async {
         within(NODE_ANSWER, "the hints node takes nothing", up.write_all(&request)).await?;
-        within(NODE_ANSWER, "the hints node does not answer", up.read(&mut buf)).await
+        loop {
+            let n = within(NODE_ANSWER, "the hints node does not answer", up.read(&mut buf)).await?;
+            first.extend_from_slice(&buf[..n]);
+            if let Some(at) = first.windows(2).position(|w| w == b"\r\n") {
+                return Ok(Some(at + 2));
+            }
+            if n == 0 || first.len() > HEAD_MAX {
+                return Ok(None);
+            }
+        }
     };
-    let mut n = match first.await {
-        Ok(n) => n,
-        Err(e) => return answer(stream, "504 Gateway Timeout", &e.to_string()).await,
+    let line: std::io::Result<Option<usize>> = line.await;
+    let at = match line {
+        Ok(Some(at)) => at,
+        Ok(None) => return answer(stream, routes, "502 Bad Gateway", "the hints node closed without an answer").await,
+        Err(e) => return answer(stream, routes, "504 Gateway Timeout", &e.to_string()).await,
     };
-    while n > 0 {
-        answered = true;
+    send(stream, &first[..at]).await?;
+    send(stream, routes.browser_headers().as_bytes()).await?;
+    send(stream, &first[at..]).await?;
+    loop {
+        let n = within(NODE_ANSWER, "the hints node stopped answering", up.read(&mut buf)).await?;
+        if n == 0 {
+            break;
+        }
         send(stream, &buf[..n]).await?;
-        n = within(NODE_ANSWER, "the hints node stopped answering", up.read(&mut buf)).await?;
-    }
-    if !answered {
-        return answer(stream, "502 Bad Gateway", "the hints node closed without an answer").await;
     }
     let _ = within(PIECE_WITHIN, "", stream.shutdown()).await;
     Ok(())
@@ -536,6 +593,54 @@ mod tests {
         assert!(ask(&routes, b"GET /dsip/v1/node HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 504 "));
         let routes = Routes { node_proxy: Some("127.0.0.1:1".into()), ..Routes::default() };
         assert!(ask(&routes, b"GET /dsip/v1/node HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 502 "));
+    }
+
+    /// The headers of an answer, by lower-case name.
+    fn headers(answer: &str) -> std::collections::HashMap<String, String> {
+        let head = answer.split("\r\n\r\n").next().unwrap();
+        head.lines().skip(1).filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_ascii_lowercase(), v.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn every_answer_tells_the_browser_what_the_page_may_do() {
+        let dir = std::env::temp_dir().join(format!("dsip-relay-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "page").unwrap();
+        std::fs::write(dir.join("app.js"), "script").unwrap();
+        let (mut routes, _) = node().await;
+        routes.www = Some(dir.clone());
+        routes.client_config = Some(json!({}));
+        routes.turn = Some(Turn { uris: vec!["turn:t.example:3478".into()], secret: "s".into(), ttl_s: 600 });
+        for hsts in [0, 86_400] {
+            routes.hsts_max_age_s = hsts;
+            for (path, status) in [
+                ("/", 200),
+                ("/app.js", 200),
+                ("/config.json", 200),
+                ("/turn", 200),
+                ("/none", 404),
+                ("/dsip/v1/node", 200),
+                ("/dsip/v1/none", 404),
+            ] {
+                let got = ask(&routes, format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).await;
+                assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{path}: {got}");
+                let h = headers(&got);
+                let csp: Vec<&str> = h["content-security-policy"].split("; ").collect();
+                for d in ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "object-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"] {
+                    assert!(csp.contains(&d), "{path}: {d} in {csp:?}");
+                }
+                assert!(!h["content-security-policy"].contains("'unsafe-inline'") && !h["content-security-policy"].contains("'unsafe-eval'"));
+                assert_eq!(h["x-content-type-options"], "nosniff", "{path}");
+                assert_eq!(h["referrer-policy"], "no-referrer", "{path}");
+                assert_eq!(h["cross-origin-opener-policy"], "same-origin", "{path}");
+                assert!(h["permissions-policy"].contains("camera=(self), microphone=(self), display-capture=(self)"), "{path}");
+                // off unless the operator turned it on
+                assert_eq!(h.get("strict-transport-security").map(String::as_str), (hsts > 0).then_some("max-age=86400"), "{path}");
+            }
+        }
+        let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(20_000));
+        assert!(headers(&ask(&routes, long.as_bytes()).await).contains_key("content-security-policy"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

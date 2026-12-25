@@ -13,9 +13,8 @@ try {
   {
     const { ctx, page } = await openPage(browser, 'Undecided');
     const stored = await page.evaluate(() => new Promise((res) => {
-      const r = indexedDB.open('dsip', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('kv');
-      r.onsuccess = () => { const g = r.result.transaction('kv').objectStore('kv').get('identity'); g.onsuccess = () => res(g.result ?? null); g.onerror = () => res('error'); };
+      const r = indexedDB.open('dsip');
+      r.onsuccess = () => { const g = r.result.transaction('sealed').objectStore('sealed').get('identity'); g.onsuccess = () => res(g.result ?? null); g.onerror = () => res('error'); };
       r.onerror = () => res('error');
     }));
     check('welcome: no identity is made or stored before the person chooses', stored === null, JSON.stringify(stored)?.slice(0, 80));
@@ -126,7 +125,7 @@ try {
   // export and import: a third browser imports Alice's identity file and is Alice
   const file = await alice.page.evaluate(() => window.dsip.exportIdentity('correct horse battery'));
   check('export is an encrypted identity file naming the identity', JSON.parse(file)['dsip-identity'] === 1 && JSON.parse(file).identity === alice.did && !file.includes('seed_hex'));
-  const ctxC = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctxC = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: true });
   const pageC = await ctxC.newPage();
   pageC.on('dialog', (d) => d.accept('correct horse battery'));
   await pageC.goto(URL);
