@@ -11,5 +11,6 @@ key = "/tls/privkey.pem"
 www = "/www"                            # ./www: the dsip-web tarball, unpacked
 client_config = "/etc/dsip-relay/client.json"   # ./client.json, written by ./init
 node_proxy = "127.0.0.1:8080"
+# hsts_max_age = 86400                           # Strict-Transport-Security, for the whole name on every port (docs/one-host.md)
 turn_secret_file = "/etc/dsip-relay/turn.secret"
 log = "stderr"

@@ -8,7 +8,7 @@
 #             [--serve-any <n>] [--owner <did>]... [--release-idle]
 #             [--coturn --public-ip <ip>] | [--turn-uri <uri>... --turn-secret-file <file>]
 #             [--port 443] [--mailbox-port 9443] [--host <name>]... [--client-node <https url>]...
-#             [--resolver-file <did document>]... [--peers-ca <pem>]
+#             [--resolver-file <did document>]... [--peers-ca <pem>] [--hsts-max-age <seconds>]
 #
 # It writes:
 #   /etc/dsip-relay/relay.toml       the relay on --port, with the certificate, the client (--www), /config.json, the
@@ -26,7 +26,7 @@
 set -euo pipefail
 usage() { sed -n '7,12p' "$0" >&2; exit 2; }
 NAME=; CERT_DIR=; WWW=; SERVE_ANY=; RELEASE_IDLE=false; COTURN=; PUBLIC_IP=; TURN_SECRET_FILE=; PORT=443; MPORT=9443
-OWNERS=(); TURN_URIS=(); HOSTS=(); CLIENT_NODES=(); DOCS=(); PEERS_CA=
+OWNERS=(); TURN_URIS=(); HOSTS=(); CLIENT_NODES=(); DOCS=(); PEERS_CA=; HSTS=
 while [ $# -gt 0 ]; do
   case $1 in
     --name) NAME=$2; shift ;;
@@ -45,6 +45,7 @@ while [ $# -gt 0 ]; do
     --client-node) CLIENT_NODES+=("$2"); shift ;;
     --resolver-file) DOCS+=("$2"); shift ;;
     --peers-ca) PEERS_CA=$2; shift ;;
+    --hsts-max-age) HSTS=$2; shift ;;
     -h|--help) usage ;;
     *) echo "configure: unknown option $1" >&2; usage ;;
   esac
@@ -56,6 +57,7 @@ die() { echo "configure: $*" >&2; exit 1; }
 for p in dsip-relay dsip-mailbox dsip-node; do dpkg -s "$p" >/dev/null 2>&1 || die "package $p is not installed"; done
 for f in fullchain.pem privkey.pem; do [ -r "$CERT_DIR/$f" ] || die "no $CERT_DIR/$f"; done
 [ -f "$WWW/index.html" ] || die "no $WWW/index.html: unpack the dsip-web tarball there"
+[[ "$HSTS" =~ ^[0-9]*$ ]] || die "--hsts-max-age is a number of seconds"
 [ -n "$SERVE_ANY" ] || [ ${#OWNERS[@]} -gt 0 ] || die "give --owner <did> and/or --serve-any <n>: whom the mailbox serves"
 if [ -n "$COTURN" ]; then
   command -v turnserver >/dev/null || die "--coturn needs coturn installed (apt install coturn)"
@@ -214,6 +216,7 @@ put /etc/dsip-relay/relay.toml dsip-relay < <(
   echo "www = \"$WWW\""
   echo 'client_config = "/etc/dsip-relay/client.json"'
   echo "node_proxy = \"127.0.0.1:$NODE_PORT\""
+  if [ -n "$HSTS" ]; then echo "hsts_max_age = $HSTS"; fi
   if [ ${#TURN_URIS[@]} -gt 0 ]; then
     echo "turn_uri = $(toml_list "${TURN_URIS[@]}")"
     echo 'turn_secret_file = "/var/lib/dsip-relay/turn.secret"   # a copy of '"$TURN_SECRET_FILE"', made by configure'

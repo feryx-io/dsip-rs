@@ -63,6 +63,10 @@ if [ -n "$WEB" ]; then
   [ -f web/pkg/dsip_wasm_bg.wasm ] || web/build.sh
   rm -rf web/dist; mkdir -p "web/dist/dsip-web-$VERSION"
   cp -r web/index.html web/style.css web/app.js web/host "web/dist/dsip-web-$VERSION/"
+  # the tests' hold on the page (web/test/hook.js) is appended to a copy of app.js by the tests, and is never in a release
+  if grep -rnE 'window\)?\.dsip\b' "web/dist/dsip-web-$VERSION/" --include=*.js --include=*.html >&2; then
+    echo "the page to release has the tests' hook in it" >&2; exit 1
+  fi
   mkdir -p "web/dist/dsip-web-$VERSION/pkg"
   cp web/pkg/*.js web/pkg/*.wasm "web/dist/dsip-web-$VERSION/pkg/"
   tar -czf "web/dist/dsip-web-$VERSION.tar.gz" -C web/dist "dsip-web-$VERSION"

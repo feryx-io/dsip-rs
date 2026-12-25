@@ -13,7 +13,8 @@ local setup.
 **Stage 2:** first contact (§19.4). With "require first contact" on, a stranger's call is refused without ringing and
 the caller is told to introduce themselves; introductions carry a purpose and land under Requests (never a ring, with
 the introducer's basis), where they are granted or ignored; a contact's row shows the grant state; a contact link
-(Settings) carries a single-use token that grants the introduction at once; screening (§14.4) answers without sending
+(Settings) carries a single-use token that grants the introduction at once, and the page it opens asks first, showing the
+whole DID and the name only as the link's suggestion: nothing is sent or stored until the person agrees; screening (§14.4) answers without sending
 anything and can be escalated to a real answer; the relay's introduction rate limit is shown as what it is.
 
 **Stage 3:** two devices. Importing the identity file on another browser enrols it: a fresh device key is made there
@@ -140,6 +141,14 @@ and WebCrypto, and refuses wasm from `file://`.
 The app is static files: any origin can serve it, and Settings → Network points it at any relay. Only the relay must
 be reachable by both ends. Hosting is the runbook below.
 
+**What the page may do.** The relay sends the page a `Content-Security-Policy` (`BROWSER_POLICY` in
+`crates/dsip-relay/src/www.rs`): it runs its own script files and its own wasm, nothing inline and nothing from elsewhere,
+has no frames, workers or plugins, and is shown in nobody's frame. Connections go anywhere over `https:` and `wss:`,
+because relays, mailboxes, hints nodes, blobs and `did:web` documents are wherever their owners put them; TURN is not
+governed by it. A change to the page keeps to it: no `style` or `on…` attributes, no script in `index.html`.
+`test/headers.mjs` runs a call and a conversation under it. An origin other than the relay that serves these files should
+send the same headers.
+
 ## Runbook: hosting it (stage 5)
 
 What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator would set it up. Everything below is
@@ -209,7 +218,8 @@ app.js                  the screens' logic and the one current call; drives the 
 host/engine.js          the wasm Endpoint behind callbacks (send, received, emission, rejected, call, mediaRequest, resolve)
 host/relay.js           the WebSocket: hello first, the relay's hello verified by the engine, reconnect
 host/media.js           RTCPeerConnection per call: offers, answers, remote candidates, hold/resume (C§4)
-host/store.js           IndexedDB (localStorage fallback) for identity, contacts, engine state, settings
+host/store.js           what the browser keeps (identity, contacts, engine state, messages, settings): IndexedDB, encrypted
+host/outbound.js        requests to an address somebody else named, bounded: did:web documents, attachments, trees, hints, /turn
 host/identity-file.js   the identity export: PBKDF2 + AES-GCM under a passphrase, version 1
 ../crates/dsip-wasm/src/messaging.rs   the messaging device (stage 6): OpenMLS + the profile's client rules, driven by app.js
 test/engine.mjs         Node: two wasm endpoints run a call + first contact in memory (no browser)
@@ -279,6 +289,13 @@ test/presence-sealed.mjs
                         "Change grant" gives Dave the new key; Bob's second device adopts the epoch from its own watch
 test/relay-replaced.mjs one device in two tabs (§13.2, spec-gap 158): the second tab's hello replaces the first's connection;
                         the relay says transport.replaced and the first tab says so and does not reconnect; both bind once
+test/headers.mjs        what the relay's answers tell the browser, and the page under it: first contact, a video call, text
+                        and a voice message, with nothing refused
+test/storage.mjs        what the browser keeps, looked at from outside: nothing in clear, a store in clear from before moved whole,
+                        a reload, a write that fails, a record that does not decrypt, a window that cannot keep a key
+test/hook.js            the suites' `window.dsip`; test/page.sh makes the page that has it
+test/outbound.mjs       Node: host/outbound.js by itself, the hosts it refuses in every spelling and a server that answers badly
+test/fetching.mjs       an attachment at a host nobody here uses waits for a click; bodies and redirects given up; did:web documents
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named
@@ -304,12 +321,15 @@ engine's `Emission`, the session and contacts snapshots, a frame's verdict — a
 (`crates/dsip-wasm/src/types.rs`), so `npm run types` also checks those declarations against every such value the
 vectors expect.
 
-The headless tests drive the DOM like a person. `call.mjs`: two identities are made, one adds the other as a contact
+The headless tests drive the DOM like a person, and read state through `window.dsip` (`test/hook.js`). That is not in the
+page: `test/page.sh` appends it to a copy of `app.js`, which relay A of `run.sh` serves, while relay B serves the client as
+`packaging/build.sh dsip-web` releases it, for `headers.mjs`. `call.mjs`: two identities are made, one adds the other as a contact
 and calls, the incoming screen shows the caller's basis and that the identity is unknown, the call is answered, both
 sides are ACTIVE on one session and receive RTP, no frame is refused by the relay, hangup ends both, a second call is
 declined, a video call carries video both ways, the identity is exported and imported into a third browser, and a
 reload keeps identity and contacts. `first-contact.mjs`: a stranger's call is refused until introduced, the request
-shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link grants at once, an
+shows the purpose and basis, a grant lets the call ring, screening then escalation, a contact link asks before anything is sent or stored
+and then grants at once, an
 ignored introduction is reported, and a request survives a reload. `devices.mjs`: a second browser enrols from the
 identity file as a new device of the same identity, a call rings both devices and whichever answers wins while the
 other ends without a missed call (both ways round), the first device adds the second by DID and revokes it, the
@@ -415,13 +435,76 @@ again in clear.
 
 ## Identity
 
-The identity key is made in the browser at first run and lives in its storage. Export (Settings) writes an
+The identity key is made in the browser at first run and lives in its storage, encrypted (below). Export (Settings) writes an
 `.dsip-identity` file: JSON with the identity seed encrypted under a passphrase (PBKDF2-SHA-256, 600,000
 iterations, AES-256-GCM), with the exporter's device list and the revocations it issued. Importing it on another
 browser enrols that browser as a device of the identity: a device key of its own, delegated by the identity key
 locally (§7.4). Importing it on the same browser replaces its device key the same way. Without the file, a lost
 browser profile is a lost identity; the client says so at first run. A lost device is revoked from another one
 (Settings): the revocation reaches the relay, not the world, which is what a `did:key` identity can do.
+
+## What the page fetches from addresses others name
+
+A frame can name a `did:web`, a message an attachment, a hint a relay. The page asks such an address through
+`host/outbound.js` only: `https`, no redirect followed, no cookie and no referrer sent, one time limit for the connection
+and the body, and the body read in pieces up to a bound and given up when it passes it.
+
+| what | at most | within |
+|---|---|---|
+| a DID document | 256 KiB | 5 s |
+| an answer of a hints node, `/turn` | 1 MiB | 15 s |
+| an attachment, a ratchet tree | the size its message declares, never over 32 MiB | 120 s |
+
+- **`did:web` documents.** A document is fetched when a frame that is addressed here and signed as it says needs one: of
+  anybody for an introduction, and with "require first contact" on, for a call only of somebody already admitted. Without
+  the document the frame is refused, so nothing is accepted for its being missing. For contacts four are fetched at once
+  and 60 a minute, for others two and 20, one at a time from any host; a DID that failed, and a host that could not be
+  reached, are left alone for a minute.
+- **Hosts.** IP addresses, `localhost`, names without a dot and names under `.local`, `.internal` and `.home.arpa` are not
+  asked for a document, nor for a tree unless it is a mailbox in use. **A page cannot see what a name resolves to**: a
+  public-looking name that points into your network is asked like any other. A page that is itself served from a loopback
+  host (a demo, the tests) asks loopback hosts.
+- **Attachments.** By themselves they are fetched only from the mailboxes in use, yours and the conversation's hub, and
+  only in a conversation with a contact, somebody you granted contact, or something you wrote in it. Your mailbox takes a
+  copy of what others send (M§8.4 rule 6), so that is the ordinary case. One that lies elsewhere is shown with its host
+  and size and a button: loading it tells that host your address, and when you read the message.
+
+## What the browser keeps
+
+Everything the client stores is in IndexedDB (database `dsip`), encrypted: the identity with its keys, the Messenger's
+state (groups, KeyPackages, archive keys, history), contacts, grants, contact links, settings. Each record is AES-256-GCM
+under one key that WebCrypto makes at first use and does not export, with a fresh IV at every write and the record's name
+as associated data (`host/store.js`). A state is stored before anything made from it is sent, and writes land in the order
+they were made; when a write fails the page says so, and what depends on it is not sent.
+
+**What this protects, and what not.** The records as they lie on the disk, in a backup of them, or read by something that
+gets at the database but not at the key, say only their names and sizes. It is not protection from:
+
+- *script running on this origin.* It cannot take the key out, but it can use it, as the page does, and read everything.
+- *a copy of the whole browser profile.* The key is in the profile too: "not extractable" is a rule the browser keeps
+  toward script, and depending on the browser the key's bytes can be read from its files. Disk encryption and the
+  operating system's account are what protect a profile.
+- *someone at the unlocked browser.* The client asks for no passphrase.
+- *what was there before.* The clear records of an earlier client are deleted, but a browser's database may keep deleted
+  bytes in its files until it compacts them, and backups keep what they have.
+
+**A browser that ran an earlier client** has its records in clear. They are read once, written encrypted in one
+transaction that also removes the clear ones, and copies in localStorage go after that; a page closed at any moment loses
+nothing, and the next one goes on. A tab with the earlier client still open holds this up: the page asks to close it.
+
+**Going back to an earlier client.** It cannot open the database (its version is higher) and starts at the welcome screen
+as if new. Do not make an identity there: the one this browser has is still stored, and is there again with this client.
+What the earlier client wrote meanwhile (in clear, in localStorage) is then set aside encrypted, as
+`set-aside.<time>.<name>`, not used and not lost. To use an identity in an earlier client, export it first.
+
+**A record that does not decrypt** is left as it is. The page says which one, and makes no identity in its place; when it
+is the Messenger's, the rest works and messages are off. The way out is to clear the site's data and enrol the browser
+again from the identity file or as a device.
+
+**A window that cannot keep a key** (no IndexedDB, or one that does not take a CryptoKey: some private windows) stores
+nothing: the page says so once, and the identity, contacts and messages last until it is closed or loaded again. Settings
+that need a reload are not taken there. Records in clear that an earlier client left are used and stay as they are, except
+the Messenger's state, which is removed once this page has moved past it: starting from it again would repeat keys.
 
 ## Numbers and did:web
 

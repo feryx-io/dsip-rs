@@ -5,7 +5,7 @@
 // reads the archive records the first one wrote as history (M§12.2), with both sides and the right seqs, then takes
 // part live both ways, and a reload keeps it all (spec-gap 44). The second device's private read reaches the first
 // through the personal group and is applied to the conversation it names (M§10.5, spec-gap 52).
-import { launch, person, enrolled, ready, until, addContact, rowButton, checker, dump, logOf, sleep, submit, holdItems } from './lib.mjs';
+import { launch, person, enrolled, ready, until, addContact, rowButton, checker, dump, logOf, sleep, submit, holdItems, saved } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
 const check = checker();
@@ -109,7 +109,7 @@ try {
   const before = await texts(alice2, a2Conv.group);
   // what the page last sent is in storage first: a held read (M§10.3) can go out at any moment, and a page reloaded
   // between that send and its save comes back a message behind, to send its next one under a key already used
-  await alice2.page.evaluate(() => window.dsip.saved());
+  await saved(alice2.page);
   await alice2.page.reload();
   await ready(alice2.page);
   await mailboxBound(alice2, MAILBOX_A_DID);

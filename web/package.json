@@ -10,7 +10,7 @@
     "test:engine": "node test/engine.mjs",
     "test:call": "node test/call.mjs",
     "test:first-contact": "node test/first-contact.mjs",
-    "types": "node test/types/vectors.mjs && tsc -p . && tsc -p tsconfig.app.json"
+    "types": "node test/types/vectors.mjs && tsc -p . && cat app.js test/hook.js > app.hook.gen.js && (tsc -p tsconfig.app.json; s=$?; rm -f app.hook.gen.js; exit $s)"
   },
   "devDependencies": {
     "playwright": "1.47.2",

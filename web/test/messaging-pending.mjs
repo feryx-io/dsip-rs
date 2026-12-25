@@ -26,7 +26,7 @@ const dropper = () => {
   };
 };
 async function droppingPerson(name) {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, bypassCSP: true });
   await ctx.addInitScript(dropper);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`  [${name}] page error: ${e.message}`));
