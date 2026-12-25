@@ -220,17 +220,17 @@ pub(crate) struct Got {
     pub busy: bool,
 }
 
-/// Ask `sources` in turn for the blob of `object`, and open the first that is the content's into `dir`.
+/// Ask `sources` in turn for the blob of `object`, and open the first that is the content's into `dir`, as `name`.
 ///
 /// Spec: M§8.4 rule 7: whichever source, the size and SHA-256 must match before it is decrypted.
-pub(crate) async fn attachment(fetcher: Fetcher, sources: Vec<Source>, object: Value, dir: PathBuf) -> Got {
+pub(crate) async fn attachment(fetcher: Fetcher, sources: Vec<Source>, object: Value, dir: PathBuf, name: String) -> Got {
     let size = object["blob"]["size"].as_u64().unwrap_or(0);
     let mut got = Got::default();
     for Source { uri, home, guessed } in &sources {
         let why = match fetcher.get(uri, *home, size).await {
             Ok(stored) => match blob::open(&object, &stored) {
                 Ok(plain) => {
-                    let path = dir.join(blob::file_name(&object));
+                    let path = dir.join(name);
                     let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &plain));
                     got.opened = Some(written.map(|()| (path, dsip_mls::digest(&plain), uri.clone())).map_err(|e| e.to_string()));
                     return got;
