@@ -80,6 +80,8 @@ struct World {
     renewed: Vec<(String, String)>,
     /// The next application deposit is refused for good.
     refuse: bool,
+    /// The last GroupInfo of the personal group its mailbox holds, as an item.
+    group_info: Value,
 }
 
 impl World {
@@ -87,7 +89,7 @@ impl World {
     /// issued at `NOW` for 30 days.
     fn new(devices: &[(&'static str, bool)]) -> World {
         let mut w = World { key: key("mailbox"), now: NOW, seqs: BTreeMap::new(), epochs: BTreeMap::new(), cursor: 0, devs: vec![], away: BTreeSet::new(), waiting: vec![],
-                            personal: String::new(), renewed: vec![], refuse: false };
+                            personal: String::new(), renewed: vec![], refuse: false, group_info: Value::Null };
         for (name, holds_key) in devices {
             let given = delegation(&key(name), CAPS, NOW, DELEGATION_MAX_LIFETIME_S);
             let m = w.open(name, *holds_key, &given, None);
@@ -130,6 +132,20 @@ impl World {
         let saved = self.devs[i].m.save();
         self.devs[i].m = self.open(self.devs[i].name, self.devs[i].holds_key, &given, Some(saved));
         self.devs[i].given = given;
+    }
+
+    /// Device `i` lost its state: it starts with what its host kept, joins the personal group again by external commit
+    /// (M§6.8), and is then given what waited for it.
+    fn lost_and_back(&mut self, i: usize) {
+        self.devs[i].m = self.open(self.devs[i].name, self.devs[i].holds_key, &self.devs[i].given, None);
+        self.devs[i].told.clear();
+        self.away.remove(&i);
+        self.items(i, None, vec![self.group_info.clone()]);
+        let at = self.at(i);
+        let out = self.devs[i].m.external_join(&self.personal, at).unwrap();
+        self.run(i, out);
+        assert_eq!(self.told(i, "joined").len(), 1, "{:?}", self.devs[i].told);
+        self.back(i);
     }
 
     fn at(&self, i: usize) -> f64 {
@@ -211,6 +227,9 @@ impl World {
             };
             if p["type"] == "deposit" && class == "group-info" {
                 item("group-info", &p["mls"], None);
+                if group == self.personal {
+                    self.group_info = items[0].clone();
+                }
             } else if p["type"] == "deposit" && matches!(class, "handshake" | "application") {
                 let seq = self.seqs.entry(group.clone()).or_default();
                 *seq += 1;
@@ -449,13 +468,68 @@ fn what_a_sibling_sent_counts_only_when_the_device_would_take_it() {
     for (what, seen, sends) in [("one it takes", good, 0), ("one with a capability less", less, 1), ("one it could take only once its own has ended", too_late, 1)] {
         let mut w = World::new(&[("phone", true), ("laptop", false)]);
         let mut saved: Value = serde_json::from_str(&w.devs[0].m.save()).unwrap();
-        saved["state"]["renewals"]["sent"] = json!({laptop.did(): [seen]});
+        saved["state"]["renewals"]["sent"] = json!({laptop.did(): [{"delegation": seen, "epoch": 9}]});
         w.now = half;
         w.devs[0].m = w.open("phone", true, &w.devs[0].given, Some(saved.to_string()));
         w.caught_up(0);
         w.tick(half);
         assert_eq!(w.sent_for(1), sends, "{what}");
     }
+}
+
+#[test]
+fn one_sent_before_the_device_joined_again_does_not_count() {
+    for restarted in [false, true] {
+        let mut w = World::new(&[("phone", true), ("desk", true), ("tablet", false)]);
+        w.away.insert(2);
+        let half = NOW + 15 * DAY;
+        w.tick(half);
+        assert_eq!(w.sent_for(2), 1);
+        if restarted {
+            for i in [0, 1] {
+                let held = w.devs[i].m.delegation().clone();
+                w.restart(i, held);
+                w.caught_up(i);
+            }
+        }
+        // both that hold the key know of the first one, which the tablet cannot read now. Each sends another as soon
+        // as it sees the tablet join, neither having seen the other's; the tablet takes the first
+        w.now = half + DAY;
+        w.lost_and_back(2);
+        assert_eq!(w.sent_for(2), 3, "{:?}", w.renewed);
+        let said = w.told(2, "delegation_renewed");
+        assert_eq!(said.len(), 1, "{:?}", w.devs[2].told);
+        assert!(said[0]["issued_at"].as_i64().unwrap() > half + 61, "the second one: {said:?}");
+        for days in 3..14 {
+            w.tick(half + days * DAY);
+        }
+        assert_eq!(w.sent_for(2), 3, "and no more: {:?}", w.renewed);
+        assert!(w.leaf_authenticates(2));
+    }
+}
+
+#[test]
+fn one_sent_before_the_device_that_asks_joined_again_does_not_count() {
+    let mut w = World::new(&[("phone", true), ("desk", true), ("tablet", false)]);
+    w.away.insert(2);
+    let half = NOW + 15 * DAY;
+    w.tick(half);
+    assert_eq!(w.sent_for(2), 1);
+    // the phone removes the desk and adds it back; the desk keeps its state
+    let (desk, personal) = (w.devs[1].did.clone(), w.personal.clone());
+    w.now = half + DAY;
+    let out = w.devs[0].m.remove_device(&desk, w.now as f64).unwrap();
+    w.run(0, out);
+    assert_eq!(w.told(1, "removed").len(), 1);
+    w.add(&personal, 1);
+    w.caught_up(1);
+    w.away.insert(0);
+    w.tick(half + 2 * DAY);
+    assert_eq!(w.sent_for(2), 2, "the desk does not know whether the tablet joined again meanwhile: {:?}", w.renewed);
+    for days in 3..14 {
+        w.tick(half + days * DAY);
+    }
+    assert_eq!(w.sent_for(2), 2, "one more, and no other: {:?}", w.renewed);
 }
 
 #[test]

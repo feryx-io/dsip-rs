@@ -456,6 +456,16 @@ pub fn leaf_delegations(group: &MlsGroup) -> Vec<(LeafNodeIndex, dsip_core::enve
     group.members().filter_map(|m| Some((m.index, leaf_delegation(group.public_group().leaf(m.index)?)?))).collect()
 }
 
+/// The devices this device's own commit, not merged yet, adds to `group`, by their credentials; none when it made none.
+///
+/// Spec: M§12.3 "Once" (2.0, spec-gap 256) — a device reads nothing sent before the epoch its Add begins.
+pub fn pending_adds(group: &MlsGroup) -> Vec<String> {
+    group.pending_commit().into_iter().flat_map(|staged| staged.add_proposals())
+        .filter_map(|a| BasicCredential::try_from(a.add_proposal().key_package().leaf_node().credential().clone()).ok())
+        .map(|c| String::from_utf8_lossy(c.identity()).into_owned())
+        .collect()
+}
+
 /// How the delegation of the leaf at `index` stands, `valid`, `lapsed` or `invalid`; `invalid` when there is no leaf.
 ///
 /// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228), the pinned `leaf-delegation`.

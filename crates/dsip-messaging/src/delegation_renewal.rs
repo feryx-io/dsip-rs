@@ -31,12 +31,15 @@ pub struct Sent {
     /// The device it is for refuses it, for another reason than its time ([`NOT_YET`]).
     #[serde(default)]
     pub refused: bool,
+    /// The epoch of the personal group it was sent in, when that is known.
+    #[serde(default)]
+    pub epoch: Option<u64>,
 }
 
 impl Sent {
     /// The times of `delegation`, unverified; `None` when they cannot be read.
     pub fn of(delegation: &Envelope) -> Option<Sent> {
-        times(delegation).map(|(issued_at, expires_at)| Sent { issued_at, expires_at, refused: false })
+        times(delegation).map(|(issued_at, expires_at)| Sent { issued_at, expires_at, refused: false, epoch: None })
     }
 }
 
@@ -48,20 +51,23 @@ pub fn is_due(leaf: Sent, now: i64) -> bool {
 }
 
 /// Whether a renewal newer than the leaf's delegation has been sent, has not run out, and is one its device takes while
-/// that delegation lasts: one issued at or after its end, by a clock far ahead, comes too late.
+/// that delegation lasts: one issued at or after its end, by a clock far ahead, comes too late, and one sent in an epoch
+/// before `joined`, the first the device can read, never comes.
 ///
 /// Spec: M§12.3 "Once" (2.0, spec-gap 256).
-fn one_waits(leaf: Sent, sent: &[Sent], now: i64) -> bool {
-    sent.iter().any(|s| !s.refused && s.issued_at > leaf.issued_at && s.issued_at < leaf.expires_at && now < s.expires_at)
+fn one_waits(leaf: Sent, joined: Option<u64>, sent: &[Sent], now: i64) -> bool {
+    let unread = |s: &Sent| s.epoch.zip(joined).is_some_and(|(epoch, joined)| epoch < joined);
+    sent.iter().any(|s| !s.refused && !unread(s) && s.issued_at > leaf.issued_at && s.issued_at < leaf.expires_at && now < s.expires_at)
 }
 
 /// Whether a device that holds the controller key sends a renewal for the device of a leaf whose delegation stands as
-/// `delegation` says (`valid`, `lapsed` or `invalid`, the pinned `leaf-delegation`'s answer).
+/// `delegation` says (`valid`, `lapsed` or `invalid`, the pinned `leaf-delegation`'s answer). `joined` is the epoch that
+/// began when that device, or the one that asks, last joined the group, the later of the two; `None` when neither is known.
 ///
 /// Spec: M§12.3 "When", "Once" (2.0, spec-gap 256) — the pinned `delegation-renewal-send`: none for a leaf that is
 /// lapsed, revoked or invalid.
-pub fn may_send(delegation: &str, leaf: Sent, sent: &[Sent], now: i64) -> bool {
-    delegation == "valid" && is_due(leaf, now) && !one_waits(leaf, sent, now)
+pub fn may_send(delegation: &str, leaf: Sent, joined: Option<u64>, sent: &[Sent], now: i64) -> bool {
+    delegation == "valid" && is_due(leaf, now) && !one_waits(leaf, joined, sent, now)
 }
 
 /// Whether `offered` may take the place of `held`, going by their payloads alone: the same `mls_key`, at least the
@@ -159,7 +165,7 @@ pub(crate) fn run_check(name: &str, v: &Value) -> Option<Value> {
             let sent: Vec<Sent> = serde_json::from_value(inp.get("sent").cloned().unwrap_or(json!([]))).unwrap_or_default();
             let leaf: Option<Sent> = serde_json::from_value(inp["leaf"].clone()).ok();
             let now = v["context"]["now"].as_i64().unwrap_or(0);
-            let send = leaf.is_some_and(|l| may_send(inp["leaf"]["delegation"].as_str().unwrap_or(""), l, &sent, now));
+            let send = leaf.is_some_and(|l| may_send(inp["leaf"]["delegation"].as_str().unwrap_or(""), l, inp["leaf"]["joined"].as_u64(), &sent, now));
             Some(json!({"verdict": "accept", "send": send}))
         }
         _ => None,

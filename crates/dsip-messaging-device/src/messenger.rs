@@ -1293,6 +1293,7 @@ impl<S: Store> Messenger<S> {
         self.handover.entry(gid.clone()).or_default().extend(moved);
         if kind == "personal" {
             self.personal = Some(gid.clone());
+            self.renewals.joined_here();
         }
         let op = (!kps.is_empty()).then(|| Op::Add { peer: first.unwrap_or_default(), kps, grants, device: None });
         let gi_id = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
@@ -2248,6 +2249,7 @@ impl<S: Store> Messenger<S> {
         }
         let (gid, frames) = self.new_group("personal", now as i64)?;
         self.personal = Some(gid.clone());
+        self.renewals.joined_here();
         // the GroupInfo deposit is the last frame: its accepted leads to the archive key
         if let Some(id) = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])) {
             self.pending.insert(id, Pending::GroupInfo { gid: gid.clone(), then: None });
@@ -3169,6 +3171,7 @@ impl<S: Store> Messenger<S> {
                 }
                 if kind == "personal" {
                     self.personal = Some(gid.clone());
+                    self.renewals.joined_here();
                 }
                 self.history.joined(&gid, epoch);
                 if let Some(seq) = p["seq"].as_i64() {
@@ -3208,6 +3211,7 @@ impl<S: Store> Messenger<S> {
                 };
                 if let Some(c) = self.convs.get_mut(&gid) {
                     let leaves = crate::epoch_leaves(&c.group);
+                    let joining = dsip_mls::pending_adds(&c.group);
                     if let Err(e) = c.group.merge_pending_commit(self.mls.provider()) {
                         out.push(Event::error(format!("merge commit: {e:?}")));
                         return out;
@@ -3217,6 +3221,9 @@ impl<S: Store> Messenger<S> {
                         out.push(Event::error(format!("keeping the leaves of epoch {}: {e}", leaves["epoch"])));
                     }
                     let epoch = c.group.epoch().as_u64();
+                    if self.personal.as_deref() == Some(gid.as_str()) {
+                        joining.iter().for_each(|d| self.renewals.joined(d, epoch));
+                    }
                     let (added, device) = match &op { Some(Op::Add { peer, device, .. }) => (Some(peer.clone()), device.clone()), _ => (None, None) };
                     out.push(Ui::Committed { group: gid.clone(), epoch, seq: p["seq"].as_i64(), added, device,
                         personal: self.personal.as_deref() == Some(gid.as_str()), op: op.as_ref().map(Op::describe) }.into());
@@ -3672,6 +3679,7 @@ impl<S: Store> Messenger<S> {
                 });
                 if kind == "personal" {
                     self.personal = Some(group.clone());
+                    self.renewals.joined_here();
                 }
                 self.history.joined(&group, epoch);
                 // M§6.6: confirm the pending registration
@@ -3705,6 +3713,7 @@ impl<S: Store> Messenger<S> {
                 // every group, in the first epoch after this device saw a device join the personal group
                 out.extend(self.record_after_commit(&gid, known_before, now));
                 if self.personal.as_deref() == Some(gid.as_str()) && !added.is_empty() {
+                    added.iter().filter_map(|a| a.rsplit_once('#')).for_each(|(_, device)| self.renewals.joined(device, epoch));
                     out.extend(self.send_group_records(now));
                 }
                 out.push(Ui::Epoch { group: gid.clone(), epoch, by, added, removed }.into());
@@ -3807,7 +3816,8 @@ impl<S: Store> Messenger<S> {
             }
             // M§12.3 "Receiving" (2.0, spec-gap 256): taken from the personal group only
             Some("delegation-renewal") if self.personal.as_deref() == Some(gid) && sender == self.keys.identity => {
-                out.extend(self.renewal_in(&object, sender_device, now));
+                let epoch = dsip_mls::message_header(&unb64(&item["mls"])).map_or(0, |(_, epoch, _)| epoch);
+                out.extend(self.renewal_in(&object, sender_device, epoch, now));
             }
             Some("call-event") => {
                 // M§13.3: every device of the identity shows one entry per call, whichever device sent it

@@ -43,6 +43,16 @@ pub(super) struct Waiting {
     pub(super) delegation: Envelope,
 }
 
+/// A renewal sent for a sibling, by this device or another.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Made {
+    /// The delegation.
+    delegation: Envelope,
+    /// The epoch of the personal group it was sent in. Impl: the one it was first encrypted in, also when the outbox
+    /// encrypts it again later; at worst a second renewal is sent.
+    epoch: u64,
+}
+
 /// What this device knows of the renewals of its identity's delegations.
 #[derive(Default)]
 pub(super) struct Renewals {
@@ -51,7 +61,9 @@ pub(super) struct Renewals {
     controller: Option<KeyPair>,
     /// The renewals this device sent or saw a sibling send, by the device each is for, until each has run out (M§12.3
     /// "Once"). Impl: the delegations themselves, since whether one counts is judged against the leaf as it is then.
-    sent: BTreeMap<String, Vec<Envelope>>,
+    sent: BTreeMap<String, Vec<Made>>,
+    /// The epoch that began when a sibling joined the personal group, for those this device saw join (M§12.3 "Once").
+    joined: BTreeMap<String, u64>,
     /// Renewals for this device ahead of its clock (M§12.3 "Receiving").
     waiting: Vec<Waiting>,
     /// Not before this are the siblings' leaves looked at. Not saved.
@@ -64,6 +76,7 @@ impl Renewals {
         Renewals {
             controller,
             sent: serde_json::from_value(v["sent"].clone()).unwrap_or_default(),
+            joined: serde_json::from_value(v["joined"].clone()).unwrap_or_default(),
             waiting: serde_json::from_value(v["waiting"].clone()).unwrap_or_default(),
             look_at: 0,
         }
@@ -72,7 +85,7 @@ impl Renewals {
     /// What survives a restart: the "once" rule depends on what was sent, and no second renewal is sent for one that
     /// waits.
     pub(super) fn to_json(&self) -> Value {
-        json!({"sent": self.sent, "waiting": self.waiting})
+        json!({"sent": self.sent, "joined": self.joined, "waiting": self.waiting})
     }
 
     /// Whether this device can sign a delegation for its identity.
@@ -80,11 +93,27 @@ impl Renewals {
         self.controller.is_some()
     }
 
-    /// Remember that `d` was sent for `device`.
-    fn sent_for(&mut self, device: &str, d: Envelope) {
+    /// This device has a personal group it had no state of: created, or joined by a Welcome or an external commit.
+    ///
+    /// Spec: M§12.3 "Once" (2.0, spec-gap 256) — it does not know who else joined while it was away, so nothing sent
+    /// before counts.
+    pub(super) fn joined_here(&mut self) {
+        self.sent.clear();
+        self.joined.clear();
+    }
+
+    /// `device` joined the personal group, by the commit that began `epoch`: it reads nothing sent before.
+    ///
+    /// Spec: M§12.3 "Once" (2.0, spec-gap 256).
+    pub(super) fn joined(&mut self, device: &str, epoch: u64) {
+        self.joined.insert(device.to_string(), epoch);
+    }
+
+    /// Remember that `d` was sent for `device`, in `epoch`.
+    fn sent_for(&mut self, device: &str, d: Envelope, epoch: u64) {
         let sent = self.sent.entry(device.to_string()).or_default();
-        if !sent.contains(&d) {
-            sent.push(d);
+        if !sent.iter().any(|m| m.delegation == d) {
+            sent.push(Made { delegation: d, epoch });
             if sent.len() > KEPT_MAX {
                 sent.remove(0);
             }
@@ -94,7 +123,7 @@ impl Renewals {
     /// Forget the renewals that have run out.
     fn prune(&mut self, now: i64) {
         self.sent.retain(|_, sent| {
-            sent.retain(|d| Sent::of(d).is_some_and(|s| now < s.expires_at));
+            sent.retain(|m| Sent::of(&m.delegation).is_some_and(|s| now < s.expires_at));
             !sent.is_empty()
         });
     }
@@ -143,8 +172,8 @@ impl<S: Store> Messenger<S> {
     /// one, when this device holds the controller key.
     ///
     /// Spec: M§12.3 (2.0, spec-gap 256) — "When" and "Once", the pinned `delegation-renewal-send`: the leaf's delegation
-    /// valid and at least half through its lifetime, and no newer one waiting that the device would take, whether this
-    /// device sent it or another; "What": the leaf's device, capabilities and `mls_key`; "Sending": to the personal
+    /// valid and at least half through its lifetime, and no newer one waiting that the device can read and would take,
+    /// whether this device sent it or another; "What": the leaf's device, capabilities and `mls_key`; "Sending": to the personal
     /// group and nowhere else.
     /// Impl: looked at with every frame and on every tick, once a sync has caught the device up (a sibling's renewal, or
     /// the leaf that carries one, may wait at the mailbox), and once a minute while one that is due waits; not while
@@ -165,6 +194,7 @@ impl<S: Store> Messenger<S> {
         self.renewals.prune(now);
         let Some(c) = self.convs.get(&personal) else { return vec![] };
         let me = self.keys.device.did();
+        let epoch = c.group.epoch().as_u64();
         // the times first: they cost nothing, a signature does
         let due: Vec<_> = dsip_mls::leaf_delegations(&c.group)
             .into_iter()
@@ -196,8 +226,9 @@ impl<S: Store> Messenger<S> {
                     continue;
                 }
                 let sent: Vec<Sent> = self.renewals.sent.get(&device).into_iter().flatten()
-                    .filter_map(|s| renewal::sent(identity, &device, &d, s, &ctx)).collect();
-                if !renewal::may_send(dsip_mls::leaf_standing_at(&c.group, index, &ctx, kept), leaf, &sent, now) {
+                    .filter_map(|m| renewal::sent(identity, &device, &d, &m.delegation, &ctx).map(|s| Sent { epoch: Some(m.epoch), ..s })).collect();
+                let joined = self.renewals.joined.get(&device).copied();
+                if !renewal::may_send(dsip_mls::leaf_standing_at(&c.group, index, &ctx, kept), leaf, joined, &sent, now) {
                     continue;
                 }
                 let Some(next) = delegation::renewal_of(&d, &controller, &kid, now) else { continue };
@@ -214,7 +245,7 @@ impl<S: Store> Messenger<S> {
         for (device, next, times) in issued {
             // Impl: an error means a change to the group is under way: looked at again in a minute
             let Ok(frame) = self.send_object(&personal, &renewal::object(&next), now) else { continue };
-            self.renewals.sent_for(&device, next);
+            self.renewals.sent_for(&device, next, epoch);
             out.push(Event::send(frame));
             out.push(Ui::DelegationRenewalSent { group: personal.clone(), device, issued_at: times.issued_at, expires_at: times.expires_at }.into());
         }
@@ -229,22 +260,22 @@ impl<S: Store> Messenger<S> {
         let Some(d) = renewal::delegation_of(object) else { return };
         let Some((_, device)) = delegation::names(&d) else { return };
         if let Some(sent) = self.renewals.sent.get_mut(&device) {
-            sent.retain(|s| *s != d);
+            sent.retain(|m| m.delegation != d);
         }
         self.renewals.look_at = now + RETRY_S;
     }
 
     /// A `delegation-renewal` object from the personal group, its schema passed: this device's is taken, and one for a
-    /// sibling is remembered, so that none is sent beside it.
+    /// sibling is remembered with the `epoch` it was sent in, so that none is sent beside it.
     ///
     /// Spec: M§12.3 "Receiving", "Once" (2.0, spec-gap 256).
-    pub(super) fn renewal_in(&mut self, object: &Value, from: &str, now: i64) -> Vec<Event> {
+    pub(super) fn renewal_in(&mut self, object: &Value, from: &str, epoch: u64, now: i64) -> Vec<Event> {
         let Some(d) = renewal::delegation_of(object) else { return vec![] };
         match delegation::names(&d) {
             Some((_, device)) if device == self.keys.device.did() => self.take_renewal(Waiting { from: from.to_string(), delegation: d }, now),
             Some((subject, device)) => {
                 if subject == self.keys.identity {
-                    self.renewals.sent_for(&device, d);
+                    self.renewals.sent_for(&device, d, epoch);
                 }
                 vec![] // that device's
             }

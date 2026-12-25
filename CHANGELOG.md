@@ -18,7 +18,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `dsip-core`: `delegation::{renewal_of, renewal_warning_at}`.
   - `dsip-messaging-device`: with the controller key in the identity it is opened with, the engine looks at the personal
     group's leaves once it has caught up with its mailbox and on its ticks, and sends what is due (`Ui::DelegationRenewalSent`,
-    which a client shows its user). None goes to a device that is revoked or whose delegation has run out. The device a
+    which a client shows its user). None goes to a device that is revoked or whose delegation has run out. One sent before
+    the device joined the personal group again does not count, since the device cannot read it: another is sent. The device a
     renewal names takes it (`Ui::DelegationRenewed`), uploads new KeyPackages and commits an Update in every group; one
     issued ahead of its clock is kept and taken at its time (`Ui::DelegationRenewalWaiting`, `Engine::take_kept_renewals`).
     `Engine::delegation` is the delegation held. The state keeps all of it; one saved before opens.
@@ -33,7 +34,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     `Messenger::take_kept_renewals`, `warn_at` in `delegation_status`.
   - Configuration: no new keys. Order of deployment: none; a client from before ignores the object. Every device of an
     identity needs this before the services it uses refuse delegations that last longer than 30 days.
-  - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,352); the build needs its `delegation-renewal` schema.
+  - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,360); the build needs its `delegation-renewal` schema.
 - **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
   far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
   declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call
