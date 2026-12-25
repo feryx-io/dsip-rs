@@ -63,6 +63,11 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Configuration: no new keys. Order of deployment: none; a client from before ignores the object. Every device of an
     identity needs this before the services it uses refuse delegations that last longer than 30 days.
   - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,360); the build needs its `delegation-renewal` schema.
+- **An invite never replaces a call the device already has** (§12.4, DSIP spec-gap 259). One whose id is that of a session
+  held is answered `session.invalid-state`, or ignored once the session has ended, before first contact, the ringing limits
+  or glare are looked at. `dsip-session`, and with it every client.
+  - `dsip-endpoint`: `CoreEvent::MediaKeys` follows only an answer the call took. An answer from somebody who is no party
+    to it could come first, after which the right one said nothing.
 - **What a messenger downloads is bounded** (M§5.6, M§6.4, M§8.4). `dsip-messenger` fetched attachments and ratchet trees
   whatever their size, for as long as they took, followed redirects, and did so inside the host's loop.
   - An attachment is read up to the size its content declares, a tree up to its reference's, within 30 s and a second for
