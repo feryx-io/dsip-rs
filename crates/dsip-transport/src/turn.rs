@@ -63,6 +63,8 @@ pub struct TurnClient {
 impl TurnClient {
     /// Seconds the relay may take to answer: a call waits for it.
     pub const TIMEOUT_S: u64 = 3;
+    /// The longest answer read. Impl: a few servers, each with its credentials, take under 2 KB.
+    pub const MAX_ANSWER_BYTES: usize = 65_536;
 
     /// The `/turn` of the relay at `relay` (its `wss://host:port/…` URL, asked as `https://host:port/turn`), trusting
     /// `ca_pem` besides the platform's roots. `None` when `relay` is not a `wss://` URL.
@@ -78,7 +80,7 @@ impl TurnClient {
     /// The credentials endpoint at `url` itself, trusting `ca_pem` besides the platform's roots.
     pub fn new(url: &str, ca_pem: Option<&[u8]>) -> Result<TurnClient> {
         let bad = |what: &str, e: reqwest::Error| Error::Io(std::io::Error::other(format!("turn {what}: {e}")));
-        let mut b = crate::tls::https().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
+        let mut b = crate::tls::https().use_rustls_tls().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(Self::TIMEOUT_S));
         if let Some(pem) = ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(|e| bad("CA", e))? {
                 b = b.add_root_certificate(cert);
@@ -100,7 +102,8 @@ impl TurnClient {
         if !r.status().is_success() {
             return Err(fail(format!("HTTP {}", r.status().as_u16())));
         }
-        let v: Value = r.json().await.map_err(|e| fail(e.to_string()))?;
+        let body = crate::outbound::read_any(r, Self::MAX_ANSWER_BYTES).await.map_err(|e| fail(e.to_string()))?;
+        let v: Value = serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))?;
         parse(&v, now).ok_or_else(|| fail("not TURN credentials".into()))
     }
 }
@@ -150,6 +153,23 @@ mod tests {
         assert_eq!((c.servers.len(), c.expires_at), (MAX_SERVERS, 1000 + MAX_TTL_S));
         assert_eq!(c.servers[0].uri, "turn:h0:3478");
         assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_up_to_its_bound_and_a_redirect_is_not_followed() {
+        use crate::outbound::testing::{ok, Server};
+        let good = br#"{"iceServers": [{"urls": "turn:h:3478", "username": "u", "credential": "p"}], "ttl": 60}"#;
+        let s = Server::start(Duration::ZERO, move |path, _| match path {
+            "/turn" => ok(good),
+            "/long" => ok(&[good.as_slice(), &vec![b' '; TurnClient::MAX_ANSWER_BYTES]].concat()),
+            _ => b"HTTP/1.1 302 Found\r\nlocation: /turn\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+        })
+        .await;
+        let ask = |path: &str| TurnClient::new(&format!("https://localhost:{}{path}", s.port), Some(&s.ca)).unwrap();
+        assert!(ask("/turn").fetch(0).await.is_ok());
+        assert!(ask("/long").fetch(0).await.unwrap_err().to_string().contains("over 65536 bytes"));
+        assert!(ask("/moved").fetch(0).await.unwrap_err().to_string().contains("HTTP 302"));
+        assert_eq!(s.asked(), 3);
     }
 
     #[test]
