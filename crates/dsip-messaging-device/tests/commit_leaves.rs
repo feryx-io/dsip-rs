@@ -9,12 +9,14 @@
 //! M§6.2 "How a delegation stands" (2.0, spec-gap 228) — a delegation under a key its subject retired is lapsed at a
 //! device that kept the key and not its subject's at one that never held it; its leaf is removed at once after a
 //! `compromised` rotation, and otherwise 7 days after the rotation.
+//! §7.4 "Lifetime" (2.0, spec-gap 231) — a delegation that lasts longer than 30 days is none, unless the device is in
+//! transition (`Messenger::set_delegation_lifetime`).
 
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use serde_json::{json, Value};
 
-use dsip_core::delegation::delegation_payload;
+use dsip_core::delegation::{delegation_payload, DelegationLifetime};
 use dsip_core::did::{DidDocument, StaticResolver};
 use dsip_core::envelope::{sign, Context, Envelope};
 use dsip_core::keys::KeyPair;
@@ -243,8 +245,14 @@ struct World {
 }
 
 fn world(phone_lives: i64, bob_lives: i64) -> World {
+    world_under(phone_lives, bob_lives, DelegationLifetime::Required)
+}
+
+/// [`world`], with the phone applying the lifetime rule of §7.4 as `lifetime` says.
+fn world_under(phone_lives: i64, bob_lives: i64, lifetime: DelegationLifetime) -> World {
     let mut net = Net::new();
     let mut phone = net.device("alice-phone", phone_lives);
+    phone.m.set_delegation_lifetime(lifetime);
     let (bob, bob_phone) = (key("bob"), key("bob-phone"));
     let device = Device::new(bob_phone.clone(), compact(&delegation(&bob, &bob_phone, &bob, bob_lives)));
     let out = phone.m.create_direct(&bob.did(), &key_packages_of(&device), None, NOW as f64).unwrap();
@@ -753,4 +761,41 @@ fn a_revocation_of_a_sibling_goes_to_the_mailbox_and_with_every_hello() {
     let hello = Envelope::from_frame(&w.phone.m.hello_frame("wss://mbx.example/dsip", now as f64)).unwrap();
     let header: Value = serde_json::from_slice(&dsip_core::b64::decode(&hello.protected).unwrap()).unwrap();
     assert_eq!(header["revocations"], json!([serde_json::to_value(&rev).unwrap()]));
+}
+
+/// Bob's client is from before the 30-day bound: his device's delegation lasts a year. Alice's phone was updated.
+#[test]
+fn a_member_whose_delegation_lasts_a_year_is_followed_in_transition_and_not_without() {
+    for (lifetime, followed) in [(DelegationLifetime::Optional, true), (DelegationLifetime::Required, false)] {
+        // the conversation is from before the phone was updated
+        let mut w = world_under(29 * DAY, 364 * DAY, DelegationLifetime::Optional);
+        let saved = w.phone.m.save();
+        w.phone.m = Messenger::new(&identity_json("alice-phone", 29 * DAY), &w.net.did(), "wss://mbx.example/dsip", Some(saved), NOW as f64).unwrap();
+        w.phone.m.set_delegation_lifetime(lifetime);
+        assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(followed), "{lifetime}");
+
+        let says = |w: &mut World, text: &str| {
+            let mls = w.bob.text(&w.conversation, text, NOW);
+            let seq = w.net.next(&w.group);
+            let item = w.net.item("application", &w.group, &mls, Some(seq));
+            let out = w.net.deliver(&mut w.phone, item);
+            ui(&out, "message").iter().any(|m| m["text"] == text)
+        };
+        assert_eq!(says(&mut w, "from the old client"), followed, "{lifetime}");
+
+        // Bob updates too: his client renews the delegation within the bound, and commits it to the group
+        let (bob, bob_phone) = (key("bob"), key("bob-phone"));
+        let renewal = w.bob.update(leaf_with(&delegation(&bob, &bob_phone, &bob, 29 * DAY)));
+        let out = w.net.handshake(&mut w.phone, &w.group, &renewal);
+        w.bob.merge();
+        assert_eq!(ui(&out, "epoch").len(), usize::from(followed), "{lifetime}: {out:?}");
+        assert_eq!(says(&mut w, "from the new client"), followed, "{lifetime}");
+
+        if followed {
+            // from here on the phone needs the setting no more
+            w.phone.m.set_delegation_lifetime(DelegationLifetime::Required);
+            assert_eq!(w.bobs_leaf().map(|l| l.authenticated), Some(true));
+            assert!(says(&mut w, "after the transition"));
+        }
+    }
 }

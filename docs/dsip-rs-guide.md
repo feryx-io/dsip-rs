@@ -56,7 +56,10 @@ themselves), its hint's credential bundle, a hint schedule it gave a relay. A de
 identity key: it reports `AgentEvent::DelegationExpiring` (and `Ui::DelegationExpiring`) from half the lifetime on,
 and needs a new delegation from a device that holds the key (`Identity::delegate_device`, then
 `Identity::adopt_delegation` or `Agent::adopt_delegation` on the device). The services take
-`delegation_lifetime = "optional"` while clients that issued longer delegations are in use.
+`delegation_lifetime = "optional"` while clients that issued longer delegations are in use. A client needs the same for the
+people it reaches: `PhoneBuilder::delegation_lifetime`, `Messenger::set_delegation_lifetime` (at every start) and
+`HintsClient::with_delegation_lifetime`, each with `DelegationLifetime::Optional`. Without it an updated client refuses
+the messages of a member on an older one, and the commit that renews that member's delegation, for good.
 
 What a delegation made lasts as long as the delegation (§7.4). A relay's or a mailbox's binding ends at the
 `expires_at` of the delegation its `hello` presented: the service closes the connection then, as it does for a

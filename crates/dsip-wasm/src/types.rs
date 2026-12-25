@@ -253,6 +253,10 @@ pub struct EndpointConfig {
     /// left out or not one of these; `omitted` while callees or relays from before spec-gap 242 are in use.
     #[tsify(optional, type = "\"presented\" | \"omitted\"")]
     pub grant_claims: Option<String>,
+    /// Whether a peer's delegation that lasts longer than 30 days is refused (§7.4 "Lifetime", spec-gap 231): `required`,
+    /// the rule, when left out or not one of these; `optional` while clients from before the rule are in use.
+    #[tsify(optional, type = "\"required\" | \"optional\"")]
+    pub delegation_lifetime: Option<String>,
     /// T-Establish, seconds (§12.9).
     #[tsify(optional)]
     pub t_establish: Option<i64>,

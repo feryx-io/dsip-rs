@@ -7,6 +7,25 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **A client can go on calling and writing to people who have not updated theirs** (§7.4 "Lifetime", DSIP spec-gap 231). Clients
+  up to v2026.12.20 issue device delegations that last a year, which this release refuses past 30 days. The services had a
+  transition setting for that and the clients had none: an updated client refused whoever was still on an older one, and a
+  conversation the two had stayed broken after both had updated, since the commit that renews a member's delegation was
+  refused with the rest. **Set it in every client released while older ones are in use**, and take it out later:
+  - `dsip-phone`, for apps, needed: `PhoneBuilder::delegation_lifetime(DelegationLifetime::Optional)`, which holds for its
+    hints client too. `dsip-messaging-device`, for apps, needed: `Messenger::set_delegation_lifetime`, at every start before
+    anything else; `HintsClient::with_delegation_lifetime` for the messenger's hints client.
+  - Browser client, for operators, needed: `"delegation_lifetime": "optional"` in `config.json`.
+  - `dsip call` and `answer`, `dsip-msg`, `dsip-gateway`: `--delegation-lifetime optional`.
+  - `dsip-endpoint`: `CoreConfig::delegation_lifetime`. `dsip-transport`: `AgentConfig::delegation_lifetime`,
+    `Records::winner_under`. `dsip-core`: `Context::with_delegation_lifetime`. `dsip-wasm`: `delegation_lifetime` in the
+    endpoint's configuration, `Messenger.set_delegation_lifetime`, and a last argument of `hint_select`.
+  - The default is the rule, everywhere. What a client issues itself lasts 30 days at most either way. With the setting on, a
+    revocation is held for 366 days, as long as a delegation from before the rule can last.
+  - `web/test/upgrade.sh` updates two people one at a time from v2026.12.20, in both browsers; CI runs it.
+
 ### Changed
 
 - **A call to somebody whose key was not found is no longer placed unasked.** What sets a call up (the caller's name and
@@ -37,6 +56,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     without one it ends with an error, or calls in clear with `--send-clear-without-key`.
   - For operators: `dsip-gateway` answers a call to a DSIP user whose key was not found with SIP `503`. It looks keys up
     on its `--tn-node`s; `--send-clear-without-key` sends such calls in clear, off by default.
+- **Lengths for URIs, DIDs and group ids in messages** (M§5.1, DSIP spec-gap 258). A URI or a DID over 2,048 characters, a
+  URI with a character RFC 3986 does not allow, and a group id over 128 are refused as any other malformed message. What
+  clients send today is far shorter.
+  - `dsip-mailbox`: an item that fits no envelope of a hop, or was stored before these limits and breaks them, is left out
+    of a page and dropped from a member's queue, and what comes after it is delivered. It held up everything after it.
+  - `dsip-messaging`: `wire::fit_items` may return a page with fewer items, or none; new `wire::within_limits` and
+    `wire::deliverable`.
 - **A device that holds the identity's key renews the delegations of the identity's other devices** (§7.4, M§12.3, DSIP
   spec-gap 256). A delegation lasts 30 days at most, and a device added by pairing holds no controller key: it stopped then,
   unless it was enrolled again. Now a sibling that holds the key sends it the next delegation in the personal group, in the
@@ -82,6 +108,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     waited for 20 s (`peer_exchange`), also when it keeps the connection alive.
   - `dsip-transport`: the hints nodes' and the relay's `/turn` answers are read up to 1 MiB and 64 KiB, and a redirect is
     not followed there either.
+- **Received files are kept apart by who sent them.** The name of a fetched attachment has sixteen more digits after the
+  content's id, of the conversation, the sender and the file's own digest: `<id>-<digits>-<name>`. Two contents with the
+  same id and name were written to the same file. Files fetched before keep their names, and `Output::Blob` gives the path as
+  it did.
+  - `dsip-messaging-device`: `blob::file_name` takes the group and the sender too. The name is kept to 120 bytes, not
+    characters, so that long names in any script can be written.
 - **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
   far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
   declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call
@@ -144,6 +176,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
     fetched by the client, so such an identity cannot be verified in it unless its document is held (Settings). A page
     served from a loopback host still asks loopback hosts.
   - For operators: a hints node or a relay's `/turn` that answers with a redirect is not followed.
+- **Dependencies updated within their versions**: `tokio`, `quinn-proto`, `quinn-udp`, `url`, `rustix`, `curve25519-dalek` 5,
+  `hickory` 0.26, `serde`, and `chacha20` and `pin-project-lite`, whose locked releases had been withdrawn.
 - **The client's origin tells the browser what the page may do.** Everything the relay answers over HTTP now carries a
   `Content-Security-Policy` made for the browser client (its own script and WebAssembly only, nothing inline, no frames;
   connections over `https:` and `wss:` anywhere, since relays, mailboxes and `did:web` documents are), with

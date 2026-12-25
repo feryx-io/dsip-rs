@@ -5,6 +5,7 @@
 //!
 //! Spec: §7.4 "What a delegation made lasts as long as the delegation" (2.0, spec-gap 234).
 
+use dsip_core::delegation::DelegationLifetime;
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
@@ -24,6 +25,12 @@ fn core_at(seed: u8, issued_at: i64, until: i64, now: i64) -> Core {
     let payload = dsip_core::delegation::delegation_payload(&controller.did(), &device.did(), issued_at, until, &["dsip.signaling"], Some(&device.mls_public()));
     let keys = IdentityKeys { identity: controller.did(), delegation: sign(&payload, &controller, &controller.kid()), device, display_name: "peer".into() };
     Core::new(keys, CoreConfig::default(), StaticResolver::default(), now)
+}
+
+/// [`core`], applying the lifetime rule of §7.4 as `delegation_lifetime` says.
+fn core_under(seed: u8, until: i64, delegation_lifetime: DelegationLifetime) -> Core {
+    let keys = core(seed, until).keys().clone();
+    Core::new(keys, CoreConfig { delegation_lifetime, ..Default::default() }, StaticResolver::default(), NOW)
 }
 
 fn core(seed: u8, until: i64) -> Core {
@@ -166,4 +173,35 @@ fn a_revocation_presented_with_an_invite_ends_the_link_it_covers_and_is_kept() {
     restarted.load_contacts(&bob.contacts());
     restarted.inbound(&introduction(&mut lost, &restarted, NOW + 4, "C"), NOW + 4).unwrap();
     assert_eq!(introduced_by(&restarted, &ulid(NOW + 4, "C")), Some(device), "kept across a restart");
+}
+
+/// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a delegation that lasts longer than 30 days is none, unless the endpoint is in
+/// transition; a revocation then counts for as long as such a delegation could.
+#[test]
+fn a_delegation_that_lasts_a_year_links_only_in_transition() {
+    const YEAR: i64 = 365 * 86_400;
+    let mut alice = core(1, NOW + YEAR);
+    let (identity, device) = (alice.keys().identity.clone(), alice.keys().device.did());
+    let mut strict = core(2, NOW + 86_400);
+    let introduction = introduction(&mut alice, &strict, NOW, "A");
+    strict.inbound(&introduction, NOW).unwrap();
+    assert_eq!(strict.endpoint().link_until(&device), None);
+
+    let mut bob = core_under(2, NOW + 86_400, DelegationLifetime::Optional);
+    bob.inbound(&introduction, NOW).unwrap();
+    assert_eq!(introduced_by(&bob, &ulid(NOW, "A")), Some(identity.clone()));
+    // kept across a restart with the setting
+    let mut restarted = core_under(2, NOW + 86_400, DelegationLifetime::Optional);
+    restarted.load_contacts(&bob.contacts());
+    assert_eq!(restarted.endpoint().link_until(&device), Some(NOW + YEAR));
+
+    let key = controller(1);
+    let dsip = serde_json::json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
+    let revocation = sign(&dsip_core::delegation::revocation_payload(dsip, &ulid(NOW + 5, "R"), &identity, &device, NOW + 5, "lost", NOW + 5), &key, &key.kid());
+    bob.tick(NOW + 5).unwrap();
+    bob.hold_revocation(revocation);
+    let later = NOW + 40 * 86_400;
+    bob.tick(later).unwrap();
+    bob.inbound(&self::introduction(&mut alice, &bob, later, "B"), later).unwrap();
+    assert_ne!(introduced_by(&bob, &ulid(later, "B")), Some(identity), "the revocation still counts after 40 days");
 }

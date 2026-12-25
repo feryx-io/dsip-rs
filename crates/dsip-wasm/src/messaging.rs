@@ -98,6 +98,13 @@ impl Messenger {
         self.0.set_delegation(delegation).map_err(js_err)
     }
 
+    /// Whether another device's delegation that lasts longer than 30 days is refused: `required`, the rule, until this is
+    /// called with `optional`, for the time clients from before the rule are in use. The page calls it at every start,
+    /// before anything else (§7.4 "Lifetime"; 2.0, spec-gap 231).
+    pub fn set_delegation_lifetime(&mut self, #[wasm_bindgen(unchecked_param_type = "\"required\" | \"optional\"")] lifetime: &str) {
+        self.0.set_delegation_lifetime(lifetime.parse().unwrap_or_default());
+    }
+
     /// The delegation this device holds (an envelope frame): after `{ui: "delegation_renewed"}`, and at every start, the
     /// page takes it into its identity with [`crate::adopt_delegation`] when it is another than the identity's (M§12.3;
     /// 2.0, spec-gap 256).

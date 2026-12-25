@@ -282,7 +282,7 @@ pub struct Context<'a> {
     /// This receiver routes what is not addressed to it (§13.3): stage 7b does not concern it (§10.2).
     pub router: bool,
     /// How the lifetime rule of §7.4 is applied (2.0, spec-gap 231). The default refuses a delegation over the bound;
-    /// a service in transition may let it through (`dsip_core::delegation::DelegationLifetime`).
+    /// a component in transition may let it through (`dsip_core::delegation::DelegationLifetime`).
     pub delegation_lifetime: crate::delegation::LifetimePolicy,
 }
 
@@ -320,6 +320,14 @@ impl<'a> Context<'a> {
             router: false,
             delegation_lifetime: Default::default(),
         }
+    }
+
+    /// The same context with the lifetime rule of §7.4 applied as `mode` says ([`crate::delegation::DelegationLifetime`]).
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn with_delegation_lifetime(mut self, mode: crate::delegation::DelegationLifetime) -> Context<'a> {
+        self.delegation_lifetime = mode.into();
+        self
     }
 
     /// The same context for a receiver that acts only on envelopes addressed to one of `dids` (stage 7b).

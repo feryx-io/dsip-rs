@@ -49,6 +49,7 @@ pub async fn run(identity: PathBuf, relay: String, ca: Option<PathBuf>, dir: Pat
         presence: None,
         peer_dialer: None,
         dialer: None,
+        delegation_lifetime: Default::default(),
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     println!("recorder  bound; answering recording sessions only   C§6");

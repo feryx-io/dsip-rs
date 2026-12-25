@@ -136,7 +136,14 @@ impl Records {
     /// names, and with the revocations of every bundle returned, §4 step 2), or `None`. `documents` resolves a
     /// `did:web` subject or signer.
     pub fn winner(&self, did: &str, documents: &StaticResolver, now: i64) -> Option<Hint> {
-        let ctx = Context::new(now, documents);
+        self.winner_under(did, documents, now, Default::default())
+    }
+
+    /// [`Records::winner`], with the lifetime rule of §7.4 applied to the bundles' delegations as `lifetime` says.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn winner_under(&self, did: &str, documents: &StaticResolver, now: i64, lifetime: dsip_core::delegation::DelegationLifetime) -> Option<Hint> {
+        let ctx = Context::new(now, documents).with_delegation_lifetime(lifetime);
         let held: Vec<Vec<u8>> = self.credentials.iter().map(|c| c.clone().into_bytes()).collect();
         let (winner, _) = dsip_dht::record::select_held(&self.hints, &ctx, held.as_slice());
         winner.filter(|h| h.subject == did)
@@ -183,6 +190,7 @@ enum Asked {
 pub struct HintsClient {
     nodes: Vec<String>,
     http: reqwest::Client,
+    lifetime: dsip_core::delegation::DelegationLifetime,
 }
 
 impl HintsClient {
@@ -210,7 +218,16 @@ impl HintsClient {
             }
         }
         let http = b.build().map_err(|e| Error::Io(std::io::Error::other(format!("hints client: {e}"))))?;
-        Ok(HintsClient { nodes: nodes.into_iter().map(|n| n.trim_end_matches('/').to_string()).collect(), http })
+        Ok(HintsClient { nodes: nodes.into_iter().map(|n| n.trim_end_matches('/').to_string()).collect(), http, lifetime: Default::default() })
+    }
+
+    /// Whether a hint is taken whose credential bundle has a delegation that lasts longer than 30 days: refused, the rule,
+    /// when unset. A host sets what its phone and messenger have.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn with_delegation_lifetime(mut self, lifetime: dsip_core::delegation::DelegationLifetime) -> HintsClient {
+        self.lifetime = lifetime;
+        self
     }
 
     /// The nodes asked.
@@ -326,7 +343,7 @@ impl HintsClient {
                     }
                 }
             }
-            if let Some(h) = found.winner(did, documents, now) {
+            if let Some(h) = found.winner_under(did, documents, now, self.lifetime) {
                 return Lookup::Found(Box::new(h));
             }
         }

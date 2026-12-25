@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{json, Value};
 
+use dsip_core::delegation::DelegationLifetime;
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{Context, Envelope};
 use dsip_core::keys::KeyPair;
@@ -349,6 +350,8 @@ pub struct Messenger<S: Store = MemoryStore> {
     mls: Device<S>,
     mailbox: (String, String),
     resolver: StaticResolver,
+    /// How the lifetime rule of §7.4 is applied to other devices' delegations ([`Messenger::set_delegation_lifetime`]).
+    delegation_lifetime: DelegationLifetime,
     /// The keys verified for identities through the documents held, and those an earlier document named (M§6.2,
     /// spec-gap 228).
     verified: crate::verified_keys::VerifiedKeys,
@@ -577,6 +580,7 @@ impl<S: Store> Messenger<S> {
             mls,
             mailbox: (mailbox_did.to_string(), mailbox_uri.to_string()),
             resolver: StaticResolver::default(),
+            delegation_lifetime: DelegationLifetime::Required,
             verified: crate::verified_keys::VerifiedKeys::restore(&st["verified_keys"]),
             // §12.9 "What survives a restart" (2.0, spec-gap 235); a state saved before they were kept has none
             seen: SeenIds::from_entries(serde_json::from_value(st["seen"].clone()).unwrap_or_default()),
@@ -802,7 +806,7 @@ impl<S: Store> Messenger<S> {
         known.extend(self.requests.values().filter_map(|r| r["from"].as_str().map(String::from)));
         known.extend(self.messages.iter().filter_map(|m| m["sender"].as_str().map(String::from)));
         known.extend(self.held.identities().chain(self.grant_outbox.grantees()).chain(&self.blocked).cloned());
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         self.key_agreements.retain(|c| {
             dsip_schema::key_agreement::subject_of(c).is_some_and(|s| known.contains(&s)) || dsip_schema::key_agreement::verify(c, &ctx, None).is_ok()
         });
@@ -1084,6 +1088,17 @@ impl<S: Store> Messenger<S> {
         Ok(())
     }
 
+    /// Whether another device's delegation that lasts longer than 30 days is accepted: refused, the rule, until this is
+    /// called. `Optional` is for the time clients from before the rule are in use, whose delegations last a year. Without it
+    /// what such a member of a group sends is refused and its item is done with (M§6.2, spec-gap 138), the commit that
+    /// renews its leaf included, so the two stay apart after both have updated. The host sets it at every start, before
+    /// anything else: it is not part of the state.
+    ///
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    pub fn set_delegation_lifetime(&mut self, lifetime: DelegationLifetime) {
+        self.delegation_lifetime = lifetime;
+    }
+
     /// `(issued_at, expires_at)` of the delegation this device holds; `None` when they cannot be read.
     ///
     /// Spec: §7.4.
@@ -1153,7 +1168,7 @@ impl<S: Store> Messenger<S> {
             if busy || self.renewal_proposed.get(&gid) == Some(&epoch) {
                 continue;
             }
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             // a hub orders a commit from a leaf that ran out when it replaces nothing but that leaf (the late renewal,
             // M§6.2); a revoked device's leaf is not renewed
             let renewable = dsip_mls::lapsed_leaves(&c.group, &ctx, self.verified.retired())
@@ -1208,7 +1223,7 @@ impl<S: Store> Messenger<S> {
             if busy {
                 continue;
             }
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             let epoch = c.group.epoch().as_u64();
             let leaves = dsip_mls::lapsed_leaves(&c.group, &ctx, self.verified.retired());
             if !leaves.iter().any(|l| l["device"] == json!(me) && l["state"] == "live") {
@@ -1532,7 +1547,7 @@ impl<S: Store> Messenger<S> {
     /// The groups a new device of this identity joins, in order: the personal group first (M§12.3 step 3), then
     /// every conversation it is not in yet (M§6.7); `[]` when it is everywhere already.
     pub fn groups_for_new_device(&self, device: &str, now: f64) -> Vec<String> {
-        let ctx = Context::new(now as i64, &self.resolver);
+        let ctx = Context::new(now as i64, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let in_group = |c: &Conv| c.group.members().any(|m| member_identity(&c.group, m.index, &ctx).ok().is_some_and(|w| w.device == device));
         let mut order: Vec<String> = vec![];
         if let Some(p) = &self.personal {
@@ -1754,7 +1769,7 @@ impl<S: Store> Messenger<S> {
     /// The Remove proposals for every leaf of this identity in `gid`, deposited: this device's own by `leave_group`
     /// (MLS lets a member propose, never commit, its own removal), a sibling's by `propose_remove_member`.
     fn propose_leave(&mut self, gid: &str, now: i64) -> Vec<Event> {
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let (provider, signer) = (self.mls.provider(), self.mls.signer());
         let me = self.keys.identity.clone();
         let mut bytes = vec![];
@@ -2430,7 +2445,7 @@ impl<S: Store> Messenger<S> {
     pub fn remove_lapsed_leaf(&mut self, gid: &str, device: &str, now: f64) -> Result<String, Error> {
         let now = now as i64;
         let gid = self.live(gid);
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let c = self.convs.get(&gid).ok_or_else(|| Error::from("not a member of that group"))?;
         let leaves = commits::device_leaves(&c.group, device);
         if leaves.is_empty() {
@@ -2521,7 +2536,7 @@ impl<S: Store> Messenger<S> {
 
     /// The conversations this device is in, not being left and not succeeded by one it is in (M§6.2, M§7.5, C§5).
     pub fn conversations(&self, now: f64) -> Vec<Conversation> {
-        let ctx = Context::new(now as i64, &self.resolver);
+        let ctx = Context::new(now as i64, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         self.convs.iter().filter(|(g, _)| !self.leaving.contains(*g))
             .filter(|(g, _)| !self.successors.successor(g).is_some_and(|w| self.convs.contains_key(w) && w != g.as_str())).map(|(g, c)| {
             let leaves: Vec<_> = c.group.members().filter_map(|m| member_identity(&c.group, m.index, &ctx).ok()).collect();
@@ -2658,7 +2673,7 @@ impl<S: Store> Messenger<S> {
         let inb = {
             // §10.2 (stage 7b; 2.0, spec-gap 219): a device acts only on what is addressed to it or to its identity;
             // anything else is dropped with no reply, reported as rejected (`misdirected`)
-            let mut ctx = Context::new(now_i, &self.resolver).addressed_as([self.keys.device.did(), self.keys.identity.clone()]);
+            let mut ctx = Context::new(now_i, &self.resolver).with_delegation_lifetime(self.delegation_lifetime).addressed_as([self.keys.device.did(), self.keys.identity.clone()]);
             ctx.seen = Some(&self.seen);
             ctx.supported = self.supported.clone();
             match verify_frame(frame, &ctx) {
@@ -2732,7 +2747,7 @@ impl<S: Store> Messenger<S> {
     }
 
     fn ctx(&self, now: i64) -> Context<'_> {
-        Context::new(now, &self.resolver)
+        Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime)
     }
 
     /// The identity `device` is a device of, when a group this device is in has a leaf of it whose delegation verifies at
@@ -2876,7 +2891,7 @@ impl<S: Store> Messenger<S> {
         // the KeyPackages by identity, in the order given
         let mut by_identity: Vec<(String, Vec<Vec<u8>>)> = vec![];
         {
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             for bytes in kps {
                 let (_, who) = authenticate_key_package(bytes, self.mls.provider(), &ctx).map_err(|e| err(e.0))?;
                 match by_identity.iter_mut().find(|(i, _)| *i == who.identity) {
@@ -2976,7 +2991,7 @@ impl<S: Store> Messenger<S> {
 
     /// Stage a commit for `op` and deposit it (M§6.5); merged on `accepted`.
     fn propose(&mut self, gid: &str, op: &Op, now: i64) -> Result<String, Error> {
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         if matches!(op, Op::Rejoin) {
             return Err(Error::from("a join is not a commit in the group")); // made by `start_join` (M§6.8)
         }
@@ -3069,7 +3084,7 @@ impl<S: Store> Messenger<S> {
 
     /// The members' leaves of a group this device is in, authenticated at `now` (M§6.2).
     fn leaves_of(&self, gid: &str, now: i64) -> Vec<dsip_messaging::mls_wire::LeafIdentity> {
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         self.convs.get(gid).map(|c| c.group.members().filter_map(|m| member_identity(&c.group, m.index, &ctx).ok()).collect()).unwrap_or_default()
     }
 
@@ -3664,7 +3679,7 @@ impl<S: Store> Messenger<S> {
         let before_ids = self.member_identities(&gid, now);
         let known_before = self.known_of(&gid);
         let result = {
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             let me = self.keys.identity.clone();
             let device = self.keys.device.did();
             let mls = &self.mls;
@@ -3981,7 +3996,7 @@ impl<S: Store> Messenger<S> {
         }
         let refused = |code: &str| JoinStart::Refused(Box::new(Ui::JoinRefused { group: gid.to_string(), code: code.to_string() }.into()));
         let described = {
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             match dsip_mls::describe_group_info(&gi, tree.as_deref(), &ctx, self.verified.retired(), self.convs.get(gid).map(|c| &c.group)) {
                 Ok(d) => d,
                 Err(e) => return Err(err(format!("the GroupInfo of {gid}: {}", e.0))),
@@ -4153,7 +4168,7 @@ impl<S: Store> Messenger<S> {
     }
 
     fn member_identities(&self, gid: &str, now: i64) -> Vec<String> {
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let mut ids: Vec<String> = self.convs.get(gid).map(|c| c.group.members().filter_map(|m| member_identity(&c.group, m.index, &ctx).ok())
             .map(|w| w.identity).collect()).unwrap_or_default();
         ids.sort();
@@ -4242,7 +4257,7 @@ impl<S: Store> Messenger<S> {
         let mut out = vec![];
         let roster = self.member_identities(group, now);
         let creator = {
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             self.convs.get(group).map(|c| successors::creator(&c.group, &ctx)).unwrap_or_default()
         };
         // the predecessor's roster as this device last processed it; the new group itself is not tracked yet
@@ -4380,7 +4395,7 @@ impl<S: Store> Messenger<S> {
     /// from a device that is a member's leaf; shown until the deposit's `expires_at` (M§11.2).
     fn activity_in(&mut self, item: &Value, now: i64) -> Vec<Event> {
         let gid = s_of(&item["group"]);
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let Some(c) = self.convs.get(&gid) else { return vec![] };
         let Ok(key) = dsip_mls::activity_key(&c.group, self.mls.provider()) else { return vec![] };
         let use_ = SealUse::Activity { group: c.group.group_id().as_slice(), epoch: c.group.epoch().as_u64() };
@@ -4463,7 +4478,7 @@ impl<S: Store> Messenger<S> {
     ///
     /// Spec: core §7.3 (spec-gap 179), "A sender never goes back" (2.0, spec-gap 236).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         dsip_schema::key_agreement::hold(&mut self.key_agreements, credential, &ctx)
     }
 
@@ -4509,7 +4524,7 @@ impl<S: Store> Messenger<S> {
             let document = dsip_core::did::Resolver::resolve(&self.resolver, asked)
                 .and_then(|d| d.xwing_key_agreement())
                 .map(|k| dsip_core::did::jwk_ka(&k));
-            let ctx = Context::new(now, &self.resolver);
+            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
             let pk = dsip_schema::key_agreement::recipient_key(asked, document.as_ref(), &self.key_agreements, &ctx).map(|(_, k)| k);
             let pk = pk.ok_or_else(|| Error::from(format!("no key agreement key is known for {target}: introduce it plain")))?;
             let eseed = dsip_core::hpke::fresh_eseed();

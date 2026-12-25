@@ -458,6 +458,10 @@ struct ConnOpts {
     /// callees or relays from before spec-gap 242 are in use (they refuse such an invite).
     #[arg(long, default_value_t)]
     grant_claims: dsip_transport::GrantClaims,
+    /// Whether a delegation of the other side's that lasts longer than 30 days is refused (§7.4): `required`, or `optional` while
+    /// clients from before spec-gap 231 are in use (theirs last a year).
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_transport::DelegationLifetime,
     /// Scripted commands, `;`-separated, e.g. "sleep 2; update; sleep 2; hangup; quit".
     #[arg(long)]
     script: Option<String>,
@@ -478,7 +482,7 @@ struct ConnOpts {
 impl ConnOpts {
     fn into_console(self) -> console::ConsoleOpts {
         console::ConsoleOpts {
-            identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, grant_claims: self.grant_claims, script: self.script,
+            identity: self.identity, relay: self.relay, ca: self.ca, video: self.video, grant_claims: self.grant_claims, delegation_lifetime: self.delegation_lifetime, script: self.script,
             did_documents: self.did_document, t_establish: self.t_establish, t_ring: self.t_ring, t_ring_local: self.t_ring_local,
             hints_nodes: self.hints_nodes, key_records: self.key_records, clear_without_key: self.send_clear_without_key,
             dht: self.dht, publish_hint: self.publish_hint, hint_ttl: self.hint_ttl, seal_presence: self.seal_presence,

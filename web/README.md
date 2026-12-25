@@ -181,7 +181,9 @@ What the WAN testbed runs (`spec/impl/tools/wan/README.md`), as an operator woul
    ```
    (`gateway`, `tn_policy`, `ice` and `relay` are other keys; a person's own Settings override every one. `"grant_claims":
    "omitted"` keeps signed grants out of the client's invites while callees or relays from before spec-gap 242 are in use:
-   they refuse such an invite. A callee registered to be woken for `granted` callers is not woken by one without.) Then:
+   they refuse such an invite. A callee registered to be woken for `granted` callers is not woken by one without.
+   `"delegation_lifetime": "optional"` accepts the devices of people whose client is from before the 30-day bound on a
+   delegation (§7.4, spec-gap 231): without it they and the client cannot call or write to each other.) Then:
    ```bash
    ROLE=relay PREBUILT=<dir with the binaries> RELAY_HOST=<name> \
      RELAY_CERT=/etc/letsencrypt/live/<name>/fullchain.pem RELAY_KEY=/etc/letsencrypt/live/<name>/privkey.pem \
@@ -307,6 +309,8 @@ test/fetching.mjs       an attachment at a host nobody here uses waits for a cli
 test/run.sh             makes the gateway fixture, starts two mailboxes (A is relay A's operator default), relay A (serving the
                         client, with config.json, /turn and the node proxied) on 127.0.0.1:8443, relay B on 8444, a dsip-node
                         and two gateways, and runs the Playwright tests in the browser(s) named
+test/upgrade.sh         people who move from the last release at different times: its page and services, fetched by digest,
+                        beside these, with messages and calls both ways at every step (upgrade.mjs)
 ```
 
 ## Tests
@@ -316,6 +320,7 @@ node web/test/engine.mjs                 # the engine in Node
 (cd web && npm ci && npx playwright install firefox)   # once; `--with-deps` on a bare CI host
 (cd web && npm run types)                # tsc: the checked files against pkg/dsip_wasm.d.ts, the hand-declared shapes against the vectors
 web/test/run.sh firefox                  # or chromium, or all; starts a relay on 127.0.0.1:8443
+web/test/upgrade.sh firefox              # or chromium, or all; downloads the last release's web, relay, mailbox and node tarballs
 ```
 
 **Types** (dsip-rs B1–B4, `docs/dsip-stack-design.md` §6). The engine (`Endpoint`), the `Messenger` and the

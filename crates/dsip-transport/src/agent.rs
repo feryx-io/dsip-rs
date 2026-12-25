@@ -174,6 +174,9 @@ pub struct AgentConfig {
     /// How to reach another relay a call goes through ([`Agent::place_via`]): `None`, or a dialer that has no stream
     /// for that URL, dials it over `wss` (an embedded relay; `dsip-testkit`).
     pub peer_dialer: Option<Arc<dyn PeerDialer>>,
+    /// §7.4 "Lifetime": whether a peer's delegation that lasts longer than 30 days is refused, the rule and the default,
+    /// or let through while clients from before the rule are in use (2.0, spec-gap 231).
+    pub delegation_lifetime: dsip_core::delegation::DelegationLifetime,
 }
 
 /// Streams to relays other than the host's own, by URL ([`AgentConfig::peer_dialer`]).
@@ -362,6 +365,7 @@ impl Agent {
             resolve_on_demand: true,
             presence: cfg.presence.clone(),
             grant_claims: Default::default(), // [`Agent::set_grant_claims`]
+            delegation_lifetime: cfg.delegation_lifetime,
             // the identity's key agreement secrets, the delegated one first (P§12.1's `s`, §7.3), then the device's
             unseal_keys: id
                 .key_agreement_secrets()

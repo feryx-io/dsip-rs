@@ -89,6 +89,8 @@ try {
   const st = await second.page.evaluate(() => window.dsip.delegationStatus());
   check('the first browser renews it in the personal group (M§12.3)', taken && !st.due && st.expires_at - st.issued_at === D_DELEGATION, JSON.stringify(st));
   check('and shows which device it renewed', /delegation_renewal_sent/.test(await logOf(alice)));
+  // it holds the renewal, keeps it, and then says hello: what it says comes a moment after what it holds
+  await until(second.page, () => /hello\s+again to the mailbox/.test(document.getElementById('log').textContent), null, 20000).catch(() => {});
   const saidToo = await logOf(second);
   check('the second says hello again to its relay and its mailbox', /renewed by another device/.test(saidToo) && /hello\s+again to the relay/.test(saidToo) && /hello\s+again to the mailbox/.test(saidToo));
   check('its leaves follow', await until(second.page, () => window.dsip.leavesToRenew().length === 0, null, 40000).then(() => true, () => false));

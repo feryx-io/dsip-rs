@@ -86,6 +86,9 @@ pub struct CoreConfig {
     /// §19.4: whether an invite sent under a held grant presents the signed grant in `claims`
     /// ([`Core::set_grant_claims`]).
     pub grant_claims: GrantClaims,
+    /// §7.4 "Lifetime": whether a peer's delegation that lasts longer than 30 days is refused, the rule and the default,
+    /// or let through while clients from before the rule are in use ([`DelegationLifetime`]; 2.0, spec-gap 231).
+    pub delegation_lifetime: DelegationLifetime,
 }
 
 /// Whether an invite sent under a held grant presents the signed grant in `claims`, beside its id in `grant`.
@@ -851,7 +854,7 @@ impl Core {
     pub fn recipient_key(&self, did: &str, now: i64) -> RecipientKey {
         let held = dsip_core::did::Resolver::resolve(&self.resolver, did);
         let document = held.as_ref().and_then(|d| d.xwing_key_agreement()).map(|k| dsip_core::did::jwk_ka(&k));
-        let ctx = dsip_core::envelope::Context::new(now, &self.resolver);
+        let ctx = dsip_core::envelope::Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         match dsip_schema::key_agreement::recipient_key(did, document.as_ref(), &self.key_agreements, &ctx) {
             Some((_, k)) => RecipientKey::Held(k),
             None => RecipientKey::absent(did, held.is_some()),
@@ -1047,7 +1050,7 @@ impl Core {
     ///
     /// Spec: §7.3 (spec-gap 179), "A sender never goes back" (2.0, spec-gap 236).
     pub fn hold_key_agreement(&mut self, credential: &Value, now: i64) -> bool {
-        let ctx = dsip_core::envelope::Context::new(now, &self.resolver);
+        let ctx = dsip_core::envelope::Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         dsip_schema::key_agreement::hold(&mut self.key_agreements, credential, &ctx)
     }
 
@@ -1242,7 +1245,7 @@ impl Core {
         let own = self.keys.identity.clone();
         let mut held = self.revocations.clone();
         let before = held.clone();
-        dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s), self.ep.now, DelegationLifetime::Required);
+        dsip_core::delegation::keep_presented(&mut held, presented, &|s| s == sender || s == own || linked.contains(s), self.ep.now, self.cfg.delegation_lifetime);
         // one evicted for a newer goes; each newly kept ends the links it covers
         self.revocations.retain(|r| held.contains(r));
         self.index_revocations();
@@ -1257,14 +1260,14 @@ impl Core {
     /// delegation that verifies. A session that exists is not touched.
     /// It is held until D-Delegation after its `revoked_at` (§12.9; 2.0, spec-gap 235).
     pub fn hold_revocation(&mut self, rev: Envelope) {
-        dsip_core::delegation::forget_ended(&mut self.revocations, self.ep.now, DelegationLifetime::Required);
-        dsip_core::delegation::keep_handed(&mut self.revocations, &rev, self.ep.now, DelegationLifetime::Required);
+        dsip_core::delegation::forget_ended(&mut self.revocations, self.ep.now, self.cfg.delegation_lifetime);
+        dsip_core::delegation::keep_handed(&mut self.revocations, &rev, self.ep.now, self.cfg.delegation_lifetime);
         self.index_revocations();
         // it covers delegations of the one device it names
         let Some(device) = dsip_core::delegation::revocation_unchecked(&rev).map(|r| r.device) else { return };
         let held = self.peer_delegations.remove(&device).unwrap_or_default();
         let covered: Vec<bool> = {
-            let ctx = Context::new(self.ep.now, &self.resolver);
+            let ctx = Context::new(self.ep.now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
             let none = dsip_core::did::KeyRecords::new();
             held.iter()
                 .map(|d| match (dsip_core::delegation::names(d), dsip_core::delegation::times(d)) {
@@ -1311,7 +1314,7 @@ impl Core {
     /// as long as the one that ends last ([`dsip_core::delegation::binding_until`]).
     fn learn_link(&mut self, d: &Envelope, carried: &dsip_core::did::KeyRecords, now: i64) -> Option<String> {
         let (subject, device) = dsip_core::delegation::names(d)?;
-        let mut ctx = Context::new(now, &self.resolver);
+        let mut ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         ctx.revocations = self.revocations_of(std::slice::from_ref(&subject));
         if !dsip_core::delegation::verify_delegation_at(d, &subject, &device, dsip_core::delegation::SIGNALING_CAPABILITY, &ctx, carried, now).ok() {
             return None;
@@ -1337,7 +1340,7 @@ impl Core {
     /// Whether `device` presented a delegation, verified now, that grants `capability` (e.g. `dsip.record`,
     /// Recording Profile C§6: the recording party checks its recorder before sending media).
     pub fn peer_has_capability(&self, device: &str, capability: &str, now: i64) -> bool {
-        let mut ctx = Context::new(now, &self.resolver);
+        let mut ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         let held = self.peer_delegations.get(device).map(Vec::as_slice).unwrap_or_default();
         ctx.revocations = self.revocations_of(&held.iter().filter_map(|d| dsip_core::delegation::names(d).map(|(s, _)| s)).collect::<Vec<_>>());
         held.iter().any(|d| {
@@ -1483,7 +1486,7 @@ impl Core {
         // §7.3 "A sender never goes back" (2.0, spec-gap 236): the current delegation of an identity is kept for as
         // long as anything else is kept about it, expired or not; of one nothing else is known of, until it expires
         let known = self.known_identities();
-        let ctx = dsip_core::envelope::Context::new(self.ep.now, &self.resolver);
+        let ctx = dsip_core::envelope::Context::new(self.ep.now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         let key_agreements: Vec<Value> = self
             .key_agreements
             .iter()
@@ -1508,7 +1511,7 @@ impl Core {
                 .collect(),
             // §7.4 (2.0, spec-gap 232), §12.9 (spec-gap 235): kept for every later verification, while they can count
             revocations: self.revocations.iter().filter(|r| dsip_core::delegation::revocation_unchecked(r)
-                .is_some_and(|v| dsip_core::delegation::held_until(v.revoked_at, DelegationLifetime::Required) > self.ep.now)).map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect(),
+                .is_some_and(|v| dsip_core::delegation::held_until(v.revoked_at, self.cfg.delegation_lifetime) > self.ep.now)).map(|r| format!("{}.{}.{}", r.protected, r.payload, r.signature)).collect(),
             requests: self.ep.contacts.requests.clone(),
             pending_sent: self.ep.contacts.pending_sent.clone(),
             tokens: self.ep.contacts.tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -1792,11 +1795,11 @@ impl Core {
     /// Spec: P§3 (a subscriber verifies each record independently of the authority), §10.2, §7.4.
     pub fn verify_record(&self, frame: &str, now: i64) -> Option<(Value, String)> {
         let mut seen = crate::verify::SeenIds::default();
-        let sem = dsip_schema::SemanticContext { supported: self.supported.clone(), ..Default::default() };
+        let sem = dsip_schema::SemanticContext { supported: self.supported.clone(), delegation_lifetime: self.cfg.delegation_lifetime.into(), ..Default::default() };
         let (delegations, revocations) = self.held_about(frame);
         let inbound = verify_frame_with(frame, now, &self.resolver, &delegations, &revocations, &mut seen, &sem).ok()?;
         let signer = inbound.verified.signer_did.clone();
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         let identity = inbound
             .verified
             .header
@@ -2000,7 +2003,7 @@ impl Core {
             Err(_) => grant.to_string(),
         };
         let compact = compact.as_str();
-        let ctx = Context::new(now, &self.resolver);
+        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.cfg.delegation_lifetime);
         let Some(p) = dsip_core::grant::credential_compact(compact, &ctx) else { return Ok((false, vec![])) };
         let (Some(id), Some(by)) = (p["id"].as_str().map(String::from), p["from"].as_str().map(String::from)) else { return Ok((false, vec![])) };
         if p["to"] != self.keys.identity.as_str() || p["valid_until"].as_i64().unwrap_or(0) <= now {
@@ -2270,6 +2273,7 @@ impl Core {
             // frame that fails verification is here (reported as `Rejected` with code `misdirected`), and its id is
             // not remembered.
             addressed_as: Some(vec![self.keys.device.did(), self.keys.identity.clone()]),
+            delegation_lifetime: self.cfg.delegation_lifetime.into(),
             ..Default::default()
         };
         let (delegations, revocations) = self.held_about(frame);

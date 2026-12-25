@@ -164,6 +164,7 @@ impl Network {
             dialer: Some(self.dialer()),
             presence: None,
             peer_dialer: None,
+            delegation_lifetime: Default::default(),
         }
     }
 
