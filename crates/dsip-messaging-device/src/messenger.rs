@@ -58,6 +58,10 @@ use crate::types::{Available, ArchiveKey, BlobRef, TreeFetch, TreeUpload, CallEn
 use dsip_messaging::checks::{MAX_DEPOSIT_BYTES, MAX_DEPOSIT_LIST, MAX_MLS_BYTES};
 use dsip_messaging::client::{registration_on_removal, GapTracker, MoveArrival, Resume};
 use dsip_messaging::verify::verify_frame;
+
+mod renewals;
+
+use renewals::Renewals;
 use dsip_messaging::mls_wire::{open, seal, SealUse};
 use dsip_messaging::wire;
 use dsip_mls::{authenticate_key_package, conversation_extension, digest, member_identity, Device, MlsError};
@@ -336,6 +340,9 @@ pub struct Messenger<S: Store = MemoryStore> {
     other_secrets: Vec<[u8; 32]>,
     /// The key agreement key (its public half) last sent to, or taken from, the personal group.
     key_agreement_shared: Option<String>,
+    /// The renewals of this identity's delegations: the key they are signed with when it is here, those sent, and those
+    /// for this device whose time has not come (M§12.3; 2.0, spec-gap 256).
+    renewals: Renewals,
     /// Verified key agreement delegations of other identities, from their hints (core §7.3): introductions to them are
     /// sealed to the key the current one names.
     key_agreements: Vec<Value>,
@@ -487,7 +494,7 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// (M§6.2 "Renewal"): once an epoch, as a removal is. Not saved.
     renewal_proposed: BTreeMap<String, u64>,
     /// The delegation was renewed since KeyPackages were last made: fresh ones are uploaded once the device has caught
-    /// up (M§5.5; a KeyPackage's leaf carries the delegation held when it was made). Not saved.
+    /// up (M§5.5; a KeyPackage's leaf carries the delegation held when it was made).
     key_packages_due: bool,
     /// When [`Ui::DelegationExpiring`] was last said. Not saved.
     expiring_said: Option<i64>,
@@ -537,6 +544,7 @@ impl<S: Store> Messenger<S> {
         // name, and one 32-byte seed is read too (`KeyPair::from_hex`)
         let device = KeyPair::from_hex(id["device_seed_hex"].as_str().unwrap_or("")).ok_or_else(|| Error::from("device_seed_hex is not a key"))?;
         let delegation = Envelope::from_frame(id["delegation"].as_str().unwrap_or("")).map_err(|v| Error::from(format!("{:?}", v.code)))?;
+        let delegation = renewals::held_at_start(delegation, state);
         let keys = IdentityKeys {
             identity: id["identity"].as_str().unwrap_or("").to_string(),
             device: device.clone(),
@@ -552,7 +560,7 @@ impl<S: Store> Messenger<S> {
             .as_str()
             .and_then(|h| unhex(h).ok())
             .into_iter()
-            .chain(controller.map(|c| c.ka_seed()))
+            .chain(controller.as_ref().map(KeyPair::ka_seed))
             .collect();
         let mls = Device::with_provider(device, compact(&delegation), store);
         let st = state;
@@ -562,6 +570,7 @@ impl<S: Store> Messenger<S> {
             key_agreement,
             other_secrets,
             key_agreement_shared: st["key_agreement_shared"].as_str().map(String::from),
+            renewals: Renewals::from_json(&st["renewals"], controller),
             key_agreements: st["key_agreements"].as_array().cloned().unwrap_or_default(),
             mls,
             mailbox: (mailbox_did.to_string(), mailbox_uri.to_string()),
@@ -651,13 +660,20 @@ impl<S: Store> Messenger<S> {
                 .filter_map(|(g, op)| Some((g.clone(), Op::from_json(op)?))).collect(),
             lapsed_proposed: BTreeMap::new(),
             renewal_proposed: BTreeMap::new(),
-            key_packages_due: false,
+            key_packages_due: st["key_packages_due"] == json!(true),
             expiring_said: None,
             caught_up: false,
             // another mailbox's release is not this one's
             release_at: st["release_at"].as_i64().filter(|_| st["mailbox"] == mailbox_did),
             release_asked: st["release_asked"] == json!(true) && st["mailbox"] == mailbox_did,
         };
+        // M§12.3 (2.0, spec-gap 256): a renewal whose item was processed when the device last stopped, before its host
+        // had written the state: looked at on the next tick
+        if let Some(w) = m.mls.provider().get(renewals::RECEIVED_KEY).ok().flatten().and_then(|v| serde_json::from_value::<renewals::Waiting>(v).ok()) {
+            if dsip_messaging::delegation_renewal::follows(&m.keys.delegation, &w.delegation).is_ok() {
+                m.renewals.wait(w);
+            }
+        }
         // core §7.3 "A sender never goes back" (2.0, spec-gap 236): what the held delegations verify with
         for r in st["key_records"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             m.hold_key_record(r);
@@ -762,6 +778,11 @@ impl<S: Store> Messenger<S> {
         // expired or not, for as long as anything else is kept about it
         st["key_agreement"] = json!(self.key_agreement);
         st["key_agreement_shared"] = json!(self.key_agreement_shared);
+        // M§12.3 (2.0, spec-gap 256): the delegation held, which may have come from a sibling, and what is known of the
+        // renewals sent and waiting
+        st["delegation"] = json!(self.keys.delegation.frame());
+        st["renewals"] = self.renewals.to_json();
+        st["key_packages_due"] = json!(self.key_packages_due);
         let subjects: Vec<String> = self.key_agreements.iter().filter_map(dsip_schema::key_agreement::subject_of).collect();
         st["key_records"] = json!(subjects.iter().filter_map(|did| self.resolver.records().get_b64(did)).collect::<Vec<_>>());
         st["key_agreements"] = json!(self.key_agreements);
@@ -916,6 +937,14 @@ impl<S: Store> Messenger<S> {
         }
     }
 
+    /// Whether the user has dealt with `identity`, as [`Messenger::dealt_with`] says it: an introduction or a grant to it, a
+    /// conversation opened with it, something written to it.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn has_dealt_with(&self, identity: &str) -> bool {
+        self.held.has_dealt_with(identity)
+    }
+
     /// The `mailbox-config` that drops the blocked contacts this mailbox has not dropped, or lists the held grants it does
     /// not know, if there are any, the device has caught up, and no such message is waiting for its answer.
     ///
@@ -996,7 +1025,8 @@ impl<S: Store> Messenger<S> {
     /// Advance every conversation's clock (M§10.3: a read held back by the 5 s interval goes out when it passes).
     pub fn tick(&mut self, now: f64) -> Vec<Event> {
         let now_i = now as i64;
-        let mut out = self.advance_receipts(now_i);
+        let mut out = self.take_kept_renewals(now);
+        out.extend(self.advance_receipts(now_i));
         // M§9.4: a deposit with no answer at all counts as the hub unreachable
         for (_, p) in self.pending.silent(now_i) {
             if let Pending::Application { gid, item } = p {
@@ -1019,6 +1049,7 @@ impl<S: Store> Messenger<S> {
         out.extend(self.share_key_agreement(now_i));
         out.extend(self.remove_lapsed_leaves(now_i));
         out.extend(self.renew_own_leaves(now_i));
+        out.extend(self.renew_siblings(now_i));
         out.extend(self.recording_changes(now_i));
         out.extend(self.list_held_grants(now_i));
         out
@@ -1029,7 +1060,7 @@ impl<S: Store> Messenger<S> {
     /// this device's `mls_key`. From now on every `hello`, deposit and leaf this device makes carries it; on its ticks
     /// the device then commits an Update in each group whose leaf of its own carries another, and uploads fresh
     /// KeyPackages ([`Messenger::leaves_to_renew`]). The host keeps the delegation with the identity it opens this
-    /// device from: the engine does not save it.
+    /// device from.
     ///
     /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§6.2 "Renewal" — a device commits an Update carrying a renewed
     /// delegation before its current one expires.
@@ -1046,11 +1077,7 @@ impl<S: Store> Messenger<S> {
         if compact(&d) == compact(&self.keys.delegation) {
             return Ok(());
         }
-        self.mls.set_delegation(compact(&d));
-        self.keys.delegation = d;
-        self.key_packages_due = true;
-        self.renewal_proposed.clear();
-        self.expiring_said = None;
+        self.hold_delegation(d);
         Ok(())
     }
 
@@ -1084,14 +1111,19 @@ impl<S: Store> Messenger<S> {
     /// Spec: M§6.2 "Renewal" — a device MUST commit an Update carrying a renewed delegation before its current one
     /// expires; §7.4 "Lifetime" (2.0, spec-gap 231) — renewal at half a delegation's lifetime is RECOMMENDED.
     /// Impl: under the conditions a lapsed leaf is removed under ([`Messenger::remove_lapsed_leaves`]): caught up, the
-    /// group not busy, once an epoch; this device's own leaf live, or run out (the late renewal a hub still orders). A recorder device commits nothing (C§5). Impl: "past its renewal time" is a day after half the
-    /// delegation's lifetime: a host that renews does so at half, so a day later the device cannot (it does not hold
-    /// its identity's key) or its host does not.
+    /// group not busy, once an epoch; this device's own leaf live, or run out (the late renewal a hub still orders). A recorder device commits nothing (C§5).
+    /// Impl: "past its renewal time" is a day after half the delegation's lifetime on a device that holds its identity's
+    /// controller key: its host renews at half. A device that does not hold it waits for a sibling's renewal, and says
+    /// so from its delegation's last week on (M§12.3; 2.0, spec-gap 256).
     fn renew_own_leaves(&mut self, now: i64) -> Vec<Event> {
         let mut out = vec![];
         if let Some((issued, expires)) = self.delegation_times() {
-            let late = now >= dsip_core::delegation::renewal_due_at(issued, expires).saturating_add(86_400);
-            if late && self.expiring_said.is_none_or(|t| now - t >= 86_400) {
+            let from = if self.renewals.holds_key() {
+                dsip_core::delegation::renewal_due_at(issued, expires).saturating_add(86_400)
+            } else {
+                dsip_core::delegation::renewal_warning_at(issued, expires)
+            };
+            if now >= from && self.expiring_said.is_none_or(|t| now - t >= 86_400) {
                 self.expiring_said = Some(now);
                 out.push(Ui::DelegationExpiring { expires_at: expires }.into());
             }
@@ -1269,6 +1301,7 @@ impl<S: Store> Messenger<S> {
         self.handover.entry(gid.clone()).or_default().extend(moved);
         if kind == "personal" {
             self.personal = Some(gid.clone());
+            self.renewals.joined_here();
         }
         let op = (!kps.is_empty()).then(|| Op::Add { peer: first.unwrap_or_default(), kps, grants, device: None });
         let gi_id = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])).unwrap_or_default();
@@ -2224,6 +2257,7 @@ impl<S: Store> Messenger<S> {
         }
         let (gid, frames) = self.new_group("personal", now as i64)?;
         self.personal = Some(gid.clone());
+        self.renewals.joined_here();
         // the GroupInfo deposit is the last frame: its accepted leads to the archive key
         if let Some(id) = frames.last().and_then(|f| Envelope::from_frame(f).ok()).and_then(|e| wire::payload_of(&e)).map(|p| s_of(&p["id"])) {
             self.pending.insert(id, Pending::GroupInfo { gid: gid.clone(), then: None });
@@ -2645,6 +2679,8 @@ impl<S: Store> Messenger<S> {
         out.extend(self.remove_lapsed_leaves(now_i));
         // M§6.2 "Renewal": a renewed delegation goes into this device's leaves
         out.extend(self.renew_own_leaves(now_i));
+        // M§12.3 (2.0, spec-gap 256): and renewals for the identity's other devices go to the personal group
+        out.extend(self.renew_siblings(now_i));
         out.extend(self.recording_changes(now_i));
         out
     }
@@ -3143,6 +3179,7 @@ impl<S: Store> Messenger<S> {
                 }
                 if kind == "personal" {
                     self.personal = Some(gid.clone());
+                    self.renewals.joined_here();
                 }
                 self.history.joined(&gid, epoch);
                 if let Some(seq) = p["seq"].as_i64() {
@@ -3182,6 +3219,7 @@ impl<S: Store> Messenger<S> {
                 };
                 if let Some(c) = self.convs.get_mut(&gid) {
                     let leaves = crate::epoch_leaves(&c.group);
+                    let joining = dsip_mls::pending_adds(&c.group);
                     if let Err(e) = c.group.merge_pending_commit(self.mls.provider()) {
                         out.push(Event::error(format!("merge commit: {e:?}")));
                         return out;
@@ -3191,6 +3229,9 @@ impl<S: Store> Messenger<S> {
                         out.push(Event::error(format!("keeping the leaves of epoch {}: {e}", leaves["epoch"])));
                     }
                     let epoch = c.group.epoch().as_u64();
+                    if self.personal.as_deref() == Some(gid.as_str()) {
+                        joining.iter().for_each(|d| self.renewals.joined(d, epoch));
+                    }
                     let (added, device) = match &op { Some(Op::Add { peer, device, .. }) => (Some(peer.clone()), device.clone()), _ => (None, None) };
                     out.push(Ui::Committed { group: gid.clone(), epoch, seq: p["seq"].as_i64(), added, device,
                         personal: self.personal.as_deref() == Some(gid.as_str()), op: op.as_ref().map(Op::describe) }.into());
@@ -3377,6 +3418,9 @@ impl<S: Store> Messenger<S> {
                 let down = is_outage(&reason);
                 if !down {
                     // M§9.4: unreachable keeps it pending; any other refusal is final
+                    if let Some(obj) = self.outbox.item(&gid, &item).map(|i| i["obj"].clone()) {
+                        self.object_refused(&obj, now);
+                    }
                     self.outbox.remove(&gid, &item);
                     self.messages.retain(|m| m["item"] != item);
                     self.outbox.answered(&gid, &item, Some(&reason));
@@ -3453,6 +3497,9 @@ impl<S: Store> Messenger<S> {
                     }
                 } else {
                     // spec-gap 60: no move, so mailbox.unknown-group is final
+                    if let Some(obj) = self.outbox.item(&gid, &item).map(|i| i["obj"].clone()) {
+                        self.object_refused(&obj, now);
+                    }
                     self.outbox.remove(&gid, &item);
                     self.messages.retain(|m| m["item"] != item);
                     out.push(Event::Refused { refused: format!("message {item}: mailbox.unknown-group"), group: Some(gid.clone()), item: Some(item), pending: Some(false) });
@@ -3585,6 +3632,7 @@ impl<S: Store> Messenger<S> {
         let result = {
             let ctx = Context::new(now, &self.resolver);
             let me = self.keys.identity.clone();
+            let device = self.keys.device.did();
             let mls = &self.mls;
             let kept = self.verified.retired();
             // M§6.5 rule 3 (2.0, spec-gap 223): the leaves as a commit in this item would replace them, and, for a
@@ -3603,6 +3651,12 @@ impl<S: Store> Messenger<S> {
                 let outcome = process_in_epoch(mls, target, &class, &bytes, tree.as_deref(), held, &ctx, &me)?;
                 if let (Outcome::Epoch { .. }, Some(leaves)) = (&outcome, &leaves_now) {
                     mls.provider().put(&previous_leaves_key(&gid), leaves)?; // written with the commit's MLS effect
+                }
+                if let Outcome::Object { sender_device, object, .. } = &outcome {
+                    if renewals::is_for(object, &device) {
+                        // M§12.3 (2.0, spec-gap 256): no second one is sent
+                        mls.provider().put(renewals::RECEIVED_KEY, &json!({"from": sender_device, "delegation": object["delegation"]}))?;
+                    }
                 }
                 Ok(outcome)
             })
@@ -3633,6 +3687,7 @@ impl<S: Store> Messenger<S> {
                 });
                 if kind == "personal" {
                     self.personal = Some(group.clone());
+                    self.renewals.joined_here();
                 }
                 self.history.joined(&group, epoch);
                 // M§6.6: confirm the pending registration
@@ -3666,6 +3721,7 @@ impl<S: Store> Messenger<S> {
                 // every group, in the first epoch after this device saw a device join the personal group
                 out.extend(self.record_after_commit(&gid, known_before, now));
                 if self.personal.as_deref() == Some(gid.as_str()) && !added.is_empty() {
+                    added.iter().filter_map(|a| a.rsplit_once('#')).for_each(|(_, device)| self.renewals.joined(device, epoch));
                     out.extend(self.send_group_records(now));
                 }
                 out.push(Ui::Epoch { group: gid.clone(), epoch, by, added, removed }.into());
@@ -3765,6 +3821,11 @@ impl<S: Store> Messenger<S> {
                     }
                     Err(why) => out.push(Ui::Dropped { why: format!("key-agreement-key from {sender_device}: {why}") }.into()),
                 }
+            }
+            // M§12.3 "Receiving" (2.0, spec-gap 256): taken from the personal group only
+            Some("delegation-renewal") if self.personal.as_deref() == Some(gid) && sender == self.keys.identity => {
+                let epoch = dsip_mls::message_header(&unb64(&item["mls"])).map_or(0, |(_, epoch, _)| epoch);
+                out.extend(self.renewal_in(&object, sender_device, epoch, now));
             }
             Some("call-event") => {
                 // M§13.3: every device of the identity shows one entry per call, whichever device sent it

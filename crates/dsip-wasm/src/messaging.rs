@@ -98,6 +98,20 @@ impl Messenger {
         self.0.set_delegation(delegation).map_err(js_err)
     }
 
+    /// The delegation this device holds (an envelope frame): after `{ui: "delegation_renewed"}`, and at every start, the
+    /// page takes it into its identity with [`crate::adopt_delegation`] when it is another than the identity's (M§12.3;
+    /// 2.0, spec-gap 256).
+    pub fn delegation(&self) -> String {
+        self.0.delegation().frame()
+    }
+
+    /// Take a renewal kept because it was ahead of this device's clock, when its time has come: for a page that has no
+    /// connection to its mailbox, and so does not call [`Messenger::tick`]. Events, as `inbound` returns them (M§12.3;
+    /// 2.0, spec-gap 256).
+    pub fn take_kept_renewals(&mut self, now: f64) -> Result<Ts<Events>, JsValue> {
+        obj(&Events(self.0.take_kept_renewals(now)))
+    }
+
     /// The identity's key agreement key is the one in `identity_json` from now on (`replace_key_agreement`,
     /// `adopt_key_agreement`): introductions open with it, and one this identity's page made goes to its other devices
     /// in the personal group, at once or when no device it is withheld from has a leaf there

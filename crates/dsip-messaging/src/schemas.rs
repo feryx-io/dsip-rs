@@ -33,6 +33,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     schema!("activity"),
     schema!("archive-key"),
     schema!("key-agreement-key"),
+    schema!("delegation-renewal"),
     schema!("recording-acceptance"),
     schema!("call-event"),
     schema!("call-record"),

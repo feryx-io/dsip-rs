@@ -90,8 +90,9 @@ pub enum AgentEvent {
     /// [`AgentConfig::pq_media`].
     MediaKeys(MediaKeys),
     /// This device's delegation was renewed (§7.4 "Lifetime"; 2.0, spec-gap 231): the agent holds its identity's key
-    /// and issued the next one at half the lifetime of the one before, kept it in the identity directory, and presents
-    /// it from now on (every header, the next `hello`). The host re-publishes what else carries the delegation: its
+    /// and issued the next one at half the lifetime of the one before, or it was given one that another device of the
+    /// identity issued ([`Agent::adopt_delegation`]; M§12.3, spec-gap 256). It is kept in the identity directory, and
+    /// presented from now on (every header, a `hello` on each connection). The host re-publishes what else carries the delegation: its
     /// reachability hint's credential bundle and its hint schedule (W§4.5), and its messaging device
     /// (`dsip-messenger`'s `Messenger::set_delegation`, whose leaves and KeyPackages follow, M§6.2).
     DelegationRenewed {
@@ -115,10 +116,11 @@ pub enum AgentEvent {
         /// The `KeyAgreementDelegation` naming it.
         delegation: dsip_core::envelope::Envelope,
     },
-    /// This device's delegation is past the time it was due for renewal and the agent cannot renew it: the device
-    /// does not hold its identity's key, and needs a new delegation from a device that does
-    /// ([`Agent::adopt_delegation`]) before `expires_at`; after it, relays and peers refuse what the device signs
-    /// (`delegation-expired`). Said once a day (§7.4 "Lifetime"; 2.0, spec-gap 231).
+    /// This device's delegation is in its last week and the agent cannot renew it: the device does not hold its
+    /// identity's key, and had no renewal ([`Agent::adopt_delegation`]) from a device that does. The host tells its user
+    /// that a device of theirs that holds the key has to come online before `expires_at`; after it, relays and peers
+    /// refuse what the device signs (`delegation-expired`), and it is enrolled again. Said once a day (§7.4 "Lifetime",
+    /// M§12.3; 2.0, spec-gaps 231, 256).
     DelegationExpiring {
         /// When the delegation held runs out.
         expires_at: i64,
@@ -448,13 +450,19 @@ impl Agent {
     }
 
     /// Hold `delegation`, a renewal a device holding the identity key issued for this one
-    /// ([`Identity::delegate_device`]), and present it from now on ([`Identity::adopt_delegation`]).
+    /// ([`Identity::delegate_device`]), and present it from now on ([`Identity::adopt_delegation`]): in every header, and
+    /// in a new `hello` on every connection it is bound on. [`AgentEvent::DelegationRenewed`] follows, for what is the
+    /// host's to do; nothing does when it is the one held already.
     ///
     /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that does not hold the controller key needs a renewal
-    /// from one that does.
+    /// from one that does; M§12.3 "After" (2.0, spec-gap 256).
     pub fn adopt_delegation(&mut self, delegation: dsip_core::envelope::Envelope) -> Result<()> {
+        if delegation == self.id.delegation {
+            return Ok(());
+        }
         self.id.adopt_delegation(delegation.clone())?;
-        self.present_delegation(delegation);
+        self.present_delegation(delegation.clone());
+        self.events.push(AgentEvent::DelegationRenewed { delegation });
         Ok(())
     }
 
@@ -540,10 +548,10 @@ impl Agent {
     }
 
     /// Look at the delegation once in ten minutes: renew it when it is due and this device holds the identity key
-    /// ([`AgentEvent::DelegationRenewed`]); otherwise say, once a day, that it is past its renewal time
+    /// ([`AgentEvent::DelegationRenewed`]); otherwise say, once a day from its last week on, that it runs out
     /// ([`AgentEvent::DelegationExpiring`]).
     ///
-    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231).
+    /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231); M§12.3 (2.0, spec-gap 256) — by the last week.
     fn check_delegation(&mut self, now: i64) {
         if now < self.delegation_check_at {
             return;
@@ -558,12 +566,12 @@ impl Agent {
                 Ok(None) => {}
                 Err(e) => tracing::warn!("this device's delegation is due for renewal and could not be renewed: {e}"),
             }
-        } else if now >= self.id.delegation_renewal_due_at() && self.delegation_warned_at.is_none_or(|t| now - t >= 86_400) {
+        } else if self.id.delegation_times().is_none_or(|(i, e)| now >= dsip_core::delegation::renewal_warning_at(i, e)) && self.delegation_warned_at.is_none_or(|t| now - t >= 86_400) {
             self.delegation_warned_at = Some(now);
             let expires_at = self.id.delegation_times().map(|(_, e)| e).unwrap_or(now);
             tracing::warn!(
                 "this device's delegation runs out at {expires_at} and this device holds no identity key to renew it (§7.4): \
-                 it needs a new one from a device that does"
+                 a device of this identity that holds the key has to come online"
             );
             self.events.push(AgentEvent::DelegationExpiring { expires_at });
         }

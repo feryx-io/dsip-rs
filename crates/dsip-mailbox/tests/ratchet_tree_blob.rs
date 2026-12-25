@@ -90,7 +90,8 @@ async fn device(dir: &std::path::Path, name: &str, mailbox: &(String, String), h
     let cfg = Config { identity: identity.clone(), device: id.device.clone(), delegation: id.delegation.clone(), mailbox: mailbox.clone(),
                        resolver_files: vec![], ca: Some(dir.join("cert.pem")), media_dir: at.join("media"), host_key: "test".into() };
     let pem = std::fs::read(dir.join("cert.pem")).unwrap();
-    let mut mx = Messenger::new(engine, cfg, vec![]).unwrap().with_hints(HintsClient::new(vec![hints.into()], Some(&pem)).unwrap());
+    let mut mx = Messenger::new(engine, cfg, vec![]).unwrap().with_hints(HintsClient::new(vec![hints.into()], Some(&pem)).unwrap())
+        .with_downloads(dsip_messenger::Downloads { addresses: dsip_transport::Addresses::Any, ..Default::default() }).unwrap();
     let mut ears = Ears::default();
     Box::pin(mx.connect(&mut ears)).await.unwrap();
     let frame = mx.engine_mut().key_packages_frame(2, now as f64).unwrap();
@@ -319,6 +320,16 @@ async fn a_group_past_the_inline_limit_sends_its_ratchet_tree_by_blob() {
     Box::pin(pump(&mut olga, "Olga's device refuses a tree that is not the reference's", |e| !e.unprocessable.is_empty())).await;
     assert!(olga.1.unprocessable[0].contains("mismatch"), "{:?}", olga.1.unprocessable);
     assert!(olga.1.joined.is_empty() && olga.0.engine().tree_fetches().is_empty() && olga.1.tree_wanted == vec![group.clone()]);
+
+    // --- a tree larger than the host takes is not asked for, and the welcome that needs it is given up
+    let mut petra = Box::pin(device(&dir, "petra", &b_box, &hints)).await;
+    petra.0 = petra.0.with_downloads(dsip_messenger::Downloads { addresses: dsip_transport::Addresses::Any, max_tree_bytes: 1000, ..Default::default() }).unwrap();
+    let answer = Box::pin(key_packages(&mut alice, &mut petra)).await;
+    let frame = alice.0.engine_mut().add_member(&group, &petra.2, &answer, now_s() as f64).unwrap();
+    Box::pin(send(&mut alice, &[frame])).await;
+    Box::pin(pump(&mut petra, "Petra's device gives up a tree that is too large", |e| !e.unprocessable.is_empty())).await;
+    assert!(petra.1.unprocessable[0].contains("too-large"), "{:?}", petra.1.unprocessable);
+    assert!(petra.1.joined.is_empty() && petra.0.engine().tree_fetches().is_empty());
 
     // --- the group moves to the other mailbox (M§7.4): the new hub is bootstrapped from a GroupInfo without its tree,
     // which it fetches from Alice's mailbox

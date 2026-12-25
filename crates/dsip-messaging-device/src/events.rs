@@ -425,11 +425,47 @@ pub enum Ui {
         /// `identity#device` of each leaf removed.
         removed: Vec<String>,
     },
-    /// This device's delegation is past the time it was due for renewal and has not been renewed, or has run out
-    /// (`expires_at` is then in the past): a device that does not hold its identity's key needs a new delegation from
-    /// one that does (§7.4 "Lifetime"; 2.0, spec-gap 231). Said once a day.
+    /// This device's delegation is about to run out and has not been renewed, or has run out (`expires_at` is then in the
+    /// past). Said once a day: on a device that holds its identity's controller key from a day after the renewal was due;
+    /// on one that does not from the delegation's last week on, and the host tells its user that a device of theirs that
+    /// holds the key has to come online, or, once it has run out, that this one is to be enrolled again (§7.4 "Lifetime",
+    /// M§12.3; 2.0, spec-gaps 231, 256).
     DelegationExpiring {
         /// When the delegation held runs out.
+        expires_at: i64,
+    },
+    /// Another device of this identity renewed this device's delegation, in the personal group, and this device holds the
+    /// renewal from now on: its next `hello`, its deposits, its KeyPackages and, by an Update in each group, its leaves.
+    /// The host takes it from [`crate::messenger::Messenger::delegation`], keeps it with the identity, and gives it to its
+    /// calling engine, which says `hello` again to the relay; it publishes its hint's credential bundle again (M§12.3
+    /// "After"; 2.0, spec-gap 256).
+    DelegationRenewed {
+        /// The device that sent it.
+        from_device: String,
+        /// When it was issued.
+        issued_at: i64,
+        /// When it runs out.
+        expires_at: i64,
+    },
+    /// A renewal of this device's delegation was issued ahead of this device's clock: it is kept, and taken at
+    /// `issued_at` (M§12.3 "Receiving"; 2.0, spec-gap 256).
+    DelegationRenewalWaiting {
+        /// The device that sent it.
+        from_device: String,
+        /// When it is looked at again.
+        issued_at: i64,
+    },
+    /// This device, which holds the identity's controller key, renewed the delegation of another device of the identity
+    /// and sent it to the personal group. A client SHOULD show its user the devices it renews: a renewal keeps a lost
+    /// device in the identity until it is revoked and removed (M§12.3; 2.0, spec-gap 256).
+    DelegationRenewalSent {
+        /// The personal group.
+        group: String,
+        /// The device renewed.
+        device: String,
+        /// When the renewal was issued.
+        issued_at: i64,
+        /// When it runs out.
         expires_at: i64,
     },
     /// A seq gap did not fill in time: this device re-joins (M§6.5, spec-gap 69).

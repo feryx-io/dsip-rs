@@ -764,9 +764,9 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                         }
                         AgentEvent::Rejected(code, detail) => println!("✗ inbound rejected: {code} {detail}"),
                         AgentEvent::Reconnected { attempts } => println!("↻ reconnected after {attempts} attempt(s)           §13.2"),
-                        AgentEvent::DelegationRenewed { .. } => println!("↻ this device's delegation was renewed for 30 days   §7.4"),
+                        AgentEvent::DelegationRenewed { .. } => println!("↻ this device's delegation was renewed   §7.4"),
                         AgentEvent::DelegationExpiring { expires_at } => {
-                            println!("! this device's delegation runs out at {expires_at} and it holds no identity key to renew it   §7.4")
+                            println!("! this device's delegation runs out at {expires_at} and it holds no identity key to renew it: a device that holds the key has to come online   §7.4")
                         }
                     }
                 }
