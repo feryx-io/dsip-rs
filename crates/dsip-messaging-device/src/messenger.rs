@@ -916,6 +916,14 @@ impl<S: Store> Messenger<S> {
         }
     }
 
+    /// Whether the user has dealt with `identity`, as [`Messenger::dealt_with`] says it: an introduction or a grant to it, a
+    /// conversation opened with it, something written to it.
+    ///
+    /// Spec: none (infrastructure).
+    pub fn has_dealt_with(&self, identity: &str) -> bool {
+        self.held.has_dealt_with(identity)
+    }
+
     /// The `mailbox-config` that drops the blocked contacts this mailbox has not dropped, or lists the held grants it does
     /// not know, if there are any, the device has caught up, and no such message is waiting for its answer.
     ///

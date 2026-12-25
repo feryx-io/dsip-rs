@@ -142,11 +142,15 @@ pub struct HintsClient {
 impl HintsClient {
     /// Seconds a node may take to answer.
     pub const TIMEOUT_S: u64 = 5;
+    /// The longest answer read. Impl: a credential bundle has 32,768 bytes at most and a hint a few KB, so this is some
+    /// thirty of each; the browser client reads as much.
+    pub const MAX_ANSWER_BYTES: usize = 1_048_576;
 
     /// The nodes at `nodes` (`https://host:port`, or `http://` for one on this host), trusting `ca_pem` besides the
     /// platform's roots.
     pub fn new(nodes: Vec<String>, ca_pem: Option<&[u8]>) -> Result<HintsClient> {
-        let mut b = crate::tls::https().use_rustls_tls().timeout(Duration::from_secs(Self::TIMEOUT_S));
+        // a node is asked where it is configured to be, and nowhere it sends us
+        let mut b = crate::tls::https().use_rustls_tls().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(Self::TIMEOUT_S));
         if let Some(pem) = ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem).map_err(|e| Error::Io(std::io::Error::other(format!("hints CA: {e}"))))? {
                 b = b.add_root_certificate(cert);
@@ -167,7 +171,7 @@ impl HintsClient {
         for n in &self.nodes {
             match self.http.get(format!("{n}/dsip/v1/hints/{did}")).send().await {
                 Ok(r) if r.status().as_u16() == 200 => {
-                    let v: Value = r.json().await.unwrap_or(Value::Null);
+                    let v = answer(r).await;
                     for (member, into) in [("hints", &mut out.hints), ("credentials", &mut out.credentials)] {
                         for f in v[member].as_array().into_iter().flatten().filter_map(Value::as_str) {
                             if !into.iter().any(|x| x == f) {
@@ -226,18 +230,25 @@ impl HintsClient {
         let r = self.http.post(format!("{node}/dsip/v1/hints")).header("content-type", "text/plain").body(frame.to_string()).send().await;
         Ok(match r {
             Ok(r) if r.status().as_u16() == 202 => {
-                let v: Value = r.json().await.unwrap_or(Value::Null);
+                let v = answer(r).await;
                 Published::Accepted { acknowledged: v["acknowledged"].as_i64() }
             }
             Ok(r) if r.status().as_u16() == 409 => Published::Superseded,
             Ok(r) if r.status().as_u16() == 424 => return Err(424),
             Ok(r) => {
                 let status = r.status();
-                Published::Failed(format!("{status} {}", r.text().await.unwrap_or_default().chars().take(80).collect::<String>()))
+                let body = crate::outbound::read_any(r, HintsClient::MAX_ANSWER_BYTES).await.unwrap_or_default();
+                Published::Failed(format!("{status} {}", String::from_utf8_lossy(&body).chars().take(80).collect::<String>()))
             }
             Err(e) => Published::Failed(e.to_string()),
         })
     }
+}
+
+/// A node's answer as JSON; null when it is not, or longer than what is read.
+async fn answer(r: reqwest::Response) -> Value {
+    let body = crate::outbound::read_any(r, HintsClient::MAX_ANSWER_BYTES).await.unwrap_or_default();
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
 }
 
 /// The mailbox endpoint a `did:dsip` identity's hint carries for it (M§4.2, DHT Hints Profile §2): the fields of the
@@ -411,6 +422,23 @@ mod tests {
         assert!(entries[0].get("service").is_none());
         let choice = dsip_messaging_select(&entries);
         assert_eq!(choice, Some(mailbox));
+    }
+
+    #[tokio::test]
+    async fn a_nodes_answer_is_read_up_to_its_bound_and_a_redirect_is_not_followed() {
+        use crate::outbound::testing::{ok, Server};
+        let good = br#"{"hints": ["a"], "credentials": ["b"]}"#;
+        let s = Server::start(Duration::ZERO, move |path, _| match path.rsplit('/').next() {
+            Some("good") => ok(good),
+            Some("long") => ok(&[good.as_slice(), &vec![b' '; HintsClient::MAX_ANSWER_BYTES]].concat()),
+            _ => b"HTTP/1.1 302 Found\r\nlocation: /good\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+        })
+        .await;
+        let node = HintsClient::new(vec![format!("https://localhost:{}", s.port)], Some(&s.ca)).unwrap();
+        assert_eq!(node.records("good").await, Records { hints: vec!["a".into()], credentials: vec!["b".into()] });
+        assert_eq!(node.records("long").await, Records::default());
+        assert_eq!(node.records("moved").await, Records::default());
+        assert_eq!(s.asked(), 3);
     }
 
     #[test]

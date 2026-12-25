@@ -9,6 +9,25 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
+- **What a messenger downloads is bounded** (M§5.6, M§6.4, M§8.4). `dsip-messenger` fetched attachments and ratchet trees
+  whatever their size, for as long as they took, followed redirects, and did so inside the host's loop.
+  - An attachment is read up to the size its content declares, a tree up to its reference's, within 30 s and a second for
+    every 125,000 bytes. One that declares over 100 MiB (a tree: 32 MiB) is not asked for. No redirect is followed, and
+    three downloads are under way at once, two to one host.
+  - A host that somebody else named is asked only at a public address; this identity's own mailbox may be anywhere.
+  - An attachment is fetched as it arrives from the mailboxes in use, this identity's own (for its copy, M§8.4 rule 5) and
+    the hub of the conversation, when somebody in the conversation is known. Any other waits: `Output::BlobWaits` says at
+    which host it is and how large, and `Messenger::fetch_blob` fetches it.
+  - Downloads run beside the host's loop. What they came to is an output of a later `tick` or `settle`; `settle` does not
+    wait for them. One under way when the device stops is made again after the restart.
+  - New: `Downloads`, `Start`, `Messenger::{with_downloads, fetch_blob, downloads_under_way}`, `Output::BlobWaits`,
+    `Host::knows` (the host's contacts), `Engine::has_dealt_with`, `time_for`, `outbound::Client::put`. No signature changed.
+    A host on a private network says `addresses: Addresses::Any`; `start: Start::Everything` fetches every attachment as
+    before, which `dsip-msg` does.
+  - An upload to the device's mailbox has the same time limit, and an answer another identity's mailbox does not give is
+    waited for 20 s (`peer_exchange`), also when it keeps the connection alive.
+  - `dsip-transport`: the hints nodes' and the relay's `/turn` answers are read up to 1 MiB and 64 KiB, and a redirect is
+    not followed there either.
 - **Calls: added media asks, every media leg ends with its call, and what is kept for calls is bounded.** Video that the
   far end adds to a call waits for the person's yes, a camera starts only when its owner turns it on, a call that is
   declined, cancelled or never answered closes its media leg, and an endpoint holds a bounded number of everything a call
