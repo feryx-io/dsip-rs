@@ -58,22 +58,35 @@ const ANSWER_MS = 30000;
 /** Each page's name, for errors: its person's, once openPage has it. */
 const names = new WeakMap();
 
-/** `fn`, for `evaluate`, with the page holding the promise it answers with until it settles. Impl: the browser holds it
- *  weakly for the test, and Chromium, when it frees memory, drops one that nothing in the page refers to ("Promise was
- *  collected", which Playwright words as a navigation) while what it stands for goes on. Playwright sends a function as its
+/** `evaluate` for a function that may answer with a promise: the page writes down what came of it, and the test asks until it
+ *  is there. Impl: the browser is not made to wait for the promise, since Chromium at times loses the answer ("Promise was
+ *  collected", which Playwright words as a navigation) although the promise settled. Playwright sends a function as its
  *  source, so the one it is given says another. */
-function held(fn) {
+async function answerOf(evaluate, fn, arg) {
+  if (typeof fn !== 'function') return evaluate(fn, arg);
   const source = `(arg) => {
     const answer = (${fn}
     )(arg);
-    if (typeof answer?.then === 'function') {
-      const waits = (window.testWaits ??= new Set()), done = () => waits.delete(answer);
-      waits.add(answer);
-      answer.then(done, done);
-    }
-    return answer;
+    if (typeof answer?.then !== 'function') return { value: answer };
+    const answers = (window.testAnswers ??= new Map()), id = Math.random();
+    answers.set(id, null);
+    answer.then((value) => answers.set(id, { value }), (error) => answers.set(id, { error }));
+    return { id };
   }`;
-  return Object.assign(() => {}, { toString: () => source });
+  const { id, value } = await evaluate(Object.assign(() => {}, { toString: () => source }), arg);
+  if (id === undefined) return value;
+  for (let wait = 5; ; wait = Math.min(wait * 2, 100)) {
+    const got = await evaluate((id) => {
+      const answers = window.testAnswers, a = answers?.get(id);
+      if (!answers?.has(id)) return { left: true };
+      if (a) answers.delete(id);
+      if (a && 'error' in a) throw a.error;
+      return a;
+    }, id);
+    if (got?.left) throw new Error('the page was left before it answered');
+    if (got) return got.value;
+    await sleep(wait);
+  }
 }
 
 /** `page`, with a limit on all that waits for it. Playwright gives `evaluate` and a locator's `count` none, and the one of
@@ -92,7 +105,7 @@ function limited(page) {
   };
   const frame = page.mainFrame();
   const evaluateIn = frame.evaluate.bind(frame);
-  const evaluate = (fn, arg) => evaluateIn(typeof fn === 'function' ? held(fn) : fn, arg);
+  const evaluate = (fn, arg) => answerOf(evaluateIn, fn, arg);
   page.evaluate = (fn, arg, { timeout = ANSWER_MS } = {}) => within('evaluate', timeout, evaluate(fn, arg));
   const limit = (on, name) => {
     const f = on[name].bind(on);
@@ -288,17 +301,8 @@ export async function ready(page) {
 }
 
 export const until = (page, fn, arg = null, timeout = 20000) => page.waitForFunction(fn, arg, { timeout });
-/** Until what `page` has asked to be stored so far is stored. Impl: the page keeps the promise and the test asks whether it is
- *  done. Handed to `evaluate`, Chromium at times drops it unsettled ("Promise was collected", which Playwright words as a
- *  navigation) while the page goes on and its next one settles. */
-export async function saved(page) {
-  const n = await page.evaluate(() => {
-    const w = /** @type {any} */ (window), at = (w.savedAsked = (w.savedAsked || 0) + 1);
-    (w.savedWaits ??= []).push(w.dsip.saved().then(() => { w.savedDone = Math.max(w.savedDone || 0, at); }));
-    return at;
-  });
-  await until(page, (at) => (/** @type {any} */ (window).savedDone || 0) >= at, n);
-}
+/** Until what `page` has asked to be stored so far is stored. */
+export const saved = (page) => page.evaluate(() => window.dsip.saved());
 export const state = (p) => p.page.evaluate(() => window.dsip.state());
 export const logOf = (p) => p.page.textContent('#log');
 
