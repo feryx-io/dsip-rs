@@ -191,7 +191,7 @@ pub struct Placed {
 /// A local event (README vocabulary), with what the host supplies for its message beside it.
 #[derive(Deserialize, Tsify)]
 // tsify writes a flattened union as `interface … extends`, which TypeScript refuses
-#[tsify(type = "LocalEvent & { sdp?: string; claims?: unknown[]; patch?: InvitePatch; data?: unknown }")]
+#[tsify(type = "LocalEvent & { sdp?: string; claims?: unknown[]; patch?: InvitePatch; data?: unknown; clear_without_key?: boolean }")]
 pub struct LocalCommand {
     /// The engine event.
     #[serde(flatten)]
@@ -208,6 +208,10 @@ pub struct LocalCommand {
     #[serde(default)]
     #[tsify(optional)]
     pub patch: Option<InvitePatch>,
+    /// The user chose to place this call although the callee's key was not found (`place_call`, §10.4; 2.0, spec-gap 257).
+    #[serde(default)]
+    #[tsify(optional)]
+    pub clear_without_key: Option<bool>,
     /// The `info` data (B§4); without it, an empty `info`.
     #[serde(default)]
     #[tsify(type = "unknown", optional)]
@@ -217,10 +221,11 @@ pub struct LocalCommand {
 impl LocalCommand {
     /// As the core's [`Command`].
     pub fn into_command(self) -> Command {
-        let LocalCommand { event, sdp, claims, patch, data } = self;
+        let LocalCommand { event, sdp, claims, patch, data, clear_without_key } = self;
         match event {
             LocalEvent::PlaceCall { session, to } => {
-                Command::PlaceCall { session, to, invite: dsip_endpoint::Invite { sdp, claims, patch: patch.unwrap_or_default() } }
+                let patch = patch.unwrap_or_default();
+                Command::PlaceCall { session, to, invite: dsip_endpoint::Invite { sdp, claims, patch, clear_without_key: clear_without_key.unwrap_or(false) } }
             }
             LocalEvent::Accept { session, answered_by } => Command::Accept { session, answered_by, sdp },
             LocalEvent::Update { session, id, answered_by, .. } => Command::Update { session, id, answered_by, validity: None, sdp },

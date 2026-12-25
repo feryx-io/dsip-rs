@@ -18,6 +18,7 @@
 /** @typedef {import('../pkg/dsip_wasm.js').EndpointConfig} EndpointConfig */
 /** @typedef {Extract<CoreEvent, {send: unknown}>['send']} Sent */
 /** @typedef {Extract<CoreEvent, {received: unknown}>['received']} Received */
+/** @typedef {Extract<CoreEvent, {bodies: unknown}>['bodies']} Bodies */
 
 /**
  * What the page listens for. Every handler is optional.
@@ -29,6 +30,7 @@
  * @property {(code: string, detail: string) => void} [rejected]
  * @property {(m: MediaRequest) => unknown} [mediaRequest]
  * @property {(e: CallEvent) => unknown} [call]
+ * @property {(b: Bodies) => void} [bodies]
  * @property {(did: string) => void} [resolve]
  * @property {() => void} [changed]
  */
@@ -72,11 +74,19 @@ export class Engine {
    *  @param {string} sid */
   recording(sid) { return this.ep.recording(sid); }
 
+  /** What is known of the key a call to `did` would be sealed to (§10.4, spec-gap 257): `held`; `none`, its document
+   *  names none; or `not-found`: a call is then placed only with `clear_without_key`.
+   *  @param {string} did */
+  recipientKey(did) { return this.ep.recipient_key(did, this.now()); }
+  /** Whether what was sent and came in `sid` is sealed (§10.4); undefined before anything that could be.
+   *  @param {string | null | undefined} sid */
+  bodiesSealed(sid) { return sid ? this.ep.bodies_sealed(sid) : undefined; }
+
   /** Place a call through the call glue. Returns `{session, go}`: the session id at once (so the page can route it
    *  before anything is sent), and `go()`, which drives the first events (the request for the SDP offer; the invite
    *  goes out when the page hands it back).
    *  @param {string} to
-   *  @param {Invite} [invite] `{claims?, patch?}` */
+   *  @param {Invite} [invite] `{claims?, patch?, clear_without_key?}` */
   place(to, invite) {
     const r = this.ep.place(to, invite || {}, this.now());
     return { session: r.session, go: () => this.drive(r.events) };
@@ -124,6 +134,7 @@ export class Engine {
       else if ('rejected' in e) this.on.rejected?.(e.rejected.code, e.rejected.detail);
       else if ('media_request' in e) await this.on.mediaRequest?.(e.media_request);
       else if ('call' in e) await this.on.call?.(e.call);
+      else if ('bodies' in e) this.on.bodies?.(e.bodies);
       else if ('resolve' in e) this.on.resolve?.(e.resolve.did);
     }
     this.on.changed?.();

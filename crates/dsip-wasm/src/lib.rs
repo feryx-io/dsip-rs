@@ -28,7 +28,7 @@ use dsip_endpoint::hello::{client_hello_presenting, verify_relay_hello};
 use dsip_endpoint::verify::SeenIds;
 use dsip_endpoint::calls::AcceptPolicy;
 use dsip_endpoint::{AnswerPolicy, CallCommand, Calls, CallsConfig, ContactFile, Core, CoreConfig, CoreEvent, IdentityKeys, Invite,
-                    MediaResult, PresenceSealing};
+                    MediaResult, PresenceSealing, RecipientKey};
 use tsify::{Ts, Tsify as _};
 use types::{CallOuts, Consent, Contacts, EndpointConfig, HintEndpoints, HintSelection, Json, LocalCommand, Mailbox, Notified, NumberContacts,
             OwnPresence, Placed, SealingStatus, Presence, PresenceStates, PresenceSubscription, Presences, RelayHello, Requests,
@@ -889,7 +889,7 @@ impl Endpoint {
 
     /// A local event (README vocabulary), with what the host supplies for its message beside it: `sdp` on
     /// `place_call`, `accept`, `update` and `answer_update`; `claims` (§18.1) and `patch` (`{direction?,
-    /// recording_session?, destination?}`, C§6, N§4.1) on `place_call`; `data` on `info` (B§4).
+    /// recording_session?, destination?}`, C§6, N§4.1) and `clear_without_key` (§10.4) on `place_call`; `data` on `info` (B§4).
     pub fn local(&mut self, event: Ts<LocalCommand>, now: f64) -> Result<Ts<CallOuts>, JsError> {
         let out = self.core.command(event.to_rust()?.into_command(), now as i64)?;
         self.observe_ts(out, now)
@@ -912,9 +912,30 @@ impl Endpoint {
         Ok(CallOuts(out).into_ts()?)
     }
 
-    /// Place a call to `to` with what the invite carries beside its SDP (`{claims?, patch?}`, as `place_call` takes
-    /// them). The events ask for the SDP offer (`media_request` `offer`), and the invite goes out once
-    /// [`Endpoint::media`] hands it back (§16.3).
+    /// What is known of the key agreement key of `did`: `held`, `none` (its DID document is held and names none), or
+    /// `not-found`: the page then looks it up, and asks its user before it places a call without it.
+    ///
+    /// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257).
+    pub fn recipient_key(&self, did: &str, now: f64) -> String {
+        match self.core.recipient_key(did, now as i64) {
+            RecipientKey::Held(_) => "held",
+            RecipientKey::None => "none",
+            RecipientKey::NotFound => "not-found",
+        }
+        .into()
+    }
+
+    /// Whether the bodies of `session` are sealed, as the last `bodies` event said: `undefined` before the first. Spec:
+    /// §10.4 "Who seals" (2.0, spec-gap 257).
+    pub fn bodies_sealed(&self, session: &str) -> Option<bool> {
+        self.core.bodies_sealed(session)
+    }
+
+    /// Place a call to `to` with what the invite carries beside its SDP (`{claims?, patch?, clear_without_key?}`, as
+    /// `place_call` takes them). The events ask for the SDP offer (`media_request` `offer`), and the invite goes out once
+    /// [`Endpoint::media`] hands it back (§16.3). An error, with nothing sent and no media asked for, when the callee's key
+    /// was not found and `clear_without_key` does not say that the user chose to call all the same (§10.4; 2.0, spec-gap
+    /// 257).
     pub fn place(&mut self, to: &str, invite: Ts<Invite>, now: f64) -> Result<Ts<Placed>, JsError> {
         let invite = Invite { sdp: None, ..invite.to_rust()? };
         let (session, events) = self.calls.place(&mut self.core, to, invite, now as i64)?;

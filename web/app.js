@@ -1,12 +1,12 @@
 // @ts-check
 // DSIP reference client — the screens. Everything normative (verification, the §12 engine, payload building,
-// first-contact state, and the call glue: candidates, SDP, media gating, answering, the sealed-body fallback,
-// recording consent) runs inside dsip_wasm; this file owns the views and the one current call, and is the host layer
+// first-contact state, and the call glue: candidates, SDP, media gating, answering, recording consent) runs inside dsip_wasm; this file owns the views and the one current call, and is the host layer
 // (relay socket, WebRTC, storage): it does the media work the call glue asks for. No signaling decision is made here:
 // a screen changes only when the engine or the call glue emits.
 //
 // Spec: §12 (engine states shown as they are), §12.12 (ICE candidates in signed `info`, ACTIVE-only), §14.1 (no
-// media before a signed answer), §14.4 (screening), §10.4 (sealed bodies; once in clear when refused), C§3–C§4 (the
+// media before a signed answer), §14.4 (screening), §10.4 (sealed bodies; a callee whose key was not found is called
+// in clear only when the person chose so, for that call), C§3–C§4 (the
 // other side's recording declaration rendered; nothing answered or sent before acceptance), §8.4 (did:web documents
 // fetched for signers not held), §18.1 (the verification basis, never a badge), §18.2 (display
 // names are claims), §19.4 (first contact), B§ (SDP in `transports[].sdp`), G§5/G§7 (PSTN caller line, downgrade),
@@ -302,6 +302,8 @@ function renderCall() {
   $('btn-escalate').classList.toggle('hidden', !(st === 'ACTIVE' && call.screening));
   $('btn-answer-update').classList.toggle('hidden', !call.pendingUpdate);
   $('btn-reject-update').classList.toggle('hidden', !call.pendingUpdate);
+  // §10.4 (2.0, spec-gap 257): said for as long as the session lasts
+  $('call-clear').classList.toggle('hidden', st === 'ENDED' || engine.bodiesSealed(call.sid) !== false);
   renderRecording();
 }
 
@@ -667,6 +669,7 @@ function ringing(sid) {
  *  clear resend of a refused sealed call, …). */
 async function onCall(e) {
   if (e.event === 'ringing') {
+    if (call?.closeAsk) { log('an incoming call: the call being asked about is not placed', '§10.4'); call.closeAsk(); endCall(); }
     if (call && call.sid !== e.session && engine.state(call.sid) !== 'ENDED') return;   // one call at a time: the glue declines the rest (user.busy)
     ringing(e.session);
     log(`☎ ringing: ${short(call?.peer)} is calling`, '§12.4');
@@ -923,8 +926,12 @@ async function placeCall(to, video, destination) {
     // it only says where to try).
     // The route is chosen before the session exists (keyed by `route` until the call glue names the session).
     const route = `route:${engine.newId()}`;
-    const hint = await discover(to);
+    // The key its bodies are sealed to is looked for with it. Not found, it is the person who says what happens (§10.4)
+    $('call-note').textContent = 'looking them up';
+    const { hint, clear } = await findCallee(to, me);
     if (call !== me) return;
+    $('call-note').textContent = '';
+    if (clear === null) { log('not called: nothing was sent', '§10.4'); endCall(); return; }
     let r = null;
     if (hint && hint.uri && hint.uri !== relayUrl()) {
       $('call-route').textContent = `via their relay ${hint.uri} (a hint from the nodes, signed by ${short(hint.signer)}, expires in ${Math.max(0, Math.round(hint.expires_at - now()))} s; hint-sourced, not authoritative, §8.1)`;
@@ -936,7 +943,8 @@ async function placeCall(to, video, destination) {
     // the call glue asks for the SDP offer (onMediaRequest); the invite carries it (B§: the transport binding object)
     const placed = engine.place(to, {
       claims: settings.binding ? [{ type: 'tel', number: bindingNumber(), binding: settings.binding }] : [],   // N§4
-      ...(destination ? { patch: { destination } } : {}) });   // N§4.1
+      ...(destination ? { patch: { destination } } : {}),   // N§4.1
+      clear_without_key: clear });   // §10.4: this call's alone
     call.sid = placed.session;
     if (r) { callRelays.delete(route); callRelays.set(placed.session, r); }
     await placed.go();
@@ -973,25 +981,89 @@ async function callNumber(input) {
   return placeCall(gateway, false, `tel:${tn}`);
 }
 
+/** Seconds the whole lookup before a call may take when the callee's key is not held.
+ *  Spec: §10.4 (2.0, spec-gap 257): "a few seconds at most". Impl: 8, as `HintsClient::LOOK_AGAIN_S`. */
+const LOOK_AGAIN_S = 8;
+
+/** What a call to `did` needs: the relay its hint names, and the key its bodies are sealed to. When the key is not found
+ *  the person is asked, with nothing sent yet. `clear`: whether they chose to call in clear; null, that they do not call.
+ *  Spec: §10.4 "A key that was not found" (2.0, spec-gap 257). The engine decides which of the three it is, and refuses the
+ *  invite itself when nobody chose.
+ *  Impl: with the key held the nodes are asked once, for the relay only, and what they answer holds nothing up. */
+async function findCallee(did, me) {
+  for (;;) {
+    const known = engine.recipientKey(did) !== 'not-found';
+    const [hint] = await Promise.all([
+      discover(did, known ? 0 : LOOK_AGAIN_S),
+      // §8.4: only its document says that a did:web has no such key
+      !known && did.startsWith('did:web:') ? resolveDid(did) : null,
+    ]);
+    if (call !== me) return { hint, clear: null };
+    const key = engine.recipientKey(did);
+    if (key === 'none') log(`${short(did)} has no key agreement key: the call goes in clear`, '§10.4');
+    if (key !== 'not-found') return { hint, clear: false };
+    log(`the key of ${short(did)} was not found`, '§10.4');
+    const chosen = await askClear(did, me);
+    if (chosen !== 'again') return { hint, clear: chosen === 'anyway' ? true : null };
+    log(`looking for the key of ${short(did)} again`, '§10.4');
+  }
+}
+
+/** Ask what to do about a key that was not found: 'again', 'anyway' or 'cancel'. An incoming call closes the question
+ *  (`leg.closeAsk`), as cancelling does. */
+function askClear(did, leg) {
+  $('clear-name').textContent = nameOf(did);
+  $('clear-did').textContent = did;
+  const view = $('view-clear-ask');
+  view.classList.remove('hidden');
+  $('clear-cancel').focus();
+  return new Promise((resolve) => {
+    const done = (/** @type {'again' | 'anyway' | 'cancel'} */ x) => { view.classList.add('hidden'); view.onkeydown = null; leg.closeAsk = null; resolve(x); };
+    leg.closeAsk = () => done('cancel');
+    $('clear-again').onclick = () => done('again');
+    $('clear-anyway').onclick = () => done('anyway');
+    $('clear-cancel').onclick = () => done('cancel');
+    view.onkeydown = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); done('cancel'); }
+      if (e.key !== 'Tab') return;
+      // the focus stays in the dialog
+      const buttons = [$('clear-again'), $('clear-anyway'), $('clear-cancel')], at = buttons.indexOf(/** @type {any} */ (document.activeElement));
+      e.preventDefault(); buttons[(at + (e.shiftKey ? buttons.length - 1 : 1)) % buttons.length].focus();
+    };
+  });
+}
+
+/** One node's answer about `did`, or null when it could not be had. With `seconds`, a node that refuses for now or does not
+ *  answer is asked again within them, no sooner than its `Retry-After` says. */
+async function askNode(n, did, seconds) {
+  const t0 = performance.now();
+  const left = () => seconds - (performance.now() - t0) / 1000;
+  for (;;) {
+    let after = 1;   // Impl: seconds before a node that names none is asked again
+    try {
+      const r = await ask(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`, { max: ANSWER_MAX_BYTES, seconds: seconds ? Math.max(left(), 0.1) : ANSWER_S });
+      const body = r.ok ? r.json() : null;
+      log(`hints for ${short(did)}: ${body ? `${(body.hints || []).length} record(s)` : r.status === 404 ? 'none (no overlay at that node)' : r.status} from ${n} in ${Math.round(performance.now() - t0)} ms (hints tier)`, '§8.5 · profile §10');
+      if (body || ![429, 502, 503, 504].includes(r.status)) return body;
+      after = r.retryAfter ?? after;
+    } catch (e) { log(`hints for ${short(did)}: ${n} did not answer (${e.message})`, '§8.5'); }
+    if (after >= left()) return null;
+    await new Promise((r) => setTimeout(r, after * 1000));
+  }
+}
+
 /** Look `did` up on the nodes (DHT Hints Profile §10): every frame they return goes through the same §8.3 selection
  *  a node applies (`hint_select`: verified against the subject or its delegation, unexpired, highest `seq`). What
- *  comes back is a hint. */
-async function discover(did) {
+ *  comes back is a hint. `seconds`: how long to go on asking nodes that give no answer; 0 asks each once. */
+async function discover(did, seconds = 0) {
   const nodes = nodesInEffect();
   if (!nodes.length) return null;
   const frames = [];
   const credentials = [];
-  const t0 = performance.now();
-  for (const n of nodes) {
-    try {
-      const r = await ask(`${n.replace(/\/$/, '')}/dsip/v1/hints/${encodeURIComponent(did)}`, { max: ANSWER_MAX_BYTES, seconds: ANSWER_S });
-      const body = r.ok ? r.json() : {};
-      const got = body.hints || [];
-      for (const f of got) if (!frames.includes(f)) frames.push(f);
-      // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
-      for (const c of body.credentials || []) if (!credentials.includes(c)) credentials.push(c);
-      log(`hints for ${short(did)}: ${r.ok ? `${got.length} record(s)` : r.status === 404 ? 'none (no overlay at that node)' : r.status} from ${n} in ${Math.round(performance.now() - t0)} ms (hints tier)`, '§8.5 · profile §10');
-    } catch (e) { log(`hints for ${short(did)}: ${n} did not answer (${e.message})`, '§8.5'); }
+  for (const body of await Promise.all(nodes.map((n) => askNode(n, did, seconds)))) {
+    for (const f of body?.hints || []) if (!frames.includes(f)) frames.push(f);
+    // 2.0 (profile §2.1, §10): a hint names its credential bundle by hash; the node returns the bundles beside it
+    for (const c of body?.credentials || []) if (!credentials.includes(c)) credentials.push(c);
   }
   const out = hint_select(did, frames, credentials, documents, now());
   for (const v of out.report) if (v.verdict !== 'accept') log(`   a hint record was refused: ${v.code}${v.reason ? ' ' + v.reason : ''}`, '§8.3');
@@ -2075,6 +2147,7 @@ async function startEngine() {
     emission: onEmission,
     call: onCall,
     mediaRequest: onMediaRequest,
+    bodies: (b) => { log(`the bodies of this call are ${b.sealed ? 'sealed' : 'NOT sealed: the relays on the way can read them'}`, '§10.4'); renderCall(); },
     resolve: (did) => { resolveDid(did); },   // not awaited: the held frame waits, nothing else does
     rejected: (code, detail) => log(`✗ inbound rejected: ${code} ${detail || ''}`, '§10.2'),
     changed: () => { persist(); renderContacts(); renderCall(); renderLinks(); giveHeldGrants(); legsChanged(); },

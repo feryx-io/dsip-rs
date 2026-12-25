@@ -46,6 +46,7 @@ await booted;
   mediaPath: () => (call?.media ? call.media.path() : Promise.resolve(null)),
   bindingStatus,
   callNumber,
+  sealed: () => (call?.sid ? engine.bodiesSealed(call.sid) ?? null : null),   // §10.4
   numberLine: () => $('call-number-line').textContent,
   inNumbers: () => $('in-numbers').textContent,
   inWarning: () => $('in-tn-warning').textContent,

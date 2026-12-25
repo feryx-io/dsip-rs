@@ -86,6 +86,7 @@ try {
   await alice.page.waitForSelector('#contact-list li .name:text("Nobody")');
   await alice.page.click('#contact-list li:has(.name:text("Nobody")) button:text("Call")');
   await until(alice.page, () => /hints for .*: 0 record/.test(document.getElementById('log').textContent));
+  await alice.page.click('#clear-anyway');   // no hint, so no key either (§10.4): asked first, clear-call.mjs
   await until(alice.page, () => window.dsip.state() === null || window.dsip.state() === 'ENDED', null, 30000);
   check('no hint: the call used our own relay and ended there', (await alice.page.evaluate(() => window.dsip.callRelays())).length === 0 && /ended/.test(await alice.page.evaluate(() => window.dsip.note())), await alice.page.evaluate(() => window.dsip.note()));
 

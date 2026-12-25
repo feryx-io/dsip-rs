@@ -148,6 +148,7 @@
   <div id="call-route" class="row small hidden"></div>
   <div class="row"><label>state</label><span id="call-state" class="tag"></span> <span id="call-note" class="muted small"></span></div>
   <div class="row"><label>mode</label><span id="call-mode" class="warn small"></span></div>
+  <div id="call-clear" class="warn small hidden">The start of this call was not sealed: the operators of the relays between you can read the caller's name and network addresses. Sound and video are encrypted.</div>
   <div id="call-downgrade" class="warn small hidden"></div>
   <div id="call-recording" class="warn small hidden"><span id="call-recording-text"></span>
     <span id="call-recording-choices"><button id="call-recording-accept">Accept being recorded</button> <button id="call-recording-decline" class="danger">Decline and hang up</button></span></div>
@@ -187,6 +188,25 @@
       <button id="btn-decline" class="danger">Decline</button>
     </div>
     <p class="muted small">Screening answers without sending your audio or video (§14.4); you can answer for real later.</p>
+  </div>
+</section>
+
+<!-- §10.4 "A key that was not found": asked before anything is sent; Cancel is where the focus is, and what Escape does -->
+<section id="view-clear-ask" class="view overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="clear-title" aria-describedby="clear-text">
+  <div class="card">
+    <h2 id="clear-title">This call cannot be fully private</h2>
+    <div class="row"><label>to</label><span id="clear-name" class="name"></span> <code id="clear-did" class="did"></code></div>
+    <div id="clear-text">
+      <p>The key that hides the details of a call from the relays was not found for this person. Nothing has been sent.</p>
+      <p>If you call anyway, the operators of the relays on the way can read your name, any phone number you present, your
+      network addresses and what you offer (sound, video). The sound and video themselves stay encrypted.</p>
+      <p class="muted small">This is asked again for the next call. Often it helps to try again a little later.</p>
+    </div>
+    <div class="row">
+      <button id="clear-again" type="button">Try again</button>
+      <button id="clear-anyway" type="button">Call anyway</button>
+      <button id="clear-cancel" type="button" class="primary">Cancel</button>
+    </div>
   </div>
 </section>
 

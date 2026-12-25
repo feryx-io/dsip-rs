@@ -45,7 +45,7 @@ try {
   alice = await person(browser, 'Alice');
   bob = await person(browser, 'Bob');
   const acme = cliIdentity('acme-caller');
-  const callArgs = ['call', '--identity', acme.dir, '--relay', RELAY, '--ca', CA, '--to', bob.did, '--recorded-by', REC, '--media', 'none',
+  const callArgs = ['call', '--identity', acme.dir, '--relay', RELAY, '--ca', CA, '--hints-node', process.env.NODE_URL, '--to', bob.did, '--recorded-by', REC, '--media', 'none',
     '--script', 'sleep 30; quit'];
 
   // 1. recorded caller: no answer before acceptance (C§4)
@@ -83,6 +83,7 @@ try {
   check('3: the recorded callee is bound', await callee.seen(/capabilities/));
   await addContact(alice, { name: 'Acme', did: acmeDesk.did });
   await placeCall(alice, { name: 'Acme', did: acmeDesk.did });
+  await alice.page.click('#clear-anyway');   // the CLI callee publishes no hint: no node has its key (§10.4)
   await until(alice.page, () => window.dsip.state() === 'ACTIVE');
   await until(alice.page, () => !document.getElementById('call-recording').classList.contains('hidden'));
   check('3: the call screen says the callee records', /RECORDED/.test(await alice.page.textContent('#call-recording-text')));

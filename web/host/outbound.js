@@ -65,7 +65,8 @@ export function notPublic(url, page = pageHost()) {
  *  is given up at the piece that passes the bound, or at the header when that already says so; of another answer only the
  *  beginning is read. A redirect is an error; no cookie and no referrer is sent. Throws [`Refused`].
  *  @param {string} url @param {Bounds} bounds
- *  @returns {Promise<{ status: number, ok: boolean, bytes: Uint8Array<ArrayBuffer>, text: () => string, json: () => any }>} */
+ *  @returns {Promise<{ status: number, ok: boolean, retryAfter: number | null, bytes: Uint8Array<ArrayBuffer>, text: () => string, json: () => any }>}
+ *    `retryAfter`: the seconds its `Retry-After` names, null without one (one that is a date is `Infinity`: not soon) */
 export async function ask(url, { max, seconds, publicOnly = false, ...init }) {
   /** @type {URL} */
   let u;
@@ -82,7 +83,9 @@ export async function ask(url, { max, seconds, publicOnly = false, ...init }) {
     if (r.ok && Number(r.headers.get('content-length')) > max) throw new Refused('too-long', `the answer is over ${max} bytes`);
     const bytes = await read(r, r.ok ? max : REASON_BYTES);
     const text = () => new TextDecoder().decode(bytes);
-    return { status: r.status, ok: r.ok, bytes, text, json: () => JSON.parse(text()) };
+    const after = r.headers.get('retry-after')?.trim();
+    const retryAfter = !after ? null : /^\d+$/.test(after) ? Number(after) : Infinity;
+    return { status: r.status, ok: r.ok, retryAfter, bytes, text, json: () => JSON.parse(text()) };
   } catch (e) {
     if (e instanceof Refused) throw e;
     throw late ? new Refused('time', `no whole answer in ${seconds} s`) : new Refused('exchange', /** @type {any} */ (e)?.message || String(e));
