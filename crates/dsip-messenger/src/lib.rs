@@ -8,13 +8,15 @@
 //! from. It drives the device with [`Messenger::recv`] (a frame from the mailbox, `None` while offline),
 //! [`Messenger::on_frame`], [`Messenger::tick`] once a second, and [`Messenger::settle`] after anything that set
 //! deposits going; it acts with the engine ([`Messenger::engine_mut`]) and sends what the engine returns
-//! ([`Messenger::send_frames`]). dsip-msg is such a host.
+//! ([`Messenger::send_frames`]). dsip-msg is such a host. An attachment that is not fetched by itself waits for the user
+//! ([`Output::BlobWaits`], [`Messenger::fetch_blob`]).
 //!
 //! Spec: M§4.2 (the mailbox is found in the DID document), M§4.3 (bind with `hello`; rebinding re-sends what the
 //! last binding took with it, M§9.3), M§5.4–M§5.5 (sync, KeyPackage fetch), M§7.5 and M§9.4 (successors of a group
 //! whose hub is gone, retried with backoff), M§6.4 (the ratchet tree of a group too large to inline it: uploaded
 //! before the deposit that names it is sent, fetched for a welcome or an external join and tried again when nothing
-//! is served; spec-gap 209), M§8.4 (blob fetch, verification, retries; spec-gap 106), §13.2
+//! is served; spec-gap 209), M§8.4 (blob fetch, verification, retries; spec-gap 106;
+//! how much, from where and which of them without being asked for: [`Downloads`]), §13.2
 //! (reconnect with exponential backoff and full jitter: 1 s, ×2, 60 s).
 //!
 //! M§4.2 discovery of another identity's mailbox, in §8.1's order: the DID document files, then the identity's
@@ -47,11 +49,15 @@ pub use dsip_messaging_device::KeyAgreement;
 use dsip_messaging_device::{blob, Event, Store, SuccessorGrants, TreeFetch, Ui};
 use dsip_transport::conn::{ConnectParams, Connection};
 use dsip_transport::now_s;
+use dsip_transport::outbound::destination;
 use dsip_transport::verify::SeenIds;
 
+mod downloads;
 mod error;
 
 pub use dsip_messaging_device::messenger::Messenger as Engine;
+pub use downloads::{time_for, Downloads, Start, CONCURRENT, PER_HOST};
+use downloads::{Fetcher, Miss};
 pub use error::{Error, Result};
 
 /// Seconds a request waits for its answer.
@@ -163,11 +169,30 @@ pub enum Output {
         /// Why.
         why: String,
     },
-    /// A blob fetch was given up.
+    /// A received content's blob is not fetched before the user asks for it ([`Start::MailboxesInUse`]): it is at a host
+    /// that is none of the mailboxes in use, those have no copy of it, or nobody in the conversation is known. The host
+    /// shows where it is and how large, and calls [`Messenger::fetch_blob`] with these when the user wants it. It is said
+    /// once; the content stays in its thread.
+    BlobWaits {
+        /// The group it came in.
+        group: String,
+        /// The sender.
+        sender: String,
+        /// The content object.
+        object: Value,
+        /// The item's blob manifest (M§8.4).
+        blobs: Value,
+        /// The host the content names, with its port unless that is 443.
+        host: String,
+        /// The size the content declares, bytes as stored.
+        size: u64,
+    },
+    /// A blob fetch was given up: what each source did came before it, as [`Output::BlobSourceRejected`].
     BlobGaveUp {
         /// The content id.
         id: Value,
-        /// Why (`mismatch`, `unavailable`, or nothing).
+        /// Why: `mismatch` (every source answered with something else, or is not one that is asked), `unavailable` (after
+        /// the last attempt), `too-large: …` ([`Downloads::max_blob_bytes`]), `no blob key`, `not written: …`, or nothing.
         why: String,
     },
     /// A ratchet tree was served by nobody yet: fetched again later (M§6.4, as a content blob, spec-gap 106).
@@ -253,6 +278,13 @@ pub trait Host<S: Store> {
         Value::Null
     }
 
+    /// Whether the user knows `identity`, as a contact say, beside those the engine has seen them deal with
+    /// ([`Engine::has_dealt_with`]): attachments in a conversation with it are fetched as they arrive
+    /// ([`Start::MailboxesInUse`]).
+    fn knows(&self, _identity: &str) -> bool {
+        false
+    }
+
     /// A frame from the mailbox is about to be processed, with its payload.
     fn frame_in(&mut self, _engine: &Engine<S>, _payload: &Value) {}
 
@@ -266,8 +298,8 @@ const SUCCESSOR_PURPOSE: &str = "Re-forming a conversation whose mailbox service
 
 /// Work an event asks for that needs the network, done after the frame or tick that asked for it.
 enum Job {
-    /// Fetch a received content's blob (M§8.4); `attempt` from 1.
-    Blob { sender: String, object: Value, blobs: Value, attempt: i64 },
+    /// Fetch a received content's blob (M§8.4).
+    Blob(Attachment),
     /// Create (or use) the successor of a group whose hub is gone (M§7.5, M§9.4).
     Successor(String),
     /// Deposit the grant this device gives a successor's creator of its own accord (M§7.5, spec-gap 226).
@@ -276,11 +308,51 @@ enum Job {
     Tree { fetch: TreeFetch, attempt: i64 },
 }
 
-/// What fetching a content's blob came to (M§8.4, spec-gap 106).
-enum Fetched {
-    Played(PathBuf, String, String),
-    Retry,
-    GaveUp(String),
+/// A received content whose blob is to be fetched, being fetched, or tried again later (spec-gap 106): kept with the
+/// device's state as `{group, sender, object, blobs, attempt, next_at, asked}`.
+struct Attachment {
+    /// The group it came in; empty in a state from before it was kept.
+    group: String,
+    sender: String,
+    object: Value,
+    blobs: Value,
+    /// From 1.
+    attempt: i64,
+    next_at: i64,
+    /// The user asked for it: from every source.
+    asked: bool,
+    /// The sources being asked are all it has.
+    fetched_all: bool,
+}
+
+impl Attachment {
+    fn read(v: &Value) -> Attachment {
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        Attachment { group: text("group"), sender: text("sender"), object: v["object"].clone(), blobs: v["blobs"].clone(), attempt: v["attempt"].as_i64().unwrap_or(2),
+                     next_at: v["next_at"].as_i64().unwrap_or(0), asked: v["asked"] == json!(true), fetched_all: false }
+    }
+
+    fn write(&self) -> Value {
+        json!({"group": self.group, "sender": self.sender, "object": self.object, "blobs": self.blobs, "attempt": self.attempt, "next_at": self.next_at, "asked": self.asked})
+    }
+
+    /// Which content's it is: an id is the sender's to choose (M§8.5).
+    fn key(&self) -> String {
+        format!("{} {} {}", self.sender, self.object["id"], self.object["blob"]["sha256"])
+    }
+
+    fn waits(&self) -> Output {
+        let blob = &self.object["blob"];
+        let host = destination(blob["uri"].as_str().unwrap_or(""));
+        Output::BlobWaits { group: self.group.clone(), sender: self.sender.clone(), object: self.object.clone(), blobs: self.blobs.clone(),
+                            host: host.strip_suffix(":443").unwrap_or(&host).to_string(), size: blob["size"].as_u64().unwrap_or(0) }
+    }
+}
+
+/// A download that ended, as its task leaves it.
+enum Done {
+    Blob(String, downloads::Got),
+    Tree { fetch: TreeFetch, attempt: i64, got: std::result::Result<Vec<u8>, Miss> },
 }
 
 /// A messaging device: the engine, its mailbox connection, and the work it does on the network.
@@ -305,8 +377,15 @@ pub struct Messenger<S: Store> {
     /// Answers awaited by request id, taken off the connection before the engine sees them.
     replies: HashMap<String, Option<(Value, String)>>,
     jobs: Vec<Job>,
-    /// Blob fetches to try again (spec-gap 106): `{object, blobs, sender, attempt, next_at}`, persisted.
-    pending_blobs: Vec<Value>,
+    /// Blob fetches to try again (spec-gap 106), persisted, as those of `jobs` and `downloading` are.
+    pending_blobs: Vec<Attachment>,
+    /// The attachments being fetched, by [`Attachment::key`].
+    downloading: BTreeMap<String, Attachment>,
+    downloads: tokio::task::JoinSet<Done>,
+    bounds: Downloads,
+    fetcher: Fetcher,
+    /// Where our mailbox keeps blobs, as its `hello` last said (M§4.3).
+    blob_endpoint: Option<String>,
     /// Ratchet tree fetches to try again (M§6.4): the fetch, its next attempt, and when. Not saved: the engine keeps
     /// what waits for a tree, and a restart asks it again.
     pending_trees: Vec<(TreeFetch, i64, i64)>,
@@ -414,9 +493,10 @@ pub fn engine_identity_with(
     v.to_string()
 }
 
-/// HTTPS for blobs, trusting the same anchors as the `wss` connections (M§5.6: TLS as in §13.2).
+/// HTTPS for a host's own uploads to its mailbox, trusting the same anchors as the `wss` connections (M§5.6: TLS as in
+/// §13.2). It follows no redirect. What the messenger itself fetches and uploads is bounded apart ([`Downloads`]).
 pub fn http_client(ca: Option<&std::path::Path>) -> Result<reqwest::Client> {
-    let mut b = dsip_transport::tls::https().use_rustls_tls().https_only(true);
+    let mut b = dsip_transport::tls::https().use_rustls_tls().https_only(true).redirect(reqwest::redirect::Policy::none());
     if let Some(ca) = ca {
         for cert in reqwest::Certificate::from_pem_bundle(&std::fs::read(ca)?)? {
             b = b.add_root_certificate(cert);
@@ -434,9 +514,14 @@ fn envelope(frame: &str) -> Result<Envelope> {
 }
 
 /// Send one request on a connection to another identity's mailbox and return its answer, closing the connection.
+/// [`Error::NoAnswer`] after [`REQUEST_TIMEOUT_S`], also when the connection itself is kept alive.
 pub async fn peer_exchange(conn: &mut Connection, frame: &str) -> Result<Value> {
-    conn.send(&envelope(frame)?).await?;
-    let reply = conn.recv().await?.ok_or(Error::NoAnswer)?;
+    let env = envelope(frame)?;
+    let exchange = async {
+        conn.send(&env).await?;
+        conn.recv().await?.ok_or(Error::NoAnswer)
+    };
+    let reply = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_S), exchange).await.map_err(|_| Error::NoAnswer)??;
     conn.close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal, "done").await;
     wire::read_payload(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
 }
@@ -447,8 +532,12 @@ impl<S: Store> Messenger<S> {
     pub fn new(engine: Engine<S>, cfg: Config, pending_blobs: Vec<Value>) -> Result<Messenger<S>> {
         let tls = dsip_transport::tls::client_config(cfg.ca.as_deref())?;
         let http = http_client(cfg.ca.as_deref())?;
+        let bounds = Downloads::default();
+        let fetcher = Fetcher::new(&bounds, cfg.ca.as_deref())?;
+        let pending_blobs = pending_blobs.iter().map(Attachment::read).collect();
         let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
-                                 seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs,
+                                 seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs, downloading: BTreeMap::new(), downloads: tokio::task::JoinSet::new(),
+                                 bounds, fetcher, blob_endpoint: None,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
         mx.follow_delegation();
@@ -461,6 +550,13 @@ impl<S: Store> Messenger<S> {
     pub fn with_did_web(mut self, web: Arc<dsip_transport::resolver::WebDocuments>) -> Messenger<S> {
         self.web = Some(web);
         self
+    }
+
+    /// Download within `bounds` instead of the default ones ([`Downloads::default`]).
+    pub fn with_downloads(mut self, bounds: Downloads) -> Result<Messenger<S>> {
+        self.fetcher = Fetcher::new(&bounds, self.cfg.ca.as_deref())?;
+        self.bounds = bounds;
+        Ok(self)
     }
 
     /// Look up the reachability hint of an identity with no document on these hints nodes (M§4.2, §8.1 rule 6).
@@ -554,7 +650,7 @@ impl<S: Store> Messenger<S> {
         &self.cfg
     }
 
-    /// The HTTPS client blobs go over (uploads too).
+    /// An HTTPS client for uploads of the host's own to its mailbox ([`http_client`]).
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
@@ -586,9 +682,8 @@ impl<S: Store> Messenger<S> {
         let uri = format!("{endpoint}/{}", sealed.sha256);
         let auth = self.m.blob_put(&sealed.sha256, sealed.bytes.len() as f64, Self::now());
         let size = sealed.bytes.len() as u64;
-        let resp = self.http.put(&uri).header("Authorization", format!("DSIP {auth}")).body(sealed.bytes).send().await?;
-        let status = resp.status().as_u16();
-        let answer = Envelope::from_frame(&resp.text().await?).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
+        let (status, answer) = self.fetcher.put(&uri, &format!("DSIP {auth}"), sealed.bytes).await.map_err(|e| Error::Blob(format!("upload: {e}")))?;
+        let answer = Envelope::from_frame(&answer).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
         if !matches!(status, 200 | 201) || answer["type"] != "accepted" {
             return Err(Error::Blob(format!("upload refused: {status} {}", answer["reason"])));
         }
@@ -607,13 +702,12 @@ impl<S: Store> Messenger<S> {
         for u in self.m.tree_uploads() {
             let bytes = dsip_core::b64::decode(&u.tree).unwrap_or_default();
             let auth = self.m.blob_put(&u.sha256, u.size as f64, Self::now());
-            let outcome = match self.http.put(&u.uri).header("Authorization", format!("DSIP {auth}")).body(bytes).send().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let answer = Envelope::from_frame(&resp.text().await.unwrap_or_default()).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
+            let outcome = match self.fetcher.put(&u.uri, &format!("DSIP {auth}"), bytes).await {
+                Ok((status, answer)) => {
+                    let answer = Envelope::from_frame(&answer).ok().and_then(|e| wire::read_payload(&e)).unwrap_or_default();
                     if matches!(status, 200 | 201) && answer["type"] == "accepted" { Ok(()) } else { Err(format!("{status} {}", answer["reason"])) }
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e),
             };
             match outcome {
                 Ok(()) => self.m.tree_uploaded(&u.sha256),
@@ -644,32 +738,47 @@ impl<S: Store> Messenger<S> {
         self.jobs.extend(due.into_iter().map(|(fetch, attempt, _)| Job::Tree { fetch, attempt }));
     }
 
-    /// Fetch the ratchet tree a welcome or a GroupInfo names and hand it to the engine, which uses it only when its
-    /// SHA-256 and size are the reference's (M§6.4). A fetch that finds nothing is tried again as a content blob's is
-    /// (M§8.4 "Fetching", spec-gap 106), and given up as that is.
-    async fn tree_in(&mut self, host: &mut impl Host<S>, fetch: TreeFetch, attempt: i64) -> Result<()> {
-        let (status, body) = match self.http.get(&fetch.uri).send().await {
-            Ok(resp) if resp.status().is_success() => (200, resp.bytes().await.ok()),
-            Ok(resp) => (resp.status().as_u16(), None),
-            Err(_) => (0, None),
-        };
-        let out = match body {
-            Some(body) => {
+    /// Begin to fetch the ratchet tree a welcome or a GroupInfo names. It is fetched without the user, whoever named it: there
+    /// is no joining without it. One larger than [`Downloads::max_tree_bytes`] is given up at once.
+    async fn tree_out(&mut self, host: &mut impl Host<S>, fetch: TreeFetch, attempt: i64) -> Result<()> {
+        if fetch.size > self.bounds.max_tree_bytes {
+            self.trees_wanted.remove(&fetch.sha256);
+            let why = format!("too-large: {} bytes, over {}", fetch.size, self.bounds.max_tree_bytes);
+            let out = self.m.tree_unavailable(&fetch.sha256, &why, Self::now());
+            return self.handle(host, out).await;
+        }
+        let place = [Some(&self.cfg.mailbox.1), self.blob_endpoint.as_ref()];
+        let home = place.into_iter().flatten().any(|o| destination(o) == destination(&fetch.uri));
+        let fetcher = self.fetcher.clone();
+        self.downloads.spawn(async move {
+            let got = fetcher.get(&fetch.uri, home, fetch.size).await;
+            Done::Tree { fetch, attempt, got }
+        });
+        Ok(())
+    }
+
+    /// Hand the engine the ratchet tree fetched, which it uses only when its SHA-256 and size are the reference's (M§6.4). A
+    /// fetch that finds nothing is tried again as a content blob's is (M§8.4 "Fetching", spec-gap 106), and given up as
+    /// that is.
+    async fn tree_done(&mut self, host: &mut impl Host<S>, fetch: TreeFetch, attempt: i64, got: std::result::Result<Vec<u8>, Miss>) -> Result<()> {
+        let out = match got {
+            Ok(body) => {
                 self.trees_wanted.remove(&fetch.sha256);
                 self.m.tree_fetched(&fetch.sha256, &dsip_core::b64::encode(&body), Self::now())
             }
-            None => {
+            Err(miss) => {
                 let object = json!({"blob": {"sha256": fetch.sha256, "size": fetch.size}});
-                match blob::fetch_decision(&object, &[blob::tried(&fetch.uri, status, None)], attempt) {
+                let busy = matches!(miss, Miss::Busy); // not an attempt
+                match blob::fetch_decision(&object, &[miss.tried(&fetch.uri)], if busy { 1 } else { attempt }) {
                     blob::Fetch::Retry => {
                         let retry_in = blob::retry_delay_s(attempt);
                         host.output(&self.m, Output::TreePending { group: fetch.group.clone(), attempt, retry_in }).await;
-                        self.pending_trees.push((fetch, attempt + 1, now_s() + retry_in));
+                        self.pending_trees.push((fetch, attempt + i64::from(!busy), now_s() + retry_in));
                         return Ok(());
                     }
                     blob::Fetch::GiveUp(why) => {
                         self.trees_wanted.remove(&fetch.sha256);
-                        self.m.tree_unavailable(&fetch.sha256, &why, Self::now())
+                        self.m.tree_unavailable(&fetch.sha256, &format!("{why} ({miss})"), Self::now())
                     }
                     blob::Fetch::Play(_) => vec![],
                 }
@@ -696,7 +805,9 @@ impl<S: Store> Messenger<S> {
             Value::Object(o) => Value::Object(o),
             _ => json!({}),
         };
-        saved["pending_blobs"] = json!(self.pending_blobs);
+        // what is not done is fetched again after a restart, whether it was begun or not
+        let queued = self.jobs.iter().filter_map(|j| if let Job::Blob(b) = j { Some(b) } else { None });
+        saved["pending_blobs"] = self.pending_blobs.iter().chain(self.downloading.values()).chain(queued).map(Attachment::write).collect();
         let db = self.m.store();
         db.atomically(|| {
             db.put("messenger", &st)?;
@@ -733,7 +844,8 @@ impl<S: Store> Messenger<S> {
         }
         host.output(&self.m, Output::Connected { identity: self.cfg.identity.clone(), mailbox: self.cfg.mailbox.0.clone() }).await;
         // M§4.3: where this identity's blobs go, a ratchet tree among them (M§6.4)
-        self.m.set_blob_endpoint(conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from));
+        self.blob_endpoint = conn.relay.capabilities["mailbox"]["blob_endpoint"].as_str().map(String::from);
+        self.m.set_blob_endpoint(self.blob_endpoint.clone());
         // M§4.3 (2.0, spec-gap 237): whether a release of this identity waits there
         let said = self.m.mailbox_hello(&conn.relay.capabilities, Self::now());
         self.conn = Some(conn);
@@ -1145,6 +1257,7 @@ impl<S: Store> Messenger<S> {
     /// The engine's clock (M§9.4 retries and outages, M§10.3, M§11.2, M§6.5 gaps), and blob fetches that are due again
     /// (spec-gap 106); the engine's clock waits while there is no connection. Call once a second.
     pub async fn tick(&mut self, host: &mut impl Host<S>) {
+        self.downloads_done(host).await;
         self.retry_grants(host).await;
         self.take_kept_renewals(host).await;
         if self.hello_due {
@@ -1163,26 +1276,24 @@ impl<S: Store> Messenger<S> {
     /// Queue the blob fetches that are due again (spec-gap 106); they run at the next [`Messenger::settle`].
     pub fn retry_blobs(&mut self, host: &impl Host<S>) -> Result<()> {
         let now = now_s();
-        let (due, later): (Vec<Value>, Vec<Value>) =
-            std::mem::take(&mut self.pending_blobs).into_iter().partition(|p| p["next_at"].as_i64().unwrap_or(0) <= now);
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_blobs).into_iter().partition(|p| p.next_at <= now);
         self.pending_blobs = later;
         if due.is_empty() {
             return Ok(());
         }
-        for p in due {
-            self.jobs.push(Job::Blob { sender: p["sender"].as_str().unwrap_or("").to_string(), object: p["object"].clone(),
-                                       blobs: p["blobs"].clone(), attempt: p["attempt"].as_i64().unwrap_or(2) });
-        }
+        self.jobs.extend(due.into_iter().map(Job::Blob));
         self.save(host)
     }
 
     /// Wait until what was set going is settled (every deposit answered), processing frames and the clock as they
-    /// come, and running the work events asked for; at most [`SETTLE_S`], and not at all without a connection.
+    /// come, and running the work events asked for; at most [`SETTLE_S`], and not at all without a connection. Downloads are
+    /// begun here and not waited for: what they came to is an output of a later call, or of [`Messenger::tick`].
     pub async fn settle(&mut self, host: &mut impl Host<S>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(SETTLE_S);
         // one clock for the whole wait: a sleep begun anew after every frame never ends while frames keep coming
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(1), Duration::from_secs(1));
         loop {
+            self.downloads_done(host).await;
             self.run_jobs(host).await;
             if self.m.settled() || tokio::time::Instant::now() >= deadline {
                 return;
@@ -1193,6 +1304,7 @@ impl<S: Store> Messenger<S> {
                     let r = frame.map_err(Error::from);
                     self.received(host, r).await;
                 }
+                Some(done) = self.downloads.join_next() => self.download_done(host, done).await,
                 _ = clock.tick() => self.tick(host).await,
             }
         }
@@ -1223,9 +1335,10 @@ impl<S: Store> Messenger<S> {
                 Event::KeyPackages { .. } => {}
                 e => {
                     match &e {
-                        Event::Ui(Ui::Message { from, object, blobs, .. }) if object.get("blob").is_some() => {
+                        Event::Ui(Ui::Message { group, from, object, blobs, .. }) if object.get("blob").is_some() => {
                             // the item is committed; a fetch that finds nothing is tried again (spec-gap 106)
-                            self.jobs.push(Job::Blob { sender: from.clone(), object: object.clone(), blobs: blobs.clone(), attempt: 1 });
+                            self.jobs.push(Job::Blob(Attachment { group: group.clone(), sender: from.clone(), object: object.clone(), blobs: blobs.clone(),
+                                                                  attempt: 1, next_at: 0, asked: false, fetched_all: false }));
                         }
                         Event::SuccessorDue { successor_due: SuccessorDue { group, .. } } => self.jobs.push(Job::Successor(group.clone())),
                         Event::Ui(Ui::SuccessorVouched { to, of, envelope, .. }) => {
@@ -1253,8 +1366,11 @@ impl<S: Store> Messenger<S> {
         self.queue_trees(); // M§6.4: an external join the application asked the engine for may wait for a tree
         while !self.jobs.is_empty() {
             let result = match self.jobs.remove(0) {
-                Job::Blob { sender, object, blobs, attempt } => self.blob_in(host, &sender, &object, &blobs, attempt).await,
-                Job::Tree { fetch, attempt } => Box::pin(self.tree_in(host, fetch, attempt)).await,
+                Job::Blob(want) => {
+                    self.blob_out(host, want).await;
+                    self.save(host)
+                }
+                Job::Tree { fetch, attempt } => Box::pin(self.tree_out(host, fetch, attempt)).await,
                 Job::Vouch { to, of, envelope } => {
                     let sent = self.deposit_first_contact(&to, "grant", &envelope).await;
                     if sent.is_err() {
@@ -1510,76 +1626,127 @@ impl<S: Store> Messenger<S> {
         Ok(payload)
     }
 
-    /// Fetch, verify and decrypt a content object's blob into [`Config::media_dir`] (M§8.4 rule 7), from the sources
-    /// the pinned rule names: this identity's mailbox's copy first, then the content's own `uri` (M§8.4 rule 6).
-    async fn fetch_blob(&self, host: &mut impl Host<S>, object: &Value, manifest: &Value, attempt: i64) -> Result<Fetched> {
-        let key = object["blob"]["key"].as_str().and_then(dsip_core::b64::decode).unwrap_or_default();
-        if key.len() != 32 {
-            return Err(Error::Blob("no blob key".into()));
+    /// Fetch the blob of a received content the user asks for, from every source it has: this identity's mailbox's copy
+    /// first, then the content's own `uri`. What [`Output::BlobWaits`] named, or a content of a thread
+    /// ([`Engine::thread`]; `blobs` may be null). It starts at the next [`Messenger::settle`], and ends as
+    /// [`Output::Blob`] or [`Output::BlobGaveUp`], also across a restart. [`Downloads::max_blob_bytes`] and
+    /// [`Downloads::addresses`] hold for it too.
+    ///
+    /// Spec: M§8.4 rules 5 to 7.
+    pub fn fetch_blob(&mut self, group: &str, sender: &str, object: &Value, blobs: &Value) {
+        let want = Attachment { group: group.into(), sender: sender.into(), object: object.clone(), blobs: blobs.clone(), attempt: 1, next_at: 0, asked: true, fetched_all: false };
+        if let Some(under_way) = self.downloading.get_mut(&want.key()) {
+            under_way.asked = true; // it goes on to the sources that waited, if those it asks have nothing
+            return;
         }
-        let mut tried = vec![];
-        for uri in &blob::sources(object, manifest) {
-            let uri = uri.as_str();
-            let stored = match self.http.get(uri).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(body) => body,
-                    Err(e) => {
-                        host.output(&self.m, Output::BlobSourceRejected { uri: uri.into(), why: e.to_string() }).await;
-                        tried.push(blob::tried(uri, 0, None));
-                        continue;
-                    }
-                },
-                Ok(resp) => {
-                    host.output(&self.m, Output::BlobSourceRejected { uri: uri.into(), why: resp.status().to_string() }).await;
-                    tried.push(blob::tried(uri, resp.status().as_u16(), None));
-                    continue;
-                }
-                Err(e) => {
-                    host.output(&self.m, Output::BlobSourceRejected { uri: uri.into(), why: e.to_string() }).await;
-                    tried.push(blob::tried(uri, 0, None));
-                    continue;
-                }
-            };
-            // M§8.4 rule 7: whichever source, the hash and size must match before decrypting
-            match blob::open(object, &stored) {
-                Ok(plain) => {
-                    std::fs::create_dir_all(&self.cfg.media_dir)?;
-                    let path = self.cfg.media_dir.join(blob::file_name(object));
-                    std::fs::write(&path, &plain)?;
-                    return Ok(Fetched::Played(path, dsip_mls::digest(&plain), uri.to_string()));
-                }
-                Err(c) => {
-                    host.output(&self.m, Output::BlobSourceRejected { uri: uri.into(), why: c.to_string() }).await;
-                    // a 200 that is not the content's blob: other bytes (M§8.4 rule 7)
-                    tried.push(blob::tried(uri, 200, Some(&stored)));
-                }
-            }
-        }
-        // M§8.4 "Fetching" (spec-gap 106): try again when a source had nothing to serve; never when all served other bytes
-        Ok(match blob::fetch_decision(object, &tried, attempt) {
-            blob::Fetch::Retry => Fetched::Retry,
-            blob::Fetch::GiveUp(reason) => Fetched::GaveUp(reason),
-            // a source served the content's size and hash but it did not decrypt: nothing to play
-            blob::Fetch::Play(_) => Fetched::GaveUp(String::new()),
-        })
+        self.pending_blobs.retain(|p| p.key() != want.key());
+        self.jobs.retain(|j| !matches!(j, Job::Blob(b) if b.key() == want.key()));
+        self.jobs.push(Job::Blob(want));
     }
 
-    /// Fetch a received content's blob now; a fetch that found nothing is kept and tried again (spec-gap 106).
-    async fn blob_in(&mut self, host: &mut impl Host<S>, sender: &str, object: &Value, blobs: &Value, attempt: i64) -> Result<()> {
-        match self.fetch_blob(host, object, blobs, attempt).await? {
-            Fetched::Played(path, sha256, from) => {
-                host.output(&self.m, Output::Blob { sender: sender.into(), object: object.clone(), path, sha256, from }).await;
-            }
-            Fetched::Retry => {
-                let retry_in = blob::retry_delay_s(attempt);
-                let id = object["id"].as_str().unwrap_or("").to_string();
-                host.output(&self.m, Output::BlobPending { id, attempt, retry_in }).await;
-                self.pending_blobs.push(json!({"object": object, "blobs": blobs, "sender": sender, "attempt": attempt + 1,
-                                               "next_at": now_s() + retry_in}));
-                self.save(host)?;
-            }
-            Fetched::GaveUp(why) => host.output(&self.m, Output::BlobGaveUp { id: object["id"].clone(), why }).await,
+    /// How many downloads are under way: a host that is about to stop may wait for them, calling [`Messenger::tick`]. An
+    /// attachment that is not done then is fetched again after the restart.
+    pub fn downloads_under_way(&self) -> usize {
+        self.downloads.len()
+    }
+
+    /// Whether the conversation of `group` has somebody known in it ([`Start::MailboxesInUse`]), and its hub.
+    fn conversation_place(&self, host: &impl Host<S>, group: &str) -> (bool, Option<String>) {
+        let Some(c) = self.m.conversations(Self::now()).into_iter().find(|c| c.group == group || c.predecessors.iter().any(|p| p == group)) else {
+            return (false, None);
+        };
+        let known = c.kind == "personal"
+            || c.members.iter().any(|m| *m != self.cfg.identity && (self.m.has_dealt_with(m) || host.knows(m)))
+            || self.m.thread(&c.group).iter().any(|x| x["mine"] == json!(true));
+        (known, Some(c.hub.uri))
+    }
+
+    /// Begin a fetch of an attachment, or say that it waits for the user, or that it is not fetched at all.
+    async fn blob_out(&mut self, host: &mut impl Host<S>, mut want: Attachment) {
+        let give_up = |why: String| Output::BlobGaveUp { id: want.object["id"].clone(), why };
+        let blob = &want.object["blob"];
+        if blob["key"].as_str().and_then(dsip_core::b64::decode).is_none_or(|k| k.len() != 32) {
+            return host.output(&self.m, give_up("no blob key".into())).await;
         }
-        Ok(())
+        let size = blob["size"].as_u64().unwrap_or(0);
+        if size > self.bounds.max_blob_bytes {
+            return host.output(&self.m, give_up(format!("too-large: {size} bytes, over {}", self.bounds.max_blob_bytes))).await;
+        }
+        let ours = want.sender == self.cfg.identity; // another device of this identity sent it
+        let (known, hub) = if want.asked || self.bounds.start == Start::Everything { (true, None) } else { self.conversation_place(host, &want.group) };
+        let own = std::iter::once(self.cfg.mailbox.1.clone()).chain(self.blob_endpoint.clone()).collect();
+        let at = downloads::Place { own, blob_endpoint: self.blob_endpoint.clone(), hub, known: known || ours };
+        let (sources, others) = downloads::sources(self.bounds.start, want.asked, &want.object, &want.blobs, &at);
+        if sources.is_empty() {
+            if at.known && self.blob_endpoint.is_none() && self.conn.is_none() {
+                // after a restart: the mailbox has not said yet where its copies are
+                return self.pending_blobs.push(Attachment { next_at: now_s() + blob::retry_delay_s(1), ..want });
+            }
+            return host.output(&self.m, want.waits()).await;
+        }
+        let (fetcher, object, dir, key) = (self.fetcher.clone(), want.object.clone(), self.cfg.media_dir.clone(), want.key());
+        want.fetched_all = !others;
+        self.downloading.insert(key.clone(), want);
+        self.downloads.spawn(async move { Done::Blob(key, downloads::attachment(fetcher, sources, object, dir).await) });
+    }
+
+    /// What an attachment's sources came to. One that found nothing is kept and tried again (spec-gap 106).
+    async fn blob_done(&mut self, host: &mut impl Host<S>, key: &str, got: downloads::Got) -> Result<()> {
+        let Some(mut want) = self.downloading.remove(key) else { return Ok(()) };
+        for (uri, why) in got.rejected {
+            host.output(&self.m, Output::BlobSourceRejected { uri, why }).await;
+        }
+        let id = want.object["id"].clone();
+        let gave_up = match got.opened {
+            Some(Ok((path, sha256, from))) => {
+                host.output(&self.m, Output::Blob { sender: want.sender, object: want.object, path, sha256, from }).await;
+                return self.save(host);
+            }
+            Some(Err(why)) => format!("not written: {why}"),
+            // M§8.4 "Fetching" (spec-gap 106): try again when a source had nothing to serve; never when all served other bytes
+            // (one that found no place was not an attempt)
+            None => match blob::fetch_decision(&want.object, &got.tried, if got.busy { 1 } else { want.attempt }) {
+                blob::Fetch::Retry => {
+                    let (attempt, retry_in) = (want.attempt, blob::retry_delay_s(want.attempt));
+                    want.attempt += i64::from(!got.busy);
+                    want.next_at = now_s() + retry_in;
+                    host.output(&self.m, Output::BlobPending { id: id.as_str().unwrap_or("").to_string(), attempt, retry_in }).await;
+                    self.pending_blobs.push(want);
+                    return self.save(host);
+                }
+                blob::Fetch::GiveUp(reason) => reason,
+                // a source served the content's size and hash but it did not decrypt: nothing to play
+                blob::Fetch::Play(_) => String::new(),
+            },
+        };
+        if !want.fetched_all {
+            // the mailboxes in use have nothing of it: the source that is left is the user's to ask
+            if want.asked {
+                self.jobs.push(Job::Blob(Attachment { attempt: 1, ..want }));
+            } else {
+                host.output(&self.m, want.waits()).await;
+            }
+        } else {
+            host.output(&self.m, Output::BlobGaveUp { id, why: gave_up }).await;
+        }
+        self.save(host)
+    }
+
+    /// Take up what the downloads that ended came to.
+    async fn downloads_done(&mut self, host: &mut impl Host<S>) {
+        while let Some(done) = self.downloads.try_join_next() {
+            self.download_done(host, done).await;
+        }
+    }
+
+    async fn download_done(&mut self, host: &mut impl Host<S>, done: std::result::Result<Done, tokio::task::JoinError>) {
+        let result = match done {
+            Ok(Done::Blob(key, got)) => self.blob_done(host, &key, got).await,
+            Ok(Done::Tree { fetch, attempt, got }) => Box::pin(self.tree_done(host, fetch, attempt, got)).await,
+            Err(e) => Err(Error::Blob(format!("a download ended: {e}"))),
+        };
+        if let Err(e) = result {
+            host.output(&self.m, Output::Error(e.to_string())).await;
+        }
     }
 }

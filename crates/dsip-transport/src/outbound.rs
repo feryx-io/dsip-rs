@@ -209,13 +209,24 @@ impl Client {
     pub async fn post(&self, url: &str, content_type: &str, body: String, max: usize) -> Result<Vec<u8>, Failure> {
         read(self.http.post(self.url(url)?).header(reqwest::header::CONTENT_TYPE, content_type).body(body).send().await?, max).await
     }
+
+    /// `PUT body` to `url` with `authorization`: the status, whichever it is, and the answer, of at most `max` bytes.
+    pub async fn put(&self, url: &str, authorization: &str, body: Vec<u8>, max: usize) -> Result<(u16, Vec<u8>), Failure> {
+        let resp = self.http.put(self.url(url)?).header(reqwest::header::AUTHORIZATION, authorization).body(body).send().await?;
+        Ok((resp.status().as_u16(), read_any(resp, max).await?))
+    }
 }
 
-/// The body of `resp`, taken in pieces and given up at the first that goes past `max`.
-async fn read(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Failure> {
+/// The body of `resp`, a `200`, as [`read_any`] takes it.
+async fn read(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Failure> {
     if resp.status() != reqwest::StatusCode::OK {
         return Err(Failure::Status(resp.status().as_u16()));
     }
+    read_any(resp, max).await
+}
+
+/// The body of `resp`, taken in pieces and given up at the first that goes past `max`.
+pub(crate) async fn read_any(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Failure> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(Failure::TooLong(max));
     }

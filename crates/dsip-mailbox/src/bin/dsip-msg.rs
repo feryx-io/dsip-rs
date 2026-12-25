@@ -516,6 +516,7 @@ impl Host<Db> for Console {
             ),
             Output::BlobPending { id, attempt, retry_in } => println!("AUDIO-PENDING {id} attempt={attempt} retry_in={retry_in}"),
             Output::BlobSourceRejected { uri, why } => println!("BLOB-SOURCE-REJECTED {uri}: {why}"),
+            Output::BlobWaits { object, host, size, .. } => println!("AUDIO-WAITS {} host={host} size={size}", s(&object["id"])),
             Output::BlobGaveUp { id, why } => println!("ERR blob {id}: given up ({why})"),
             Output::TreePending { group, attempt, retry_in } => println!("TREE-PENDING group={group} attempt={attempt} retry_in={retry_in}"),
             Output::SuccessorExists { group, of } => {
@@ -1573,7 +1574,10 @@ async fn main() -> Result<()> {
         media_dir: args.state.join("media"),
         host_key: "dsip-msg".into(),
     };
-    let mx = dsip_messenger::Messenger::new(m, cfg, host["pending_blobs"].as_array().cloned().unwrap_or_default())?;
+    // a tool with nobody to ask fetches every attachment; with a CA of its own it is on a private network or in a test
+    let downloads = dsip_messenger::Downloads { start: dsip_messenger::Start::Everything,
+                                                addresses: dsip_transport::Addresses::of_service(None, args.ca.is_some()), ..Default::default() };
+    let mx = dsip_messenger::Messenger::new(m, cfg, host["pending_blobs"].as_array().cloned().unwrap_or_default())?.with_downloads(downloads)?;
     let c = Console {
         keys,
         identity: args.identity.clone(),
