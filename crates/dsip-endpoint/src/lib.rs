@@ -5,8 +5,9 @@
 //! offer, an answer is a selection, screening selects `recvonly`), §16.2–§16.3
 //! (structured media descriptors; SDP rides as a transport binding object),
 //! §12.12 (`info` carries transport data), §19.4 (introductions and grants),
-//! §10.4 (the clear resend of a refused sealed call) and C§4 (recording
-//! consent) in [`calls`], the call glue every host shares.
+//! §10.4 (what goes sealed, and what a key that was not found means, in
+//! [`sealing`]) and C§4 (recording consent) in [`calls`], the call glue every
+//! host shares.
 //!
 //! [`core::Core`] has no clock, no sockets, and no storage: callers pass `now`,
 //! transmit the frames it hands back, and persist [`core::ContactFile`]. The
@@ -20,8 +21,10 @@ pub mod calls;
 pub mod core;
 pub mod error;
 pub mod hello;
+pub mod sealing;
 pub mod verify;
 
 pub use calls::{AnswerPolicy, CallCommand, CallEvent, CallOut, Calls, CallsConfig, MediaRequest, MediaResult, OfferedMedia};
 pub use error::{Error, Result};
 pub use core::{Command, ContactFile, Core, CoreConfig, CoreEvent, GrantClaims, Holdings, IdentityKeys, Invite, InvitePatch, PresenceSealing};
+pub use sealing::RecipientKey;

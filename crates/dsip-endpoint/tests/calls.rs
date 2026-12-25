@@ -63,6 +63,8 @@ impl Side {
             auto_media: true,
         };
         s.core.set_video(false);
+        // §10.4: each knows the others' key records, as one that looked them up does
+        s.core.hold_key_records(&(1..=3u8).map(|n| KeyPair::from_seed([n; 32]).record_b64()).collect::<Vec<_>>());
         s
     }
 

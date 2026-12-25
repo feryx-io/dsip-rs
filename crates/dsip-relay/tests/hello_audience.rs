@@ -217,7 +217,7 @@ async fn the_relay_acts_on_what_is_addressed_to_it_and_routes_the_rest() {
 
     // an invite is addressed to Bob, not to the relay, and is routed as before
     let to = bob.core.keys().identity.clone();
-    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite::default(), now_s()).unwrap();
+    let (sid, out) = alice.calls.place(&mut alice.core, &to, Invite { clear_without_key: true, ..Default::default() }, now_s()).unwrap();
     alice.act(out).await;
     bob.until(&sid, SessionState::Active).await;
     alice.until(&sid, SessionState::Active).await;

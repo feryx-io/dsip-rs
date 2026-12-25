@@ -16,6 +16,7 @@
 #[cfg(feature = "cli")]
 pub mod admin;
 pub mod agent;
+pub mod callee;
 #[cfg(feature = "cli")]
 pub mod config_file;
 pub mod conn;
@@ -39,7 +40,7 @@ pub mod wake;
 pub mod waker;
 /// Inbound verification (re-exported from `dsip-endpoint`, where it is shared with the WASM build).
 pub use dsip_endpoint::verify;
-pub use dsip_endpoint::{calls, AnswerPolicy, CallCommand, CallEvent, CallsConfig, Command, GrantClaims, Invite, InvitePatch, MediaRequest, MediaResult, PresenceSealing};
+pub use dsip_endpoint::{calls, AnswerPolicy, CallCommand, CallEvent, CallsConfig, Command, GrantClaims, Invite, InvitePatch, MediaRequest, MediaResult, PresenceSealing, RecipientKey};
 pub use error::{Error, HelloFailure, Result};
 pub use outbound::Addresses;
 pub use resolver::{Chain, DidResolver, DidWebResolver};

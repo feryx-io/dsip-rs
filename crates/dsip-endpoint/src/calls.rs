@@ -1,13 +1,12 @@
 //! Call glue: what each host used to write around [`Core`] for an interactive call. [`Calls`] reads the SDP out of
 //! offers and answers, buffers ICE candidates until they may be sent, gates media on the signed answer, answers by
-//! policy, places a sealed call once more in clear when it is refused, and runs recording consent. It has no I/O: the
-//! host keeps the media stack, does the media work [`Calls`] asks for ([`MediaRequest`]) and hands the results back
-//! ([`MediaResult`]).
+//! policy, and runs recording consent. It has no I/O: the host keeps the media stack, does the media work [`Calls`]
+//! asks for ([`MediaRequest`]) and hands the results back ([`MediaResult`]).
 //!
 //! Spec: §12.12 (candidates ride in signed `info`, ACTIVE-only), §14.1 (media starts on the signed answer), §14.4
 //! (screening answers with a leg that sends nothing; escalation re-offers with the local source), §16.3 (SDP rides as
-//! `transports[0].sdp`), §10.4 and §11.3 (a sealed body refused as an unknown critical extension: the sender MAY send
-//! a new message in clear, once), C§3–C§4 (the other side's recording declaration is rendered, holds our media, or is
+//! `transports[0].sdp`), §10.4 (a call to somebody whose key was not found is not placed, before any media is asked
+//! for), C§3–C§4 (the other side's recording declaration is rendered, holds our media, or is
 //! declined; a callee never answers before accepting it).
 
 use std::collections::HashMap;
@@ -421,7 +420,7 @@ enum Awaiting {
 
 /// One call's glue state.
 struct Call {
-    /// For a call we placed: whom, and what the invite carried (the clear resend places it again).
+    /// For a call we placed: whom, and what the invite carried (whether it asked for video).
     placed: Option<(String, Invite)>,
     remote_offer: Option<String>,
     pending_update: Option<String>,
@@ -525,8 +524,12 @@ impl Calls {
 
     /// Place a call to `to`; returns the new session id. With media, the invite waits for the host's SDP offer.
     ///
-    /// Spec: §12.4 (invite), §16.3 (SDP in the transport descriptor).
+    /// [`crate::Error::KeyNotFound`] when `to`'s key agreement key was not found and `invite` does not say that it goes in
+    /// clear then: no session was made, and no media asked for.
+    ///
+    /// Spec: §12.4 (invite), §16.3 (SDP in the transport descriptor), §10.4 (2.0, spec-gap 257).
     pub fn place(&mut self, core: &mut Core, to: &str, invite: Invite, now: i64) -> Result<(String, Vec<CallOut>)> {
+        core.may_place(to, &invite, now)?;
         let session = core.new_id(now);
         let mut call = Call::new(false, self.cfg.recording);
         call.placed = Some((to.to_string(), invite.clone()));

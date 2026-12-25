@@ -21,6 +21,7 @@ async fn a_call_through_the_callees_relay_and_back() {
     let mut alice = mine.connect(mine.identity("Alice"), cfg).await;
     let mut bob = theirs.device("Bob").await;
 
+    alice.hold_key_records(&theirs.key_records());
     let sid = alice.place_via(&bob.identity(), Invite::default(), theirs.url()).await.unwrap();
     assert_eq!(alice.route_of(&sid), Some(theirs.url()));
     assert_eq!(alice.peer_relays(), vec![theirs.url().to_string()]);
@@ -43,6 +44,7 @@ async fn a_relay_that_does_not_bind_leaves_the_call_to_our_own() {
     let net = Network::new();
     let mut alice = net.device("Alice").await;
     let mut bob = net.device("Bob").await;
+    alice.hold_key_records(&net.key_records());
     // no dialer has it, and wss to an .invalid name fails
     let sid = alice.place_via(&bob.identity(), Invite::default(), "wss://nowhere.invalid/dsip").await.unwrap();
     assert_eq!(alice.route_of(&sid), None);

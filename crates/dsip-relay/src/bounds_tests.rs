@@ -5,7 +5,7 @@
 
 use super::tests::{bind, keys};
 use super::*;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, IdentityKeys, Invite};
 use dsip_session::LocalEvent;
 use dsip_transport::conn::{ConnectParams, Connection};
 
@@ -36,7 +36,7 @@ fn sent(events: Vec<CoreEvent>) -> Envelope {
 
 fn invite(core: &mut Core, to: &str) -> Envelope {
     let session = core.new_id(now_s());
-    sent(core.local(LocalEvent::PlaceCall { session, to: to.into() }, now_s()).unwrap())
+    sent(core.command(Command::PlaceCall { session, to: to.into(), invite: Invite { clear_without_key: true, ..Default::default() } }, now_s()).unwrap())
 }
 
 fn introduction(core: &mut Core, to: &str) -> Envelope {

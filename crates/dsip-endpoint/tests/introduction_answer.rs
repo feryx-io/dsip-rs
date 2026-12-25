@@ -9,7 +9,7 @@
 use dsip_core::did::StaticResolver;
 use dsip_core::envelope::{sign, Envelope};
 use dsip_core::keys::KeyPair;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, GrantClaims, IdentityKeys};
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, GrantClaims, IdentityKeys, Invite};
 use dsip_session::LocalEvent;
 use serde_json::{json, Value};
 
@@ -87,7 +87,7 @@ fn payload(frame: &str) -> Value {
 
 /// The invite `from` sends to `to`: its frame and its payload.
 fn invite(from: &mut Core, to: &str, session: &str) -> (String, Value) {
-    let ev = from.local(LocalEvent::PlaceCall { session: session.into(), to: to.into() }, NOW).unwrap();
+    let ev = from.command(Command::PlaceCall { session: session.into(), to: to.into(), invite: Invite { clear_without_key: true, ..Default::default() } }, NOW).unwrap();
     let frame = frames(&ev, "invite").remove(0);
     let p = payload(&frame);
     (frame, p)

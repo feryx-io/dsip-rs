@@ -8,7 +8,7 @@ use dsip_core::did::StaticResolver;
 use dsip_core::envelope::sign;
 use dsip_core::keys::KeyPair;
 use dsip_core::REPLAY_WINDOW_S;
-use dsip_endpoint::{Core, CoreConfig, CoreEvent, IdentityKeys};
+use dsip_endpoint::{Command, Core, CoreConfig, CoreEvent, IdentityKeys, Invite};
 use dsip_session::{Emission, LocalEvent, SessionState, UiEvent};
 use serde_json::Value;
 
@@ -43,7 +43,7 @@ fn frame(events: &[CoreEvent], ty: &str) -> Option<String> {
 /// An invite from `from` to `to`, and its session.
 fn invite(from: &mut Core, to: &Core, now: i64) -> (String, String) {
     let session = from.new_id(now);
-    let ev = from.local(LocalEvent::PlaceCall { session: session.clone(), to: to.keys().identity.clone() }, now).unwrap();
+    let ev = from.command(Command::PlaceCall { session: session.clone(), to: to.keys().identity.clone(), invite: Invite { clear_without_key: true, ..Default::default() } }, now).unwrap();
     (frame(&ev, "invite").unwrap(), session)
 }
 
