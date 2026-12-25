@@ -30,6 +30,8 @@ pub struct Call {
     pub dsip_session: Option<String>,
     /// Inbound (PSTN → DSIP): the DID the controller's `place_call` invites (N§6.1).
     pub dsip_target: Option<String>,
+    /// Inbound: the operator lets the gateway send in clear when the callee's key was not found (§10.4; 2.0, spec-gap 257).
+    pub clear_without_key: bool,
     /// Outbound (DSIP → PSTN): the `From` user to present, when the caller's number was attested (N§4.1).
     pub from_tn: Option<String>,
     /// Outbound: the RFC 8224 `Identity` header value, when the gateway signed a PASSporT (N§4.1).
@@ -89,7 +91,7 @@ async fn apply_dsip(call: &mut Call, d: &Value, agent: &mut Agent) -> Result<()>
     if local == "place_call" {
         let Some(target) = call.dsip_target.clone() else { return Ok(()) };
         let claims = d.get("claims").and_then(Value::as_array).cloned().unwrap_or_default();
-        let invite = Invite { claims, ..Default::default() };
+        let invite = Invite { claims, clear_without_key: call.clear_without_key, ..Default::default() };
         let sid = agent.place(&target, invite).await?;
         println!("place     to {target}  session …{}  (G§5 claim: {}); the invite goes with our SDP offer", &sid[sid.len().saturating_sub(8)..], d.get("trust_basis").and_then(Value::as_str).unwrap_or(""));
         call.dsip_session = Some(sid);
@@ -219,6 +221,7 @@ impl Call {
             dial_target: Some(dial_target),
             last_sip_request: None,
             dsip_target: None,
+            clear_without_key: false,
             from_tn: None,
             identity_header: None,
             recording_downgraded: false,
@@ -244,6 +247,7 @@ impl Call {
             dial_target: None,
             last_sip_request: None,
             dsip_target: None,
+            clear_without_key: false,
             from_tn: None,
             identity_header: None,
             recording_downgraded: false,

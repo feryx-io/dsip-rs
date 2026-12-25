@@ -23,8 +23,9 @@ use anyhow::Result;
 use clap::Parser;
 use dsip_number::Route;
 use dsip_transport::agent::{Agent, AgentConfig, AgentEvent};
+use dsip_transport::callee::Callee;
 use dsip_transport::calls::AcceptPolicy;
-use dsip_transport::{AnswerPolicy, CallEvent, CallsConfig, MediaRequest, MediaResult};
+use dsip_transport::{AnswerPolicy, CallEvent, CallsConfig, MediaRequest, MediaResult, RecipientKey};
 use dsip_transport::identity::Identity;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -74,9 +75,15 @@ struct Opts {
     /// The operator's routes, `+15551234567=did:web:bob.example` (repeatable; N§6.1).
     #[arg(long = "route")]
     routes: Vec<String>,
-    /// dsip-nodes (http://host:port, repeatable) to look dialled numbers up on (N§6 route 1).
+    /// dsip-nodes (http://host:port, repeatable) to look dialled numbers up on (N§6 route 1), and the keys of the
+    /// did:dsip callees they lead to (§10.4).
     #[arg(long = "tn-node")]
     tn_nodes: Vec<String>,
+    /// Let a call into DSIP go out when the callee's key was not found: the relays on the way can then read its
+    /// invite (the caller's number, the gateway's network addresses, the media offered). Off: such a call is refused on the
+    /// SIP side (§10.4: a sender with no user present does not send, unless its operator configured it to).
+    #[arg(long)]
+    send_clear_without_key: bool,
     /// Whether an invite sent under a held grant presents the signed grant (§19.4): `presented`, or `omitted` while
     /// callees or relays from before spec-gap 242 are in use (they refuse such an invite).
     #[arg(long, default_value_t)]
@@ -139,6 +146,10 @@ async fn main() -> Result<()> {
     let trunk = opts.sip_peer.clone();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200)); // timers, candidate flushes, bridges
     let mut media = MediaTable::default();
+    let hints = dsip_transport::hints::HintsClient::new(opts.tn_nodes.clone(), None)?;
+    // inbound calls whose callee's key is being looked up, off this loop; one that is cancelled meanwhile is not placed
+    let (found_tx, mut found_rx) = tokio::sync::mpsc::unbounded_channel::<(Admitted, Callee)>();
+    let mut looking = std::collections::HashSet::<String>::new();
     let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::unbounded_channel::<(String, dsip_gateway::host::media::DtmfEvent)>();
 
     loop {
@@ -146,7 +157,26 @@ async fn main() -> Result<()> {
             Some(ev) = rx.recv() => {
                 let r = match ev {
                     SipEvent::Invite { call_id, from_tn, to_user, remote, identity_header } => {
-                        inbound_invite(&calls, &sip, &mut agent, &numbers, &opts.local_ip, &my_did, call_id, from_tn, to_user, remote, identity_header).await
+                        match admit(&sip, &numbers, call_id, from_tn, to_user, remote, identity_header).await {
+                            Ok(Some(a)) if agent.recipient_key(&a.target) == RecipientKey::NotFound => {
+                                println!("key       {} is not held: looking it up   §10.4", a.target);
+                                looking.insert(a.call_id.clone());
+                                let (tx, hints, documents) = (found_tx.clone(), hints.clone(), agent.did_resolver());
+                                tokio::spawn(async move {
+                                    let found = dsip_transport::callee::look_up(&a.target, true, Some(&hints), &*documents).await;
+                                    let _ = tx.send((a, found));
+                                });
+                                Ok(())
+                            }
+                            Ok(Some(a)) => inbound_invite(&calls, &sip, &mut agent, &opts, &my_did, a).await,
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    // the leg has answered it (200, and 487 to the INVITE); there is no call of the controller's yet
+                    SipEvent::Cancel { call_id } if looking.contains(&call_id) => {
+                        looking.remove(&call_id);
+                        Ok(())
                     }
                     ev => {
                         if let SipEvent::Response { call_id, status, remote: Some(r) } = &ev {
@@ -159,6 +189,14 @@ async fn main() -> Result<()> {
                 };
                 if let Err(e) = r {
                     tracing::warn!("sip event: {e}");
+                }
+            }
+            Some((a, found)) = found_rx.recv() => {
+                if looking.remove(&a.call_id) {
+                    agent.hold_callee(&found).await?;
+                    if let Err(e) = inbound_invite(&calls, &sip, &mut agent, &opts, &my_did, a).await {
+                        tracing::warn!("sip event: {e}");
+                    }
                 }
             }
             events = agent.next() => {
@@ -353,21 +391,27 @@ impl MediaTable {
     }
 }
 
+/// A call from the PSTN that has somewhere to go.
+struct Admitted {
+    call_id: String,
+    from_tn: String,
+    /// The G§5 facts about the caller's number.
+    identity: Value,
+    remote: Option<dsip_gateway::host::sip_leg::RemoteRtp>,
+    /// The DID the number routes to.
+    target: String,
+}
+
 /// PSTN → DSIP: verify the caller's PASSporT (G§5), route the dialled number (N§6.1), admit or refuse.
-#[allow(clippy::too_many_arguments)]
-async fn inbound_invite(
-    calls: &Arc<Mutex<Calls>>,
+async fn admit(
     sip: &Arc<SipLeg>,
-    agent: &mut Agent,
     numbers: &Numbers,
-    local_ip: &str,
-    my_did: &str,
     call_id: String,
     from_user: String,
     to_user: String,
     remote: Option<dsip_gateway::host::sip_leg::RemoteRtp>,
     identity_header: Option<String>,
-) -> Result<()> {
+) -> Result<Option<Admitted>> {
     let now = dsip_transport::now_s();
     println!("← INVITE   from {from_user} to {to_user}  Identity: {}", if identity_header.is_some() { "present" } else { "none" });
     let pp = numbers.passport(identity_header.as_deref(), &from_user, &to_user, now);
@@ -393,13 +437,32 @@ async fn inbound_invite(
         }
         Route::None => {
             println!("route     {to_tn} → nothing configured, no binding: identity.unknown (404)   N§6.1, G§4.2");
-            return Ok(sip.reject(&call_id, 404, Some(1), "identity.unknown").await?);
+            sip.reject(&call_id, 404, Some(1), "identity.unknown").await?;
+            return Ok(None);
         }
     };
-    let rtp = RtpLeg::bind(local_ip, 0, rand_ssrc(&call_id)).await?;
+    let identity = json!({"attest": pp.attest, "verified": pp.verified});
+    Ok(Some(Admitted { call_id, from_tn, identity, remote, target }))
+}
+
+/// PSTN → DSIP: place an admitted call, sealed to its callee's key; without one, only as the operator configured it.
+///
+/// Spec: §10.4 "A key that was not found" (2.0, spec-gap 257) — a sender with no user present (a gateway) does not send,
+/// unless its operator configured it to. Impl: the SIP side is told as for a DSIP leg that cannot be reached
+/// (`gateway.unreachable`, G§4: 503, Q.850 38); there is no reason token for this, and nothing goes out on the DSIP side.
+async fn inbound_invite(calls: &Arc<Mutex<Calls>>, sip: &Arc<SipLeg>, agent: &mut Agent, opts: &Opts, my_did: &str, a: Admitted) -> Result<()> {
+    let Admitted { call_id, from_tn, identity, remote, target } = a;
+    if agent.recipient_key(&target) == RecipientKey::NotFound {
+        if !opts.send_clear_without_key {
+            println!("reject    the key of {target} was not found; not sent in clear (--send-clear-without-key): gateway.unreachable (503)   §10.4");
+            return Ok(sip.reject(&call_id, 503, Some(38), "gateway.unreachable").await?);
+        }
+        println!("  ⚠  the key of {target} was not found: sent in clear, as configured (--send-clear-without-key)   §10.4");
+    }
+    let rtp = RtpLeg::bind(&opts.local_ip, 0, rand_ssrc(&call_id)).await?;
     let mut call = Call::inbound_via(&json!({"direction": "inbound", "gateway": my_did}), call_id.clone(), rtp, remote);
     call.dsip_target = Some(target);
-    let identity = json!({"attest": pp.attest, "verified": pp.verified});
+    call.clear_without_key = opts.send_clear_without_key;
     // the gateway offers media toward the DSIP callee (§16.3): the call glue asks for the offer (`MediaRequest::Offer`,
     // a peer connection per call) and the invite carries it
     let emits = call.step(&json!({"sip": {"request": "INVITE", "from_tn": from_tn, "identity": identity}}));

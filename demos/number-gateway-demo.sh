@@ -34,6 +34,8 @@ echo "════════ identities, the test number authority, the gatewa
 $B/dsip identity init --dir "$D/alice" --name "Alice" --did-web $ALICE --also-known-as "tel:$ALICE_TN" >/dev/null
 $B/dsip identity init --dir "$D/mallory" --name "Mallory" --did-web $MALLORY >/dev/null
 $B/dsip identity init --dir "$D/bob" --name "Bob" --did-web $BOB --also-known-as "tel:$BOB_TN" >/dev/null
+$B/dsip identity init --dir "$D/keyless" --name "Dave" >/dev/null   # his number is routed to a did:dsip no node has a hint of
+KEYLESS_TN=+15552000888; KEYLESS=$(python3 -c "import json;print(json.load(open('$D/keyless/identity.json'))['identity'])")
 $B/dsip identity init --dir "$D/gw-a" --name "Gateway A" --did-web $GWA >/dev/null
 $B/dsip identity init --dir "$D/gw-b" --name "Gateway B" --did-web $GWB >/dev/null
 python3 demos/tn_issuer.py policy "$D/policy.json"
@@ -55,6 +57,7 @@ $B/dsip-gateway --sip-listen $SIPA --sip-peer $SIPB --local-ip 127.0.0.1 --sip-u
   --sti-x5u https://gw.example/sti.pem --sti-key "$D/gw-a.key" >"$D/gw-a.log" 2>&1 & GWAP=$!
 $B/dsip-gateway --sip-listen $SIPB --sip-peer $SIPA --local-ip 127.0.0.1 --sip-user gw-b \
   --identity "$D/gw-b" --relay $R --ca "$CA" "${DOCS[@]}" --tn-policy "$D/policy.json" \
+  --route "$KEYLESS_TN=$KEYLESS" \
   --tn-node $NODE >"$D/gw-b.log" 2>&1 & GWBP=$!
 for _ in $(seq 50); do grep -q "DSIP leg" "$D/gw-a.log" && grep -q "DSIP leg" "$D/gw-b.log" && break; sleep 0.2; done
 grep -h "^gateway\|^numbers\|^sti " "$D/gw-a.log" "$D/gw-b.log" | sed 's/^/  /' || true
@@ -113,9 +116,16 @@ grep -q "→ error    gateway.downgraded \[\"recording-not-disclosed\"\]" "$D/gw
 grep -q "⚠  Trust downgraded crossing the gateway (§6.3): $NOT_TOLD" "$D/5-bob.log" || fail "5: Bob was not told his recording did not cross"
 grep -q "media     bridged" "$D/gw-b.log" || fail "5: gateway B held the media of a recorded callee"
 
+echo "════════ 6. A callee whose key is not found: gateway B sends nothing in clear, as its operator left it (§10.4)"
+call 6 alice $KEYLESS_TN --tn-binding "$D/alice.jws"
+grep -q "reject    the key of $KEYLESS was not found; not sent in clear (--send-clear-without-key)" "$D/gw-b.log" || fail "6: gateway B did not refuse"
+grep -q "place     to $KEYLESS" "$D/gw-b.log" && fail "6: gateway B placed the call"
+grep -q "← reject .* reason=gateway.unreachable" "$D/6-alice.log" || fail "6: Alice's call was not rejected gateway.unreachable"
+
 echo
 echo "PASS: a DSIP caller's bound number crossed to the PSTN with a SHAKEN PASSporT (attestation A) signed under the"
 echo "      gateway's RFC 9060 delegate certificate; the far gateway verified it and reached the callee through the"
 echo "      binding he published, and audio crossed both gateways; a caller without a binding crossed downgraded with"
 echo "      no attestation; a number nobody published was refused identity.unknown; a recording declared on either side"
-echo "      was accepted on the PSTN party's behalf, and the recording party told it was not disclosed (spec-gap 133)."
+echo "      was accepted on the PSTN party's behalf, and the recording party told it was not disclosed (spec-gap 133); a call to a"
+echo "      DSIP user whose key was not found was refused rather than sent in clear (spec-gap 257)."
