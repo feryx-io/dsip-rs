@@ -147,14 +147,8 @@ pub fn authenticate_leaf(
     if named_device != device {
         return Err("delegation-invalid");
     }
-    let v = verify_delegation_for(&deleg, &subject, device, MESSAGING_CAPABILITY, ctx);
-    if let Some(code) = v.code {
-        return Err(match serde_json::to_value(code).ok().as_ref().and_then(Value::as_str) {
-            Some("delegation-capability") => "delegation-capability",
-            Some("delegation-expired") => "delegation-expired",
-            Some("delegation-revoked") => "delegation-revoked",
-            _ => "delegation-invalid",
-        });
+    if let Some(code) = crate::delegation_renewal::leaf_code(&verify_delegation_for(&deleg, &subject, device, MESSAGING_CAPABILITY, ctx)) {
+        return Err(code);
     }
     // M§6.2 (2.0, spec-gap 203): the leaf key is the ML-DSA-44 key the delegation names in `mls_key`
     if dsip_core::delegation::mls_key(&deleg).is_none_or(|k| k.as_slice() != signature_key) {

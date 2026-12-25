@@ -5,14 +5,14 @@
 // The clock is not moved: the device's delegation is issued again as of sixteen days ago (`backdateDelegation`), as
 // a device that has held it that long has it.
 import { readFile } from 'node:fs/promises';
-import { launch, person, ready, until, checker, dump, sleep, logOf, saved } from './lib.mjs';
+import { launch, person, enrolled, ready, until, checker, dump, sleep, logOf, submit, saved } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
 const NODE = process.env.NODE_URL;
 const D_DELEGATION = 2592000;
 const check = checker();
 const browser = await launch();
-let alice;
+let alice, second;
 
 /** The signatures of the delegations in the credential bundles the node serves for `did`. */
 async function published(did) {
@@ -72,9 +72,38 @@ try {
   await until(page, (d) => window.dsip.mailbox() === d, MAILBOX_A_DID);
   const after = await page.evaluate(() => ({ delegation: window.dsip.delegation(), relay: !!window.dsip.relay(), leaves: window.dsip.leavesToRenew() }));
   check('after a reload it holds the renewed delegation, binds under it, and renews nothing more', after.delegation === out.delegation && after.relay && after.leaves.length === 0, JSON.stringify({ relay: after.relay, leaves: after.leaves }));
+
+  // M§12.3 (2.0, spec-gap 256): a second browser that holds no identity key, its delegation past half its lifetime. The
+  // first renews it in the personal group, unasked; the second takes it, presents it, and its leaf follows
+  const PASS = 'correct horse battery';
+  second = await enrolled(browser, 'Alice-2', await page.evaluate((p) => window.dsip.exportIdentity(p), PASS), PASS);
+  const other = await second.page.evaluate(() => window.dsip.device());
+  await page.click('nav button[data-view=settings]');
+  await page.fill('#device-did', other);
+  await submit(page, 'device-add');
+  await until(second.page, () => !!window.dsip.personalGroup(), null, 90000);
+  const given = await second.page.evaluate(() => window.dsip.agedWithoutKey(16));
+  const lacks = await second.page.evaluate(() => window.dsip.delegationStatus());
+  check('the second browser holds no identity key, and its delegation is due', !lacks.can_renew && lacks.due, JSON.stringify(lacks));
+  const taken = await until(second.page, (d) => window.dsip.delegation() !== d, given, 90000).then(() => true, () => false);
+  const st = await second.page.evaluate(() => window.dsip.delegationStatus());
+  check('the first browser renews it in the personal group (M§12.3)', taken && !st.due && st.expires_at - st.issued_at === D_DELEGATION, JSON.stringify(st));
+  check('and shows which device it renewed', /delegation_renewal_sent/.test(await logOf(alice)));
+  const saidToo = await logOf(second);
+  check('the second says hello again to its relay and its mailbox', /renewed by another device/.test(saidToo) && /hello\s+again to the relay/.test(saidToo) && /hello\s+again to the mailbox/.test(saidToo));
+  check('its leaves follow', await until(second.page, () => window.dsip.leavesToRenew().length === 0, null, 40000).then(() => true, () => false));
+  const sig = JSON.parse(await second.page.evaluate(() => window.dsip.delegation())).signature;
+  let served = [];
+  for (let i = 0; i < 40 && !served.includes(sig); i++) { await sleep(500); served = await published(alice.did); }
+  check('its hint\'s credential bundle holds the renewal', served.includes(sig), `${served.length} bundle(s)`);
+  await saved(second.page);
+  await second.page.reload();
+  await ready(second.page);
+  await until(second.page, (d) => window.dsip.mailbox() === d, MAILBOX_A_DID);
+  check('after a reload it holds the renewal still', JSON.parse(await second.page.evaluate(() => window.dsip.delegation())).signature === sig);
 } catch (e) {
   check('delegation renewal', false, e.message);
-  await dump(alice);
+  await dump(...[alice, second].filter(Boolean));
 }
 await browser.close();
 console.log(`${process.env.BROWSER || 'firefox'} delegation-renewal: ${check.failures()} failure(s)`);

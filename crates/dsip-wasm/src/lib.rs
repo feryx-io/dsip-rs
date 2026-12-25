@@ -85,7 +85,9 @@ pub fn create_identity(controller_seed_hex: Option<String>, device_seed_hex: Opt
 }
 
 /// How the delegation in `identity_json` stands at `now`, as JSON: `{issued_at, expires_at, renew_at, due, over_bound,
-/// can_renew}`. `renew_at` is half its lifetime after `issued_at`; `due` says `now` has reached it or the delegation
+/// warn_at,
+/// can_renew}`. `renew_at` is half its lifetime after `issued_at`, `warn_at` its last week, from which on a device that
+/// cannot renew tells its user (M§12.3; 2.0, spec-gap 256); `due` says `now` has reached it or the delegation
 /// lasts longer than D-Delegation (`over_bound`: one issued before the bound, which verifiers refuse); `can_renew`
 /// says the identity key is here, so [`redelegate`] renews it. A delegation whose times cannot be read is due.
 ///
@@ -101,11 +103,32 @@ pub fn delegation_status(identity_json: &str, now: f64) -> Result<String, JsValu
             let renew_at = dsip_core::delegation::renewal_due_at(issued, expires);
             let over_bound = expires > dsip_core::delegation::longest_expiry(issued);
             json!({"issued_at": issued, "expires_at": expires, "renew_at": renew_at, "due": over_bound || now as i64 >= renew_at,
-                   "over_bound": over_bound, "can_renew": can_renew})
+                   "over_bound": over_bound, "warn_at": dsip_core::delegation::renewal_warning_at(issued, expires), "can_renew": can_renew})
         }
-        None => json!({"issued_at": null, "expires_at": null, "renew_at": null, "due": true, "over_bound": false, "can_renew": can_renew}),
+        None => json!({"issued_at": null, "expires_at": null, "renew_at": null, "warn_at": null, "due": true, "over_bound": false, "can_renew": can_renew}),
     };
     Ok(out.to_string())
+}
+
+/// The identity JSON with `delegation` (an envelope frame) in place of the one it holds: the renewal its messaging device
+/// took from another device of the identity ([`messaging::Messenger::delegation`]), which verified it. An error when it
+/// names another identity or device, or does not follow the one held; the JSON as it is when it is the one held.
+///
+/// Spec: M§12.3 "Receiving" (2.0, spec-gap 256) — the later `issued_at` decides.
+#[wasm_bindgen]
+pub fn adopt_delegation(identity_json: &str, delegation: &str) -> Result<String, JsValue> {
+    let mut id: Value = serde_json::from_str(identity_json).map_err(js)?;
+    let read = |f: &str| Envelope::from_frame(f).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)));
+    let (held, new) = (read(id["delegation"].as_str().unwrap_or(""))?, read(delegation)?);
+    if new == held {
+        return Ok(id.to_string());
+    }
+    if dsip_core::delegation::names(&new) != dsip_core::delegation::names(&held) {
+        return Err(JsValue::from_str("the delegation names another identity or device"));
+    }
+    dsip_messaging::delegation_renewal::follows(&held, &new).map_err(JsValue::from_str)?;
+    id["delegation"] = json!(new.frame());
+    Ok(id.to_string())
 }
 
 /// Sign a `delegation-revocation` for `device` with the identity key in `identity_json` (§7.4, v0.8; spec-gap 57):

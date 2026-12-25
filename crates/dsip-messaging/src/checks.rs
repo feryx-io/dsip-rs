@@ -49,7 +49,7 @@ pub const MESSAGE_SCHEMAS: &[&str] =
 /// Content object types with schemas.
 pub const OBJECT_SCHEMAS: &[&str] =
     &["content", "receipt", "activity", "archive-key", "call-event", "archive-record", "recording-acceptance", "call-record", "profile-card", "group-record",
-      "key-agreement-key"];
+      "key-agreement-key", "delegation-renewal"];
 
 /// Registry `dsip-deposit-class` (M§17).
 pub const DEPOSIT_CLASSES: &[&str] = &["handshake", "application", "welcome", "group-info", "ephemeral", "archive", "introduction", "grant"];
@@ -236,8 +236,11 @@ pub fn check_object(o: &Value, ctx: &Value) -> Value {
             return reject("ulid-sent-at-mismatch", None);
         }
     }
-    if matches!(name, "archive-key" | "key-agreement-key" | "call-event" | "recording-acceptance" | "group-record") && ctx["conversation_kind"].as_str() != Some("personal") {
-        return reject("personal-group-only", None); // M§12.1, M§12.4 (spec-gap 251), M§13.3, Recording Profile C§5, M§6.8 (spec-gap 220)
+    if matches!(name, "archive-key" | "key-agreement-key" | "delegation-renewal" | "call-event" | "recording-acceptance" | "group-record")
+        && ctx["conversation_kind"].as_str() != Some("personal")
+    {
+        // M§12.1, M§12.4 (spec-gap 251), M§12.3 (spec-gap 256), M§13.3, Recording Profile C§5, M§6.8 (spec-gap 220)
+        return reject("personal-group-only", None);
     }
     match name {
         "call-record" => check_call_record(o, ctx),

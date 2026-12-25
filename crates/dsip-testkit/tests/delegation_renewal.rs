@@ -72,7 +72,7 @@ async fn a_delegation_issued_for_a_year_is_renewed_by_its_holder_and_refused_fro
     let first = reissued(net.identity("Alice"), now - 60, 365 * 86_400);
     // a second device of the identity, which holds no identity key, under a delegation that lasts a year
     let second = {
-        let mut made = reissued(net.device_of(&first, "Alice's laptop"), now - 60, 365 * 86_400);
+        let mut made = reissued(net.device_of(&first, "Alice's laptop"), now - 120, 365 * 86_400);
         std::fs::remove_file(made.dir.join("controller.key")).unwrap();
         made.controller = None;
         made
@@ -91,9 +91,8 @@ async fn a_delegation_issued_for_a_year_is_renewed_by_its_holder_and_refused_fro
     // until a device that holds the key issues it a delegation within the bound
     let mut second = Identity::load(&second_dir).unwrap();
     let given = Identity::load(&first_dir).unwrap().delegate_device(&second.device.did(), Some(&second.device.mls_public()), now_s()).unwrap();
-    // one that ends sooner than the one held is not taken in its place by `adopt_delegation`: the host replaces it
-    assert!(second.adopt_delegation(given.clone()).is_err());
-    std::fs::write(second_dir.join("delegation.json"), given.frame()).unwrap();
+    // M§12.3 (2.0, spec-gap 256): the one issued later takes the place of the one held, although it ends sooner
+    second.adopt_delegation(given.clone()).unwrap();
     let second = Identity::load(&second_dir).unwrap();
     let laptop = net.connect(second, net.config()).await;
     assert_eq!(laptop.agent.delegation().frame(), given.frame());
@@ -130,4 +129,39 @@ async fn a_renewal_is_said_to_the_relay_on_the_connection_it_has() {
         })
         .await;
     assert_eq!(got, session);
+}
+
+#[tokio::test]
+async fn a_device_without_the_key_takes_a_renewal_and_stays_bound_on_the_connection_it_has() {
+    // M§12.3 "After" (2.0, spec-gap 256): what its messaging device took from the personal group, given to its agent
+    let net = Network::new();
+    let now = now_s();
+    let first = net.identity("Alice");
+    let mut made = reissued(net.device_of(&first, "Alice's laptop"), now - 20 * 86_400, DELEGATION_MAX_LIFETIME_S);
+    std::fs::remove_file(made.dir.join("controller.key")).unwrap();
+    made.controller = None;
+    let dir = made.dir.clone();
+    let mut laptop = net.connect(made, net.config()).await;
+    let device = laptop.device();
+    laptop.pump(std::time::Duration::from_millis(300)).await;
+    assert!(!laptop.backlog_has(|e| matches!(e, AgentEvent::DelegationExpiring { .. })), "ten days to go: nothing to tell its user yet");
+    let next = first.delegate_device(&device, Some(&Identity::load(&dir).unwrap().device.mls_public()), now_s()).unwrap();
+    let old = laptop.agent.delegation().clone();
+    laptop.agent.adopt_delegation(next.clone()).unwrap();
+    let told = laptop
+        .expect("the renewal", |e| match e {
+            AgentEvent::DelegationRenewed { delegation } => Some(delegation.frame()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told, next.frame(), "for the host to publish in its hint");
+    laptop.pump(std::time::Duration::from_millis(500)).await;
+    assert_eq!(net.relay().binding_until(&device).await, times(&next).map(|(_, e)| e), "hello again: bound as long as the renewal lasts");
+    assert!(!laptop.backlog_has(|e| matches!(e, AgentEvent::Reconnected { .. })));
+    assert_eq!(Identity::load(&dir).unwrap().delegation.frame(), next.frame(), "and kept");
+    // the same again is nothing new, and one issued before is refused
+    laptop.agent.adopt_delegation(next).unwrap();
+    laptop.pump(std::time::Duration::from_millis(300)).await;
+    assert!(!laptop.backlog_has(|e| matches!(e, AgentEvent::DelegationRenewed { .. })));
+    assert!(laptop.agent.adopt_delegation(old).is_err());
 }

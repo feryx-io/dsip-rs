@@ -16,8 +16,12 @@ const server = createServer({ cert: readFileSync(`${FIXTURE}/relay/cert.pem`), k
   if (Buffer.isBuffer(what)) { res.writeHead(200, cors); return res.end(what); }
   if (what === 'endless') {
     res.writeHead(200, cors); sent[req.url] = 0;
-    const more = () => { while (!res.destroyed && sent[req.url] < 200 << 20) { sent[req.url] += 65536; if (!res.write(Buffer.alloc(65536))) return res.once('drain', more); } return res.destroyed || res.end(); };
-    return more();
+    // at most 5 MB/s: sent as fast as it goes, how much is under way when the page gives up depends on the machine alone
+    const more = setInterval(() => {
+      if (res.destroyed || sent[req.url] >= 200 << 20) { clearInterval(more); return res.destroyed || res.end(); }
+      if (!res.writableNeedDrain) { sent[req.url] += 1 << 20; res.write(Buffer.alloc(1 << 20)); }
+    }, 200);
+    return more;
   }
   if (what?.to) { res.writeHead(302, { ...cors, location: what.to }); return res.end(); }
   res.writeHead(404, cors); return res.end();

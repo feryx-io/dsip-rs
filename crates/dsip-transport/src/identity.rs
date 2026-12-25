@@ -236,15 +236,22 @@ impl Identity {
     }
 
     /// Hold `delegation`, a renewal of this device's delegation that a device holding the identity key issued
-    /// ([`Identity::delegate_device`]), in place of the one held: it must name this identity and this device, and
-    /// end later than the one held. Written to `delegation.json`.
+    /// ([`Identity::delegate_device`]), in place of the one held: it must name this identity and this device, and be
+    /// issued later than the one held, whichever ends later. Written to `delegation.json`. The delegation held already
+    /// is kept as it is.
     ///
     /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a device that does not hold the controller key needs a renewal
-    /// from one that does. Impl: how the renewal reaches the device is not specified; this only keeps one that did.
+    /// from one that does; M§12.3 "Receiving" (2.0, spec-gap 256) — the later `issued_at` decides, as it does for a
+    /// revocation (§7.4).
+    /// Impl: this keeps a renewal and does not verify it: the messaging device that took it from the personal group did
+    /// (`dsip-messenger`'s `Ui::DelegationRenewed`), and a host that has one from elsewhere does.
     pub fn adopt_delegation(&mut self, delegation: Envelope) -> Result<()> {
+        if delegation == self.delegation {
+            return Ok(());
+        }
         let names = dsip_core::delegation::names(&delegation);
         let later = match (dsip_core::delegation::times(&delegation), self.delegation_times()) {
-            (Some((_, new)), Some((_, held))) => new > held,
+            (Some((new, _)), Some((held, _))) => new > held,
             (Some(_), None) => true,
             _ => false,
         };
@@ -619,7 +626,18 @@ mod tests {
         let next = id.delegate_device(&device.did(), Some(&device.mls_public()), now + 15 * 86_400).unwrap();
         joined.adopt_delegation(next.clone()).unwrap();
         assert_eq!(Identity::load(&base.join("second")).unwrap().delegation.frame(), next.frame());
-        assert!(joined.adopt_delegation(given).is_err(), "not one that ends sooner");
+        joined.adopt_delegation(next.clone()).expect("the one it holds");
+        assert!(joined.adopt_delegation(given).is_err(), "not one issued before");
+        // M§12.3 (2.0, spec-gap 256): the later `issued_at` decides, not the later end
+        let at = now + 15 * 86_400 - 60;
+        let of = |issued: i64, expires: i64| {
+            let key = id.identity_key().unwrap();
+            issue(key, &key.kid(), &id.meta.identity, &device.did(), &["dsip.signaling", "dsip.messaging"], Some(&device.mls_public()), issued, expires)
+        };
+        assert!(joined.adopt_delegation(of(at - 1, at + 86_400 * 29)).is_err() && joined.adopt_delegation(of(at, at + 86_400)).is_err(), "nor at the same time");
+        let shorter = of(at + 1, at + 86_400);
+        joined.adopt_delegation(shorter.clone()).expect("issued later, though it ends sooner");
+        assert_eq!(joined.delegation.frame(), shorter.frame());
         let other = KeyPair::generate();
         assert!(joined.adopt_delegation(id.delegate_device(&other.did(), Some(&other.mls_public()), now + 16 * 86_400).unwrap()).is_err(), "nor another device's");
         std::fs::remove_dir_all(base).unwrap();

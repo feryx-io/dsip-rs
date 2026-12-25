@@ -716,6 +716,16 @@ impl Console {
             // C§5: a recorder is receive-only — its content is treated as from an unauthenticated leaf
             Ui::RecorderContent { device, .. } => println!("DROP recorder content from {device} (C§5: a recorder is receive-only)"),
             Ui::SiblingWelcome { cursor } => println!("SIBLING welcome {}", cursor.as_deref().unwrap_or("")),
+            // M§12.3 (2.0, spec-gap 256): kept beside the state, as the one this tool issues is
+            Ui::DelegationRenewed { from_device, expires_at, .. } => {
+                let path = self.state.join("delegation.json");
+                match std::fs::write(&path, m.delegation().frame()) {
+                    Ok(()) => println!("DELEGATION-RENEWED by {from_device} until {expires_at}"),
+                    Err(e) => println!("ERR writing {}: {e}", path.display()),
+                }
+            }
+            Ui::DelegationRenewalWaiting { from_device, issued_at } => println!("DELEGATION-RENEWAL from {from_device}: taken at {issued_at}, by this device's clock"),
+            Ui::DelegationRenewalSent { device, expires_at, .. } => println!("OK delegation of {device} renewed until {expires_at}, sent to the personal group"),
             Ui::DelegationExpiring { expires_at } => println!("DELEGATION-EXPIRING at {expires_at}: not renewed (§7.4)"),
             Ui::GapTimeout { group, held } => println!("GAP-TIMEOUT group={group} held={held}: re-joining by external commit"),
             Ui::Resync => println!("RESYNC from null"),

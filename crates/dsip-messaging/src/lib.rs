@@ -22,6 +22,7 @@
 
 pub mod checks;
 pub mod client;
+pub mod delegation_renewal;
 pub mod enrolment;
 pub mod first_contact;
 pub mod hub;
@@ -50,6 +51,9 @@ pub const MLS_CIPHERSUITE: u16 = 0x0020;
 pub fn run_vector(v: &Value) -> Value {
     let inp = &v["input"];
     if let Some(out) = mls_wire::run_check(inp["check"].as_str().unwrap_or(""), v) {
+        return out;
+    }
+    if let Some(out) = delegation_renewal::run_check(inp["check"].as_str().unwrap_or(""), v) {
         return out;
     }
     if let Some(out) = first_contact::run_check(inp["check"].as_str().unwrap_or(""), inp) {

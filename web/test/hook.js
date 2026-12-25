@@ -7,6 +7,18 @@
 // (test/headers.mjs checks the release's).
 await booted;
 
+/** For the tests: this device without the identity key, its delegation issued as of `days` ago and carried in its leaves,
+ *  as a device that joined that long ago is to a sibling that holds the key (M§12.3). */
+async function agedWithoutKey(days) {
+  const id = JSON.parse(redelegate(JSON.stringify(identity), now() - days * 86400));
+  delete id.controller_seed_hex;
+  identity = id;
+  await store.set(key('identity'), identity);
+  engine?.ep.set_delegation(identity.delegation);
+  messenger.set_delegation(identity.delegation);
+  return identity.delegation;
+}
+
 /** @type {any} */ (window).dsip = {
   identity: () => identity.identity,
   state: () => (call ? engine.state(call.sid) || 'PREPARING' : null),   // null = no call; PREPARING = media being set up, no session yet
@@ -98,6 +110,7 @@ await booted;
     // the one for the renewal under test (an aged delegation would itself be a renewal to the messenger)
     return identity.delegation;
   },
+  agedWithoutKey,
   isRecorder: () => !!messenger?.is_recorder(),
   records: () => (messenger ? messenger.records() : []),
   heldRecords: () => (messenger ? messenger.held_records() : 0),
