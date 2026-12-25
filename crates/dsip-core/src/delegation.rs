@@ -87,10 +87,12 @@ pub fn lifetime_rule_holds(p: &Value) -> bool {
 ///
 /// Spec: §7.4 "Lifetime" (2.0, spec-gap 231) — a delegation that lasts longer than D-Delegation fails
 /// `delegation-invalid` wherever a delegation is verified.
-/// Impl (DSIP spec-gap 231): `Optional` is a deployment transition setting, for services only (relay, mailbox, hints
-/// node, push gateway), so that they can be upgraded before the clients they serve: clients released before the rule
-/// issued delegations that last a year. `Required`, the default and what an endpoint always uses, is the rule of the
-/// spec; `Optional` goes once the clients in use issue within the bound.
+/// Impl (DSIP spec-gap 231): `Optional` is a deployment transition setting. Clients released before the rule issued
+/// delegations that last a year. A service (relay, mailbox, hints node, push gateway) set to it can be upgraded before
+/// the clients it serves, and a client set to it still calls and writes to people who have not updated theirs. Without
+/// it a client refuses what a member of a conversation says, and the commit that renews the member's leaf with it: the
+/// conversation then stays apart after both have updated. What a component issues itself keeps the bound either way.
+/// `Required`, the default, is the rule of the spec; `Optional` goes once the clients in use issue within the bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DelegationLifetime {
     /// A delegation that lasts longer than D-Delegation is refused (§7.4).
@@ -137,6 +139,13 @@ pub struct LifetimePolicy {
 impl std::fmt::Debug for LifetimePolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LifetimePolicy").field("mode", &self.mode).field("seen", &self.seen.is_some()).finish()
+    }
+}
+
+impl From<DelegationLifetime> for LifetimePolicy {
+    /// The policy of a mode, with nobody told of what `Optional` lets through.
+    fn from(mode: DelegationLifetime) -> LifetimePolicy {
+        LifetimePolicy { mode, seen: None }
     }
 }
 
@@ -486,7 +495,7 @@ pub fn revocation_unchecked(rev: &Envelope) -> Option<Revocation> {
 /// Until when a component holds a revocation: its `revoked_at` and D-Delegation, when nothing it covers can be live.
 ///
 /// Spec: §7.4, §12.9 "What survives a restart" (2.0, spec-gap 235).
-/// Impl (DSIP spec-gap 235): a service that lets longer delegations through ([`DelegationLifetime::Optional`]) holds it
+/// Impl (DSIP spec-gap 235): a component that lets longer delegations through ([`DelegationLifetime::Optional`]) holds it
 /// as long as the ones issued before the bound could last, 366 days.
 pub fn held_until(revoked_at: i64, mode: DelegationLifetime) -> i64 {
     revoked_at.saturating_add(match mode {

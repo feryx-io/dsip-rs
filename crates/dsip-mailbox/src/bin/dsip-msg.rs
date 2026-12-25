@@ -190,6 +190,10 @@ struct Args {
     /// As a gateway, deposit a heartbeat every this many seconds (E§5).
     #[arg(long)]
     heartbeat: Option<i64>,
+    /// Whether another device's delegation that lasts longer than 30 days is refused (§7.4): `required`, or `optional`
+    /// while clients from before spec-gap 231 are in use (theirs last a year).
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_core::delegation::DelegationLifetime,
 }
 
 impl Args {
@@ -334,7 +338,7 @@ impl Store for Db {
 /// the outbox and its outages, archive keys and held archive records, the call log, grants and requests held,
 /// successors, GroupInfos and recording acceptances (dsip-msg kept those by group, the `Messenger` by conversation).
 /// What dsip-msg kept only in memory (its history timeline, the digests of its own deposits) starts empty.
-fn migrate(db: &Db, identity: &str, mailbox: &str, resolver: &StaticResolver) -> Result<Option<(Value, Value)>> {
+fn migrate(db: &Db, identity: &str, mailbox: &str, resolver: &StaticResolver, lifetime: dsip_core::delegation::DelegationLifetime) -> Result<Option<(Value, Value)>> {
     let get = |k: &str| db.get(k).map_err(state_err);
     let mut gids: Vec<String> = get("groups")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     if let Some(g) = get("group")?.and_then(|g| g.as_str().map(String::from)) {
@@ -344,7 +348,7 @@ fn migrate(db: &Db, identity: &str, mailbox: &str, resolver: &StaticResolver) ->
     if gids.is_empty() && resume.is_none() {
         return Ok(None);
     }
-    let ctx = dsip_core::envelope::Context::new(now_s(), resolver);
+    let ctx = dsip_core::envelope::Context::new(now_s(), resolver).with_delegation_lifetime(lifetime);
     let mut convs = serde_json::Map::new();
     for g in &gids {
         let Some(id) = dsip_core::b64::decode(g) else { continue };
@@ -1545,7 +1549,7 @@ async fn main() -> Result<()> {
     // the Messenger's state; dsip-msg's own from before it hosted the Messenger is migrated once (decided 2026-10-20)
     let (mut state, host, migrated) = match db.get("messenger").map_err(state_err)? {
         Some(st) => (st, db.get("dsip-msg").map_err(state_err)?.unwrap_or_default(), false),
-        None => match migrate(&db, &args.identity, &mailbox.0, &r)? {
+        None => match migrate(&db, &args.identity, &mailbox.0, &r, args.delegation_lifetime)? {
             Some((st, host)) => (st, host, true),
             None => (Value::Null, Value::Null, false),
         },
@@ -1559,6 +1563,7 @@ async fn main() -> Result<()> {
     // C§5: a recorder discloses nothing (it sends no receipts)
     let policy = ReceiptPolicy { delivered: !args.no_delivered && !args.recorder, read: !args.recorder && args.disclose.iter().any(|d| d == "read"),
         played: args.disclose.iter().any(|d| d == "played"), activity: args.disclose.iter().any(|d| d == "activity") };
+    m.set_delegation_lifetime(args.delegation_lifetime);
     m.set_receipt_policy(policy, now as f64);
     m.set_gap_timeout(args.gap_timeout);
     m.set_hub_timeout(args.hub_timeout as f64);

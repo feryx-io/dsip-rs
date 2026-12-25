@@ -319,6 +319,8 @@ export async function addContact(p, other) {
   await p.page.fill('#contact-did', other.did);
   await submit(p.page, 'contact-add');
   await p.page.waitForFunction((did) => window.dsip.contacts().includes(did), other.did);
+  // its row is drawn once it is stored: a page left before that has not kept it
+  await p.page.locator('#contact-list li', { has: p.page.locator(`code.did:text-is("${other.did}")`) }).first().waitFor({ state: 'attached' });
 }
 
 /** Click the first button labelled `label` in `other`'s contact row. */

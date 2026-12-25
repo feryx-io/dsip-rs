@@ -32,6 +32,8 @@ pub struct Fork {
     pub ca: Option<PathBuf>,
     /// Whether the leg's invite presents the signed grants held (§19.4).
     pub grant_claims: dsip_transport::GrantClaims,
+    /// `--delegation-lifetime`.
+    pub delegation_lifetime: dsip_transport::DelegationLifetime,
     /// Key records to hold: the recorder's, for the leg to be sealed to it (§10.4).
     pub key_records: Vec<String>,
     /// Open the leg in clear when the recorder's key is not among them (§10.4; 2.0, spec-gap 257).
@@ -75,6 +77,7 @@ pub async fn run(f: Fork, mut stop: oneshot::Receiver<()>, mut paused: watch::Re
         presence: None,
         peer_dialer: None,
         dialer: None,
+        delegation_lifetime: f.delegation_lifetime,
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     agent.set_grant_claims(f.grant_claims);

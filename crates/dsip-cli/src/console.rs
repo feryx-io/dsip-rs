@@ -32,6 +32,8 @@ pub struct ConsoleOpts {
     pub video: bool,
     /// Whether invites present the signed grants held (§19.4).
     pub grant_claims: dsip_transport::GrantClaims,
+    /// `--delegation-lifetime`.
+    pub delegation_lifetime: dsip_transport::DelegationLifetime,
     /// Scripted commands (`;`-separated, `sleep N` allowed) instead of stdin.
     pub script: Option<String>,
     /// DID document files for the resolver.
@@ -517,7 +519,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
             }
             if hinted.is_none() && !opts.hints_nodes.is_empty() {
                 let ca = opts.ca.as_ref().map(std::fs::read).transpose()?;
-                let client = dsip_transport::hints::HintsClient::new(opts.hints_nodes.clone(), ca.as_deref())?;
+                let client = dsip_transport::hints::HintsClient::new(opts.hints_nodes.clone(), ca.as_deref())?.with_delegation_lifetime(opts.delegation_lifetime);
                 let found = if given { client.look_up(to, &resolver, dsip_transport::now_s()).await } else { client.look_up_patiently(to, &resolver, dsip_transport::now_s()).await };
                 println!("hints      {}   §8.1 (a hint, not authority), §10.4", match &found {
                     Lookup::Found(h) => format!("{} seq {} from the hints nodes", h.endpoints.first().map_or("-", |e| e.uri.as_str()), h.seq),
@@ -561,6 +563,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
         presence: opts.seal_presence.then(|| dsip_transport::PresenceSealing { sealed: ["main".to_string()].into(), ..Default::default() }),
         peer_dialer: None,
         dialer: None,
+        delegation_lifetime: opts.delegation_lifetime,
         did_resolver: None,
         calls: Some(CallsConfig { media: media_enabled(&opts), answer, recording: accept_policy, one_call: false }),
     };
@@ -720,7 +723,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                                     let me = my_identity.clone();
                                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                                     let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, key_records: key_records.clone(), clear_without_key: opts.clear_without_key, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
+                                    let f = crate::record_fork::Fork { device: dev, grant_claims: opts.grant_claims, delegation_lifetime: opts.delegation_lifetime, key_records: key_records.clone(), clear_without_key: opts.clear_without_key, relay: relay_url.clone(), ca: opts.ca.clone(), recorder: rec,
                                         of, me: me.clone(), peer: peer.clone(), backend: opts.media_backend.clone(),
                                         feeds: vec![(me, self_feed), (peer, peer_feed)] };
                                     fork = Some((stop_tx, pause_tx, tokio::spawn(crate::record_fork::run(f, stop_rx, pause_rx))));

@@ -75,8 +75,12 @@ try {
   /** Bob opens the grant editor on Alice's row and applies it with `presence` and `audience`. */
   const change = async (presence, audience) => {
     const row = bob.page.locator('#contact-list li', { has: bob.page.locator(`code.did:text-is("${alice.did}")`) });
-    await row.locator('button:text-is("Change grant")').click();
     const box = row.locator('.grant-edit');
+    // a share that ends at that moment rebuilds the list, and a click whose button is replaced under it is none
+    for (let i = 0; i < 3 && !(await box.count()); i++) {
+      await row.locator('button:text-is("Change grant")').click();
+      await box.waitFor({ timeout: 2000 }).catch(() => {});
+    }
     await box.locator('select.grant-audience').selectOption(audience);
     await box.locator('input.grant-presence').setChecked(presence);
     // another row's change rebuilds the list (Carol's share has just ended): the open editor and its picks survive it

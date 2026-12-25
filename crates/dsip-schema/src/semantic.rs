@@ -55,7 +55,7 @@ pub struct SemanticContext {
     /// vector's context: the envelope stage is `dsip-core`'s.
     pub addressed_as: Option<Vec<String>>,
     /// How the lifetime rule of §7.4 is applied (2.0, spec-gap 231), carried here as `addressed_as` is, for the core
-    /// context. The default is the rule; `Optional` is a service's transition setting
+    /// context. The default is the rule; `Optional` is a transition setting
     /// (`dsip_core::delegation::DelegationLifetime`). Not read from a vector's context.
     pub delegation_lifetime: dsip_core::delegation::LifetimePolicy,
 }

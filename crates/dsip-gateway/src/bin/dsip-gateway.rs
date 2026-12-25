@@ -88,6 +88,10 @@ struct Opts {
     /// callees or relays from before spec-gap 242 are in use (they refuse such an invite).
     #[arg(long, default_value_t)]
     grant_claims: dsip_transport::GrantClaims,
+    /// Whether a delegation of the other side's that lasts longer than 30 days is refused (§7.4): `required`, or `optional` while
+    /// clients from before spec-gap 231 are in use (theirs last a year).
+    #[arg(long, default_value_t)]
+    delegation_lifetime: dsip_transport::DelegationLifetime,
 }
 
 #[tokio::main]
@@ -135,6 +139,7 @@ async fn main() -> Result<()> {
         presence: None,
         peer_dialer: None,
         dialer: None,
+        delegation_lifetime: opts.delegation_lifetime,
     };
     let mut agent = Agent::connect(id, cfg, resolver).await?;
     agent.set_grant_claims(opts.grant_claims);
@@ -146,7 +151,7 @@ async fn main() -> Result<()> {
     let trunk = opts.sip_peer.clone();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200)); // timers, candidate flushes, bridges
     let mut media = MediaTable::default();
-    let hints = dsip_transport::hints::HintsClient::new(opts.tn_nodes.clone(), None)?;
+    let hints = dsip_transport::hints::HintsClient::new(opts.tn_nodes.clone(), None)?.with_delegation_lifetime(opts.delegation_lifetime);
     // inbound calls whose callee's key is being looked up, off this loop; one that is cancelled meanwhile is not placed
     let (found_tx, mut found_rx) = tokio::sync::mpsc::unbounded_channel::<(Admitted, Callee)>();
     let mut looking = std::collections::HashSet::<String>::new();
