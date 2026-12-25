@@ -30,9 +30,10 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 # no_fetch_did_web = false                         # true: never fetch did:web documents, only the files above verify
 # did_web_ttl = 300                                # seconds a fetched did:web document is reused
 # did_web_ca = "/etc/dsip-mailbox/did-web-ca.pem"  # PEM roots trusted for did:web hosts, besides the public web PKI
-# private_addresses = "refuse"                     # may the hosts others name, a did:web's and a gateway's, have private
-#                                                  #   or loopback addresses: "allow" on a private network, "refuse"
-#                                                  #   otherwise. Unset: "allow" with did_web_ca, "refuse" without
+# private_addresses = "refuse"                     # may the hosts others name, a did:web's, a gateway's, and the mailboxes
+#                                                  #   and hubs connected to or asked for blobs, have private or loopback
+#                                                  #   addresses: "allow" on a private network, "refuse" otherwise. Unset:
+#                                                  #   "allow" with did_web_ca (mailboxes and hubs: or ca), else "refuse"
 # hints_node = ["https://hints.example.com"]       # asked for the mailbox hint of a member with no DID document
 
 # --- waking devices (Wake Profile, draft)
@@ -47,11 +48,31 @@ state = "/var/lib/dsip-mailbox"                    # the service key, the self-s
 # intro_window = 3600
 # inbox_cap = 16                                   # introductions held per recipient inbox; at it the oldest gives way
 # max_blob_bytes = 16777216
-# quota_bytes = 10737418240                        # per owner: stored items plus blobs
+# quota_bytes = 10737418240                        # per owner: its stored items and its blobs
+# blob_disk_bytes = 107374182400                   # blobs of all owners together; set it to what the disk has for them.
+#                                                  #   0: no limit
+# key_package_fetches_per_hour = 120               # of one identity's KeyPackages by one other. 0: no limit
 
 # --- the hub (M§4.4, M§7.4)
 # handover_wait = 300
 # mls_retention = 2592000
+# hub_for = "served"                               # groups the identities served bring here, and those that move here with
+#                                                  #   one of them as a member; "any": a hub for others too
+# max_hub_groups_per_identity = 2000               # without those that moved away. 0: no limit, here and below
+# max_group_devices = 1024
+# hub_quota_bytes = 1073741824                     # waiting for members' mailboxes, in all the groups of one identity
+# hub_group_bytes = 268435456                      # the same, in one group
+
+# --- connections and rates (M§14.3); 0: no limit
+# envelopes_per_minute = 3000                      # from one device; past it its connection is read no faster than that
+# identity_rate_factor = 4                         # devices' worth that all the devices of one identity may send
+# service_rate_factor = 20                         # devices' worth that a hub may send whose groups owners here joined,
+#                                                  #   or a mailbox that forwards for members of groups hubbed here
+# max_connections = 20000
+# max_unbound_per_address = 256                    # connections from one public address before hello, or for a blob
+# max_bound_per_address = 10000                    # hubs of earlier releases keep one for each member served here
+# max_devices_per_identity = 256                   # bound at once
+# send_queue_bytes = 33554432                      # waiting to be written to one connection; past it, it is closed
 
 # --- operating
 # status_listen = "127.0.0.1:9102"                 # /status, /metrics, `dsip-mailbox admin --config <this file>`

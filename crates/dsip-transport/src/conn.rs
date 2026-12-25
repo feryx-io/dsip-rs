@@ -34,6 +34,7 @@ pub const OVERSIZE_FRAME: &str = "an oversize frame";
 use dsip_schema::SemanticContext;
 
 use crate::error::{Error, HelloFailure, Result};
+use crate::outbound::Addresses;
 use crate::verify::{verify_frame, SeenIds};
 use crate::{now_s, BINDING, PING_IDLE_S};
 
@@ -125,6 +126,32 @@ impl Connection {
         let (ws, _) = Self::in_time(&p.url, tokio_tungstenite::connect_async_tls_with_config(p.url.as_str(), Some(ws_config()), false, connector))
             .await?
             .map_err(|e| Error::Connect { url: p.url.clone(), source: Box::new(e) })?;
+        Self::bind(Box::new(ws), p, resolver, seen).await
+    }
+
+    /// [`Connection::connect`], to one of the `addresses` a service asks: `p.url` is one that somebody else named.
+    ///
+    /// Impl: the connection is made to an address that was judged, as [`crate::outbound::Client`] makes its own.
+    pub async fn connect_to(addresses: Addresses, p: &ConnectParams<'_>, resolver: &dyn Resolver, seen: &mut SeenIds) -> Result<Connection> {
+        if addresses == Addresses::Any {
+            return Self::connect(p, resolver, seen).await;
+        }
+        let refused = |e: std::io::Error| Error::Connect { url: p.url.clone(), source: Box::new(e.into()) };
+        let invalid = || refused(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a wss URL"));
+        let url = reqwest::Url::parse(&p.url).ok().filter(|u| u.scheme() == "wss").ok_or_else(|| Error::NotWss(p.url.clone()))?;
+        let host = url.host_str().ok_or_else(invalid)?.trim_start_matches('[').trim_end_matches(']').to_string();
+        let port = url.port_or_known_default().ok_or_else(invalid)?;
+        let dial = async {
+            let admitted: Vec<_> = tokio::net::lookup_host((host.as_str(), port)).await?.filter(|a| addresses.admits(a.ip())).collect();
+            if admitted.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no public address"));
+            }
+            tokio::net::TcpStream::connect(admitted.as_slice()).await
+        };
+        let tcp = Self::in_time(&p.url, dial).await?.map_err(refused)?;
+        let connector = p.tls.clone().map(Connector::Rustls);
+        let upgrade = tokio_tungstenite::client_async_tls_with_config(p.url.as_str(), tcp, Some(ws_config()), connector);
+        let (ws, _) = Self::in_time(&p.url, upgrade).await?.map_err(|e| Error::Connect { url: p.url.clone(), source: Box::new(e) })?;
         Self::bind(Box::new(ws), p, resolver, seen).await
     }
 

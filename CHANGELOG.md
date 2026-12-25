@@ -34,6 +34,55 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Configuration: no new keys. Order of deployment: none; a client from before ignores the object. Every device of an
     identity needs this before the services it uses refuse delegations that last longer than 30 days.
   - `spec/` moves to the DSIP commit with the spec-gap 256 vectors (3,352); the build needs its `delegation-renewal` schema.
+- **A mailbox bounds what one device, identity, address or other mailbox takes of it** (M§4.4, M§5.5, M§5.6, M§6.5,
+  M§14.3). `dsip-mailbox`; nothing on the wire is new. Each key is a flag too, and `0` turns a limit off.
+  - To check before upgrading:
+    - **The state is laid out anew at the first start, and an earlier release does not read it afterwards: copy the state
+      directory first.** Nothing is left out, and a start that fails half way leaves the old layout.
+    - **A mailbox that is a hub for groups of other mailboxes' identities needs `hub_for = "any"`.** The default, `served`,
+      takes a new group only from a device of an identity it serves, or one that moves there with a member it serves;
+      others are refused `policy.blocked`. The groups it is the hub of already stay.
+    - **`blob_disk_bytes` (100 GiB)** is what the blobs of all owners may take: set it to what the disk has. A mailbox that
+      holds more takes no new ones.
+    - Other mailboxes, hubs and blob endpoints with a private or loopback address are asked only with `private_addresses =
+      "allow"`, or with `ca` or `did_web_ca` given.
+    - Behind a TCP forwarder with a public address, set `max_unbound_per_address` and `max_bound_per_address` to 0.
+  - Hubs: `max_hub_groups_per_identity` (2,000), `max_group_devices` (1,024, `policy.blocked`), and for what waits for
+    members' mailboxes `hub_quota_bytes` (1 GiB, all the groups of one identity) and `hub_group_bytes` (256 MiB, one
+    group), past which a deposit is refused `mailbox.quota-exceeded` with `retry_after`; commits have an eighth more.
+    A group that moved to another hub does not count once its last items are delivered; there may be ten times as many of
+    those.
+  - Blobs: a blob is copied from another mailbox, and a ratchet tree fetched, from public addresses, without redirects, no
+    larger than its manifest says, in a bounded time, eight at once and two from one host, and only while an item its owner
+    has here names it. An owner's quota counts its own blobs and what is being uploaded or copied for it. A blob named as
+    a tree is let go only for the identity that named it so. An upload is written as it arrives, to a file that is removed
+    if it does not end; past the disk's bound it is `507`.
+  - Tables: what a mailbox keeps for its owner has a number (10,000 grants, blocks or groups in a configuration, 1,024
+    introductions, 1,024 registered devices, 4 MiB of KeyPackages a device). The hub endpoint an owner registers for a
+    group is that owner's only. An identity not served here changes nothing here: its archive is `mailbox.not-served`.
+    `key_package_fetches_per_hour` (120, of one identity's by one other).
+  - Rates: `envelopes_per_minute` (3,000), `identity_rate_factor` (4) and `service_rate_factor` (20, for a hub whose groups
+    are joined here, and for a mailbox that forwards deposits of members of groups hubbed here). Past them a connection is
+    read more slowly and nothing is refused; a deposit that another mailbox forwards is refused `mailbox.quota-exceeded`
+    with `retry_after`, which its device keeps and deposits again. An identity brings 1,000 first-contact deposits of others
+    an hour.
+  - Connections: `max_connections` (20,000), `max_unbound_per_address` (256), `max_bound_per_address` (10,000),
+    `max_devices_per_identity` (256), `send_queue_bytes` (32 MiB). TLS, the upgrade and the `hello` each have the time a
+    `hello` has, and a write 90 s. A connection to another mailbox is closed after a minute with nothing on it.
+  - A frame is saved as what it changed, not as the whole service, and frames are verified and blobs read and written with
+    the service unlocked.
+  - A change is on disk before it is answered `accepted`. An introduction, a grant, a `mailbox-config` and KeyPackages were
+    accepted before even when the disk took nothing; they are refused then, as a deposit is, with `mailbox.quota-exceeded`
+    and `retry_after`. What the refused configuration said stays in force, a revocation too.
+  - A welcome for a group its recipient has already no longer changes where that group's hub is; a hub's new address comes
+    from the owner's devices.
+  - `/status`: `limits`, `connections.open`, `refused`, `cut_off`, `waiting_bytes`, `storage.blob_disk_bytes`,
+    `hubs.fanout_bytes`. `/metrics`: `dsip_mailbox_blob_disk_bytes`, `_fanout_bytes`, `_connections`, `_send_queue_bytes`,
+    `_connections_refused_total`, `_cut_off_total`.
+  - Library: `MailboxConfig` has the keys above; `Error::LimitReached`, `NotRead`, `NotAnswered`. `limits` and the held
+    revocations moved from `dsip-relay` to `dsip-transport` (`dsip_relay::limits` is still there);
+    `Connection::connect_to`. `dsip-messaging`: `Hub::{checkpoint, roll_back, has_ordered, is_member}`,
+    `Mailbox::uncount`.
 - **An object names each member once** (§10.2, §10.3, §19.4, M§12.2, DSIP spec-gap 255). A text in which an object, at any
   depth, names a member twice is refused, whether or not the values are equal: names are compared with their escapes
   decoded, nothing folded or normalized. Before, the last of the two counted.
