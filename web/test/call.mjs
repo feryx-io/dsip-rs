@@ -92,13 +92,65 @@ try {
   // a video call: the descriptors and the SDP both carry video (B§2.1); both sides receive a video track
   await bob.page.click('#contact-list li button:text("Video")');
   await alice.page.waitForSelector('#view-incoming:not(.hidden)');
-  await alice.page.click('#btn-accept');
+  check('Alice: the incoming screen says it is a video call', /video call/.test(await alice.page.textContent('#in-media')));
+  await alice.page.click('#btn-accept-video');
   await until(alice.page, () => window.dsip.state() === 'ACTIVE');
   await until(bob.page, () => window.dsip.state() === 'ACTIVE');
   await until(alice.page, () => window.dsip.remoteKinds().includes('video'));
   await until(bob.page, () => window.dsip.remoteKinds().includes('video'));
   check('video call: both sides receive audio and video', JSON.stringify(await alice.page.evaluate(() => window.dsip.remoteKinds())) === '["audio","video"]');
   await bob.page.click('#btn-hangup');
+  await until(alice.page, () => window.dsip.state() === null);
+  const camera = (p) => p.page.evaluate(() => /** @type {any} */ (document.getElementById('local')).srcObject?.getVideoTracks().filter((t) => t.readyState === 'live').length ?? 0);
+  const idle = (p) => p.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+
+  // answered without video, or screened, the camera stays off
+  await idle(bob);
+  await bob.page.click('#contact-list li button:text("Video")');
+  await alice.page.waitForSelector('#view-incoming:not(.hidden)');
+  await alice.page.click('#btn-accept');
+  await until(alice.page, () => window.dsip.remoteKinds().includes('video'));
+  check('a video call answered plainly shows theirs and sends none', (await camera(alice)) === 0 && !(await bob.page.evaluate(() => window.dsip.remoteKinds())).includes('video'));
+  await bob.page.click('#btn-hangup');
+  await until(alice.page, () => window.dsip.state() === null);
+  await idle(bob);
+  await bob.page.click('#contact-list li button:text("Video")');
+  await alice.page.waitForSelector('#view-incoming:not(.hidden)');
+  await alice.page.click('#btn-screen');
+  await until(alice.page, () => window.dsip.state() === 'ACTIVE');
+  await until(bob.page, () => window.dsip.state() === 'ACTIVE');
+  await alice.page.click('#btn-escalate');
+  await until(bob.page, () => window.dsip.remoteKinds().includes('audio'));
+  await until(alice.page, () => window.dsip.mode() === '');
+  check('a video call screened, then answered for real, starts no camera', (await camera(alice)) === 0 && (await bob.page.evaluate(() => window.dsip.state())) === 'ACTIVE');
+  await bob.page.click('#btn-hangup');
+  await until(alice.page, () => window.dsip.state() === null);
+
+  // a call that ends while its leg is being made, or before it is answered, leaves no leg and no microphone behind
+  await bob.page.evaluate(() => {
+    const w = /** @type {any} */ (window), devices = navigator.mediaDevices, open = devices.getUserMedia.bind(devices), Pc = w.RTCPeerConnection;
+    w.legs = { pcs: [], tracks: [], wait: 0 };
+    w.RTCPeerConnection = class extends Pc { constructor(...a) { super(...a); w.legs.pcs.push(this); } };
+    devices.getUserMedia = async (c) => { await new Promise((r) => setTimeout(r, w.legs.wait)); const s = await open(c); w.legs.tracks.push(...s.getTracks()); return s; };
+  });
+  const left = () => bob.page.evaluate(() => { const l = /** @type {any} */ (window).legs; return { made: l.pcs.length, asked: l.tracks.length, open: l.pcs.filter((p) => p.signalingState !== 'closed').length, live: l.tracks.filter((t) => t.readyState !== 'ended').length }; });
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+  await bob.page.click('#contact-list li button:text("Call")');
+  await alice.page.waitForSelector('#view-incoming:not(.hidden)');
+  await alice.page.click('#btn-decline');
+  await until(bob.page, () => window.dsip.state() === null);
+  let l = await left();
+  check('a declined call leaves no leg and no microphone on', l.made === 1 && l.asked > 0 && l.open === 0 && l.live === 0, JSON.stringify(l));
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
+  await bob.page.evaluate(() => { /** @type {any} */ (window).legs.wait = 1500; });
+  await bob.page.click('#contact-list li button:text("Call")');
+  await bob.page.waitForFunction(() => /** @type {any} */ (window).legs.pcs.length === 2);
+  await bob.page.click('#btn-hangup');
+  await sleep(2500);
+  l = await left();
+  check('a call given up while the microphone was asked for turns it off again', l.made === 2 && l.open === 0 && l.live === 0, JSON.stringify(l));
+  await bob.page.evaluate(() => { /** @type {any} */ (window).legs.wait = 0; });
+  await bob.page.waitForSelector('#view-contacts:not(.hidden)', { timeout: 5000 });
   await until(alice.page, () => window.dsip.state() === null);
 
   // an audio call moved to video by an update (§12.9, B§2): the video joins the audio, it does not replace it, on
@@ -112,9 +164,20 @@ try {
   await bob.page.click('#btn-add-video');
   await alice.page.waitForSelector('#btn-answer-update:not(.hidden)', { timeout: 15000 });
   check('Alice: while Bob\'s video offer waits, "Add video" is not offered (one update at a time, §12.8)', !(await alice.page.isVisible('#btn-add-video')));
+  check('Alice: the call says what is offered', /offer to add video/.test(await alice.page.textContent('#call-note')));
+  await alice.page.click('#btn-reject-update');
+  await until(bob.page, () => /update_rejected .*user.declined/.test(document.getElementById('log').textContent));
+  await bob.page.waitForSelector('#btn-add-video:not(.hidden)');
+  check('kept to audio: Bob\'s camera is off again, and the call goes on', (await camera(bob)) === 0 && (await bob.page.evaluate(() => window.dsip.state())) === 'ACTIVE');
+  await bob.page.click('#btn-add-video');
+  await alice.page.waitForSelector('#btn-answer-update:not(.hidden)', { timeout: 15000 });
   await alice.page.click('#btn-answer-update');
   await until(alice.page, () => window.dsip.remoteKinds().includes('video'));
+  await alice.page.waitForSelector('#btn-add-video:not(.hidden)');
+  check('accepted: Alice sees Bob, and her camera stays off', (await camera(alice)) === 0 && !(await bob.page.evaluate(() => window.dsip.remoteKinds())).includes('video'));
+  await alice.page.click('#btn-add-video');
   await until(bob.page, () => window.dsip.remoteKinds().includes('video'));
+  check('Bob is not asked for the video he offered himself', !(await bob.page.isVisible('#btn-answer-update')));
   const kinds = async (p) => JSON.stringify(await p.page.evaluate(() => window.dsip.remoteKinds()));
   check('moved to video: Alice receives audio and video', (await kinds(alice)) === '["audio","video"]', await kinds(alice));
   check('moved to video: Bob receives audio and video', (await kinds(bob)) === '["audio","video"]', await kinds(bob));

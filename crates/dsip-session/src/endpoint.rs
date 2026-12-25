@@ -35,6 +35,43 @@ pub const MAX_CONSECUTIVE_REQUEUES: u32 = 3;
 /// (§12.8 rule 7).
 pub const UPDATE_VALIDITY_S: i64 = 30;
 
+/// Seconds an ended session is kept: messages about it that were still on their way are then known for what they are,
+/// and a late answer gets its `bye` (§12.5 rule 3, §12.7 rule 4).
+///
+/// Spec: §12.4 (ENDED: "Session state MAY be discarded after the replay window").
+pub const ENDED_KEPT_S: i64 = dsip_core::REPLAY_WINDOW_S;
+/// Ended sessions kept at once, those refused at the door the first to give way and then the oldest. Five minutes of a
+/// person's calls are a handful, and of a busy gateway's a few hundred.
+pub const ENDED_KEPT: usize = 1_000;
+/// Introductions of one identity that wait for the user, the latest: a person answers one, and a second or third is
+/// the same person asking again with another purpose.
+pub const REQUESTS_PER_IDENTITY: usize = 4;
+/// Introductions that wait for the user at once: more than anyone reads through, and at a relay's few an hour for one
+/// recipient (§19.4) many days of them. The oldest of an identity that is no contact gives way first.
+pub const REQUESTS_KEPT: usize = 256;
+
+/// How many incoming calls may ring, or wait to, at once. One more is refused `endpoint.unavailable`, before anybody
+/// is alerted and with nothing of it kept but its ended session.
+///
+/// Spec: §12.4 (a callee may refuse an invite by policy), §15 (`endpoint.unavailable`: resource limits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingingLimits {
+    /// In all.
+    pub total: usize,
+    /// Of callers that are no contacts (no grant between us, not on the allowlist): the rest is a contact's.
+    pub strangers: usize,
+    /// Of one identity.
+    pub per_identity: usize,
+}
+
+impl Default for RingingLimits {
+    /// For a device of a person: nobody chooses among more than 16 ringing calls. Four of one identity, because a
+    /// gateway's or a company's callers all come from one.
+    fn default() -> RingingLimits {
+        RingingLimits { total: 16, strangers: 8, per_identity: 4 }
+    }
+}
+
 fn clamp(v: i64, (_, lo, hi): (i64, i64, i64)) -> i64 {
     v.clamp(lo, hi)
 }
@@ -112,6 +149,10 @@ pub struct Session {
     was_active: bool,
     post_answer_seen: bool,
     queue_count: u32,
+    /// When it became ENDED.
+    ended_at: Option<i64>,
+    /// Refused at the door: it never was an attempt this side took up.
+    refused: bool,
 }
 
 impl Session {
@@ -131,7 +172,15 @@ impl Session {
             was_active: false,
             post_answer_seen: false,
             queue_count: 0,
+            ended_at: None,
+            refused: false,
         }
+    }
+
+    /// ENDED at `now`; it keeps the time it first ended.
+    fn close(&mut self, now: i64) {
+        self.state = SessionState::Ended;
+        self.ended_at.get_or_insert(now);
     }
 
     /// RENEGOTIATING sub-state: our update is outstanding (§12.8 rule 2).
@@ -409,6 +458,7 @@ pub struct Endpoint {
     pub keys: PresenceKeys,
     grant_ids: VecDeque<String>,
     mint: Option<Box<dyn FnMut() -> String + Send>>,
+    ringing: Option<RingingLimits>,
 }
 
 impl Endpoint {
@@ -423,13 +473,69 @@ impl Endpoint {
             keys.epochs.extend(pk.sealed.iter().map(|s| (s.clone(), 0)));
             grant_ids.extend(pk.grant_ids.iter().cloned());
         }
-        Endpoint { cfg, now, sessions: HashMap::new(), timers: vec![], seq: 0, out: vec![], contacts, keys, grant_ids, mint: None }
+        Endpoint { cfg, now, sessions: HashMap::new(), timers: vec![], seq: 0, out: vec![], contacts, keys, grant_ids, mint: None, ringing: None }
     }
 
     /// Where ids for the grants this endpoint issues on its own come from, in place of
     /// [`PresenceKeysConfig::grant_ids`]: a host minting ULIDs.
     pub fn set_grant_ids(&mut self, mint: Box<dyn FnMut() -> String + Send>) {
         self.mint = Some(mint);
+    }
+
+    /// How many incoming calls may ring at once from now on; `None`, as an endpoint starts, sets no limit.
+    pub fn set_ringing_limits(&mut self, limits: Option<RingingLimits>) {
+        self.ringing = limits;
+    }
+
+    /// Discard the sessions that ended [`ENDED_KEPT_S`] ago, and of the others that ended all but [`ENDED_KEPT`]. An
+    /// offer that was never alerted on nor answered ends, silently, once its invite is that long expired: no timer runs
+    /// for it, and the relay has told its caller (§12.7 rule 6). A host does this as its clock moves, as it does
+    /// [`Contacts::forget_introductions`]. No session that is alerting, being placed or ACTIVE is touched.
+    ///
+    /// Spec: §12.4 (ENDED).
+    pub fn forget_sessions(&mut self) {
+        let now = self.now;
+        for s in self.sessions.values_mut() {
+            if s.state == SessionState::Offered && s.invite_expires_at.is_some_and(|t| t.saturating_add(ENDED_KEPT_S) <= now) {
+                s.close(now);
+            }
+        }
+        self.sessions.retain(|_, s| s.ended_at.is_none_or(|t| t.saturating_add(ENDED_KEPT_S) >= now));
+        let mut ended: Vec<(bool, i64, &String)> = self.sessions.iter().filter_map(|(id, s)| Some((!s.refused, s.ended_at?, id))).collect();
+        if ended.len() > ENDED_KEPT {
+            ended.sort_unstable();
+            let gone: Vec<String> = ended.iter().take(ended.len() - ENDED_KEPT).map(|(_, _, id)| (*id).clone()).collect();
+            for id in gone {
+                self.sessions.remove(&id);
+            }
+        }
+    }
+
+    /// Discard the introductions waiting for the user beyond [`REQUESTS_PER_IDENTITY`] and [`REQUESTS_KEPT`], after
+    /// `identity` sent one: the oldest of that identity, then the oldest of the identities that are no contacts, then
+    /// the oldest. A host does this as they come in.
+    ///
+    /// Spec: §19.4. Impl: an introduction needs no answer, so one that gives way is as one ignored.
+    pub fn forget_requests(&mut self, identity: &str) {
+        // an introduction's id is a ULID: the oldest first
+        let theirs: Vec<String> = self.contacts.requests.iter().filter(|(_, (who, _))| who == identity).map(|(id, _)| id.clone()).collect();
+        for id in theirs.iter().take(theirs.len().saturating_sub(REQUESTS_PER_IDENTITY)) {
+            self.contacts.requests.remove(id);
+        }
+        let over = self.contacts.requests.len().saturating_sub(REQUESTS_KEPT);
+        if over > 0 {
+            let mut all: Vec<(bool, String)> = self.contacts.requests.iter().map(|(id, (who, _))| (self.is_contact(who), id.clone())).collect();
+            all.sort_unstable();
+            for (_, id) in all.iter().take(over) {
+                self.contacts.requests.remove(id);
+            }
+        }
+    }
+
+    /// The DIDs a session that has not ended is with: the other side's device, and whom an invite of ours named.
+    pub fn live_peers(&self) -> BTreeSet<&str> {
+        let live = self.sessions.values().filter(|s| s.state != SessionState::Ended);
+        live.flat_map(|s| [Some(s.peer.as_str()), s.invite_to.as_deref(), s.answered_device.as_deref()]).flatten().collect()
     }
 
     /// The presence key configuration, if keys are on.
@@ -440,6 +546,11 @@ impl Endpoint {
     /// Look up a session.
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.get(id)
+    }
+
+    /// How many sessions are held, ended ones included.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     /// Record that `device` acts for `identity`, with no end: for a link that rests on no delegation of a peer (this
@@ -465,6 +576,13 @@ impl Endpoint {
     /// Spec: §7.4 (2.0, spec-gap 234).
     pub fn end_link(&mut self, device: &str) {
         self.cfg.link_until.insert(device.into(), self.now);
+    }
+
+    /// Know nothing of `device` any more, not even that it is a device: for a peer that is in no live session and no
+    /// contact's, when a host keeps what it learned within a bound.
+    pub fn forget_link(&mut self, device: &str) {
+        self.cfg.identities.remove(device);
+        self.cfg.link_until.remove(device);
     }
 
     /// When `device`'s link to its identity ends; `None` for a device with no link, or with one that has no end.
@@ -610,7 +728,7 @@ impl Endpoint {
         self.stop_all(sid);
         if let Some(s) = self.sessions.get_mut(sid) {
             s.outstanding = None;
-            s.state = SessionState::Ended;
+            s.close(self.now);
         }
         if media_stop {
             self.emit(Emission::Media(MediaCommand::Stop));
@@ -1076,7 +1194,7 @@ impl Endpoint {
                     self.send_simple("cancel", s.invite_to.as_deref().unwrap_or(""), &sid, Some("user.cancelled"));
                     let m = self.sessions.get_mut(&sid).expect("exists");
                     m.cancelled = true;
-                    m.state = SessionState::Ended;
+                    m.close(self.now);
                 } else {
                     self.emit(Emission::Refused(Refusal::InvalidState));
                 }
@@ -1089,7 +1207,7 @@ impl Endpoint {
                     let reason = reason.as_deref().unwrap_or("user.hangup");
                     self.send_simple("bye", &s.peer, &sid, Some(reason));
                     self.emit(Emission::Media(MediaCommand::Stop));
-                    self.sessions.get_mut(&sid).expect("exists").state = SessionState::Ended;
+                    self.sessions.get_mut(&sid).expect("exists").close(self.now);
                 } else {
                     self.emit(Emission::Refused(Refusal::InvalidState));
                 }
@@ -1425,6 +1543,40 @@ impl Endpoint {
         self.regrant_carrying(&[scope.to_string()]);
     }
 
+    /// An invite refused at the door leaves an ended session (§12.4), and nothing else.
+    fn refuse_session(&mut self, sid: &str, from: &str) {
+        let mut s = Session::new(sid, Role::Responder, SessionState::Ended, from);
+        s.close(self.now);
+        s.refused = true;
+        self.sessions.insert(sid.into(), s);
+    }
+
+    /// Whether `identity` is one this endpoint knows: on the allowlist, or a live grant between us.
+    fn is_contact(&self, identity: &str) -> bool {
+        self.contacts.allow.contains(identity) || self.contacts.admits(identity, self.now) || self.contacts.held_from(identity, self.now).is_some()
+    }
+
+    /// Whether one more call of `identity` may ring ([`RingingLimits`]). A call offered and not yet alerted counts while
+    /// its invite is valid.
+    fn room_to_ring(&self, identity: &str) -> bool {
+        let Some(limits) = self.ringing else { return true };
+        let (mut total, mut strangers, mut theirs) = (0, 0, 0);
+        for s in self.sessions.values().filter(|s| s.role == Role::Responder) {
+            let waits = match s.state {
+                SessionState::Alerting => true,
+                SessionState::Offered => s.invite_expires_at.is_none_or(|t| t > self.now),
+                _ => false,
+            };
+            if waits {
+                let who = self.identity_of(&s.peer);
+                total += 1;
+                strangers += usize::from(!self.is_contact(who));
+                theirs += usize::from(who == identity);
+            }
+        }
+        total < limits.total && theirs < limits.per_identity && (strangers < limits.strangers || self.is_contact(identity))
+    }
+
     fn recv_invite(&mut self, m: &Message) {
         let sid = m.id.clone();
         let from_identity = self.identity_of(&m.from).to_string();
@@ -1435,7 +1587,14 @@ impl Endpoint {
             // §19.4: an invite from an identity holding no grant (and matching no allow policy) is rejected with
             // policy.first-contact-required. §12.4 responder: "Policy: auto-reject → send reject → ENDED" — no alerting.
             self.send_simple("reject", &m.from, &sid, Some("policy.first-contact-required"));
-            self.sessions.insert(sid.clone(), Session::new(&sid, Role::Responder, SessionState::Ended, &m.from));
+            self.refuse_session(&sid, &m.from);
+            return;
+        }
+        if !self.sessions.contains_key(&sid) && !self.room_to_ring(&from_identity) {
+            // §12.4: refused by policy, as above. Impl: `endpoint.unavailable` ("resource limits", §15); not
+            // `endpoint.busy`, which says there is a call.
+            self.send_simple("reject", &m.from, &sid, Some("endpoint.unavailable"));
+            self.refuse_session(&sid, &m.from);
             return;
         }
         // §12.6 glare: an outbound invite to the identity this invite comes from
@@ -1466,7 +1625,7 @@ impl Endpoint {
             if first < sid {
                 // We win: reject the inbound losing invite; proceed as initiator.
                 self.send_simple("reject", &m.from, &sid, Some("session.glare"));
-                self.sessions.insert(sid.clone(), Session::new(&sid, Role::Responder, SessionState::Ended, &m.from));
+                self.refuse_session(&sid, &m.from);
                 return;
             }
             // We lose (or pathological equal id): each of our invites lost, so each is withdrawn, in id order.
@@ -1476,7 +1635,7 @@ impl Endpoint {
                 self.send_simple("cancel", g.invite_to.as_deref().unwrap_or(""), &g.id, Some("session.glare"));
                 let gm = self.sessions.get_mut(&g.id).expect("exists");
                 gm.cancelled = true;
-                gm.state = SessionState::Ended;
+                gm.close(self.now);
                 self.ui(UiEvent::Ended { reason: "session.glare".into() });
             }
             if first == sid {

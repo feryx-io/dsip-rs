@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use dsip_phone::{AnswerPolicy, CallState, Outcome, Phone};
+use dsip_phone::{AddedMedia, AnswerPolicy, CallState, Outcome, Phone, VideoAsk};
 use dsip_testkit::Network;
 
 async fn phone(net: &Network, name: &str, answer: AnswerPolicy) -> Phone {
@@ -351,6 +351,11 @@ struct VideoPhone {
 }
 
 async fn video_phone(net: &Network, name: &str, answer: AnswerPolicy) -> VideoPhone {
+    // both ways and without asking: what a phone with nobody at it may be told to do
+    video_phone_with(net, name, answer, AddedMedia::Exchange).await
+}
+
+async fn video_phone_with(net: &Network, name: &str, answer: AnswerPolicy, added: AddedMedia) -> VideoPhone {
     let (frames, feed) = dsip_media::VideoFeed::channel();
     let (sink, received) = tokio::sync::mpsc::unbounded_channel();
     let media = dsip_phone::Media::Native(dsip_media::MediaConfig {
@@ -358,8 +363,52 @@ async fn video_phone(net: &Network, name: &str, answer: AnswerPolicy) -> VideoPh
         video: Some(dsip_media::VideoConfig { source: Some(feed), sink: Some(sink), ..Default::default() }),
         ..Default::default()
     });
-    let phone = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).media(media).answer(answer).build().await.unwrap();
+    let phone = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).media(media).answer(answer).added_media(added).build().await.unwrap();
     VideoPhone { phone, frames, received }
+}
+
+/// A video phone, and the feed its legs are made with: each leg holds a copy, so its count says how many legs live.
+async fn counted_phone(net: &Network, name: &str, answer: AnswerPolicy) -> (Phone, std::sync::Weak<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<dsip_media::VideoFrame>>>) {
+    let (_, feed) = dsip_media::VideoFeed::channel();
+    let count = std::sync::Arc::downgrade(&feed.0);
+    let media = dsip_phone::Media::Native(dsip_media::MediaConfig {
+        source: dsip_media::Source::Tone { hz: 440.0 },
+        video: Some(dsip_media::VideoConfig { source: Some(feed), sink: Some(tokio::sync::mpsc::unbounded_channel().0), ..Default::default() }),
+        ..Default::default()
+    });
+    let phone = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer()).media(media).answer(answer).build().await.unwrap();
+    (phone, count)
+}
+
+#[tokio::test]
+async fn a_call_that_ends_unanswered_leaves_no_media_leg() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let (alice, legs) = counted_phone(&net, "Alice", AnswerPolicy::Ring).await;
+    let bob = phone(&net, "Bob", AnswerPolicy::Ring).await;
+    let idle = legs.strong_count();
+    // declined
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let incoming = within("incoming call", bob.incoming()).await.unwrap();
+    assert!(legs.strong_count() > idle, "a leg was made for the offer: {:?}", call.state());
+    incoming.decline();
+    within("rejection", call.ended()).await;
+    until("the declined call's leg is gone", || legs.strong_count() == idle).await;
+    // cancelled
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let _ringing = within("incoming call", bob.incoming()).await.unwrap();
+    call.hang_up();
+    within("our end", call.ended()).await;
+    until("the cancelled call's leg is gone", || legs.strong_count() == idle).await;
+    // the phone closed while it rings
+    let mut call = alice.video_call(bob.identity()).await.unwrap();
+    let _ringing = within("incoming call", bob.incoming()).await.unwrap();
+    alice.close().await.unwrap();
+    within("our end", call.ended()).await;
+    until("a closed phone's legs are gone", || legs.strong_count() == 0).await;
 }
 
 /// An H.264 keyframe (SPS, PPS, IDR), `n` in its bytes.
@@ -479,6 +528,111 @@ async fn video_is_added_to_an_audio_call_under_way() {
     call.hang_up();
     ca.abort();
     cb.abort();
+}
+
+/// An audio call from Alice, a phone as builders make it, to Bob, one that answers by itself; both with a camera on.
+async fn audio_call(net: &Network) -> (VideoPhone, VideoPhone, dsip_phone::Call, dsip_phone::Call, [tokio::task::JoinHandle<()>; 2]) {
+    let alice = video_phone_with(net, "Alice", AnswerPolicy::Ring, AddedMedia::default()).await;
+    let bob = video_phone_with(net, "Bob", AnswerPolicy::Accept, AddedMedia::default()).await;
+    let cameras = [camera(alice.frames.clone()), camera(bob.frames.clone())];
+    let mut call = alice.phone.call(bob.phone.identity()).await.unwrap();
+    let incoming = within("incoming call", bob.phone.incoming()).await.unwrap();
+    assert!(!incoming.video(), "an audio call: {:?}", incoming.media);
+    assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+    until("audio both ways", || call.media_received() && incoming.call.media_received()).await;
+    (alice, bob, call, incoming.call, cameras)
+}
+
+#[tokio::test]
+async fn added_video_waits_for_the_persons_yes_and_starts_no_camera_of_theirs() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let (mut alice, mut bob, call, theirs, cameras) = audio_call(&net).await;
+    let mut asked = theirs.added_media();
+    call.add_video();
+    within("Bob is asked", asked.wait_for(|a| !a.is_empty())).await.unwrap();
+    assert_eq!(asked.borrow().iter().map(|m| m.media.as_str()).collect::<Vec<_>>(), vec!["video"]);
+    // nothing said, nothing taken; and his own asking sends nothing meanwhile (§12.8 rule 2)
+    theirs.add_video();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!call.video() && !theirs.video() && !theirs.sends_video());
+    assert_eq!((call.video_ask(), theirs.video_ask()), (VideoAsk::Asked, VideoAsk::No));
+    assert!(alice.received.try_recv().is_err() && bob.received.try_recv().is_err());
+    // yes: he sees her video, and sends none of his
+    theirs.accept_media();
+    within("video at Bob", bob.received.recv()).await.unwrap();
+    until("both know", || call.video() && theirs.video()).await;
+    assert!(asked.borrow().is_empty(), "nothing is asked any more");
+    assert_eq!((call.sends_video(), theirs.sends_video()), (true, false));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(alice.received.try_recv().is_err(), "Bob's camera was never turned on");
+    // his camera is his to turn on; she offered video both ways, and is not asked
+    let her = call.added_media();
+    theirs.add_video();
+    within("video at Alice", alice.received.recv()).await.unwrap();
+    assert!(theirs.sends_video() && her.borrow().is_empty());
+    call.hang_up();
+    cameras.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn added_video_declined_leaves_the_call_as_it_was() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let (mut alice, mut bob, call, theirs, cameras) = audio_call(&net).await;
+    let mut asked = theirs.added_media();
+    call.add_video();
+    within("Bob is asked", asked.wait_for(|a| !a.is_empty())).await.unwrap();
+    theirs.decline_media();
+    until("Alice is refused", || call.video_ask() == VideoAsk::Refused).await;
+    assert!(!call.video() && !theirs.video() && !call.sends_video());
+    assert!(alice.received.try_recv().is_err() && bob.received.try_recv().is_err());
+    assert!(matches!(call.state(), CallState::Answered { .. }) && matches!(theirs.state(), CallState::Answered { .. }));
+    // asked again, and this time taken with his camera on
+    call.add_video();
+    within("Bob is asked again", asked.wait_for(|a| !a.is_empty())).await.unwrap();
+    theirs.accept_media_with_video();
+    within("video at Bob", bob.received.recv()).await.unwrap();
+    within("video at Alice", alice.received.recv()).await.unwrap();
+    call.hang_up();
+    cameras.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
+async fn a_video_call_says_so_and_answering_it_starts_the_camera_only_when_told() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let mut alice = video_phone_with(&net, "Alice", AnswerPolicy::Ring, AddedMedia::default()).await;
+    let mut bob = video_phone_with(&net, "Bob", AnswerPolicy::Ring, AddedMedia::default()).await;
+    let cameras = [camera(alice.frames.clone()), camera(bob.frames.clone())];
+    for with_video in [false, true] {
+        let mut call = alice.phone.video_call(bob.phone.identity()).await.unwrap();
+        let incoming = within("incoming call", bob.phone.incoming()).await.unwrap();
+        assert!(incoming.video());
+        let mut theirs = if with_video { incoming.accept_with_video() } else { incoming.accept() };
+        assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+        within("video at Bob", bob.received.recv()).await.unwrap();
+        if with_video {
+            within("video at Alice", alice.received.recv()).await.unwrap();
+        } else {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(alice.received.try_recv().is_err(), "Bob only answered");
+        }
+        assert_eq!(theirs.sends_video(), with_video);
+        call.hang_up();
+        within("bye", theirs.ended()).await;
+        while bob.received.try_recv().is_ok() {}
+    }
+    cameras.iter().for_each(|c| c.abort());
 }
 
 #[tokio::test]

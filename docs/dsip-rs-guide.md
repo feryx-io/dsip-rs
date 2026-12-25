@@ -116,7 +116,9 @@ phone sleeps through every other call, and is still given it if it binds while t
 
 **`phone.incoming().await`** yields an `IncomingCall`. Its `from` (the verified caller) and `display_name` (a claim,
 §18.2) say who is calling. Then do one of these:
-- `.accept()` answers;
+- `.accept()` answers; of a video call (`.video()`, `.media`) it shows the caller's video and leaves this phone's
+  camera off;
+- `.accept_with_video()` answers and sends this phone's video too;
 - `.screen()` answers as `answered_by: screening` (§14.4);
 - `.decline()` refuses;
 - dropping it lets the call ring.
@@ -135,6 +137,11 @@ The `source` field sets what is sent:
 
 `record` saves what is received.
 **`call.media_received()`** reports whether anything has arrived.
+
+With a `video` section in the `MediaConfig`, `phone.video_call(to)` places a video call and `call.add_video()` turns this
+phone's video on during a call. Video the far end adds is a question for the person: `call.added_media()` is a watch of
+what is asked, answered with `accept_media()` (receive only), `accept_media_with_video()` or `decline_media()`. Without an
+answer it lapses and the call stays as it was. `.added_media(AddedMedia::…)` on the builder decides without asking.
 
 Without the `media` feature (it is on by default), a phone does signalling only. That suits a gateway or a bot.
 

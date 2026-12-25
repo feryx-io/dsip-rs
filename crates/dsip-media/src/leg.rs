@@ -253,7 +253,7 @@ impl MediaLeg {
 
     /// Add a video section to a leg made without one (B§5.3: adding video is an `update` whose offer appends an `m=`
     /// section): the next [`MediaLeg::create_offer`] offers it, the next [`MediaLeg::accept_offer`] takes one offered.
-    /// No-op if the leg has one.
+    /// A leg whose section only receives gets the source of `video`: the next offer sends too. No-op otherwise.
     ///
     /// Impl: forge only, as video is ([`Error::VideoUnsupported`] on webrtc-rs).
     pub async fn add_video(&mut self, video: crate::video::VideoConfig) -> Result<()> {
@@ -273,6 +273,17 @@ impl MediaLeg {
             MediaLeg::WebRtcRs(_) => {}
             #[cfg(feature = "forge")]
             MediaLeg::Forge(l) => l.drop_video().await,
+        }
+    }
+
+    /// Stop sending video on a leg that goes on receiving it: the section [`MediaLeg::add_video`] gave a source is as it
+    /// was before, when the offer that said so was refused (B§5.2).
+    pub async fn drop_camera(&mut self) {
+        match self {
+            #[cfg(feature = "webrtc-rs")]
+            MediaLeg::WebRtcRs(_) => {}
+            #[cfg(feature = "forge")]
+            MediaLeg::Forge(l) => l.drop_camera().await,
         }
     }
 

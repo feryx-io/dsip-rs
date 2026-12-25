@@ -5,10 +5,10 @@
 //! pipeline from `dsip-core` and `dsip-schema` and returns the verified
 //! payload together with the registry effects.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dsip_core::did::Resolver;
-use dsip_core::envelope::{self, Context, Envelope, Verified};
+use dsip_core::envelope::{self, Context, Envelope, SeenStore, Verified};
 use dsip_core::{Verdict, REPLAY_WINDOW_S};
 use dsip_schema::{check_payload, SemanticContext};
 
@@ -24,6 +24,8 @@ use dsip_schema::{check_payload, SemanticContext};
 #[derive(Debug, Default)]
 pub struct SeenIds {
     ids: HashMap<String, i64>,
+    /// The ids by the time each may be forgotten, so that [`SeenIds::sweep`] looks at those due and no others.
+    due: BTreeMap<i64, Vec<String>>,
     /// The ids recorded since [`SeenIds::take_new`]; `None` while nobody asked for them.
     new: Option<Vec<(String, i64)>>,
     /// When a component that keeps no ids across a restart started.
@@ -62,16 +64,30 @@ impl SeenIds {
 
     /// Forget ids whose tracking period has ended.
     pub fn sweep(&mut self, now: i64) {
-        self.ids.retain(|_, forget_at| *forget_at >= now);
+        while let Some(first) = self.due.first_entry().filter(|e| *e.key() < now) {
+            let (at, ids) = first.remove_entry();
+            for id in ids {
+                // one recorded again since is due later
+                if self.ids.get(&id) == Some(&at) {
+                    self.ids.remove(&id);
+                }
+            }
+        }
     }
 
     /// Record an id as seen at `now`, tracked for the replay window or until
     /// `track_until`, whichever is later.
     pub fn insert(&mut self, id: &str, now: i64, track_until: i64) {
         let forget_at = track_until.max(now + REPLAY_WINDOW_S);
-        self.ids.insert(id.to_string(), forget_at);
+        self.track(id.to_string(), forget_at);
         if let Some(new) = &mut self.new {
             new.push((id.to_string(), forget_at));
+        }
+    }
+
+    fn track(&mut self, id: String, forget_at: i64) {
+        if self.ids.insert(id.clone(), forget_at) != Some(forget_at) {
+            self.due.entry(forget_at).or_default().push(id);
         }
     }
 
@@ -87,12 +103,16 @@ impl SeenIds {
 
     /// Ids restored from [`SeenIds::entries`].
     pub fn from_entries(entries: Vec<(String, i64)>) -> SeenIds {
-        SeenIds { ids: entries.into_iter().collect(), ..SeenIds::default() }
+        let mut seen = SeenIds::default();
+        seen.restore(entries);
+        seen
     }
 
     /// Add ids restored from [`SeenIds::entries`].
     pub fn restore(&mut self, entries: Vec<(String, i64)>) {
-        self.ids.extend(entries);
+        for (id, forget_at) in entries {
+            self.track(id, forget_at);
+        }
     }
 
     /// Whether `id` is tracked: the envelope that carries it again is a duplicate (§12.9).
@@ -110,9 +130,15 @@ impl SeenIds {
         self.ids.is_empty()
     }
 
-    /// The set view used by the verification context.
+    /// The ids as a set; a verification context asks the store itself ([`Context::seen`]).
     pub fn set(&self) -> std::collections::HashSet<String> {
         self.ids.keys().cloned().collect()
+    }
+}
+
+impl SeenStore for SeenIds {
+    fn contains(&self, id: &str) -> bool {
+        SeenIds::contains(self, id)
     }
 }
 
@@ -162,7 +188,7 @@ pub fn verify_frame_with(
     let mut ctx = Context::new(now, resolver);
     ctx.delegations = delegations.to_vec();
     ctx.revocations = revocations.to_vec();
-    ctx.seen_ids = seen.set();
+    ctx.seen = Some(&*seen);
     ctx.supported = sem.supported.clone();
     // §10.2 (stage 7b): a receiver that states who it is acts only on what is addressed to it
     ctx.addressed_as = sem.addressed_as.clone();
@@ -222,7 +248,7 @@ pub fn verify_profile_frame(
     seen.sweep(now);
     let mut ctx = Context::new(now, resolver);
     ctx.revocations = revocations.to_vec();
-    ctx.seen_ids = seen.set();
+    ctx.seen = Some(&*seen);
     ctx.addressed_as = addressed_as.map(<[String]>::to_vec);
     ctx.delegation_lifetime = delegation_lifetime.clone();
     let verified = envelope::verify(&envelope, &ctx, Some(frame))?;
@@ -245,6 +271,19 @@ mod tests {
         assert!(seen.set().contains("intro"));
         seen.sweep(1_000 + 604_800 + 1);
         assert!(seen.set().is_empty());
+    }
+
+    #[test]
+    fn an_id_recorded_again_is_kept_until_the_later_time() {
+        let mut seen = SeenIds::default();
+        seen.insert("a", 1_000, 1_000);
+        seen.insert("a", 1_100, 1_100);
+        seen.sweep(1_000 + REPLAY_WINDOW_S + 1);
+        assert!(seen.contains("a"));
+        seen.sweep(1_100 + REPLAY_WINDOW_S);
+        assert!(seen.contains("a"), "until that time has passed");
+        seen.sweep(1_100 + REPLAY_WINDOW_S + 1);
+        assert!(seen.is_empty() && seen.due.is_empty());
     }
 
     #[test]

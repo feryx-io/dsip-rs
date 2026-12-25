@@ -29,6 +29,11 @@ export class Media {
     this.pendingRemote = [];
     /** @type {Map<RTCRtpSender, MediaStreamTrack> | null} */
     this.held = null;
+    /** The camera of an offer not answered yet: turned off again when the far side does not take it.
+     *  @type {{ track: MediaStreamTrack, sender: RTCRtpSender } | null} */
+    this.added = null;
+    /** Set by `close`: what a device request still waiting then gives is let go at once. */
+    this.closed = false;
     this.pc.onicecandidate = ({ candidate }) => {
       // Firefox marks the end of each m-section with an empty candidate string; the binding carries real candidates
       // (`^candidate:`, B§ Appendix A) and one end_of_candidates, which the final null event supplies.
@@ -45,9 +50,19 @@ export class Media {
     this.pc.onconnectionstatechange = () => this.on.state?.(this.pc.connectionState);
   }
 
+  /** The microphone or camera asked for. The person may take long to allow it, and the call may end meanwhile: the
+   *  tracks are then stopped, so that no device stays on for a call that is over.
+   *  @param {MediaStreamConstraints} what */
+  async devices(what) {
+    const s = await navigator.mediaDevices.getUserMedia(what);
+    if (!this.closed) return s;
+    s.getTracks().forEach((t) => t.stop());
+    throw new Error('the call is over');
+  }
+
   /** @param {boolean} video */
   async capture(video) {
-    const s = await navigator.mediaDevices.getUserMedia({ audio: true, video });
+    const s = await this.devices({ audio: true, video });
     this.localStream = s;
     s.getTracks().forEach((t) => this.pc.addTrack(t, s));
     return s;
@@ -60,11 +75,13 @@ export class Media {
     return o.sdp;
   }
 
-  /** Answer a remote offer; with `screening`, receive only (§14.4). */
+  /** Answer a remote offer; with `screening`, receive audio only (§14.4). What we send is what we captured: video
+   *  offered to a side whose camera is off is received only. */
   /** @param {string} offerSdp @param {boolean} screening */
   async answer(offerSdp, screening) {
-    await this.pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
-    if (screening) this.pc.getTransceivers().forEach((t) => { t.direction = 'recvonly'; });
+    // B§2.1: any other section is refused with port 0, since the screening answer has no descriptor for it
+    await this.pc.setRemoteDescription({ type: 'offer', sdp: screening ? audioOnly(offerSdp) : offerSdp });
+    if (screening) this.pc.getTransceivers().forEach((t) => { if (t.receiver.track.kind === 'audio') t.direction = 'recvonly'; });
     const a = await this.pc.createAnswer();
     await this.pc.setLocalDescription(a);
     await this.flushRemote();
@@ -74,12 +91,27 @@ export class Media {
   /** @param {string} sdp */
   async acceptAnswer(sdp) {
     await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    const taken = this.added && this.pc.getTransceivers().find((t) => t.sender === this.added?.sender)?.currentDirection?.startsWith('send');
+    if (taken) this.added = null; else this.dropAdded();   // refused with port 0 (B§2.1)
     await this.flushRemote();
   }
 
   /** Discard the offer made for an update the far end refused, or that lost a glare (B§5.2, §12.8 rule 5). */
   async rollback() {
     if (this.pc.signalingState === 'have-local-offer') await this.pc.setLocalDescription({ type: 'rollback' });
+    this.dropAdded();
+  }
+
+  /** Turn off the camera that was added for an offer the far side did not take. */
+  dropAdded() {
+    const a = this.added;
+    this.added = null;
+    if (!a) return;
+    a.track.stop();
+    this.localStream?.removeTrack(a.track);
+    const t = this.pc.getTransceivers().find((x) => x.sender === a.sender);
+    try { this.pc.removeTrack(a.sender); } catch { /* its section is gone with the answer */ }
+    if (t && t.mid === null) t.stop();   // never negotiated: no later offer has it
   }
 
   /** @param {{ candidate: string, sdp_mid?: string, sdp_m_line_index?: number }} c */
@@ -97,19 +129,25 @@ export class Media {
   /** Add a camera track for an `update` (escalation to video). */
   async addVideo() {
     if (this.localStream?.getVideoTracks().length) return;
-    const v = await navigator.mediaDevices.getUserMedia({ video: true });
+    const v = await this.devices({ video: true });
     const local = this.localStream ?? v;
     this.localStream = local;
     // the camera joins the stream the audio is in, so the far side sees one stream with both
     if (local !== v) v.getTracks().forEach((t) => local.addTrack(t));
-    v.getTracks().forEach((t) => this.pc.addTrack(t, local));
+    for (const track of v.getTracks()) {
+      // Firefox's addTrack takes up a transceiver that is stopped (one `dropAdded` left), whose section stays off: a new
+      // one is made, unless the call has a video section to send on
+      const usable = this.pc.getTransceivers().some((t) => t.receiver.track.kind === 'video' && t.mid !== null && t.direction !== 'stopped' && !t.sender.track);
+      const sender = usable ? this.pc.addTrack(track, local) : this.pc.addTransceiver(track, { direction: 'sendrecv', streams: [local] }).sender;
+      this.added = { track, sender };
+    }
   }
 
   /** Leave screening (§14.4 step 3): capture audio (and video if asked) and send on the transceivers that were
    *  receive-only; the caller then sees an `update` with `answered_by: "user"`. */
   /** @param {boolean} video */
   async unscreen(video) {
-    const s = await navigator.mediaDevices.getUserMedia({ audio: true, video });
+    const s = await this.devices({ audio: true, video });
     for (const track of s.getTracks()) {
       const t = this.pc.getTransceivers().find((x) => x.receiver.track?.kind === track.kind);
       if (t) { t.direction = 'sendrecv'; await t.sender.replaceTrack(track); } else this.pc.addTrack(track, s);
@@ -159,8 +197,26 @@ export class Media {
   }
 
   close() {
+    this.closed = true;
     this.pc.close();
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
   }
+}
+
+/** The offer with every section but audio off (port 0, out of the bundle): the browser then answers those with port 0.
+ *  A transceiver stopped after the offer is applied does not do it: the browser still answers its section as live.
+ *  @param {string} sdp */
+function audioOnly(sdp) {
+  const [head, ...sections] = sdp.split(/^(?=m=)/m);
+  /** @type {string[]} */
+  const off = [];
+  const kept = sections.map((s) => {
+    if (s.startsWith('m=audio ')) return s;
+    const mid = /^a=mid:(\S+)/m.exec(s);
+    if (mid) off.push(mid[1]);
+    return s.replace(/^(m=\S+) \d+/, '$1 0').replace(/^a=bundle-only\r?\n/m, '');
+  });
+  const bundled = head.replace(/^a=group:BUNDLE(.*)$/m, (_, mids) => `a=group:BUNDLE ${mids.trim().split(/\s+/).filter((/** @type {string} */ m) => !off.includes(m)).join(' ')}`);
+  return bundled + kept.join('');
 }
