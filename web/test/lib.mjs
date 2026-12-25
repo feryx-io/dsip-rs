@@ -58,6 +58,24 @@ const ANSWER_MS = 30000;
 /** Each page's name, for errors: its person's, once openPage has it. */
 const names = new WeakMap();
 
+/** `fn`, for `evaluate`, with the page holding the promise it answers with until it settles. Impl: the browser holds it
+ *  weakly for the test, and Chromium, when it frees memory, drops one that nothing in the page refers to ("Promise was
+ *  collected", which Playwright words as a navigation) while what it stands for goes on. Playwright sends a function as its
+ *  source, so the one it is given says another. */
+function held(fn) {
+  const source = `(arg) => {
+    const answer = (${fn}
+    )(arg);
+    if (typeof answer?.then === 'function') {
+      const waits = (window.testWaits ??= new Set()), done = () => waits.delete(answer);
+      waits.add(answer);
+      answer.then(done, done);
+    }
+    return answer;
+  }`;
+  return Object.assign(() => {}, { toString: () => source });
+}
+
 /** `page`, with a limit on all that waits for it. Playwright gives `evaluate` and a locator's `count` none, and the one of
  *  `waitForFunction` is not kept when the page gets stuck during the wait: having run out, it first undoes in the page
  *  what it set up there, and waits for that. Page and locators both go through the main frame, so its methods are the ones wrapped; each may take its own timeout and 5 s
@@ -73,7 +91,8 @@ function limited(page) {
     return Promise.race([work, limit]).finally(() => clearTimeout(timer));
   };
   const frame = page.mainFrame();
-  const evaluate = frame.evaluate.bind(frame);
+  const evaluateIn = frame.evaluate.bind(frame);
+  const evaluate = (fn, arg) => evaluateIn(typeof fn === 'function' ? held(fn) : fn, arg);
   page.evaluate = (fn, arg, { timeout = ANSWER_MS } = {}) => within('evaluate', timeout, evaluate(fn, arg));
   const limit = (on, name) => {
     const f = on[name].bind(on);
