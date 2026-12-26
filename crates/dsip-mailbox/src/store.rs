@@ -4,7 +4,7 @@
 //! ordering, so this is only the payload side of the same records. Impl (spec-gap 59): held in memory, and each
 //! item written to the service's database when it is stored or dropped (`crate::db`), never the whole set again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -144,6 +144,10 @@ pub struct Added {
     from: i64,
     /// With a new last-resort one, the one it took the place of.
     last: Option<Option<String>>,
+    /// The one-time ones that gave way to it, by number.
+    displaced: Vec<(i64, String)>,
+    /// When those, and the last-resort one, end.
+    ends: Vec<(i64, i64)>,
 }
 
 /// Cursor → item, plus the KeyPackage bytes the directory serves (M§5.5).
@@ -152,6 +156,9 @@ pub struct Store {
     items: HashMap<String, Item>,
     /// By device and number: the one-time ones in the order they came, and [`LAST_RESORT`].
     key_packages: KeptMap<(String, i64), String>,
+    /// When each of them ends (M§5.5; 2.0, spec-gap 260); one that is not here has no end. Not saved: it is read from the
+    /// KeyPackage again.
+    ends: BTreeMap<(String, i64), i64>,
 }
 
 impl Store {
@@ -162,10 +169,10 @@ impl Store {
         let last: BTreeMap<String, String> = serde_json::from_value(v["last_resort"].clone())?;
         let mut store = Store { items: serde_json::from_value(v["items"].clone())?, ..Store::default() };
         for (device, list) in packages {
-            store.add_key_packages(&device, list, None);
+            store.add_key_packages(&device, list, None, None, usize::MAX);
         }
         for (device, bytes) in last {
-            store.add_key_packages(&device, vec![], Some(bytes));
+            store.add_key_packages(&device, vec![], Some(bytes), None, usize::MAX);
         }
         Ok(store)
     }
@@ -225,58 +232,109 @@ impl Store {
         self.key_packages.range((device.to_string(), LAST_RESORT)..=(device.to_string(), i64::MAX))
     }
 
-    /// Add uploaded KeyPackages for a device. Returns what [`Store::take_back_key_packages`] needs.
-    pub fn add_key_packages(&mut self, device: &str, packages: Vec<String>, last_resort: Option<String>) -> Added {
-        let next = self.of(device).next_back().map_or(0, |((_, n), _)| n + 1);
-        for (n, bytes) in packages.into_iter().enumerate() {
-            self.key_packages.insert((device.to_string(), next + n as i64), bytes);
+    /// Add uploaded KeyPackages for a device, which end at `until`, and keep the newest `keep` of its one-time ones.
+    /// Returns what [`Store::take_back_key_packages`] needs.
+    ///
+    /// Spec: M§5.5 "How long a KeyPackage is kept" (2.0, spec-gap 260) — past the bound the oldest give way to the new ones.
+    pub fn add_key_packages(&mut self, device: &str, packages: Vec<String>, last_resort: Option<String>, until: Option<i64>, keep: usize) -> Added {
+        let from = self.of(device).next_back().map_or(0, |((_, n), _)| n + 1);
+        let new = packages.into_iter().enumerate().map(|(i, bytes)| (from + i as i64, bytes));
+        let last = last_resort.is_some();
+        let mut added = Added { from, last: None, displaced: vec![], ends: vec![] };
+        for (n, bytes) in new.chain(last_resort.map(|lr| (LAST_RESORT, lr))) {
+            let key = (device.to_string(), n);
+            added.ends.extend(self.ends.remove(&key).map(|t| (n, t)));
+            if let Some(t) = until {
+                self.ends.insert(key.clone(), t);
+            }
+            let before = self.key_packages.insert(key, bytes);
+            if last && n == LAST_RESORT {
+                added.last = Some(before);
+            }
         }
-        let last = last_resort.map(|lr| self.key_packages.insert((device.to_string(), LAST_RESORT), lr));
-        Added { from: next, last }
+        for n in self.oldest_past(device, keep) {
+            let (bytes, ends) = self.remove_key_package(device, n);
+            added.ends.extend(ends.map(|t| (n, t)));
+            added.displaced.extend(bytes.map(|b| (n, b)));
+        }
+        added
     }
 
     /// The upload that `added` is of did not happen: the device has the KeyPackages it had.
     pub fn take_back_key_packages(&mut self, device: &str, added: Added) {
-        self.key_packages.retain(|(d, n), _| d != device || *n < added.from);
-        let key = (device.to_string(), LAST_RESORT);
-        match added.last {
-            None => {}
-            Some(Some(before)) => drop(self.key_packages.insert(key, before)),
-            Some(None) => drop(self.key_packages.remove(&key)),
+        let new: Vec<i64> = self.of(device).map(|((_, n), _)| *n).filter(|n| *n >= added.from).collect();
+        for n in new {
+            self.remove_key_package(device, n);
+        }
+        if added.last.is_some() {
+            self.remove_key_package(device, LAST_RESORT);
+        }
+        for (n, bytes) in added.displaced.into_iter().chain(added.last.flatten().map(|b| (LAST_RESORT, b))) {
+            self.key_packages.insert((device.to_string(), n), bytes);
+        }
+        self.ends.extend(added.ends.into_iter().map(|(n, t)| ((device.to_string(), n), t)));
+    }
+
+    fn remove_key_package(&mut self, device: &str, n: i64) -> (Option<String>, Option<i64>) {
+        let key = (device.to_string(), n);
+        (self.key_packages.remove(&key), self.ends.remove(&key))
+    }
+
+    /// The numbers of the one-time KeyPackages of `device` that are older than its newest `keep`.
+    fn oldest_past(&self, device: &str, keep: usize) -> Vec<i64> {
+        let numbers: Vec<i64> = self.of(device).map(|((_, n), _)| *n).filter(|n| *n != LAST_RESORT).collect();
+        numbers[..numbers.len().saturating_sub(keep)].to_vec()
+    }
+
+    /// Forget the KeyPackages that have ended at `now`, as the machine did.
+    ///
+    /// Spec: M§5.5 "How long a KeyPackage is kept" (2.0, spec-gap 260).
+    pub(crate) fn drop_ended_key_packages(&mut self, now: i64) {
+        let ended: Vec<(String, i64)> = self.ends.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+        for (device, n) in ended {
+            self.remove_key_package(&device, n);
         }
     }
 
-    /// Keep of each device as many one-time KeyPackages as `counted` says it has, the newest.
+    /// Keep of each device as many one-time KeyPackages as `counted` says it has, the newest, and read when each one held
+    /// ends: what the machine is to count ([`dsip_messaging::mailbox::Mailbox::key_packages_held`]).
     ///
     /// Spec: M§5.5 (a mailbox keeps at most a bounded number per device).
     /// Impl: up to 0.8.2 an upload was stored whole, whatever the machine counted of it, so a saved state may hold more than
     /// will ever be served. The newest stay: they carry the device's latest delegation, and expire last.
-    pub(crate) fn keep_counted(&mut self, counted: impl Fn(&str) -> usize) {
-        let mut held: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-        for (device, n) in self.key_packages.keys().filter(|(_, n)| *n != LAST_RESORT) {
-            held.entry(device.clone()).or_default().push(*n);
-        }
-        for (device, numbers) in held {
-            let over = numbers.len().saturating_sub(counted(&device));
-            if over > 0 {
-                tracing::info!("{over} KeyPackages of {device} are past what is counted and served: dropped");
+    #[allow(clippy::type_complexity)] // by device: the end of each one-time one, and that of the last-resort one if there is one
+    pub(crate) fn keep_counted(&mut self, counted: impl Fn(&str) -> usize) -> Vec<(String, Vec<Option<i64>>, Option<Option<i64>>)> {
+        let devices: BTreeSet<String> = self.key_packages.keys().map(|(device, _)| device.clone()).collect();
+        let mut held = vec![];
+        for device in devices {
+            let over = self.oldest_past(&device, counted(&device));
+            if !over.is_empty() {
+                tracing::info!("{} KeyPackages of {device} are past what is counted and served: dropped", over.len());
             }
-            for n in &numbers[..over] {
-                self.key_packages.remove(&(device.clone(), *n));
+            for n in over {
+                self.remove_key_package(&device, n);
             }
+            let ends: BTreeMap<i64, Option<i64>> = self.of(&device)
+                .map(|((_, n), bytes)| (*n, dsip_core::b64::decode(bytes).and_then(|b| dsip_mls::stored_key_package_end(&b))))
+                .collect();
+            self.ends.extend(ends.iter().filter_map(|(n, t)| Some(((device.clone(), *n), (*t)?))));
+            let last = ends.get(&LAST_RESORT).copied();
+            held.push((device, ends.into_iter().filter(|(n, _)| *n != LAST_RESORT).map(|(_, t)| t).collect(), last));
         }
+        held
     }
 
     /// Forget the KeyPackages of a device that is no longer registered.
     pub fn drop_key_packages(&mut self, device: &str) {
         self.key_packages.retain(|(d, _), _| d != device);
+        self.ends.retain(|(d, _), _| d != device);
     }
 
     /// Take the bytes for a serving decision the state machine made: `one-time` consumes, `last-resort` does not.
     pub fn take_key_package(&mut self, device: &str, kind: &str) -> Option<String> {
         if kind == "one-time" {
-            let first = self.key_packages.range((device.to_string(), 0)..=(device.to_string(), i64::MAX)).next()?.0.clone();
-            self.key_packages.remove(&first)
+            let (_, first) = self.key_packages.range((device.to_string(), 0)..=(device.to_string(), i64::MAX)).next()?.0.clone();
+            self.remove_key_package(device, first).0
         } else {
             self.key_packages.get(&(device.to_string(), LAST_RESORT)).cloned()
         }
@@ -291,7 +349,7 @@ mod tests {
     fn key_packages_are_served_in_the_order_they_came_and_each_is_saved_by_itself() {
         let of = |v: Value| Store::from_saved(&json!({"items": {}, "key_packages": v, "last_resort": {"d": "last"}})).unwrap();
         let mut s = of(json!({"d": ["a", "b"], "e": ["x"]}));
-        s.add_key_packages("d", vec!["c".into()], None);
+        s.add_key_packages("d", vec!["c".into()], None, None, 100);
         s.key_packages_saved();
         assert_eq!([(); 4].map(|()| s.take_key_package("d", "one-time")), [Some("a".into()), Some("b".into()), Some("c".into()), None]);
         assert_eq!(s.key_package_changes().filter(|(_, v)| v.is_none()).count(), 3);
@@ -299,9 +357,9 @@ mod tests {
         assert_eq!(s.key_package_bytes("d"), 4);
         // an upload taken back leaves what was there
         for (packages, last) in [(vec!["n".to_string()], Some("other".to_string())), (vec!["n".into()], None)] {
-            let added = s.add_key_packages("d", packages.clone(), last.clone());
+            let added = s.add_key_packages("d", packages.clone(), last.clone(), Some(5), 1);
             s.take_back_key_packages("d", added);
-            let added = s.add_key_packages("f", packages, last);
+            let added = s.add_key_packages("f", packages, last, None, 1);
             s.take_back_key_packages("f", added);
         }
         assert_eq!((s.key_package_bytes("d"), s.key_package_bytes("f")), (4, 0));
@@ -320,5 +378,24 @@ mod tests {
         assert_eq!([(); 3].map(|()| s.take_key_package("d", "one-time")), [Some("c".into()), Some("d".into()), None]);
         assert_eq!(s.take_key_package("d", "last-resort"), Some("last".into()));
         assert_eq!((s.key_package_bytes("e"), s.key_package_bytes("f")), (2, 0));
+    }
+
+    #[test]
+    fn key_packages_end_and_the_oldest_give_way() {
+        let mut s = Store::default();
+        let two = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        s.add_key_packages("d", two("a", "b"), Some("l".into()), Some(10), 3);
+        // what gave way comes back with its end when the upload that displaced it is taken back
+        let added = s.add_key_packages("d", two("c", "e"), Some("m".into()), Some(20), 3);
+        assert_eq!(s.key_package_bytes("d"), 4, "three and the last-resort one");
+        s.take_back_key_packages("d", added);
+        s.key_packages_saved();
+        s.drop_ended_key_packages(9);
+        assert_eq!((s.key_package_bytes("d"), s.key_package_changes().count()), (3, 0));
+        s.add_key_packages("d", two("c", "e"), None, Some(20), 3);
+        s.drop_ended_key_packages(10);
+        assert_eq!((s.take_key_package("d", "last-resort"), s.take_key_package("d", "one-time")), (None, Some("c".into())));
+        s.drop_ended_key_packages(20);
+        assert_eq!((s.key_package_bytes("d"), s.ends.len()), (0, 0));
     }
 }

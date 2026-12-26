@@ -16,15 +16,22 @@ use dsip_core::ulid::Ulid;
 use dsip_messaging_device::{process, Outcome};
 use dsip_mls::{authenticate_key_package, Device};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 
 fn ulid(n: u8) -> String {
-    Ulid::from_parts((NOW as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
+    Ulid::from_parts((today() as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
 }
 
 fn device(identity: &str, dev: &str) -> (String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
+    let p = delegation_payload(&i.did(), &d.did(), today() - 3600, today() + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     (i.did(), Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
 }
@@ -36,7 +43,7 @@ fn bytes(m: &MlsMessageOut) -> Vec<u8> {
 #[test]
 fn a_member_keeps_a_leave_and_drops_every_other_standalone_proposal() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice, alice_dev) = device("alice", "alice-phone");
     let (bob, phone) = device("bob", "bob-phone");
     let (_, laptop) = device("bob", "bob-laptop");

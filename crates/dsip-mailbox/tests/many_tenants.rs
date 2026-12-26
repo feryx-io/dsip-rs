@@ -22,13 +22,13 @@ use dsip_transport::verify::SeenIds;
 const BUSY: usize = 8;
 /// Frames each of them sends in one run.
 const FRAMES: usize = 40;
-/// KeyPackages each identity has here, and how long one is as text: about what a device of the profile's suite uploads.
+/// KeyPackages each identity has here.
 const KEY_PACKAGES: usize = 20;
-const KEY_PACKAGE_CHARS: usize = 8_000;
 
 struct Dev {
     identity: String,
     key: KeyPair,
+    mls: dsip_mls::Device,
     conn: Connection,
 }
 
@@ -36,15 +36,17 @@ async fn dev(server: &MailboxServer) -> Dev {
     let (identity, key) = (KeyPair::generate(), KeyPair::generate());
     let caps = &["dsip.signaling", "dsip.messaging"];
     let p = dsip_core::delegation::delegation_payload(&identity.did(), &key.did(), now_s() - 60, now_s() + 86_400, caps, Some(&key.mls_public()));
+    let delegation = sign(&p, &identity, &identity.kid());
+    let mls = dsip_mls::Device::new(key.clone(), format!("{}.{}.{}", delegation.protected, delegation.payload, delegation.signature));
     let (ours, theirs) = tokio::io::duplex(1 << 20);
     let s = server.clone();
     tokio::spawn(async move {
         let _ = s.accept(theirs).await;
     });
     let params = ConnectParams { url: "wss://mailbox.invalid/dsip".into(), tls: None, device: &key, on_behalf_of: Some(identity.did()),
-        delegations: vec![sign(&p, &identity, &identity.kid())], revocations: vec![], supported: Supported::all_known() };
+        delegations: vec![delegation], revocations: vec![], supported: Supported::all_known() };
     let conn = Connection::over(ours, &params, &StaticResolver::default(), &mut SeenIds::default()).await.expect("bound");
-    Dev { identity: identity.did(), key, conn }
+    Dev { identity: identity.did(), key, mls, conn }
 }
 
 /// Send `env` and wait for its answer.
@@ -97,12 +99,12 @@ async fn frames_a_second_with_many_identities_served() {
     let server = MailboxServer::open(cfg).unwrap();
     let hub = server.did().to_string();
     let mut held = vec![];
-    println!("{BUSY} busy devices, {KEY_PACKAGES} KeyPackages of {KEY_PACKAGE_CHARS} characters held for each identity");
+    println!("{BUSY} busy devices, {KEY_PACKAGES} KeyPackages held for each identity");
     let mut seq = 0;
     for tenants in [10, 50, 200] {
         while held.len() < tenants {
             let mut d = dev(&server).await;
-            let packages: Vec<String> = (0..KEY_PACKAGES).map(|_| "A".repeat(KEY_PACKAGE_CHARS)).collect();
+            let packages: Vec<String> = (0..KEY_PACKAGES).map(|_| dsip_core::b64::encode(&d.mls.key_package().unwrap())).collect();
             let env = wire::message(&d.key, "key-packages", &hub, now_s(), wire::TTL_S, json!({"subject": d.identity, "key_packages": packages}));
             assert_eq!(answer(&mut d, &env).await["type"], "accepted");
             held.push(d);

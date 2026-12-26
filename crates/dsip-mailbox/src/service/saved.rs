@@ -404,7 +404,8 @@ impl Service {
             self.owned.get_mut(&id).expect("owner").mailbox.set_limits(&self.mailbox_ctx);
         }
         for Owned { mailbox, store } in self.owned.values_mut() {
-            store.keep_counted(|device| mailbox.one_time_key_packages(device));
+            let held = store.keep_counted(|device| mailbox.one_time_key_packages(device));
+            mailbox.quietly().key_packages_held(held); // read from what is stored: nothing to save
         }
         self.drop_box.set_limits(&self.mailbox_ctx);
         // a configured owner with no saved state starts fresh

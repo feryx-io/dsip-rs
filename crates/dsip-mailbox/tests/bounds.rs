@@ -94,6 +94,11 @@ async fn ask(d: &mut Dev, server: &MailboxServer, kind: &str, fields: Value) -> 
     answer(d, env).await
 }
 
+/// A KeyPackage of `d`, as it is uploaded.
+fn key_package(d: &Dev) -> String {
+    dsip_core::b64::encode(&d.mls.key_package().unwrap())
+}
+
 fn said(a: &Value) -> &str {
     a[if a["type"] == "error" { "reason" } else { "type" }].as_str().unwrap_or("")
 }
@@ -561,11 +566,12 @@ async fn what_was_accepted_is_there_after_a_stop_with_no_warning() {
         c
     };
     let copy = dir("restart-copy");
-    let (alice, gid) = {
+    let (alice, made, gid) = {
         let server = MailboxServer::open(cfg()).unwrap();
         let mut alice = dev(&server).await;
         assert_eq!(said(&host(&mut alice, &server, "g").await.0), "accepted");
-        let packages = json!({"subject": alice.identity.did(), "key_packages": ["AAAA", "BBBB"], "last_resort": "CCCC"});
+        let made = [key_package(&alice), key_package(&alice), key_package(&alice)];
+        let packages = json!({"subject": alice.identity.did(), "key_packages": made[..2], "last_resort": made[2]});
         assert_eq!(said(&ask(&mut alice, &server, "key-packages", packages).await), "accepted");
         for n in 1..=3 {
             let fields = json!({"group": "R1JP", "class": "archive", "akid": "01K0000000000000000000000A", "ref_group": "R1JP", "ref_seq": n, "archive": "AAAA"});
@@ -576,7 +582,7 @@ async fn what_was_accepted_is_there_after_a_stop_with_no_warning() {
         for f in std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.path().is_file()) {
             std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
         }
-        (alice, dsip_core::b64::encode(b"g"))
+        (alice, made, dsip_core::b64::encode(b"g"))
     };
     let mut c = cfg();
     c.state = copy;
@@ -587,7 +593,7 @@ async fn what_was_accepted_is_there_after_a_stop_with_no_warning() {
     assert_eq!(ask(&mut again, &server, "sync", json!({"since": null})).await["items"].as_array().unwrap().iter()
         .filter(|i| i["class"] == "archive").count(), 3);
     let own = ask(&mut again, &server, "key-package-fetch", json!({"target": alice.identity.did()})).await;
-    assert_eq!(own["key_packages"], json!(["AAAA"]), "{own}");
+    assert_eq!(own["key_packages"], json!([made[0]]));
 }
 
 /// A first-contact envelope of `d` for `to`.
@@ -614,8 +620,9 @@ async fn what_a_full_disk_does_not_take_is_refused_and_taken_when_it_is_said_aga
     let _lost = try_dev(&server, &bob_id, lost.clone(), 1 << 20).await.expect("bound");
     let (mut first, mut second) = (dev(&server).await, dev(&server).await);
     let me = bob_id.did();
-    let packages = |p: &str| json!({"subject": me, "key_packages": [p], "last_resort": format!("{p}{p}")});
-    assert_eq!(said(&ask(&mut bob, &server, "key-packages", packages("AAAA")).await), "accepted");
+    let made = [key_package(&bob), key_package(&bob), key_package(&bob), key_package(&bob)];
+    let packages = |n: usize| json!({"subject": me, "key_packages": [made[n]], "last_resort": made[n + 1]});
+    assert_eq!(said(&ask(&mut bob, &server, "key-packages", packages(0)).await), "accepted");
     let (held, envelope) = introduction(&first, &me);
     assert_eq!(said(&ask(&mut first, &server, "deposit", json!({"class": "introduction", "recipient": me, "envelope": envelope})).await), "accepted");
 
@@ -639,7 +646,7 @@ async fn what_a_full_disk_does_not_take_is_refused_and_taken_when_it_is_said_aga
         for a in [
             ask(&mut second, &server, "deposit", asked.clone()).await,
             ask(&mut bob, &server, "deposit", archive(1)).await,
-            ask(&mut bob, &server, "key-packages", packages("BBBB")).await,
+            ask(&mut bob, &server, "key-packages", packages(2)).await,
             ask(&mut bob, &server, "mailbox-config", config.clone()).await,
         ] {
             assert_eq!(said(&a), "mailbox.quota-exceeded", "{n}: {a}");
@@ -662,7 +669,7 @@ async fn what_a_full_disk_does_not_take_is_refused_and_taken_when_it_is_said_aga
     for a in [
         ask(&mut second, &server, "deposit", asked).await,
         ask(&mut bob, &server, "deposit", archive(1)).await,
-        ask(&mut bob, &server, "key-packages", packages("BBBB")).await,
+        ask(&mut bob, &server, "key-packages", packages(2)).await,
         ask(&mut bob, &server, "mailbox-config", config).await,
     ] {
         assert_eq!(said(&a), "accepted", "{a}");
@@ -677,8 +684,44 @@ async fn what_a_full_disk_does_not_take_is_refused_and_taken_when_it_is_said_aga
     assert!(try_dev(&again, &bob_id, lost, 1 << 20).await.is_err());
     let mut bob = try_dev(&again, &bob_id, KeyPair::generate(), 1 << 20).await.expect("bound");
     assert_eq!(envelopes(&ask(&mut bob, &again, "sync", all).await), [new, "\"archive\"".into()]);
-    for (one, last) in [(json!(["AAAA"]), Value::Null), (json!(["BBBB"]), Value::Null), (json!([]), json!("BBBBBBBB"))] {
+    for (one, last) in [(json!([made[0]]), Value::Null), (json!([made[2]]), Value::Null), (json!([]), json!(made[3]))] {
         let served = ask(&mut bob, &again, "key-package-fetch", json!({"target": me})).await;
         assert_eq!((&served["key_packages"], &served["last_resort"]), (&one, &last));
     }
+}
+
+// --- KeyPackages: whose they are, and for how long
+
+#[tokio::test]
+async fn a_key_package_is_the_devices_own_and_is_served_until_its_delegation_ends() {
+    let server = open("kp-ends", 4, |_| ());
+    let (mut alice, mut bob) = (dev(&server).await, dev(&server).await);
+    let me = alice.identity.did();
+    // not a KeyPackage, another identity's, and one good one with a bad one: nothing of it is kept
+    let own = key_package(&alice);
+    for bad in [json!(["AAAA"]), json!([key_package(&bob)]), json!([own, "AAAA"])] {
+        let a = ask(&mut alice, &server, "key-packages", json!({"subject": me, "key_packages": bad})).await;
+        assert_eq!(said(&a), "policy.blocked", "{a}");
+    }
+    let fetch = json!({"target": me});
+    assert_eq!(said(&ask(&mut alice, &server, "key-package-fetch", fetch.clone()).await), "mailbox.no-key-packages");
+    // one under a delegation that is nearly over, then one under the next
+    let until = now_s() + 4;
+    let caps = &["dsip.signaling", "dsip.messaging"];
+    let p = dsip_core::delegation::delegation_payload(&me, &alice.key.did(), now_s() - 60, until, caps, Some(&alice.key.mls_public()));
+    let d = sign(&p, &alice.identity, &alice.identity.kid());
+    let old = Device::new(alice.key.clone(), format!("{}.{}.{}", d.protected, d.payload, d.signature));
+    let old = [(); 3].map(|()| dsip_core::b64::encode(&old.key_package().unwrap()));
+    let a = ask(&mut alice, &server, "key-packages", json!({"subject": me, "key_packages": old[..2], "last_resort": old[2]})).await;
+    assert_eq!(said(&a), "accepted", "{a}");
+    assert_eq!(said(&ask(&mut alice, &server, "key-packages", json!({"subject": me, "key_packages": [own]})).await), "accepted");
+    let served = ask(&mut alice, &server, "key-package-fetch", fetch.clone()).await;
+    assert_eq!(served["key_packages"], json!([old[0]]), "the oldest first, while it lasts");
+    tokio::time::sleep(Duration::from_secs((until - now_s()).max(0) as u64 + 1)).await;
+    let served = ask(&mut alice, &server, "key-package-fetch", fetch.clone()).await;
+    assert_eq!((&served["key_packages"], &served["last_resort"]), (&json!([own]), &Value::Null), "the ended one is passed over");
+    assert_eq!(said(&ask(&mut alice, &server, "key-package-fetch", fetch).await), "mailbox.no-key-packages", "and so is the last resort");
+    let late = ask(&mut alice, &server, "key-packages", json!({"subject": me, "key_packages": [old[1]]})).await;
+    assert_eq!(said(&late), "policy.blocked", "{late}");
+    let _ = &mut bob;
 }

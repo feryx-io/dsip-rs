@@ -15,16 +15,23 @@ use dsip_messaging_device::commits::{self, Answer, Change, Synced};
 use dsip_messaging_device::Retry;
 use dsip_mls::{authenticate_key_package, Device};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 
 fn device(identity: &str, dev: &str) -> (String, String, Device) {
     device_for(identity, dev, 7)
 }
 
-/// A device whose delegation lapses `days` from `NOW`.
+/// A device whose delegation lapses `days` from `today()`.
 fn device_for(identity: &str, dev: &str, days: i64) -> (String, String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + days * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
+    let p = delegation_payload(&i.did(), &d.did(), today() - 3600, today() + days * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let did = d.did();
     (i.did(), did, Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
@@ -33,7 +40,7 @@ fn device_for(identity: &str, dev: &str, days: i64) -> (String, String, Device) 
 #[test]
 fn built_merged_and_found() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice, _, alice_dev) = device("alice", "alice-phone");
     let (bob, bob_phone_did, bob_phone) = device("bob", "bob-phone");
     let (_, bob_laptop_did, bob_laptop) = device("bob", "bob-laptop");
@@ -115,7 +122,7 @@ fn retry_decisions_as_types() {
 #[test]
 fn a_lapsed_leaf_is_still_a_member() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice, _, alice_dev) = device("alice", "alice-phone");
     let (bob, bob_phone, bob_dev) = device_for("bob", "bob-phone", 2); // Bob's phone's delegation lapses in two days
     let conv = json!({"conversation": "01K742SG00XZRF7H1Z8WN9CGAD", "kind": "direct",
@@ -133,7 +140,7 @@ fn a_lapsed_leaf_is_still_a_member() {
     assert_eq!(commits::roster(&g), Some(both.clone()));
 
     // a week on, Bob's phone no longer authenticates, but its leaf is there until a commit removes it
-    let later = Context::new(NOW + 7 * 86400, &resolver);
+    let later = Context::new(today() + 7 * 86400, &resolver);
     assert!(!commits::has_member(&g, &later, &bob, None));
     // M§6.5: an Add of the phone is not needed; one beside its lapsed leaf would repeat its signature key, refused
     assert!(!commits::add_needed(&g, &later, &bob, Some(&bob_phone)));
@@ -154,7 +161,7 @@ fn a_welcome_past_the_limit_leaves_its_ratchet_tree_to_a_blob() {
     use dsip_messaging::checks::MAX_MLS_BYTES;
     use openmls::prelude::tls_codec::Serialize as _;
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (_, _, alice_dev) = device("alice", "alice-phone");
     let conv = json!({"conversation": "01K742SG00XZRF7H1Z8WN9CGAD", "kind": "group",
                       "hub": {"did": "did:web:mbx.example", "uri": "wss://mbx.example/dsip"}, "successor_of": null});

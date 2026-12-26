@@ -23,15 +23,23 @@ use dsip_mls::{
     message_header, Device, HubView,
 };
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests are at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in it
+/// (M§6.7), by the system's clock.
+fn now() -> i64 {
+    static NOW: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *NOW
+}
+
 const HUB: &str = "did:web:mbx.alice.example";
 
 fn ulid(n: u8) -> String {
-    Ulid::from_parts((NOW as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
+    Ulid::from_parts((now() as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
 }
 
 fn delegation(identity: &KeyPair, device: &KeyPair, caps: &[&str]) -> String {
-    let p = delegation_payload(&identity.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, caps, Some(&device.mls_public()));
+    let p = delegation_payload(&identity.did(), &device.did(), now() - 3600, now() + 7 * 86400, caps, Some(&device.mls_public()));
     let e = sign(&p, identity, &identity.kid());
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
@@ -49,7 +57,7 @@ fn bytes(m: &MlsMessageOut) -> Vec<u8> {
 fn deposit(id: &str, from: &str, group: &[u8], class: &str, fields: Value) -> Value {
     let mut p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []},
         "type": "deposit", "id": id, "from": from, "to": HUB, "group": b64::encode(group), "class": class,
-        "issued_at": NOW, "expires_at": NOW + 30});
+        "issued_at": now(), "expires_at": now() + 30});
     for (k, v) in fields.as_object().expect("fields") {
         p[k] = v.clone();
     }
@@ -66,10 +74,40 @@ fn receive(group: &mut MlsGroup, dev: &Device, msg: &[u8], ctx: &Context) -> (St
     (who.identity, serde_json::from_slice(&app.into_bytes()).expect("content is JSON"))
 }
 
+/// M§6.7: a KeyPackage ends no later than the delegation in it; M§5.5: the mailbox takes a device's own, and learns when.
+#[test]
+fn a_key_package_ends_with_the_delegation_in_it() {
+    let resolver = StaticResolver::default();
+    let (i, d) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"));
+    let now = now();
+    let mut ctx = Context::new(now, &resolver);
+    ctx.delegation_lifetime = dsip_core::delegation::DelegationLifetime::Optional.into();
+    let of = |until: i64| {
+        let p = delegation_payload(&i.did(), &d.did(), now - 60, until, &["dsip.messaging"], Some(&d.mls_public()));
+        let e = sign(&p, &i, &i.kid());
+        Device::new(d.clone(), format!("{}.{}.{}", e.protected, e.payload, e.signature)).key_package().unwrap()
+    };
+    let week = of(now + 7 * 86_400);
+    let kp = KeyPackageIn::tls_deserialize(&mut &week[..]).unwrap()
+        .validate(openmls_rust_crypto::OpenMlsRustCrypto::default().crypto(), ProtocolVersion::Mls10).unwrap();
+    assert_eq!(kp.life_time().not_after() as i64, now + 7 * 86_400);
+    let verify = |kp: &[u8], device: &str, identity: &str| dsip_mls::verify_uploaded_key_package(kp, device, identity, &ctx);
+    assert_eq!(verify(&week, &d.did(), &i.did()), Ok(now + 7 * 86_400));
+    // under a longer delegation it has the lifetime the library gives it
+    let long = verify(&of(now + 365 * 86_400), &d.did(), &i.did()).unwrap();
+    assert!(long > now + 60 * 86_400 && long < now + 120 * 86_400, "{long}");
+    let bob = KeyPair::from_fixture_name("bob").did();
+    for (device, identity) in [(bob.clone(), i.did()), (d.did(), bob)] {
+        assert!(verify(&week, &device, &identity).is_err());
+    }
+    assert_eq!(dsip_mls::stored_key_package_end(&week), Some(now + 7 * 86_400));
+    assert_eq!(dsip_mls::stored_key_package_end(b"no KeyPackage"), None);
+}
+
 #[test]
 fn messaging_end_to_end_on_real_mls() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_dev) = device("bob", "bob-phone", &caps);
@@ -79,7 +117,7 @@ fn messaging_end_to_end_on_real_mls() {
     assert!(kp_bytes.len() <= MAX_MLS_BYTES);
     let upload = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": ["messaging/2.0"], "extensions": [], "critical": []},
         "type": "key-packages", "id": ulid(1), "from": bob_dev.did(), "to": "did:web:mbx.bob.example", "subject": bob,
-        "key_packages": [b64::encode(&kp_bytes)], "issued_at": NOW, "expires_at": NOW + 30});
+        "key_packages": [b64::encode(&kp_bytes)], "issued_at": now(), "expires_at": now() + 30});
     assert_eq!(check_message(&upload)["verdict"], "accept");
     let (kp, who) = authenticate_key_package(&kp_bytes, alice_dev.provider(), &ctx).expect("bob's key package");
     assert_eq!((who.identity.as_str(), who.device.as_str()), (bob.as_str(), bob_dev.did().as_str()));
@@ -101,7 +139,7 @@ fn messaging_end_to_end_on_real_mls() {
     // The hub starts tracking the group from a GroupInfo with the ratchet tree; it holds no group secret.
     let gi = ag.export_group_info(alice_dev.provider().crypto(), &alice_dev.signer(), true).unwrap();
     let mut hub_view = HubView::from_group_info(&bytes(&gi)).unwrap();
-    let mut hub = Hub::new(&json!({"now": NOW, "kind": "direct", "epoch": hub_view.epoch(),
+    let mut hub = Hub::new(&json!({"now": now(), "kind": "direct", "epoch": hub_view.epoch(),
         "roster": {alice.clone(): [alice_dev.did()]}}));
 
     // --- M§6.4–M§6.5: the commit adding Bob is a PublicMessage the hub validates, then sequences
@@ -123,8 +161,8 @@ fn messaging_end_to_end_on_real_mls() {
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
 
     // --- M§14.2, M§6.6: Bob's mailbox admits the welcome under Bob's grant; Bob joins and authenticates everyone
-    let mut bob_mbx = Mailbox::new(&json!({"now": NOW, "owner": bob, "serves": [bob], "devices": [bob_dev.did()]}));
-    let grant = json!({"id": ulid(5), "from": bob, "to": alice, "scope": ["dsip.message"], "valid_until": NOW + 86400});
+    let mut bob_mbx = Mailbox::new(&json!({"now": now(), "owner": bob, "serves": [bob], "devices": [bob_dev.did()]}));
+    let grant = json!({"id": ulid(5), "from": bob, "to": alice, "scope": ["dsip.message"], "valid_until": now() + 86400});
     let out = bob_mbx.step(&json!({"welcome": {"id": ulid(6), "from": alice_dev.did(), "adder_identity": alice, "recipient": bob,
         "group": b64::encode(&gid), "hub": HUB, "grant": grant}}));
     assert!(out[0].get("accepted").is_some(), "{out:?}");
@@ -134,7 +172,7 @@ fn messaging_end_to_end_on_real_mls() {
     assert_eq!(conversation_extension(&bg).unwrap(), conv_bytes);
 
     // --- M§8.1, M§9.1: a text message, sequenced by the hub, decrypted and checked by Bob
-    let text = json!({"object": "content", "id": ulid(7), "conversation": conversation, "sender": alice, "sent_at": NOW,
+    let text = json!({"object": "content", "id": ulid(7), "conversation": conversation, "sender": alice, "sent_at": now(),
         "kind": "text", "purpose": "message", "content_type": "text/plain", "text": "Dinner at 7?"});
     let msg = bytes(&ag.create_message(alice_dev.provider(), &alice_dev.signer(), &serde_json::to_vec(&text).unwrap()).unwrap());
     let (_, epoch, handshake) = message_header(&msg).unwrap();
@@ -148,7 +186,7 @@ fn messaging_end_to_end_on_real_mls() {
     assert_eq!(obj["text"], "Dinner at 7?");
 
     // A member cannot put words in another identity's mouth: sender is bound to the MLS leaf (M§8.1).
-    let forged = json!({"object": "content", "id": ulid(9), "conversation": conversation, "sender": bob, "sent_at": NOW,
+    let forged = json!({"object": "content", "id": ulid(9), "conversation": conversation, "sender": bob, "sent_at": now(),
         "kind": "text", "purpose": "message", "content_type": "text/plain", "text": "I owe Alice $100"});
     let msg = bytes(&ag.create_message(alice_dev.provider(), &alice_dev.signer(), &serde_json::to_vec(&forged).unwrap()).unwrap());
     let (sender, obj) = receive(&mut bg, &bob_dev, &msg, &ctx);
@@ -160,7 +198,7 @@ fn messaging_end_to_end_on_real_mls() {
     let blob_key = [9u8; 32];
     let stored = mls_wire::seal(&blob_key, &[3u8; 12], &audio, SealUse::Blob);
     let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored));
-    let vm = json!({"object": "content", "id": ulid(10), "conversation": conversation, "sender": alice, "sent_at": NOW,
+    let vm = json!({"object": "content", "id": ulid(10), "conversation": conversation, "sender": alice, "sent_at": now(),
         "kind": "audio", "purpose": "voicemail", "duration_ms": 28400, "session": ulid(11),
         "blob": {"uri": format!("https://mbx.alice.example/blobs/{sha}"), "sha256": sha, "size": stored.len(),
                  "key": b64::encode(&blob_key), "alg": "A256GCM", "content_type": "audio/ogg; codecs=opus"}});
@@ -231,7 +269,7 @@ fn the_leaf_key_is_the_devices_ml_dsa_44_key_and_the_suite_is_the_x_wing_one() {
     assert_eq!(u16::from(dsip_mls::CIPHERSUITE), 0x0020);
     // the DSIP authentication service accepts the leaf (M§6.2), and refuses one whose key the delegation does not name
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     assert!(dsip_mls::authenticate_leaf_node(kp.leaf_node(), &ctx).is_ok());
     let other = Device::new(KeyPair::from_fixture_name("bob-phone"), delegation(&identity, &phone, &["dsip.signaling", "dsip.messaging"]));
     let theirs = other.key_package().unwrap();
@@ -261,7 +299,7 @@ fn hub_move_on_real_mls() {
     // M§7.4 (spec-gap 60): a GroupContextExtensions commit moves the group; the old hub orders it and stops, the new hub
     // bootstraps from the GroupInfo and continues the numbering; a commit rewriting the conversation is not ordered.
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_dev) = device("bob", "bob-phone", &caps);
@@ -275,7 +313,7 @@ fn hub_move_on_real_mls() {
     old_view.observe_commit(&bytes(&commit), &ctx).unwrap();
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
     let mut bg = bob_dev.join(&bytes(&welcome)).unwrap();
-    let mut old_hub = Hub::new(&json!({"now": NOW, "kind": "group", "epoch": 1, "next_seq": 2,
+    let mut old_hub = Hub::new(&json!({"now": now(), "kind": "group", "epoch": 1, "next_seq": 2,
         "roster": {alice.clone(): [alice_dev.did()], bob.clone(): [bob_dev.did()]}}));
 
     // A commit changing the conversation's kind is refused by the public view before the hub machine sees it.
@@ -318,7 +356,7 @@ fn hub_move_on_real_mls() {
     let gi = bg.export_group_info(bob_dev.provider().crypto(), &bob_dev.signer(), true).unwrap();
     let new_view = HubView::from_group_info(&bytes(&gi)).unwrap();
     assert_eq!(new_view.conversation().unwrap()["hub"], new_hub_ref);
-    let mut new_hub = Hub::new(&json!({"now": NOW, "kind": "group", "epoch": new_view.epoch(), "next_seq": handover + 1,
+    let mut new_hub = Hub::new(&json!({"now": now(), "kind": "group", "epoch": new_view.epoch(), "next_seq": handover + 1,
         "roster": new_view.roster(&ctx).unwrap()}));
     assert_eq!(new_hub.step(&dep)[0]["accepted"]["seq"], 3);
 }
@@ -328,7 +366,7 @@ fn previous_epoch_application_still_decrypts() {
     // M§6.5 rule 3: the hub accepts an application message for the previous epoch, so a member that has already merged
     // the next commit must still read it (a receipt racing a rekey).
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (_, alice_dev) = device("alice", "alice-phone", &caps);
     let (_, bob_dev) = device("bob", "bob-phone", &caps);
@@ -351,7 +389,7 @@ fn external_join_on_real_mls() {
     // M§6.8 (spec-gap 62): a new device of a member identity, and a device that lost its group state, join by external
     // commit from the latest GroupInfo; the hub's public view names the joiner; a stranger is refused.
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_phone) = device("bob", "bob-phone", &caps);
@@ -365,7 +403,7 @@ fn external_join_on_real_mls() {
     let (commit, _welcome, _) = ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
     view.observe_commit(&bytes(&commit), &ctx).unwrap();
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
-    let mut hub = Hub::new(&json!({"now": NOW, "kind": "direct", "epoch": 1, "next_seq": 2,
+    let mut hub = Hub::new(&json!({"now": now(), "kind": "direct", "epoch": 1, "next_seq": 2,
         "roster": {alice.clone(): [alice_dev.did()], bob.clone(): [bob_phone.did()]}}));
     let deposit = |hub: &mut Hub, id: u8, dev: &str, identity: &str, bytes: &[u8], commit: Value| {
         let (_, e, _) = message_header(bytes).unwrap();
@@ -429,7 +467,7 @@ fn leave_on_real_mls() {
     // left; the hub orders the commit as the removal of a whole identity, and Bob's phone finds itself removed.
     use dsip_messaging::checks::leave_proposals;
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_phone) = device("bob", "bob-phone", &caps);
@@ -446,7 +484,7 @@ fn leave_on_real_mls() {
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
     let mut pg = bob_phone.join(&bytes(&welcome)).unwrap();
     let mut lg = bob_laptop.join(&bytes(&welcome)).unwrap();
-    let mut hub = Hub::new(&json!({"now": NOW, "kind": "group", "epoch": 1, "next_seq": 2,
+    let mut hub = Hub::new(&json!({"now": now(), "kind": "group", "epoch": 1, "next_seq": 2,
         "roster": {alice.clone(): [alice_dev.did()], bob.clone(): [bob_phone.did(), bob_laptop.did()]}}));
 
     // Bob's phone proposes both of his leaves: its own by leave_group, the laptop's by propose_remove_member.
@@ -524,7 +562,7 @@ fn roster_rules_enforced_by_members_on_real_mls() {
     // a device of Bob's are refused, removing all of Bob is accepted.
     use dsip_messaging::checks::check_roster_change;
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (_, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_phone) = device("bob", "bob-phone", &caps);
@@ -578,7 +616,7 @@ fn readd_after_removal_on_real_mls() {
     // state on removal, so the new welcome (same group id) joins; joining names Alice as the adder (the GroupInfo's
     // signer, M§7.3), and Carol reads what Alice sends after.
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(now(), &resolver);
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (_, carol_dev) = device("carol", "carol-phone", &caps);
@@ -620,8 +658,8 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
     // answers with the rule's code; a member describes the same commit with `at: member`.
     use dsip_messaging::checks::check_commit_leaves;
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
-    let later = Context::new(NOW + 8 * 86400, &resolver); // every delegation here has run out by then
+    let ctx = Context::new(now(), &resolver);
+    let later = Context::new(now() + 8 * 86400, &resolver); // every delegation here has run out by then
     let caps = ["dsip.signaling", "dsip.messaging"];
     let (alice, alice_dev) = device("alice", "alice-phone", &caps);
     let (bob, bob_dev) = device("bob", "bob-phone", &caps);
@@ -655,7 +693,7 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
         LeafNodeParameters::builder().with_extensions(Extensions::single(Extension::Unknown(EXT_DSIP_DELEGATION, UnknownExtension(compact.into_bytes()))).unwrap()).build()
     };
     let delegate = |named: &str, signer: &KeyPair, expires_at: i64| {
-        sign(&delegation_payload(&bob_id.did(), named, NOW - 3600, expires_at, &caps, Some(&bob_key.mls_public())), signer, &signer.kid())
+        sign(&delegation_payload(&bob_id.did(), named, now() - 3600, expires_at, &caps, Some(&bob_key.mls_public())), signer, &signer.kid())
     };
     let bobs = |bg: &mut MlsGroup, params: LeafNodeParameters| {
         let commit = bytes(bg.self_update(bob_dev.provider(), &bob_dev.signer(), params).unwrap().commit());
@@ -674,21 +712,21 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
     assert_eq!((&described["sender"]["delegation"], &described["sender"]["identity"]), (&json!("lapsed"), &json!(bob)));
 
     // a new leaf whose delegation the device signed for itself: refused by both, whatever the time
-    let unsigned = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_key, NOW + 29 * 86400)));
+    let unsigned = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_key, now() + 29 * 86400)));
     for at in [&ctx, &later] {
         let (hub, member, _) = judged(&unsigned, at);
         assert_eq!((hub, member), (json!("commit-leaf-unauthenticated"), json!("commit-leaf-unauthenticated")));
     }
 
     // the renewal, late: a live delegation in the new leaf of a leaf that has run out
-    let renewal = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 29 * 86400)));
+    let renewal = bobs(&mut bg, leaf(&delegate(&bob_dev.did(), &bob_id, now() + 29 * 86400)));
     let (hub, member, described) = judged(&renewal, &later);
     assert_eq!((hub, member), (json!("accept"), json!("accept")));
     assert_eq!((&described["sender"]["delegation"], &described["path"]["delegation"]), (&json!("lapsed"), &json!("valid")));
 
     // from the leaf that has run out, a commit that removes someone, with a live new leaf or not
     let alices = bg.members().find(|m| member_identity(&bg, m.index, &ctx).unwrap().identity == alice).unwrap().index;
-    let removing = bg.commit_builder().propose_removals([alices]).leaf_node_parameters(leaf(&delegate(&bob_dev.did(), &bob_id, NOW + 29 * 86400)))
+    let removing = bg.commit_builder().propose_removals([alices]).leaf_node_parameters(leaf(&delegate(&bob_dev.did(), &bob_id, now() + 29 * 86400)))
         .load_psks(bob_dev.provider().storage()).unwrap()
         .build(bob_dev.provider().rand(), bob_dev.provider().crypto(), &bob_dev.signer(), |_| true).unwrap()
         .stage_commit(bob_dev.provider()).unwrap();
@@ -702,7 +740,7 @@ fn the_leaves_a_commit_brings_are_checked_by_the_hub_and_by_members_on_real_mls(
 
     // a new leaf that names another device, which Bob delegated to the same key: it authenticates, as another device
     let other = KeyPair::from_fixture_name("bob-laptop").did();
-    let mut params = leaf(&delegate(&other, &bob_id, NOW + 29 * 86400));
+    let mut params = leaf(&delegate(&other, &bob_id, now() + 29 * 86400));
     params = LeafNodeParameters::builder()
         .with_credential_with_key(CredentialWithKey { credential: BasicCredential::new(other.clone().into_bytes()).into(), signature_key: bob_key.mls_public().into() })
         .with_extensions(params.extensions().cloned().unwrap())
@@ -739,15 +777,15 @@ fn leaves_that_are_no_longer_live_are_told_apart_on_real_mls() {
     let gid = ulid(70).into_bytes();
     let conv = json!({"conversation": ulid(71), "kind": "direct", "hub": {"did": HUB, "uri": "wss://mbx.alice.example/dsip"}, "successor_of": null});
     let mut ag = alice_dev.create_group(&gid, &serde_json::to_vec(&conv).unwrap()).unwrap();
-    let kp = authenticate_key_package(&bob_dev.key_package().unwrap(), alice_dev.provider(), &Context::new(NOW, &resolver)).unwrap().0;
+    let kp = authenticate_key_package(&bob_dev.key_package().unwrap(), alice_dev.provider(), &Context::new(now(), &resolver)).unwrap().0;
     ag.add_members(alice_dev.provider(), &alice_dev.signer(), &[kp]).unwrap();
     ag.merge_pending_commit(alice_dev.provider()).unwrap();
     let bobs = |at: i64, resolver: &StaticResolver| {
         dsip_mls::lapsed_leaves(&ag, &Context::new(at, resolver), &dsip_mls::KeptKeys::new()).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap()
     };
-    let expires = NOW + 7 * 86400;
+    let expires = now() + 7 * 86400;
 
-    let l = bobs(NOW, &resolver);
+    let l = bobs(now(), &resolver);
     assert_eq!((&l["state"], &l["identity"]), (&json!("live"), &json!(bob)));
     assert_eq!(lapsed_leaf(&l)["propose"], false);
     let l = bobs(expires + 6 * 86400, &resolver);
@@ -759,8 +797,8 @@ fn leaves_that_are_no_longer_live_are_told_apart_on_real_mls() {
     // Bob revokes the device: its leaf is revoked at once, and still is once the delegation has also run out
     let bob_id = KeyPair::from_fixture_name("bob");
     let revocation = sign(&dsip_core::delegation::revocation_payload(json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []}),
-        &ulid(72), &bob, &bob_dev.did(), NOW + 10, "lost", NOW + 10), &bob_id, &bob_id.kid());
-    let mut ctx = Context::new(NOW + 20, &resolver);
+        &ulid(72), &bob, &bob_dev.did(), now() + 10, "lost", now() + 10), &bob_id, &bob_id.kid());
+    let mut ctx = Context::new(now() + 20, &resolver);
     ctx.revocations = vec![revocation.clone()];
     let of = |ctx: &Context| dsip_mls::lapsed_leaves(&ag, ctx, &dsip_mls::KeptKeys::new()).into_iter().find(|l| l["device"] == json!(bob_dev.did())).unwrap();
     assert_eq!(of(&ctx)["state"], "revoked");

@@ -7,6 +7,17 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Changed
+- `dsip-mailbox`, `dsip-messaging`: a KeyPackage is kept and served until its MLS lifetime or the delegation in it ends, and
+  no longer (M§5.5; spec-gap 260). Past a hundred one-time KeyPackages of a device the oldest give way to the new ones, where
+  the new ones were dropped. An upload with one that has ended, does not verify or is not the device's own is refused whole,
+  `policy.blocked`. When those of an earlier state end is read from them as it opens.
+- `dsip-mls`: `Device::key_package` makes a KeyPackage that lasts no longer than the device's delegation (M§6.7).
+
+### Added
+- `dsip-mls`: `verify_uploaded_key_package`, `stored_key_package_end`. `dsip-messaging`: `Mailbox::key_packages_held`, and
+  `until` in a mailbox's `kp_upload`.
+
 ### Fixed
 - `dsip-mailbox`: a state from 0.8.2 or earlier may hold more one-time KeyPackages of a device than the mailbox counts and
   serves (it stored every upload whole). Past 4 MiB of them, 0.9.0 refused that device's uploads

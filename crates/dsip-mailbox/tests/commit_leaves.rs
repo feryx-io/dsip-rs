@@ -232,10 +232,16 @@ async fn a_commit_that_adds_a_leaf_that_does_not_authenticate_is_not_ordered() {
     assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &built.commit).await, "policy.blocked");
     discard(&w.alice, &mut w.a);
 
-    // and one whose delegation has run out, though Carol signed it
-    let lapsed = Device::new(device.clone(), compact(&delegation(&carol, &device.did(), &device, &carol, now_s() - 10)));
-    let kp = KeyPackageIn::tls_deserialize(&mut &lapsed.key_package().unwrap()[..]).unwrap()
-        .validate(w.alice.mls.provider().crypto(), ProtocolVersion::Mls10).unwrap();
+    // and one whose delegation has run out, though Carol signed it, in a KeyPackage that says it lasts longer (M§6.7 has a
+    // device make none)
+    let lapsed = compact(&delegation(&carol, &device.did(), &device, &carol, now_s() - 10));
+    let extension = Extension::Unknown(dsip_messaging::mls_wire::EXT_DSIP_DELEGATION, UnknownExtension(lapsed.into_bytes()));
+    let credential = CredentialWithKey { credential: BasicCredential::new(device.did().into_bytes()).into(), signature_key: device.mls_public().into() };
+    let kp = KeyPackage::builder()
+        .leaf_node_capabilities(dsip_mls::capabilities())
+        .leaf_node_extensions(Extensions::single(extension).unwrap())
+        .build(dsip_mls::CIPHERSUITE, w.alice.mls.provider(), &dsip_mls::DeviceSigner(&device), credential).unwrap()
+        .key_package().clone();
     let built = commits::build(&w.alice.mls, &mut w.a, Change::Add(&[kp])).unwrap();
     assert_eq!(handshake(&mut w.alice, &w.hub, &w.gid, &built.commit).await, "policy.blocked");
     discard(&w.alice, &mut w.a);

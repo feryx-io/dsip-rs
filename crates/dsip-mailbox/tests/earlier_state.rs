@@ -278,34 +278,42 @@ async fn key_packages_past_the_count_are_dropped_and_the_device_uploads_again() 
     let state = std::env::temp_dir().join(format!("dsip-mailbox-kp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     let alice_id = KeyPair::from_fixture_name("alice").did();
-    let one = |n: usize| format!("{n:0>30000}");
     let server = open(&state);
     let code = server.admin("admission-new", &[("spec", "2")], true).await["code"].clone();
     let mut alice = dev(&server, "alice-phone").await.unwrap();
     assert_eq!(ask(&mut alice, &server, "mailbox-config", json!({"subject": alice_id, "admission": code})).await["type"], "accepted");
-    for n in 0..34 {
-        let packages: Vec<String> = (3 * n..3 * n + 3).map(one).collect();
-        let said = ask(&mut alice, &server, "key-packages", json!({"subject": alice_id, "key_packages": packages, "last_resort": "OLD0"})).await;
-        assert_eq!(said["type"], "accepted", "{n}: {said}");
-    }
+    let made = |d: &Dev| {
+        let own = Device::new(d.key.clone(), format!("{}.{}.{}", d.delegation.protected, d.delegation.payload, d.delegation.signature));
+        dsip_core::b64::encode(&own.key_package().unwrap())
+    };
+    let mut upload = json!({"subject": alice_id, "key_packages": [made(&alice)], "last_resort": made(&alice)});
+    assert_eq!(ask(&mut alice, &server, "key-packages", upload.clone()).await["type"], "accepted");
     let phone = alice.key.did();
     drop((alice, server));
-    let held = || parts(&state, &format!("kp/{alice_id}/{phone}/"));
-    assert_eq!(held().len(), 101, "a hundred, and the last-resort one");
-    // as 0.8.2 kept them: 111 more, all stored
+    // as 0.8.2 kept them: 211 stored, a hundred counted, with no word of when they end
+    let one = |n: usize| format!("{n:0>30000}");
     let db = rusqlite::Connection::open(state.join("mailbox.sqlite")).unwrap();
-    for n in 100..211 {
-        db.execute("INSERT INTO parts (key, value) VALUES (?1, ?2)", [format!("kp/{alice_id}/{phone}/{n}"), json!(one(n)).to_string()]).unwrap();
+    for n in 0..211 {
+        db.execute("INSERT OR REPLACE INTO parts (key, value) VALUES (?1, ?2)", [format!("kp/{alice_id}/{phone}/{n}"), json!(one(n)).to_string()]).unwrap();
     }
+    let owner = format!("owner/{alice_id}");
+    let doc: String = db.query_row("SELECT value FROM parts WHERE key = ?1", [&owner], |r| r.get(0)).unwrap();
+    let mut doc: Value = serde_json::from_str(&doc).unwrap();
+    let kp = doc.pointer_mut(&format!("/mailbox/kp/{phone}")).expect("what the machine has of the device's KeyPackages");
+    *kp = json!({"one_time": 100, "last_resort": true});
+    db.execute("UPDATE parts SET value = ?1 WHERE key = ?2", [doc.to_string(), owner]).unwrap();
     drop(db);
     let server = open(&state);
     let mut alice = dev(&server, "alice-phone").await.unwrap();
-    let said = ask(&mut alice, &server, "key-packages", json!({"subject": alice_id, "key_packages": ["AAAA"], "last_resort": "NEW0"})).await;
+    (upload["key_packages"], upload["last_resort"]) = (json!([made(&alice)]), json!(made(&alice)));
+    let said = ask(&mut alice, &server, "key-packages", upload.clone()).await;
     assert_eq!(said["type"], "accepted", "{said}");
-    let left = held();
-    assert_eq!(left.len(), 101, "gone from the database too");
-    assert!(left.iter().any(|(n, v)| n == "-1" && v == "NEW0"), "the last-resort one is the new one");
+    let left = parts(&state, &format!("kp/{alice_id}/{phone}/"));
+    assert_eq!(left.len(), 101, "gone from the database too: a hundred, and the last-resort one");
+    for (n, new) in [("-1", &upload["last_resort"]), ("211", &upload["key_packages"][0])] {
+        assert!(left.iter().any(|(k, v)| k == n && v == new), "{n} is the new one");
+    }
     let own = ask(&mut alice, &server, "key-package-fetch", json!({"target": alice_id})).await;
-    assert_eq!(own["key_packages"], json!([one(111)]), "the oldest of the newest hundred");
+    assert_eq!(own["key_packages"], json!([one(112)]), "the oldest of the newest hundred");
     let _ = std::fs::remove_dir_all(&state);
 }

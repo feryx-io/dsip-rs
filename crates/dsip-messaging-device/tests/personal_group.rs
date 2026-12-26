@@ -17,15 +17,22 @@ use dsip_core::ulid::Ulid;
 use dsip_messaging_device::{process, process_in_epoch, Held, Outcome};
 use dsip_mls::{authenticate_key_package, Device};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 
 fn ulid(n: u8) -> String {
-    Ulid::from_parts((NOW as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
+    Ulid::from_parts((today() as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
 }
 
 fn device(identity: &str, dev: &str) -> (String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
+    let p = delegation_payload(&i.did(), &d.did(), today() - 3600, today() + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     (i.did(), Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
 }
@@ -61,7 +68,7 @@ fn welcome(d: &Device, me: &str, w: &[u8], held: Option<&str>, ctx: &Context) ->
 #[test]
 fn a_welcome_of_a_personal_group_with_another_identitys_leaf_is_refused() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (_, alice) = device("alice", "alice-phone");
     let (bob, phone) = device("bob", "bob-phone");
     // Alice makes a group that says it is personal and adds Bob's phone
@@ -74,7 +81,7 @@ fn a_welcome_of_a_personal_group_with_another_identitys_leaf_is_refused() {
 #[test]
 fn a_device_takes_no_second_personal_group_but_the_successor_of_the_one_it_holds() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (bob, phone) = device("bob", "bob-phone");
     let (_, laptop) = device("bob", "bob-laptop");
     // the laptop joins Bob's personal group
@@ -103,7 +110,7 @@ fn a_device_takes_no_second_personal_group_but_the_successor_of_the_one_it_holds
 #[test]
 fn a_commit_that_adds_another_identitys_leaf_to_the_personal_group_is_not_merged() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (bob, phone) = device("bob", "bob-phone");
     let (_, laptop) = device("bob", "bob-laptop");
     let (_, tablet) = device("bob", "bob-tablet");
@@ -131,7 +138,7 @@ fn a_commit_that_adds_another_identitys_leaf_to_the_personal_group_is_not_merged
 #[test]
 fn an_object_in_a_personal_group_from_another_identitys_leaf_is_dropped() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice_id, alice) = device("alice", "alice-phone");
     let (bob, phone) = device("bob", "bob-phone");
     // a group of kind personal that holds a leaf of Alice's, as a device that joined it before the rule holds it
@@ -140,11 +147,11 @@ fn an_object_in_a_personal_group_from_another_identitys_leaf_is_dropped() {
     let send = |g: &mut MlsGroup, o: &Value| bytes(&g.create_message(alice.provider(), &alice.signer(), &serde_json::to_vec(o).unwrap()).unwrap());
 
     // an archive key, which travels only in a personal group
-    let key = json!({"object": "archive-key", "akid": ulid(7), "key": dsip_core::b64::encode(&[7u8; 32]), "created_at": NOW});
+    let key = json!({"object": "archive-key", "akid": ulid(7), "key": dsip_core::b64::encode(&[7u8; 32]), "created_at": today()});
     let out = process(&phone, Some((&mut pg, &conversation, "personal")), "application", &send(&mut ag, &key), &ctx, &bob).unwrap();
     assert!(dropped_with(&out, "personal-foreign-sender"), "{out:?}");
     // content, and an object the device does not know
-    let text = json!({"object": "content", "id": ulid(8), "conversation": conversation, "sender": alice_id, "sent_at": NOW,
+    let text = json!({"object": "content", "id": ulid(8), "conversation": conversation, "sender": alice_id, "sent_at": today(),
                       "kind": "text", "purpose": "message", "content_type": "text/plain", "text": "hello"});
     let out = process(&phone, Some((&mut pg, &conversation, "personal")), "application", &send(&mut ag, &text), &ctx, &bob).unwrap();
     assert!(dropped_with(&out, "personal-foreign-sender"), "{out:?}");
@@ -153,7 +160,7 @@ fn an_object_in_a_personal_group_from_another_identitys_leaf_is_dropped() {
     assert!(dropped_with(&out, "personal-foreign-sender"), "{out:?}");
 
     // the same key from the identity's own device is taken
-    let key = json!({"object": "archive-key", "akid": ulid(10), "key": dsip_core::b64::encode(&[7u8; 32]), "created_at": NOW});
+    let key = json!({"object": "archive-key", "akid": ulid(10), "key": dsip_core::b64::encode(&[7u8; 32]), "created_at": today()});
     let m = bytes(&pg.create_message(phone.provider(), &phone.signer(), &serde_json::to_vec(&key).unwrap()).unwrap());
     let out = process(&alice, Some((&mut ag, &conversation, "personal")), "application", &m, &ctx, &bob).unwrap();
     assert!(matches!(&out, Outcome::Object { sender, .. } if *sender == bob), "{out:?}");

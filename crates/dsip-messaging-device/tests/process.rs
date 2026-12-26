@@ -15,15 +15,22 @@ use dsip_core::ulid::Ulid;
 use dsip_messaging_device::{process, Outcome};
 use dsip_mls::{authenticate_key_package, Device};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 
 fn ulid(n: u8) -> String {
-    Ulid::from_parts((NOW as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
+    Ulid::from_parts((today() as u64) * 1000 + u64::from(n), [n; 10]).as_str().to_string()
 }
 
 fn device(identity: &str, dev: &str) -> (String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
+    let p = delegation_payload(&i.did(), &d.did(), today() - 3600, today() + 7 * 86400, &["dsip.signaling", "dsip.messaging"], Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     (i.did(), Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
 }
@@ -35,7 +42,7 @@ fn bytes(m: &MlsMessageOut) -> Vec<u8> {
 #[test]
 fn one_processing_for_every_host() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice, alice_dev) = device("alice", "alice-phone");
     let (bob, bob_phone) = device("bob", "bob-phone");
     let (_, bob_laptop) = device("bob", "bob-laptop");
@@ -62,7 +69,7 @@ fn one_processing_for_every_host() {
 
     // content from Alice: checked, handed over; a forged sender is dropped (M§8.1)
     let mut bg = bob_laptop.join(&bytes(&welcome)).unwrap();
-    let text = |n: u8, sender: &str| json!({"object": "content", "id": ulid(n), "conversation": conversation, "sender": sender, "sent_at": NOW,
+    let text = |n: u8, sender: &str| json!({"object": "content", "id": ulid(n), "conversation": conversation, "sender": sender, "sent_at": today(),
                                             "kind": "text", "purpose": "message", "content_type": "text/plain", "text": "Dinner at 7?"});
     let send = |g: &mut MlsGroup, o: &Value| bytes(&g.create_message(alice_dev.provider(), &alice_dev.signer(), &serde_json::to_vec(o).unwrap()).unwrap());
     let m = send(&mut ag, &text(3, &alice));
@@ -101,7 +108,7 @@ fn one_processing_for_every_host() {
 #[test]
 fn a_welcome_whose_conversation_is_no_payload_is_refused() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (_, alice_dev) = device("alice", "alice-phone");
     let (bob, bob_phone) = device("bob", "bob-phone");
     for (n, taken) in [("9007199254740991", true), ("9007199254740992", false), ("-0", false), ("1e3", false)] {
