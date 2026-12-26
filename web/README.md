@@ -226,6 +226,7 @@ app.js                  the screens' logic and the one current call; drives the 
 host/engine.js          the wasm Endpoint behind callbacks (send, received, emission, rejected, call, mediaRequest, resolve)
 host/relay.js           the WebSocket: hello first, the relay's hello verified by the engine, reconnect
 host/media.js           RTCPeerConnection per call: offers, answers, remote candidates, hold/resume (C§4)
+host/one-page.js        one tab at a time uses it (Web Locks): another waits until that one is closed or gives way
 host/store.js           what the browser keeps (identity, contacts, engine state, messages, settings): IndexedDB, encrypted
 host/outbound.js        requests to an address somebody else named, bounded: did:web documents, attachments, trees, hints, /turn
 host/identity-file.js   the identity export: PBKDF2 + AES-GCM under a passphrase, version 1
@@ -297,6 +298,8 @@ test/presence-sealed.mjs
                         presence but cannot read it; Alice, granted family after, opens both of Bob's records (the family
                         audience sent as its tag); revoking her grant revokes it at the relay and rotates both keys;
                         "Change grant" gives Dave the new key; Bob's second device adopts the epoch from its own watch
+test/one-page.mjs       a second tab starts nothing and writes nothing while the first runs; it goes on when that one is closed
+                        or gives way, which it does not in a call; what one tab did is there in the next
 test/relay-replaced.mjs one device in two tabs (§13.2, spec-gap 158): the second tab's hello replaces the first's connection;
                         the relay says transport.replaced and the first tab says so and does not reconnect; both bind once
 test/headers.mjs        what the relay's answers tell the browser, and the page under it: first contact, a video call, text

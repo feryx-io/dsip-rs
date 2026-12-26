@@ -4,7 +4,7 @@
 // connection that synced live). Before the fix, the old connection's end marked the device not live and handed the
 // binding to a connection that had already synced, so nothing was pushed to it again (found by call-records.mjs:
 // a record-keeper's reload left it deaf).
-import { launch, person, ready, until, checker, dump, sleep } from './lib.mjs';
+import { launch, person, ready, until, checker, dump, sleep, withoutLocks } from './lib.mjs';
 
 const MAILBOX_A_DID = process.env.MAILBOX_A_DID;
 const check = checker();
@@ -16,6 +16,7 @@ try {
   await until(alice.page, () => !!window.dsip.personalGroup(), null, 20000);
   // the same device in a second tab: a second connection beside the first, which syncs live
   const page = await alice.ctx.newPage();
+  await page.addInitScript(withoutLocks);   // both tabs run, as in a browser that has no Web Locks (host/one-page.js)
   tab2 = { page, name: 'Alice (tab 2)' };
   await page.goto(process.env.URL);
   await ready(page);

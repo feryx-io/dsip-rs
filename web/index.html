@@ -31,6 +31,13 @@
 
 <div id="page-note" class="note hidden"><span id="page-note-text" class="warn"></span> <button type="button" id="page-note-ok">OK</button></div>
 
+<!-- another page of this browser runs on the same storage: one at a time (host/one-page.js) -->
+<section id="view-elsewhere" class="view hidden">
+  <h2>DSIP is open in another tab</h2>
+  <p>It runs in one tab at a time, so that no message is lost between two. This one goes on when the other is closed.</p>
+  <p><button type="button" id="elsewhere-use">Use it in this tab</button> <span id="elsewhere-busy" class="warn hidden">The other tab is in a call. Try again when it has ended.</span></p>
+</section>
+
 <!-- what this browser keeps does not decrypt: said, and nothing is made in its place -->
 <section id="view-unreadable" class="view hidden">
   <h2>What this browser keeps cannot be read</h2>

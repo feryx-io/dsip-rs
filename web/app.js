@@ -20,6 +20,7 @@
 
 import init, { create_identity, revocation_frame, rehome, did_document, check_claim, identity_change, tn_select, hint_frame, hint_credentials, hint_select, replace_key_agreement, adopt_key_agreement, key_agreement_due, mailbox_select, voicemail_offer, redelegate, delegation_status, Endpoint, Messenger, verification_basis, tel_caller_line, downgrade_summary } from './pkg/dsip_wasm.js';
 import { store, Unreadable } from './host/store.js';
+import { onePage } from './host/one-page.js';
 import { ask, Refused, Turns, DOCUMENT_S, DOCUMENT_MAX_BYTES, ANSWER_S, ANSWER_MAX_BYTES, BLOB_S, BLOB_MAX_BYTES } from './host/outbound.js';
 import { Engine } from './host/engine.js';
 import { Relay, FINAL_REJECTIONS } from './host/relay.js';
@@ -522,6 +523,23 @@ function notStored(e) {
   if (notStoredSaid) return;
   notStoredSaid = true;
   pageNote(`This browser could not store what changed (${e?.message || e}). Messages are not sent until it can: make room for this site, and export your identity (Settings) if you have not.`);
+}
+
+/** Wait until no other page of this browser uses the same storage (host/one-page.js); the person may have the other give
+ *  way, unless it is in a call. */
+function onlyPage() {
+  return onePage(`dsip:${slot}`, {
+    waiting: (ask) => {
+      show('elsewhere');
+      $('elsewhere-use').onclick = () => { $('elsewhere-busy').classList.add('hidden'); ask(); };
+    },
+    busy: () => $('elsewhere-busy').classList.remove('hidden'),
+    asked: () => {
+      if (call) return false;
+      Promise.all([engine && persist(), messengerQueue]).then(() => location.reload());
+      return true;
+    },
+  }).then((done) => { $('view-elsewhere').classList.add('hidden'); return done; });
 }
 
 /** Open the storage and say what the person has to know of it. */
@@ -3230,7 +3248,9 @@ function renderMessages() {
 
 async function boot() {
   await init();
+  const done = await onlyPage();
   await openStorage();
+  if (!storageKept) done();   // what this page has is its own: another shares nothing with it
   settings = (await store.get(key('settings'))) || {};
   if (settings.tn_nodes && !settings.nodes) { settings.nodes = settings.tn_nodes; delete settings.tn_nodes; }   // stage 4's name
   try {
