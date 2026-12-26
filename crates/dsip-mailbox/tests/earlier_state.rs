@@ -270,3 +270,42 @@ async fn a_state_of_0_8_2_opens_and_all_of_it_is_there() {
     }
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// Up to 0.8.2 an upload of KeyPackages was stored whole, whatever was counted of it: a device had more here than it could
+/// have uploaded since, and nothing it sent was taken.
+#[tokio::test]
+async fn key_packages_past_the_count_are_dropped_and_the_device_uploads_again() {
+    let state = std::env::temp_dir().join(format!("dsip-mailbox-kp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let alice_id = KeyPair::from_fixture_name("alice").did();
+    let one = |n: usize| format!("{n:0>30000}");
+    let server = open(&state);
+    let code = server.admin("admission-new", &[("spec", "2")], true).await["code"].clone();
+    let mut alice = dev(&server, "alice-phone").await.unwrap();
+    assert_eq!(ask(&mut alice, &server, "mailbox-config", json!({"subject": alice_id, "admission": code})).await["type"], "accepted");
+    for n in 0..34 {
+        let packages: Vec<String> = (3 * n..3 * n + 3).map(one).collect();
+        let said = ask(&mut alice, &server, "key-packages", json!({"subject": alice_id, "key_packages": packages, "last_resort": "OLD0"})).await;
+        assert_eq!(said["type"], "accepted", "{n}: {said}");
+    }
+    let phone = alice.key.did();
+    drop((alice, server));
+    let held = || parts(&state, &format!("kp/{alice_id}/{phone}/"));
+    assert_eq!(held().len(), 101, "a hundred, and the last-resort one");
+    // as 0.8.2 kept them: 111 more, all stored
+    let db = rusqlite::Connection::open(state.join("mailbox.sqlite")).unwrap();
+    for n in 100..211 {
+        db.execute("INSERT INTO parts (key, value) VALUES (?1, ?2)", [format!("kp/{alice_id}/{phone}/{n}"), json!(one(n)).to_string()]).unwrap();
+    }
+    drop(db);
+    let server = open(&state);
+    let mut alice = dev(&server, "alice-phone").await.unwrap();
+    let said = ask(&mut alice, &server, "key-packages", json!({"subject": alice_id, "key_packages": ["AAAA"], "last_resort": "NEW0"})).await;
+    assert_eq!(said["type"], "accepted", "{said}");
+    let left = held();
+    assert_eq!(left.len(), 101, "gone from the database too");
+    assert!(left.iter().any(|(n, v)| n == "-1" && v == "NEW0"), "the last-resort one is the new one");
+    let own = ask(&mut alice, &server, "key-package-fetch", json!({"target": alice_id})).await;
+    assert_eq!(own["key_packages"], json!([one(111)]), "the oldest of the newest hundred");
+    let _ = std::fs::remove_dir_all(&state);
+}
