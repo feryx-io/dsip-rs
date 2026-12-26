@@ -7,16 +7,68 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-26.1] — workspace release
+
+DSIP Core 2.0 (draft) as it stands after spec-gaps 260 to 265: how long a mailbox keeps a KeyPackage, what a commit may carry,
+and whose a `group-record` and a gateway's number claim are. What a device keeps holds over a restart, a busy database and a
+second browser tab. DSIP spec: `poc-v2.0.5` (was `poc-v2.0.4`). The browser client is `dsip-web` 0.3.0 (was 0.2.0).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 |
+| `dsip-cli` | 0.5.1 (was 0.5.0) |
+| `dsip-core` | 0.8.0 (was 0.7.0) |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.12.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.3.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.10.0 (was 0.9.0) |
+| `dsip-media` | 0.6.0 |
+| `dsip-messaging-device` | 0.10.0 (was 0.9.0) |
+| `dsip-messaging` | 0.11.0 (was 0.10.0) |
+| `dsip-messenger` | 0.11.1 (was 0.11.0) |
+| `dsip-mls` | 0.4.0 (was 0.3.0) |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.17.0 |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.7.0 |
+| `dsip-schema` | 0.6.0 |
+| `dsip-session` | 0.7.0 |
+| `dsip-testkit` | 0.6.0 |
+| `dsip-transport` | 0.22.0 |
+| `dsip-wake` | 0.6.0 |
+| `dsip-wasm` | 0.7.0 (was 0.6.0) |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Before you upgrade a service**
+
+- **The mailbox rewrites its state when it first starts, and 0.9.0 does not read it afterwards.** Copy the state directory
+  before you upgrade: it is the only way back.
+- **Upgrade every mailbox that hosts groups.** An earlier one refuses a commit that removes a member together with a device
+  whose delegation has run out, which devices of this release make.
+- **Browser client:** one tab at a time runs. A tab opened before the upgrade does not know of it: ask people to reload.
+- The settings for clients of `v2026.12.20` and earlier (`delegation_lifetime`, `hello_uri`, `grant_claims`) are as in
+  `v2026.12.26`.
+
+**Breaking changes**
+
+- `dsip-core`: `trust::tel_caller_line` takes the signing identity; the same in `dsip-wasm` (#183).
+- `dsip-mls`: `HubView::group_info_signer` takes no GroupInfo bytes: it answers for the one the view was made from (#182).
+- `dsip-messaging-device`: `identity_leaves` takes no `Context` and returns the lapsed leaves too (#182).
+- `dsip-mailbox`: `add_key_packages` takes when they end and how many to keep (#181).
+
 ### Changed
 - `dsip-mailbox`, `dsip-messaging`: a hub orders no commit that carries a proposal the profile has no use for, or changes a
   group extension other than `dsip_conversation` (M§6.5; spec-gap 261), and none that brings a third identity into a direct
   conversation (M§7.2; spec-gap 263): `policy.blocked`.
 - `dsip-messaging-device`: a device that cannot process an ordered commit re-joins, from the next GroupInfo when it has none
   that is later than its own state (M§6.5; spec-gap 261); one whose gap did not fill tries again with the next when it could
-  not join from the one it had. It joins no direct
-  conversation of three identities (M§7.2; spec-gap 263). A `group-record` counts while the device that sent it is in the
-  personal group, and the others send theirs again when one is removed (M§6.8; spec-gap 264). A member whose delegation
-  has run out no longer keeps those who are added from joining (M§6.2; spec-gap 265).
+  not join from the one it had. It joins no direct conversation of three identities (M§7.2; spec-gap 263). A `group-record`
+  counts while the device that sent it is in the personal group, and the others send theirs again when one is removed (M§6.8;
+  spec-gap 264). A member whose delegation has run out no longer keeps those who are added from joining (M§6.2; spec-gap 265).
 - `dsip-core`, `dsip-cli`, `dsip-wasm`, `dsip-web`: a gateway's `tel` claim counts when the gateway signed what it came in (G§5;
   spec-gap 262). `trust::tel_caller_line` takes the identity.
 - `dsip-mailbox`, `dsip-messaging`: a KeyPackage is kept and served until its MLS lifetime or the delegation in it ends, and
@@ -39,7 +91,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   the frame unacknowledged: the device goes back to what is stored and syncs again, where it took the item it was at for
   one that cannot be processed and went on without it. A device that starts again while a `seq` gap is open keeps
   counting its time and releases what it holds when the gap fills (M§6.5).
-- `dsip-messaging-device`: a Welcome that cannot be processed, or is refused, no longer has the next one for its group taken for a duplicate.
+- `dsip-messaging-device`: a Welcome that cannot be processed, or is refused, no longer has the next one for its
+  group taken for a duplicate.
 - `dsip-mls`: a transaction whose commit fails is rolled back.
 - `dsip-mls`, `dsip-messaging-device`, `dsip-mailbox`: an MLS object is the whole of the bytes it came in; bytes after it
   refuse it. The signer of a GroupInfo is read from the object.
