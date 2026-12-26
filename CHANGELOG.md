@@ -7,6 +7,78 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-26] — workspace release
+
+DSIP Core 2.0 (draft) as it stands after spec-gaps 217 to 259, in every service, library and client: how long a device's
+delegation lasts and how it is renewed, what a `hello` names, what a mailbox, a hub, a relay and a hints node take and keep,
+and when a call goes out unsealed. The services bound what one device, identity or address takes of them. DSIP spec:
+`poc-v2.0.4` (was `poc-v2.0.3`). The browser client is `dsip-web` 0.2.0 (was 0.1.1).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 (was 0.2.0) |
+| `dsip-cli` | 0.5.0 (was 0.4.1) |
+| `dsip-core` | 0.7.0 (was 0.6.0) |
+| `dsip-dht` | 0.5.0 (was 0.4.0) |
+| `dsip-endpoint` | 0.12.0 (was 0.11.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.3.0 (was 0.2.1) |
+| `dsip-kt` | version.workspace = true |
+| `dsip-mailbox` | 0.9.0 (was 0.8.2) |
+| `dsip-media` | 0.6.0 (was 0.5.0) |
+| `dsip-messaging-device` | 0.9.0 (was 0.8.0) |
+| `dsip-messaging` | 0.10.0 (was 0.9.0) |
+| `dsip-messenger` | 0.11.0 (was 0.10.0) |
+| `dsip-mls` | 0.3.0 (was 0.2.0) |
+| `dsip-node` | 0.3.0 (was 0.2.1) |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.17.0 (was 0.16.1) |
+| `dsip-push` | 0.3.0 (was 0.2.2) |
+| `dsip-recording` | version.workspace = true |
+| `dsip-relay` | 0.7.0 (was 0.6.4) |
+| `dsip-schema` | 0.6.0 (was 0.5.0) |
+| `dsip-session` | 0.7.0 (was 0.6.0) |
+| `dsip-testkit` | 0.6.0 (was 0.5.0) |
+| `dsip-transport` | 0.22.0 (was 0.21.0) |
+| `dsip-wake` | 0.6.0 (was 0.5.0) |
+| `dsip-wasm` | 0.6.0 (was 0.5.0) |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Before you upgrade a service**
+
+- **Clients of `v2026.12.20` and earlier are refused by default.** While they are in use, set `delegation_lifetime =
+  "optional"` on the relay, the mailbox, the hints node and the push gateway, `hello_uri = "optional"` on the relay and the
+  mailbox, and `"delegation_lifetime": "optional"` and `"grant_claims": "omitted"` in the browser client's `config.json`.
+  `configure --older-clients` does it for a one-host setup. Take them out again later.
+- **Copy the mailbox's state directory first.** It is laid out anew at the first start, and an earlier release does not
+  read it afterwards.
+- **Mailbox**: set `blob_disk_bytes` to what the disk has (100 GiB if you do not), and `hub_for = "any"` if it hosts groups
+  for people of other mailboxes.
+- **`serve_uri`**, which `configure` now writes: clients that dial another name than those given are refused.
+- **coturn from the one-host recipe**: open 49160–49999/udp before you run `configure` or `./init` again.
+- A `did:web` host, push gateway or other mailbox with a private address needs `private_addresses = "allow"`.
+- **Order**: hints nodes, then relays and mailboxes, then clients. Upgrade the browser client with its relay and ask people
+  to reload: a page of the earlier client left open may publish its address without its mailbox until it does so again.
+
+**Breaking changes**, beside new fields in the configuration structs and new variants in the event enums:
+
+- `dsip-phone`: `Phone::call` and `video_call` give `Error::KeyNotFound` when the callee's key was not found (#172);
+  `IncomingCall::accept` on a video call no longer starts the camera (#171). Apps that call people on earlier releases need
+  `PhoneBuilder::delegation_lifetime` (#173).
+- `dsip-endpoint`, `dsip-transport`, `dsip-wasm`, `dsip-cli`: bodies are always sealed; `seal`, `set_seal`, `ResentInClear`
+  and `--seal` are removed (#126).
+- `client_hello` and `hello_frame` take the dialled URL, and `verify_profile_frame` the receiver's DIDs (#127) and the
+  delegation lifetime (#139).
+- `dsip-messaging-device`: `Messenger::external_join` returns events (#128).
+- `dsip-mls`: `commit_leaves`, `roster_change`, `describe_group_info` and `lapsed_leaves` take the keys retired (#138).
+- `dsip-session`: `RelayAction::Bind` takes `until` (#143).
+- `dsip-dht`: `Handle::publish` may return `Error::Superseded` (#145).
+- `dsip-transport`: `Wakes::hold` takes a `Caller` and `Wakes::store` takes `solicited` (#147);
+  `own_key_agreement::replace` returns a `Result` (#162); `resolver::web_documents` takes an `Addresses` (#161).
+- `dsip-core`, `dsip-messaging`: `wire::contains_float` and `checks::has_float` are removed; a number a host gives outside
+  ±(2^53-1) is refused before it is sent (#159).
+- Browser client: `window.dsip` is not in the client as served (#167).
+
 ### Added
 
 - **A client can go on calling and writing to people who have not updated theirs** (§7.4 "Lifetime", DSIP spec-gap 231). Clients
