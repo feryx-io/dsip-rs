@@ -640,6 +640,72 @@ pub fn check_personal_group(inp: &Value) -> Value {
     accept()
 }
 
+/// Whether a group that says it is a direct conversation holds two identities at most: `kind`, `leaves [{identity,
+/// device}]` (of a Welcome's or a GroupInfo's tree, or before a commit), and a commit's `adds?` and `removes?`, judged as
+/// the commit leaves the group. A group of another `kind` is not judged.
+///
+/// Spec: M§7.2 "Two identities, and no third" (2.0, spec-gap 263) — `direct-third-identity`: the hub refuses the commit
+/// `policy.blocked`, a member does not merge it, a device joins no such group.
+pub fn check_direct_group(inp: &Value) -> Value {
+    if inp["kind"] != "direct" {
+        return accept();
+    }
+    let list = |k: &str| inp[k].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let gone = |l: &Value| list("removes").iter().any(|r| r["identity"] == l["identity"] && r["device"] == l["device"]);
+    let who: std::collections::BTreeSet<&str> =
+        list("leaves").iter().filter(|l| !gone(l)).chain(list("adds")).map(|l| l["identity"].as_str().unwrap_or("")).collect();
+    if who.len() > 2 {
+        return reject("direct-third-identity", None);
+    }
+    accept()
+}
+
+/// What a commit may carry: `proposals [{type, changes?}]`, `type` as for [`check_standalone_proposal`] and `changes` the
+/// group extensions a `group-context-extensions` adds, removes or alters, by name; and `external?`.
+///
+/// Spec: M§6.5 rule 2 "What a commit carries is a closed list" (2.0, spec-gap 261) — a type the profile has no use for is
+/// `commit-proposal-type`, a change of an extension other than `dsip-conversation` is `commit-context-extension`. The hub
+/// refuses `policy.blocked`; a member does not judge an ordered commit by it.
+pub fn check_commit_form(inp: &Value) -> Value {
+    let proposals = inp["proposals"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let external = inp["external"] == true;
+    let used = |t: &str| matches!(t, "add" | "remove" | "update" | "group-context-extensions") || (t == "external-init" && external);
+    if proposals.iter().any(|p| !p["type"].as_str().is_some_and(used)) {
+        return reject("commit-proposal-type", None);
+    }
+    let changes = proposals.iter().filter(|p| p["type"] == "group-context-extensions").flat_map(|p| p["changes"].as_array().into_iter().flatten());
+    if changes.into_iter().any(|c| c != "dsip-conversation") {
+        return reject("commit-context-extension", None);
+    }
+    accept()
+}
+
+/// Whether a device joins the group of a Welcome by its `leaves [{delegation}]`, each as [`leaf_delegation`] says it stands.
+///
+/// Spec: M§6.2 "The leaves of a Welcome" (2.0, spec-gap 265) — an `invalid` one is `welcome-unauthenticated-leaf`; a
+/// `lapsed` one is in the group, unauthenticated.
+pub fn check_welcome_leaves(inp: &Value) -> Value {
+    if inp["leaves"].as_array().into_iter().flatten().any(|l| l["delegation"] != "valid" && l["delegation"] != "lapsed") {
+        return reject("welcome-unauthenticated-leaf", None);
+    }
+    accept()
+}
+
+/// Which `group-record` of a group counts: of `records [{device, epoch}]`, each with the device that sent it, the one at
+/// the highest epoch whose device is in `leaves [device]`, the personal group's now. `{record}`, `null` for none.
+///
+/// Spec: M§6.8 (2.0, spec-gap 264).
+pub fn group_records(inp: &Value) -> Value {
+    let there = |r: &&Value| inp["leaves"].as_array().is_some_and(|l| l.contains(&r["device"]));
+    let mut best: Option<&Value> = None;
+    for r in inp["records"].as_array().into_iter().flatten().filter(there) {
+        if best.is_none_or(|b| r["epoch"].as_u64() > b["epoch"].as_u64()) {
+            best = Some(r);
+        }
+    }
+    json!({"record": best.map(|r| json!({"device": r["device"], "epoch": r["epoch"]}))})
+}
+
 /// Whether an item is of the form its class has: `at` (`hub`, or anything else for a member's device), `class`, `wire`
 /// (`public` or `private`, the MLS wire format of the item's `mls`) and `content?` (`proposal`, `commit` or
 /// `application`: what it holds, when the checker can read it).

@@ -964,6 +964,15 @@ pub fn group_info_conversation(group_info: &[u8]) -> Option<Value> {
     conversation_value(&ext.0)
 }
 
+/// The epoch a serialized GroupInfo is of; `None` when it cannot be read.
+///
+/// Spec: M§6.8.
+pub fn group_info_epoch(group_info: &[u8]) -> Option<u64> {
+    let msg = MlsMessageIn::tls_deserialize_exact(group_info).ok()?;
+    let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else { return None };
+    Some(gi.group_context().epoch().as_u64())
+}
+
 /// Describe an external commit the way [`dsip_messaging::checks::check_external_join`] takes it: `{joiner: {identity,
 /// device}, adds: [joiner], removes: [{identity, device}]}`, read before the commit is merged. A removed leaf that no
 /// longer authenticates is named by its credential with an empty identity — unless it is the joiner's own device.
@@ -1049,6 +1058,34 @@ pub fn conversation_update(before: Option<&[u8]>, staged: &StagedCommit) -> Opti
     Some(dsip_messaging::checks::check_conversation_update(&parse(before), &parse(after)))
 }
 
+/// The proposals of a staged commit as the pinned `commit-form` takes them
+/// ([`dsip_messaging::checks::check_commit_form`]): `[{type, changes?}]`. `changes` names the extensions of the group's
+/// context, `before` as it is without the commit, that a `group-context-extensions` adds, removes or alters:
+/// `dsip-conversation`, or another by its type.
+///
+/// Spec: M§6.5 rule 2 (2.0, spec-gap 261).
+pub fn commit_proposals(before: &GroupContext, staged: &StagedCommit) -> Vec<Value> {
+    let name = |e: &Extension| match e {
+        Extension::Unknown(EXT_DSIP_CONVERSATION, _) => "dsip-conversation".to_string(),
+        other => format!("{:?}", other.extension_type()),
+    };
+    let (old, new): (Vec<&Extension>, Vec<&Extension>) = (before.extensions().iter().collect(), staged.group_context().extensions().iter().collect());
+    let changes: std::collections::BTreeSet<String> =
+        old.iter().filter(|e| !new.contains(e)).chain(new.iter().filter(|e| !old.contains(e))).map(|e| name(e)).collect();
+    staged.queued_proposals().map(|q| match proposal_type(q.proposal()) {
+        "group-context-extensions" => json!({"type": "group-context-extensions", "changes": changes}),
+        t => json!({"type": t}),
+    }).collect()
+}
+
+/// The leaves of a group as the pinned `welcome-leaves` takes them ([`dsip_messaging::checks::check_welcome_leaves`]):
+/// `[{identity, device, delegation}]`, `delegation` as [`leaf_standing_at`] says it stands.
+///
+/// Spec: M§6.2 (2.0, spec-gap 265).
+pub fn welcome_leaves(group: &MlsGroup, ctx: &Context, kept: &KeptKeys) -> Vec<Value> {
+    group.members().filter_map(|m| group.public_group().leaf(m.index)).map(|leaf| described_leaf(leaf, ctx, kept, false)).collect()
+}
+
 /// The per-epoch activity key.
 ///
 /// Spec: M§11.1 — `MLS-Exporter("dsip activity", group_id, 32)`.
@@ -1103,17 +1140,25 @@ pub fn describe_proposal(group: &PublicGroup, proposal: &QueuedProposal) -> Valu
         Sender::Member(i) => leaf(*i),
         _ => None,
     };
-    let (kind, target) = match proposal.proposal() {
-        Proposal::Remove(r) => ("remove", leaf(r.removed())),
-        Proposal::Add(_) => ("add", None),
-        Proposal::Update(_) => ("update", None),
-        Proposal::PreSharedKey(_) => ("psk", None),
-        Proposal::ReInit(_) => ("reinit", None),
-        Proposal::ExternalInit(_) => ("external-init", None),
-        Proposal::GroupContextExtensions(_) => ("group-context-extensions", None),
-        _ => ("other", None),
+    let target = match proposal.proposal() {
+        Proposal::Remove(r) => leaf(r.removed()),
+        _ => None,
     };
-    json!({"proposer": proposer, "type": kind, "target": target})
+    json!({"proposer": proposer, "type": proposal_type(proposal.proposal()), "target": target})
+}
+
+/// The kind of a proposal, as the pinned `standalone-proposal` and `commit-form` name it; `other` for one they do not.
+fn proposal_type(proposal: &Proposal) -> &'static str {
+    match proposal {
+        Proposal::Remove(_) => "remove",
+        Proposal::Add(_) => "add",
+        Proposal::Update(_) => "update",
+        Proposal::PreSharedKey(_) => "psk",
+        Proposal::ReInit(_) => "reinit",
+        Proposal::ExternalInit(_) => "external-init",
+        Proposal::GroupContextExtensions(_) => "group-context-extensions",
+        _ => "other",
+    }
 }
 
 /// The tree of a group by leaf index: `{identity, device}` per leaf, `null` for a blank one. `device` is the leaf's
@@ -1349,8 +1394,10 @@ impl HubView {
                 }
             }
         }
+        // M§6.5 rule 2 (2.0, spec-gap 261): what the commit carries, for the hub's `commit-form`
+        let proposals = commit_proposals(self.group.group_context(), &staged);
         self.group.merge_commit(&self.storage, *staged).map_err(err("merge commit"))?;
-        let mut out = json!({"adds": adds, "removes": removes, "valid": true, "external": external});
+        let mut out = json!({"adds": adds, "removes": removes, "valid": true, "external": external, "proposals": proposals});
         if let Some(to) = moves_to {
             out["moves_to"] = json!(to);
         }

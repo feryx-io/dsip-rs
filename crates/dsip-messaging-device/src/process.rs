@@ -189,7 +189,22 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
             joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
             return Ok(Outcome::Dropped(format!("welcome refused: {}", v["code"])));
         }
-        let members: Vec<String> = authenticate_members(&joined, ctx)?.into_iter().map(|m| m.identity).collect();
+        // M§6.2 (2.0, spec-gap 265): a leaf whose delegation ran out is in the group, unauthenticated; one its subject did
+        // not sign refuses the Welcome. M§7.2 (2.0, spec-gap 263): a direct conversation is of two identities
+        let no_keys = dsip_mls::KeptKeys::new();
+        let leaves = dsip_mls::welcome_leaves(&joined, ctx, held.kept.unwrap_or(&no_keys));
+        let v = dsip_messaging::checks::check_welcome_leaves(&json!({"leaves": leaves}));
+        if v["verdict"] != "accept" {
+            joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
+            let why = authenticate_members(&joined, ctx).err().map(|e| format!(" ({e})")).unwrap_or_default();
+            return Ok(Outcome::Dropped(format!("welcome refused: {}{why}", v["code"])));
+        }
+        let v = dsip_messaging::checks::check_direct_group(&json!({"kind": conv["kind"], "via": "welcome", "leaves": leaves}));
+        if v["verdict"] != "accept" {
+            joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
+            return Ok(Outcome::Dropped(format!("welcome refused: {}", v["code"])));
+        }
+        let members: Vec<String> = leaves.iter().filter_map(|l| l["identity"].as_str().map(String::from)).collect();
         let by = member_identity(&joined, adder, ctx).map(|w| w.identity).unwrap_or_default();
         return Ok(Outcome::Joined { members, group: dsip_core::b64::encode(joined.group_id().as_slice()), conv, epoch: joined.epoch().as_u64(), by });
     }
@@ -321,7 +336,16 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                     return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
                 }
             }
-            let rc = dsip_messaging::checks::check_roster_change(&dsip_mls::roster_change(group, &staged, ctx, held.kept.unwrap_or(&dsip_mls::KeptKeys::new()), &sender));
+            let change = dsip_mls::roster_change(group, &staged, ctx, held.kept.unwrap_or(&dsip_mls::KeptKeys::new()), &sender);
+            if kind == "direct" {
+                // M§7.2 (2.0, spec-gap 263): nor is one that leaves a direct conversation with a third identity
+                let leaves: Vec<Value> = dsip_mls::tree_leaves(group).into_iter().filter(|l| l.is_object()).collect();
+                let v = dsip_messaging::checks::check_direct_group(&json!({"kind": kind, "via": "commit", "leaves": leaves, "adds": brought, "removes": change["removes"]}));
+                if v["verdict"] != "accept" {
+                    return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
+                }
+            }
+            let rc = dsip_messaging::checks::check_roster_change(&change);
             if rc["verdict"] != "accept" {
                 // M§7.3 (spec-gap 126): every member enforces the roster rules itself; a commit failing them is not merged
                 return Ok(Outcome::Dropped(format!("commit refused: {}", rc["code"])));

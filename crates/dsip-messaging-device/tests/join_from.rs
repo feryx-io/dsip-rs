@@ -219,6 +219,11 @@ struct World {
 }
 
 fn world() -> World {
+    world_of("direct")
+}
+
+/// [`world`], the conversation with Bob being of `kind`.
+fn world_of(kind: &str) -> World {
     let (alice, bob) = (key("alice"), key("bob"));
     let mut net = Net::new();
     let (mut phone, mut laptop, mut tablet) = (net.device(&alice, "alice-phone"), net.device(&alice, "alice-laptop"), net.device(&alice, "alice-tablet"));
@@ -229,7 +234,10 @@ fn world() -> World {
     net.run(&mut [&mut phone, &mut laptop, &mut tablet], 0, out);
     let personal = phone.m.personal().unwrap();
 
-    let out = phone.m.create_direct(&bob.did(), &key_packages_of(&bob_device), None, today() as f64).unwrap();
+    let out = match kind {
+        "direct" => phone.m.create_direct(&bob.did(), &key_packages_of(&bob_device), None, today() as f64).unwrap(),
+        _ => phone.m.create_group(&std::collections::BTreeMap::from([(bob.did(), key_packages_of(&bob_device))]), None, today() as f64).unwrap(),
+    };
     let told = net.run(&mut [&mut phone, &mut laptop, &mut tablet], 0, out);
     let direct = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
     let welcome = dsip_core::b64::decode(net.last("handshake", &direct)["welcome"].as_str().unwrap()).unwrap();
@@ -249,6 +257,13 @@ fn world() -> World {
     World { net, phone, laptop, tablet, bob: Bob { device: bob_device, group }, personal, direct, conversation, laptop_told }
 }
 
+/// The one record `d` holds of `group`, whichever device wrote it.
+fn record_of(d: &Dev, group: &str) -> Value {
+    let state = d.m.state();
+    let of = state["group_records"][group].as_object().unwrap_or_else(|| panic!("no record of {group}"));
+    of.values().max_by_key(|r| r["epoch"].as_u64()).unwrap().clone()
+}
+
 fn in_group(d: &Dev, group: &str) -> bool {
     d.m.conversations(today() as f64).iter().any(|c| c.group == group)
 }
@@ -263,7 +278,7 @@ fn a_device_is_told_of_a_group_when_it_enters_the_personal_group() {
     // the phone told its siblings of the conversation in the first epoch after it added the laptop (M§6.8)
     let records = ui(&w.laptop_told, "group_record");
     assert!(records.iter().any(|r| r["group"] == json!(w.direct) && r["kind"] == "direct" && r["newest"] == true), "{:?}", w.laptop_told);
-    let record = &w.laptop.m.state()["group_records"][&w.direct];
+    let record = record_of(&w.laptop, &w.direct);
     let mut both = vec![key("alice").did(), key("bob").did()];
     both.sort();
     assert_eq!(record["roster"], json!(both));
@@ -351,7 +366,7 @@ fn whose_a_group_info_is_is_read_from_the_object_and_bytes_after_it_are_refused(
 
 #[test]
 fn an_identity_that_came_while_the_device_was_away_is_rendered_at_the_join() {
-    let mut w = world();
+    let mut w = world_of("group");
     let carol = raw(&key("carol"), &key("carol-phone"), 7 * 86400);
     w.bob.add(&carol.key_package().unwrap());
     let item = w.net.item("group-info", &w.direct, &w.bob.group_info(), None);
@@ -516,14 +531,14 @@ fn a_record_is_sent_when_a_group_is_made_and_when_its_roster_changes() {
         .map(|r| (r["epoch"].as_u64().unwrap(), r["newest"].as_bool().unwrap())).collect();
     assert_eq!(records, [(0, true), (1, true)], "one when its hub held the group, one when Bob was added: {:?}", told[1]);
     let sorted = |mut v: Vec<String>| { v.sort(); json!(v) };
-    assert_eq!(w.laptop.m.state()["group_records"][&group]["roster"], sorted(vec![key("alice").did(), key("bob").did()]));
+    assert_eq!(record_of(&w.laptop, &group)["roster"], sorted(vec![key("alice").did(), key("bob").did()]));
 
     // a commit that changes the roster: a record; one that does not: none
     let out = json!([w.phone.m.add_member(&group, &key("carol").did(), &key_packages_of(&carol), today() as f64).unwrap()]);
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
     assert_eq!(ui(&told[1], "group_record").len(), 1, "{:?}", told[1]);
-    assert_eq!(w.laptop.m.state()["group_records"][&group]["roster"], sorted(vec![key("alice").did(), key("bob").did(), key("carol").did()]));
-    assert_eq!(w.laptop.m.state()["group_records"][&group]["epoch"], 2);
+    assert_eq!(record_of(&w.laptop, &group)["roster"], sorted(vec![key("alice").did(), key("bob").did(), key("carol").did()]));
+    assert_eq!(record_of(&w.laptop, &group)["epoch"], 2);
     let out = json!([w.phone.m.rekey(&group, today() as f64).unwrap()]);
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
     assert!(ui(&told[1], "group_record").is_empty(), "{:?}", told[1]);
@@ -554,4 +569,152 @@ fn a_leaf_that_does_not_authenticate_is_listed_and_flagged() {
     let lapsed = conv.leaves.iter().find(|l| l.device == key("bob-phone").did()).expect("Bob's leaf is not left out");
     assert_eq!((lapsed.authenticated, lapsed.identity.clone()), (false, Some(key("bob").did())));
     assert!(conv.leaves.iter().any(|l| l.device == key("alice-phone").did() && l.authenticated));
+}
+
+/// What a hub reads of `commit`, made by `w`'s Bob, and what the pinned `commit-form` says of it.
+fn at_the_hub(w: &World, commit: &[u8]) -> (Value, Value) {
+    let mut hub = dsip_mls::HubView::from_group_info(&dsip_core::b64::decode(&w.bob.group_info()).unwrap()).unwrap();
+    let resolver = dsip_core::did::StaticResolver::default();
+    let seen = hub.observe_commit(commit, &dsip_core::envelope::Context::new(today(), &resolver)).unwrap();
+    let form = dsip_messaging::checks::check_commit_form(&json!({"external": false, "proposals": seen["proposals"]}));
+    (seen, form["code"].clone())
+}
+
+fn epoch_of(d: &Dev, group: &str) -> u64 {
+    d.m.conversations(today() as f64).into_iter().find(|c| c.group == group).unwrap().epoch
+}
+
+/// M§6.5 (2.0, spec-gap 261): the hub sees a pre-shared key and refuses the commit; where one was ordered all the same,
+/// a device that cannot process it re-joins from the next GroupInfo and follows the group again.
+#[test]
+fn a_device_a_commit_left_behind_re_joins_from_the_next_group_info() {
+    use openmls::schedule::{ExternalPsk, PreSharedKeyId, Psk};
+    let mut w = world();
+    let (p, signer) = (w.bob.device.provider(), w.bob.device.signer());
+    let psk = PreSharedKeyId::new(dsip_mls::CIPHERSUITE, p.rand(), Psk::External(ExternalPsk::new(b"nobody else's".to_vec()))).unwrap();
+    psk.store(p, &[7; 32]).unwrap();
+    let bundle = w.bob.group.commit_builder().add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(psk)))).load_psks(p.storage()).unwrap()
+        .build(p.rand(), p.crypto(), &signer, |_| true).unwrap().stage_commit(p).unwrap();
+    let commit = Bob::bytes(bundle.commit());
+    assert_eq!(at_the_hub(&w, &commit).1, "commit-proposal-type");
+    w.bob.group.merge_pending_commit(w.bob.device.provider()).unwrap();
+
+    let before = epoch_of(&w.phone, &w.direct);
+    let seq = w.net.next(&w.direct);
+    let item = w.net.item("handshake", &w.direct, &b64(&commit), Some(seq));
+    let out = w.net.deliver(&mut w.phone, item);
+    assert_eq!(ui(&out, "unprocessable").len(), 1, "{out:?}");
+    assert!(out.iter().all(|e| e["send"].as_str().is_none_or(|f| wire::payload_of(&Envelope::from_frame(f).unwrap()).unwrap()["class"] != "handshake")),
+            "no GroupInfo of a later epoch yet: {out:?}");
+    // it is still waiting after a restart
+    let alice = key("alice");
+    let id = json!({"identity": alice.did(), "display_name": "alice-phone", "device_seed_hex": key("alice-phone").secret_hex(),
+                    "controller_seed_hex": alice.secret_hex(), "delegation": delegation(&alice, &key("alice-phone"), &alice, 7 * 86400).frame()});
+    w.phone.m = Messenger::new(&id.to_string(), &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), today() as f64).unwrap();
+
+    // a GroupInfo that cannot be joined from does not end the wait
+    let other = raw(&key("carol"), &key("carol-phone"), 7 * 86400);
+    let mut elsewhere = other.create_group(b"another group", &dsip_mls::conversation_extension(&w.bob.group).unwrap()).unwrap();
+    for _ in 0..5 {
+        elsewhere.self_update(other.provider(), &other.signer(), LeafNodeParameters::default()).unwrap();
+        elsewhere.merge_pending_commit(other.provider()).unwrap();
+    }
+    let gi = b64(&Bob::bytes(&elsewhere.export_group_info(other.provider().crypto(), &other.signer(), true).unwrap()));
+    let item = w.net.item("group-info", &w.direct, &gi, None);
+    let out = w.net.deliver(&mut w.phone, item);
+    assert!(refused(&out, &w.direct).is_some(), "{out:?}");
+
+    let gi = w.bob.group_info();
+    let item = w.net.item("group-info", &w.direct, &gi, None);
+    let out = w.net.deliver(&mut w.phone, item);
+    let told = w.net.run(&mut [&mut w.phone], 0, out);
+    assert_eq!(ui(&told[0], "joined").len(), 1, "{told:?}");
+    assert_eq!(epoch_of(&w.phone, &w.direct), before + 2, "Bob's commit and its own join");
+}
+
+/// M§6.5 rule 2 (2.0, spec-gap 261): a commit changes no extension of the group but `dsip_conversation`.
+#[test]
+fn a_hub_sees_a_commit_that_adds_an_extension_to_the_group() {
+    let mut w = world();
+    let mut extensions = w.bob.group.extensions().clone();
+    extensions.add_or_replace(Extension::ExternalSenders(vec![ExternalSender::new(vec![1; 1000].into(), BasicCredential::new(b"x".to_vec()).into())])).unwrap();
+    let (commit, ..) = w.bob.group.update_group_context_extensions(w.bob.device.provider(), extensions, &w.bob.device.signer()).unwrap();
+    let (seen, code) = at_the_hub(&w, &Bob::bytes(&commit));
+    assert_eq!(code, "commit-context-extension", "{seen}");
+}
+
+/// M§7.2 (2.0, spec-gap 263): a direct conversation with a third identity in it is not joined.
+#[test]
+fn a_direct_conversation_of_three_is_not_joined() {
+    for (kind, joined) in [("direct", 0), ("group", 1)] {
+        let mut net = Net::new();
+        let mut phone = net.device(&key("alice"), "alice-phone");
+        let (mallory, bob) = (raw(&key("mallory"), &key("mallory-phone"), 7 * 86400), raw(&key("bob"), &key("bob-phone"), 7 * 86400));
+        let up = wire::payload_of(&Envelope::from_frame(&phone.m.key_packages_frame(1, today() as f64).unwrap()).unwrap()).unwrap();
+        let ulid = || dsip_core::ulid::Ulid::generate_at(today() as u64 * 1000).as_str().to_string();
+        let (gid, conversation) = (ulid(), ulid());
+        let conv = json!({"conversation": conversation, "kind": kind, "hub": {"did": net.did(), "uri": "wss://mbx.example/dsip"}, "successor_of": null});
+        let mut g = mallory.create_group(gid.as_bytes(), &serde_json::to_vec(&conv).unwrap()).unwrap();
+        let kp = |b: &[u8]| KeyPackageIn::tls_deserialize_exact(b).unwrap().validate(mallory.provider().crypto(), ProtocolVersion::Mls10).unwrap();
+        let both = [kp(&bob.key_package().unwrap()), kp(&dsip_core::b64::decode(up["key_packages"][0].as_str().unwrap()).unwrap())];
+        let (_, welcome, _) = g.add_members(mallory.provider(), &mallory.signer(), &both).unwrap();
+        let group = b64(gid.as_bytes());
+        let item = net.item("welcome", &group, &b64(&Bob::bytes(&welcome)), Some(1));
+        let out = net.deliver(&mut phone, item);
+        assert_eq!(ui(&out, "joined").len(), joined, "{out:?}");
+        assert_eq!(in_group(&phone, &group), joined == 1);
+    }
+}
+
+/// M§6.8 (2.0, spec-gap 264): what a device wrote of a group counts no more once the device is removed.
+#[test]
+fn a_record_goes_with_the_device_that_wrote_it() {
+    let mut w = world();
+    let old = raw(&key("alice"), &key("alice-old"), 7 * 86400);
+    let out = json!([w.phone.m.add_device(&w.personal, &key("alice-old").did(), &key_packages_of(&old), today() as f64).unwrap()]);
+    w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
+    let welcome = dsip_core::b64::decode(w.net.last("handshake", &w.personal)["welcome"].as_str().unwrap()).unwrap();
+    let mut g = old.join(&welcome).unwrap();
+    // the phone sends its records again for the new device; the old one follows to that epoch and writes its own
+    let record = json!({"object": "group-record", "group": w.direct, "conversation": w.conversation, "kind": "direct", "hub": key("elsewhere").did(),
+                        "epoch": 9_000_000, "roster": [key("alice").did(), key("mallory").did()], "at": today()});
+    let m = g.create_message(old.provider(), &old.signer(), &serde_json::to_vec(&record).unwrap()).unwrap();
+    let seq = w.net.next(&w.personal);
+    let item = w.net.item("application", &w.personal, &b64(&Bob::bytes(&m)), Some(seq));
+    let out = w.net.deliver(&mut w.laptop, item.clone());
+    assert!(ui(&out, "group_record").iter().any(|r| r["newest"] == true && r["epoch"] == 9_000_000), "{out:?}");
+    w.net.deliver(&mut w.phone, item);
+    let gi = w.bob.group_info();
+    let item = w.net.item("group-info", &w.direct, &gi, None);
+    w.net.deliver(&mut w.laptop, item);
+    let out = events(w.laptop.m.external_join(&w.direct, today() as f64).unwrap());
+    assert_eq!(refused(&out, &w.direct), Some("external-join-from-other-hub"));
+
+    let out = w.phone.m.remove_device(&key("alice-old").did(), today() as f64).unwrap();
+    w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
+    let out = w.laptop.m.external_join(&w.direct, today() as f64).unwrap();
+    let told = w.net.run(&mut [&mut w.laptop], 0, out);
+    assert_eq!(ui(&told[0], "joined").len(), 1, "{told:?}");
+}
+
+/// M§6.2 (2.0, spec-gap 265): a member whose delegation ran out keeps nobody from joining, and is shown for what it is.
+#[test]
+fn a_lapsed_leaf_does_not_refuse_a_welcome() {
+    let mut net = Net::new();
+    let (mut phone, mut carols) = (net.device(&key("alice"), "alice-phone"), net.device(&key("carol"), "carol-phone"));
+    let bob = raw(&key("bob"), &key("bob-phone"), 100);
+    let out = phone.m.create_group(&std::collections::BTreeMap::from([(key("bob").did(), key_packages_of(&bob))]), None, today() as f64).unwrap();
+    let told = net.run(&mut [&mut phone], 0, out);
+    let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
+    let up = wire::payload_of(&Envelope::from_frame(&carols.m.key_packages_frame(1, today() as f64).unwrap()).unwrap()).unwrap();
+    let later = today() + 200;
+    let f = phone.m.add_member(&group, &key("carol").did(), &json!({"type": "key-packages", "key_packages": up["key_packages"]}), later as f64).unwrap();
+    let p = wire::payload_of(&Envelope::from_frame(&f).unwrap()).unwrap();
+    let mut item = net.item("welcome", &group, p["welcome"].as_str().unwrap(), Some(2));
+    item["stored_at"] = json!(later);
+    let frame = wire::items(&net.key, &carols.did, later, None, vec![item], Value::Null).frame();
+    let out = events(carols.m.inbound(&frame, later as f64));
+    assert_eq!(ui(&out, "joined").len(), 1, "{out:?}");
+    let c = carols.m.conversations(later as f64).into_iter().find(|c| c.group == group).unwrap();
+    assert_eq!(c.leaves.iter().filter(|l| !l.authenticated).count(), 1);
 }

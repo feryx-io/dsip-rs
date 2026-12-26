@@ -649,10 +649,10 @@ function ringing(sid) {
   const p = r.payload;
   call = { sid, role: 'responder', peer: r.identity, offer: p, media: null, pendingUpdate: null, screening: false, alerted: true };   // M§13.3: an alerted leg not answered here is a call event
   const claims = (p.identity && p.identity.claims) || [];
-  const tel = claims.find((c) => c.type === 'tel');
+  const tel = claims.map((c) => tel_caller_line(r.identity, c)).find((l) => l);   // G§5: only the gateway's own claim
   $('in-name').textContent = nameOf(r.identity) || r.display_name || '(no name)';
   $('in-did').textContent = r.identity;
-  $('in-caller').textContent = tel ? '☎ ' + tel_caller_line(tel) + ' (via gateway)' : '';
+  $('in-caller').textContent = tel ? '☎ ' + tel + ' (via gateway)' : '';
   $('in-caller').classList.toggle('hidden', !tel);
   $('in-basis').textContent = verification_basis(r.identity, claims);
   // N§4: the caller's own bound numbers, verified against the identity that signed this invite and its document;

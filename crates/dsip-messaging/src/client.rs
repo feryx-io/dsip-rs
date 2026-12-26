@@ -977,17 +977,17 @@ impl GapTracker {
         self.timeout = seconds;
     }
 
-    /// Apply one event (`item`, `advance`).
+    /// Apply one event (`item`, `advance`, `unprocessable`: the commit at that seq, just processed as the next in order,
+    /// failed in MLS; M§6.5, 2.0, spec-gap 261).
     pub fn step(&mut self, ev: &Value) -> Vec<Value> {
+        if let Some(seq) = ev.get("unprocessable").and_then(Value::as_i64) {
+            self.contiguous = self.contiguous.max(seq);
+            return self.rejoin();
+        }
         if let Some(n) = ev.get("advance").and_then(Value::as_i64) {
             self.now += n;
             if !self.held.is_empty() && self.gap_since.is_some_and(|t| self.now - t >= self.timeout) {
-                let out = vec![json!({"rejoin": {"held": self.held}})];
-                self.contiguous = self.held.iter().chain(self.seen.iter()).copied().max().unwrap_or(self.contiguous);
-                self.seen.clear();
-                self.held.clear();
-                self.gap_since = None;
-                return out;
+                return self.rejoin();
             }
             return vec![];
         }
@@ -1016,6 +1016,16 @@ impl GapTracker {
         if self.held.is_empty() {
             self.gap_since = None;
         }
+        out
+    }
+
+    /// Re-join, every seq seen passed and what is held dropped.
+    fn rejoin(&mut self) -> Vec<Value> {
+        let out = vec![json!({"rejoin": {"held": self.held}})];
+        self.contiguous = self.held.iter().chain(self.seen.iter()).copied().max().unwrap_or(0).max(self.contiguous);
+        self.seen.clear();
+        self.held.clear();
+        self.gap_since = None;
         out
     }
 

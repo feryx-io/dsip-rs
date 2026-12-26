@@ -8,6 +8,17 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 ## [Unreleased]
 
 ### Changed
+- `dsip-mailbox`, `dsip-messaging`: a hub orders no commit that carries a proposal the profile has no use for, or changes a
+  group extension other than `dsip_conversation` (M§6.5; spec-gap 261), and none that brings a third identity into a direct
+  conversation (M§7.2; spec-gap 263): `policy.blocked`.
+- `dsip-messaging-device`: a device that cannot process an ordered commit re-joins, from the next GroupInfo when it has none
+  that is later than its own state (M§6.5; spec-gap 261); one whose gap did not fill tries again with the next when it could
+  not join from the one it had. It joins no direct
+  conversation of three identities (M§7.2; spec-gap 263). A `group-record` counts while the device that sent it is in the
+  personal group, and the others send theirs again when one is removed (M§6.8; spec-gap 264). A member whose delegation
+  has run out no longer keeps those who are added from joining (M§6.2; spec-gap 265).
+- `dsip-core`, `dsip-cli`, `dsip-wasm`, `dsip-web`: a gateway's `tel` claim counts when the gateway signed what it came in (G§5;
+  spec-gap 262). `trust::tel_caller_line` takes the identity.
 - `dsip-mailbox`, `dsip-messaging`: a KeyPackage is kept and served until its MLS lifetime or the delegation in it ends, and
   no longer (M§5.5; spec-gap 260). Past a hundred one-time KeyPackages of a device the oldest give way to the new ones, where
   the new ones were dropped. An upload with one that has ended, does not verify or is not the device's own is refused whole,

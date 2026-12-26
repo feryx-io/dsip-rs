@@ -14,10 +14,10 @@ use serde_json::Value;
 
 /// The §18.1 verification basis for an identity that verified as `identity_did` and carries
 /// `claims`. Most-specific first: a gateway-attested PSTN caller (the first `tel` claim with a
-/// `verifier`) names the gateway; otherwise the basis is the identity's own DID method. A `tel` claim
+/// `verifier`, that being `identity_did` itself: G§5; 2.0, spec-gap 262) names the gateway; otherwise the basis is the identity's own DID method. A `tel` claim
 /// with a `binding` is the caller's own number (Number Attestation N§4) and never changes the basis.
 pub fn verification_basis(identity_did: &str, claims: &[Value]) -> String {
-    if let Some(b) = claims.iter().find_map(tel_basis) {
+    if let Some(b) = claims.iter().filter(|c| c["verifier"] == identity_did).find_map(tel_basis) {
         return b;
     }
     if let Some(rest) = identity_did.strip_prefix("did:web:") {
@@ -48,10 +48,13 @@ pub fn tel_basis(claim: &Value) -> Option<String> {
     })
 }
 
-/// The `tel` claim's headline for a call surface: `PSTN caller <number>[ · <cnam>]`.
-pub fn tel_caller_line(claim: &Value) -> Option<String> {
-    // No verifier: not a gateway's PSTN caller, perhaps the caller's own bound number (N§4).
-    if claim.get("type").and_then(Value::as_str) != Some("tel") || !claim.get("verifier").is_some_and(Value::is_string) {
+/// The headline for a call surface of a `tel` claim that `identity_did` signed: `PSTN caller <number>[ · <cnam>]`.
+/// `None` unless `verifier` is that identity: another's word for a gateway, or, with none, perhaps the caller's own bound
+/// number (N§4).
+///
+/// Spec: G§5 (2.0, spec-gap 262).
+pub fn tel_caller_line(identity_did: &str, claim: &Value) -> Option<String> {
+    if claim.get("type").and_then(Value::as_str) != Some("tel") || claim.get("verifier").and_then(Value::as_str) != Some(identity_did) {
         return None;
     }
     let number = claim.get("number").and_then(Value::as_str)?;
@@ -90,7 +93,7 @@ pub fn run_vector(v: &Value) -> Value {
             let claims: Vec<Value> = inp["claims"].as_array().cloned().unwrap_or_default();
             Value::String(verification_basis(inp["identity"].as_str().unwrap_or(""), &claims))
         }
-        "tel-caller" => match tel_caller_line(&inp["claim"]) {
+        "tel-caller" => match tel_caller_line(inp["identity"].as_str().or(inp["claim"]["verifier"].as_str()).unwrap_or(""), &inp["claim"]) {
             Some(s) => Value::String(s),
             None => Value::Null,
         },

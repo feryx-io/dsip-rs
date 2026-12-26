@@ -390,12 +390,17 @@ pub struct Messenger<S: Store = MemoryStore> {
     group_info: BTreeMap<String, String>,
     /// The newest `group-record` per group, by epoch (M§6.8, spec-gap 220): what this identity's devices wrote to the
     /// personal group, received there or restored from the archive, and this device's own.
-    group_records: BTreeMap<String, Value>,
+    group_records: BTreeMap<String, BTreeMap<String, Value>>,
     /// Joins by external commit under way, by group (M§6.8).
     joining: BTreeMap<String, Joining>,
     /// Groups this device holds state for and re-joins (a seq gap that did not fill, M§6.5): the re-join is still
     /// needed after a lost conflict although the device is in the group.
     rejoin_held: BTreeSet<String>,
+    /// Groups that went on without this device (a commit it could not process, a gap that did not fill), whose re-join waits
+    /// for another GroupInfo than the one it has.
+    ///
+    /// Spec: M§6.5 "A commit a device cannot process" (2.0, spec-gap 261).
+    left_behind: BTreeSet<String>,
     /// Call events of this identity's devices, in personal-group order, one per `session` (M§13.3, spec-gap 63).
     calls: CallLog,
     /// Seq gaps per group (M§6.5, spec-gap 69), and the items held behind them.
@@ -617,9 +622,14 @@ impl<S: Store> Messenger<S> {
             archive_keys: st["archive_keys"].as_object().into_iter().flatten()
                 .map(|(a, v)| (a.clone(), (unb64(&v["key"]), v["created_at"].as_i64().unwrap_or(0)))).collect(),
             group_info: serde_json::from_value(st["group_info"].clone()).unwrap_or_default(),
-            group_records: serde_json::from_value(st["group_records"].clone()).unwrap_or_default(),
+            // a state from before kept one record of a group and not who sent it: "" is that device
+            group_records: st["group_records"].as_object().into_iter().flatten().map(|(g, held)| {
+                let of = if held["epoch"].is_u64() { [(String::new(), held.clone())].into() } else { serde_json::from_value(held.clone()).unwrap_or_default() };
+                (g.clone(), of)
+            }).collect(),
             joining: st["joining"].as_object().into_iter().flatten().map(|(g, j)| (g.clone(), Joining::from_json(j))).collect(),
             rejoin_held: serde_json::from_value(st["rejoin_held"].clone()).unwrap_or_default(),
+            left_behind: serde_json::from_value(st["left_behind"].clone()).unwrap_or_default(),
             calls: serde_json::from_value(st["calls"].clone()).unwrap_or_default(),
             gaps: BTreeMap::new(),
             held_items: serde_json::from_value(st["held_items"].clone()).unwrap_or_default(),
@@ -773,6 +783,7 @@ impl<S: Store> Messenger<S> {
             "roster_log": self.roster_log, "forgotten": self.forgotten, "group_records": self.group_records, "rejoin_held": self.rejoin_held,
             "joining": self.joining.iter().map(|(g, j)| (g.clone(), j.to_json())).collect::<serde_json::Map<_, _>>(),
         });
+        st["left_behind"] = json!(self.left_behind);
         // M§7.5: a successor waited for, and the members one was created without (set apart: `json!` takes no more keys)
         st["successor_first_ask"] = json!(self.successor_first_ask);
         st["successor_left_out"] = json!(self.successor_left_out);
@@ -1055,8 +1066,7 @@ impl<S: Store> Messenger<S> {
         // M§6.5 (spec-gap 69): a gap that has not filled in time makes this device re-join (M§6.8)
         for (gid, held) in self.delivery().gap_timeouts(now_i) {
             out.push(Ui::GapTimeout { group: gid.clone(), held }.into());
-            self.rejoin_held.insert(gid.clone());
-            out.extend(self.start_join(&gid, now_i));
+            out.extend(self.rejoin(&gid, now_i));
         }
         out.extend(self.share_key_agreement(now_i));
         out.extend(self.remove_lapsed_leaves(now_i));
@@ -1605,7 +1615,7 @@ impl<S: Store> Messenger<S> {
         let mut out: Vec<Available> = self.group_info.iter().filter(|(g, _)| !self.convs.contains_key(*g)).filter_map(|(g, gi)| {
             let conv = dsip_mls::group_info_conversation(&unb64(&json!(gi)))?;
             Some(Available { group: g.clone(), conversation: s_of(&conv["conversation"]), kind: s_of(&conv["kind"]),
-                             hub: serde_json::from_value(conv["hub"].clone()).unwrap_or_default(), known: self.group_records.contains_key(g) })
+                             hub: serde_json::from_value(conv["hub"].clone()).unwrap_or_default(), known: self.record_of(g).is_some() })
         }).collect();
         out.sort_by_key(|c| c.kind != "personal");
         out
@@ -1664,6 +1674,35 @@ impl<S: Store> Messenger<S> {
                 vec![Event::Error { error: e.0, group: Some(gid.to_string()), reason: None, detail: None }]
             }
         }
+    }
+
+    /// The group `gid` went on without this device: it re-joins by external commit from the GroupInfo its mailbox gave it.
+    /// When that is of no later epoch than the one this device holds, or it cannot be joined from, the next is waited for.
+    ///
+    /// Spec: M§6.5 "A commit a device cannot process" (2.0, spec-gap 261), M§6.8.
+    fn follow_again(&mut self, gid: &str, now: i64) -> Vec<Event> {
+        let Some(held) = self.convs.get(gid).map(|c| c.group.epoch().as_u64()) else {
+            self.left_behind.remove(gid); // left or forgotten meanwhile
+            return vec![];
+        };
+        self.left_behind.insert(gid.to_string());
+        let info = self.group_info.get(gid).and_then(|g| dsip_mls::group_info_epoch(&unb64(&json!(g))));
+        if info.is_none_or(|epoch| epoch <= held) {
+            return vec![];
+        }
+        self.rejoin(gid, now)
+    }
+
+    /// Re-join a group this device holds state for. It waits for another GroupInfo when this one cannot be joined from.
+    fn rejoin(&mut self, gid: &str, now: i64) -> Vec<Event> {
+        self.rejoin_held.insert(gid.to_string());
+        let out = self.start_join(gid, now);
+        if self.joining.contains_key(gid) || self.rejoin_wait.contains(gid) {
+            self.left_behind.remove(gid);
+        } else {
+            self.left_behind.insert(gid.to_string());
+        }
+        out
     }
 
     /// A callee leg of this device ended (M§13.3): whether it sends a `call-event` to the personal group, by the
@@ -3390,6 +3429,7 @@ impl<S: Store> Messenger<S> {
                     // M§12.4: the new archive key goes out in the epoch the removed device is no longer in
                     out.extend(self.new_archive_key(&gid, now));
                     out.extend(self.share_key_agreement(now));
+                    out.extend(self.records_after_removal(now));
                 }
                 // M§6.8 (2.0, spec-gap 220): a record when the commit changed the group's roster or hub; and one for
                 // every group, in the first epoch after this device added one to the personal group
@@ -3738,7 +3778,10 @@ impl<S: Store> Messenger<S> {
                     Some(b) => self.group_info_tree.insert(group.clone(), b.clone()),
                     None => self.group_info_tree.remove(&group),
                 };
-                self.group_info.insert(group, s_of(&mls));
+                self.group_info.insert(group.clone(), s_of(&mls));
+                if self.left_behind.contains(&group) {
+                    out.extend(self.follow_again(&group, now));
+                }
                 return Ok(out);
             }
             Route::Own { released } => {
@@ -3796,6 +3839,11 @@ impl<S: Store> Messenger<S> {
             Ok(o) => o,
             Err(e) if self.mls.provider().failed(&e) => return Err(e), // the store's failure, not the item's
             Err(e) => {
+                // M§6.5 (2.0, spec-gap 261): a commit of the epoch this device is at, that it cannot process, is not one it
+                // refuses: the group went on without it
+                let ours = self.convs.get(&gid).map(|c| c.group.epoch().as_u64());
+                let behind = class == "handshake" && dsip_mls::item_form(&bytes).is_some_and(|(_, what)| what == "commit")
+                    && dsip_mls::message_header(&bytes).is_ok_and(|(_, epoch, _)| Some(epoch) == ours);
                 // rolled back, and committed as handled (spec-gap 138): the in-memory group may be ahead of the store
                 if let Some(c) = self.convs.get_mut(&gid) {
                     if let Some(g) = self.mls.load_group(&dsip_core::b64::decode(&gid).unwrap_or_default())? {
@@ -3803,6 +3851,11 @@ impl<S: Store> Messenger<S> {
                     }
                 }
                 out.push(Ui::Unprocessable { class, cursor: item["cursor"].as_str().map(String::from), why: e.0 }.into());
+                if behind {
+                    self.delivery().left_behind(&gid, item["seq"].as_i64().unwrap_or(0), now);
+                    out.extend(self.follow_again(&gid, now));
+                    return Ok(out);
+                }
                 out.extend(self.released(released, now)?);
                 return Ok(out);
             }
@@ -3855,6 +3908,8 @@ impl<S: Store> Messenger<S> {
                 if self.personal.as_deref() == Some(gid.as_str()) && !added.is_empty() {
                     added.iter().filter_map(|a| a.rsplit_once('#')).for_each(|(_, device)| self.renewals.joined(device, epoch));
                     out.extend(self.send_group_records(now));
+                } else if self.personal.as_deref() == Some(gid.as_str()) && !removed.is_empty() {
+                    out.extend(self.records_after_removal(now));
                 }
                 out.push(Ui::Epoch { group: gid.clone(), epoch, by, added, removed }.into());
                 if self.leaving.contains(&gid) {
@@ -3994,7 +4049,7 @@ impl<S: Store> Messenger<S> {
                 let epoch = self.convs.get(gid).map(|c| c.group.epoch().as_u64()).unwrap_or(0);
                 let decisions = self.history.mls(gid, seq, epoch, &key, &object);
                 out.extend(self.archive_requests(gid, &decisions, &object, sender, sender_device, seq, now));
-                let newest = self.take_group_record(&object);
+                let newest = self.take_group_record(sender_device, &object);
                 out.push(Ui::GroupRecord { group: s_of(&object["group"]), conversation: s_of(&object["conversation"]), kind: s_of(&object["kind"]),
                     epoch: object["epoch"].as_u64().unwrap_or(0), newest, from_device: Some(sender_device.to_string()), from_archive: false }.into());
             }
@@ -4089,8 +4144,8 @@ impl<S: Store> Messenger<S> {
         if let Some(held) = self.known_of(gid) {
             inp["held"] = held;
         }
-        if let Some(record) = self.group_records.get(gid) {
-            inp["record"] = record.clone();
+        if let Some(record) = self.record_of(gid) {
+            inp["record"] = record;
         }
         let v = dsip_messaging::checks::check_external_join_from(&inp);
         if v["verdict"] != "accept" {
@@ -4106,6 +4161,11 @@ impl<S: Store> Messenger<S> {
             "group": described["group"], "leaves": described["leaves"], "held": self.personal, "successor_of": successor_of}));
         if pg["verdict"] != "accept" {
             return Ok(refused(pg["code"].as_str().unwrap_or("personal-group")));
+        }
+        // M§7.2 (2.0, spec-gap 263): a direct conversation is of two identities
+        let direct = dsip_messaging::checks::check_direct_group(&json!({"kind": described["kind"], "via": "group-info", "leaves": described["leaves"]}));
+        if direct["verdict"] != "accept" {
+            return Ok(refused(direct["code"].as_str().unwrap_or("direct-group")));
         }
         let store = MemoryStore::default();
         let (group, commit) = self.mls.external_join_in(&store, &gi, tree.as_deref()).map_err(|e| err(e.0))?;
@@ -4133,7 +4193,7 @@ impl<S: Store> Messenger<S> {
     /// this device created, the add that was to follow, a successor's pending items, the first archive key).
     fn group_info_answered(&mut self, gid: String, then: Option<Op>, now: i64) -> Vec<Event> {
         let mut out = vec![];
-        if !self.group_records.contains_key(&gid) {
+        if self.record_of(&gid).is_none() {
             // M§6.8 (2.0, spec-gap 220): a device tells its siblings of a group it created, once its hub holds it
             out.extend(self.send_group_record(&gid, now));
         }
@@ -4162,14 +4222,46 @@ impl<S: Store> Messenger<S> {
                     "roster": commits::roster(&c.group).unwrap_or_default()}))
     }
 
-    /// Keep `record` if it is the newest of its group: the one at the highest epoch (M§6.8). Whether it was kept.
-    fn take_group_record(&mut self, record: &Value) -> bool {
+    /// Keep `record` if it is the newest its sending device wrote of the group. Whether it is now the group's newest: the
+    /// one at the highest epoch (M§6.8).
+    fn take_group_record(&mut self, from: &str, record: &Value) -> bool {
         let group = s_of(&record["group"]);
-        let newest = self.group_records.get(&group).is_none_or(|held| record["epoch"].as_u64() > held["epoch"].as_u64());
-        if newest {
-            self.group_records.insert(group, record.clone());
+        let before = self.record_of(&group).and_then(|r| r["epoch"].as_u64());
+        let of = self.group_records.entry(group.clone()).or_default();
+        if of.get(from).is_none_or(|held| record["epoch"].as_u64() > held["epoch"].as_u64()) {
+            of.insert(from.to_string(), record.clone());
         }
-        newest
+        self.record_of(&group).and_then(|r| r["epoch"].as_u64()) > before
+    }
+
+    /// The `group-record` of `gid` that counts: the newest of a device that has a leaf in the personal group now.
+    ///
+    /// Spec: M§6.8 (2.0, spec-gap 264), the pinned `group-records`.
+    /// Impl: a record whose sender a state from before did not keep counts until a device leaves the personal group
+    /// ([`Self::records_after_removal`]). While this device is in no personal group it cannot tell who is, and takes the
+    /// newest: it reads that group's archive to find what to join.
+    fn record_of(&self, gid: &str) -> Option<Value> {
+        let of = self.group_records.get(gid)?;
+        let mut leaves: Vec<String> = match self.personal.as_ref().and_then(|p| self.convs.get(p)) {
+            Some(c) => dsip_mls::tree_leaves(&c.group).iter().filter_map(|l| l["device"].as_str().map(String::from)).collect(),
+            None => of.keys().cloned().collect(),
+        };
+        leaves.push(String::new());
+        let records: Vec<Value> = of.iter().map(|(device, r)| json!({"device": device, "epoch": r["epoch"]})).collect();
+        let chosen = dsip_messaging::checks::group_records(&json!({"leaves": leaves, "records": records}));
+        of.get(chosen["record"]["device"].as_str()?).cloned()
+    }
+
+    /// A commit removed a device from the personal group: the records of devices that are gone are dropped, and this
+    /// device sends its own again.
+    ///
+    /// Spec: M§6.8 (2.0, spec-gap 264).
+    fn records_after_removal(&mut self, now: i64) -> Vec<Event> {
+        let Some(c) = self.personal.as_ref().and_then(|p| self.convs.get(p)) else { return vec![] };
+        let there: BTreeSet<String> = dsip_mls::tree_leaves(&c.group).iter().filter_map(|l| l["device"].as_str().map(String::from)).collect();
+        self.group_records.values_mut().for_each(|of| of.retain(|device, _| there.contains(device)));
+        self.group_records.retain(|_, of| !of.is_empty());
+        self.send_group_records(now)
     }
 
     /// Send a `group-record` for `gid` to the personal group: what this device knows of a group other than the
@@ -4190,7 +4282,8 @@ impl<S: Store> Messenger<S> {
         record["at"] = json!(now);
         match self.send_object(&personal, &record, now) {
             Ok(f) => {
-                self.take_group_record(&record);
+                let me = self.keys.device.did();
+                self.take_group_record(&me, &record);
                 Some(f).filter(|f| !f.is_empty()).map(Event::send).into_iter().collect()
             }
             Err(e) => vec![Event::error(format!("group-record for {gid}: {}", e.0))],
@@ -4912,7 +5005,7 @@ impl<S: Store> Messenger<S> {
             } else if obj["object"] == "group-record" {
                 // M§6.8 (2.0, spec-gap 220): a restored record is what a device with no sibling online joins from
                 if dsip_messaging::schemas::schema_ok("group-record", &obj) {
-                    let newest = self.take_group_record(&obj);
+                    let newest = self.take_group_record(record["sender_device"].as_str().unwrap_or(""), &obj);
                     out.push(Ui::GroupRecord { group: s_of(&obj["group"]), conversation: s_of(&obj["conversation"]), kind: s_of(&obj["kind"]),
                         epoch: obj["epoch"].as_u64().unwrap_or(0), newest, from_device: None, from_archive: true }.into());
                 }
