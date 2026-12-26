@@ -119,8 +119,8 @@ const ADMISSION_REFUSALS: u32 = 5;
 const CARRIED_PER_HOUR: u32 = 1_000;
 /// The window of [`ADMISSION_REFUSALS`], seconds.
 const ADMISSION_WINDOW_S: i64 = 600;
-/// How many bytes of KeyPackages a device may have here (M§5.5). Impl: one is about 10 KB (its ML-DSA and X-Wing keys, the
-/// device's delegation and key records), and the machine keeps a hundred; this is four times that.
+/// How many bytes of KeyPackages a device may have here (M§5.5). Impl: one is about 22 KB, 30 KB as it is stored
+/// (base64url), and the machine keeps a hundred and a last-resort one: some 3 MB. This leaves a third more.
 const KEY_PACKAGE_BYTES: usize = 4_194_304;
 /// How many devices an identity may have registered (M§4.4). Impl: a device stays registered until it is revoked, so this
 /// is every device a person ever added and did not revoke; past it a new one can say hello and sync, and has neither

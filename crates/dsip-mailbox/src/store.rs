@@ -246,6 +246,27 @@ impl Store {
         }
     }
 
+    /// Keep of each device as many one-time KeyPackages as `counted` says it has, the newest.
+    ///
+    /// Spec: M§5.5 (a mailbox keeps at most a bounded number per device).
+    /// Impl: up to 0.8.2 an upload was stored whole, whatever the machine counted of it, so a saved state may hold more than
+    /// will ever be served. The newest stay: they carry the device's latest delegation, and expire last.
+    pub(crate) fn keep_counted(&mut self, counted: impl Fn(&str) -> usize) {
+        let mut held: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for (device, n) in self.key_packages.keys().filter(|(_, n)| *n != LAST_RESORT) {
+            held.entry(device.clone()).or_default().push(*n);
+        }
+        for (device, numbers) in held {
+            let over = numbers.len().saturating_sub(counted(&device));
+            if over > 0 {
+                tracing::info!("{over} KeyPackages of {device} are past what is counted and served: dropped");
+            }
+            for n in &numbers[..over] {
+                self.key_packages.remove(&(device.clone(), *n));
+            }
+        }
+    }
+
     /// Forget the KeyPackages of a device that is no longer registered.
     pub fn drop_key_packages(&mut self, device: &str) {
         self.key_packages.retain(|(d, _), _| d != device);
@@ -287,5 +308,17 @@ mod tests {
         assert_eq!(s.take_key_package("d", "last-resort"), Some("last".into()));
         s.drop_key_packages("d");
         assert_eq!((s.key_package_bytes("d"), s.key_package_bytes("e")), (0, 1));
+    }
+
+    #[test]
+    fn of_more_key_packages_than_are_counted_the_newest_stay() {
+        let v = json!({"items": {}, "key_packages": {"d": ["a", "b", "c", "d"], "e": ["x", "y"], "f": ["z"]}, "last_resort": {"d": "last"}});
+        let mut s = Store::from_saved(&v).unwrap();
+        s.key_packages_saved();
+        s.keep_counted(|device| match device { "d" => 2, "e" => 5, _ => 0 });
+        assert_eq!(s.key_package_changes().filter(|(_, v)| v.is_none()).count(), 3, "gone from what is saved too");
+        assert_eq!([(); 3].map(|()| s.take_key_package("d", "one-time")), [Some("c".into()), Some("d".into()), None]);
+        assert_eq!(s.take_key_package("d", "last-resort"), Some("last".into()));
+        assert_eq!((s.key_package_bytes("e"), s.key_package_bytes("f")), (2, 0));
     }
 }

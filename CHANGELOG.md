@@ -7,6 +7,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+- `dsip-mailbox`: a state from 0.8.2 or earlier may hold more one-time KeyPackages of a device than the mailbox counts and
+  serves (it stored every upload whole). Past 4 MiB of them, 0.9.0 refused that device's uploads
+  `mailbox.quota-exceeded`, its last-resort KeyPackage with them. The mailbox drops what is past the count when it opens
+  the state, and keeps the newest.
+
 ## [2026-12-26] — workspace release
 
 DSIP Core 2.0 (draft) as it stands after spec-gaps 217 to 259, in every service, library and client: how long a device's

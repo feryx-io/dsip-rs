@@ -403,6 +403,9 @@ impl Service {
             self.requota(&id);
             self.owned.get_mut(&id).expect("owner").mailbox.set_limits(&self.mailbox_ctx);
         }
+        for Owned { mailbox, store } in self.owned.values_mut() {
+            store.keep_counted(|device| mailbox.one_time_key_packages(device));
+        }
         self.drop_box.set_limits(&self.mailbox_ctx);
         // a configured owner with no saved state starts fresh
         for id in self.configured.clone() {
