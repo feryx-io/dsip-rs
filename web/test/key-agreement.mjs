@@ -84,6 +84,7 @@ try {
   const same = await bob2.page.waitForFunction((k) => window.dsip.keyAgreement()?.key === k, now1.key, { timeout: 60000 }).then(() => true, () => false);
   check('Bob\'s second browser holds the new key', same, JSON.stringify(await key(bob2)));
   check('the lost browser was not given it', (await key(bob3)) === null && !/key_agreement_key/.test(await logOf(bob3)), JSON.stringify(await key(bob3)));
+  check('the mailbox ended the lost browser\'s binding, and refuses its hello: it stops there (§7.4, M§12.4)', await logs(bob3, /mailbox refused our hello: delegation-revoked; not reconnecting/, 60000));
   // `busy`, which counts before the relay's word that his second browser, with no record, is available (P§4)
   await bob.page.evaluate(() => window.dsip.setAudience('family', 'busy'));
   check('Alice reads what Bob says next, under the new keys (P§12.4)', await reads(alice, bob.did, 'busy', 60000),
@@ -108,6 +109,16 @@ try {
   await until(bob.page, (k) => window.dsip.keyAgreement().key !== k, now1.key);
   const now2 = await key(bob);
   await saved(bob.page);
+  // the relay's answer to the hello takes longer than a tick of the engine, which makes the change's grants: they wait for it
+  await bob.page.addInitScript(([url, ms]) => {
+    const Real = window.WebSocket;
+    window.WebSocket = class extends Real {
+      set onmessage(f) {
+        let after = this.url === url ? new Promise((r) => { this.addEventListener('message', () => setTimeout(r, ms), { once: true }); }) : Promise.resolve();
+        super.onmessage = (ev) => { after = after.then(() => f(ev)); };
+      }
+    };
+  }, [relayUrl, 1500]);
   await bob.page.reload();
   await bob.page.waitForSelector('#view-contacts:not(.hidden)');
   await bob.page.evaluate((u) => window.dsip.setNetwork({ relay: u }), relayUrl);

@@ -538,6 +538,19 @@ impl Messenger {
         self.0.hello_frame(url, now)
     }
 
+    /// This identity's revocations as the page holds them (`revocation_frame`s), before the first [`Messenger::hello_frame`]
+    /// of each start: every `hello` to the mailbox presents them (§7.4; 2.0, spec-gap 232). One that does not parse is
+    /// left out.
+    pub fn set_revocations(&mut self, frames: Vec<String>) {
+        self.0.set_revocations(frames.iter().filter_map(|f| dsip_core::envelope::Envelope::from_frame(f).ok()).collect());
+    }
+
+    /// Hand the mailbox the revocation just made of a device of this identity (M§12.4): events, as `inbound` returns them.
+    pub fn revoke_device(&mut self, frame: &str, now: f64) -> Result<Ts<Events>, JsValue> {
+        let revocation = dsip_core::envelope::Envelope::from_frame(frame).map_err(|v| JsValue::from_str(&format!("{:?}", v.code)))?;
+        obj(&Events(vec![self.0.revoke_device(revocation, now)]))
+    }
+
     /// Verify a service's `hello` (must echo one of ours, §20.5): its DID and capabilities, or the code. Named and
     /// shaped as [`crate::Endpoint::relay_hello`], so one connection class serves both.
     pub fn relay_hello(&mut self, frame: &str, now: f64) -> Result<Ts<RelayHello>, JsValue> {

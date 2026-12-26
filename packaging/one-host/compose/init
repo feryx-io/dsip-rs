@@ -108,10 +108,12 @@ for _ in $(seq 150); do
 done
 [ -n "$DID" ] || die "the mailbox made no service DID: docker compose logs dsip-mailbox"
 ORIGIN=https://$DSIP_NAME; [ "${DSIP_HTTPS_PORT:-443}" = 443 ] || ORIGIN=$ORIGIN:$DSIP_HTTPS_PORT
+OLDER=; [ -z "${DSIP_OLDER_CLIENTS:-}" ] || OLDER='
+  "delegation_lifetime": "optional", "grant_claims": "omitted",'
 cat > client.json.new <<JSON
 {
   "nodes": ["$ORIGIN"],
-  "publish_hint": true,
+  "publish_hint": true,$OLDER
   "mailbox": {"uri": "wss://$DSIP_NAME:${DSIP_MAILBOX_PORT:-9443}/dsip", "did": "$DID"}
 }
 JSON

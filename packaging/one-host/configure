@@ -8,14 +8,18 @@
 #             [--serve-any <n>] [--owner <did>]... [--release-idle]
 #             [--coturn --public-ip <ip>] | [--turn-uri <uri>... --turn-secret-file <file>]
 #             [--port 443] [--mailbox-port 9443] [--host <name>]... [--client-node <https url>]...
-#             [--resolver-file <did document>]... [--peers-ca <pem>] [--hsts-max-age <seconds>]
+#             [--resolver-file <did document>]... [--peers-ca <pem>] [--hsts-max-age <seconds>] [--older-clients]
+#
+# --older-clients is for a host whose people still have clients of release v2026.12.20 or earlier: the services,
+# and the client served here, take what those send. Run it again without it once they are gone.
 #
 # It writes:
 #   /etc/dsip-relay/relay.toml       the relay on --port, with the certificate, the client (--www), /config.json, the
 #                                    hints node at /dsip/v1/ and TURN credentials at /turn
 #   /etc/dsip-relay/client.json      the client's defaults: this origin's hints node and this mailbox (its service DID)
 #   /etc/dsip-mailbox/mailbox.toml   the mailbox on --mailbox-port under the same certificate
-#   /etc/dsip-node/config.toml       only trust_x_forwarded_for = true: the relay forwards each client's address
+#   /etc/dsip-node/config.toml       only trust_x_forwarded_for = true: the relay forwards each client's address; and
+#                                    delegation_lifetime, for --older-clients
 #   /etc/systemd/system/dsip-relay.service.d/one-host.conf   CAP_NET_BIND_SERVICE for a port below 1024
 #   /var/lib/dsip-relay/turn.secret  a copy of the TURN secret the relay's DynamicUser can read (root's file it cannot)
 #   /etc/letsencrypt/renewal-hooks/deploy/dsip-one-host      a renewal of --name's certificate installs it into both
@@ -26,7 +30,7 @@
 set -euo pipefail
 usage() { sed -n '7,12p' "$0" >&2; exit 2; }
 NAME=; CERT_DIR=; WWW=; SERVE_ANY=; RELEASE_IDLE=false; COTURN=; PUBLIC_IP=; TURN_SECRET_FILE=; PORT=443; MPORT=9443
-OWNERS=(); TURN_URIS=(); HOSTS=(); CLIENT_NODES=(); DOCS=(); PEERS_CA=; HSTS=
+OWNERS=(); TURN_URIS=(); HOSTS=(); CLIENT_NODES=(); DOCS=(); PEERS_CA=; HSTS=; OLDER=
 while [ $# -gt 0 ]; do
   case $1 in
     --name) NAME=$2; shift ;;
@@ -46,6 +50,7 @@ while [ $# -gt 0 ]; do
     --resolver-file) DOCS+=("$2"); shift ;;
     --peers-ca) PEERS_CA=$2; shift ;;
     --hsts-max-age) HSTS=$2; shift ;;
+    --older-clients) OLDER=1 ;;
     -h|--help) usage ;;
     *) echo "configure: unknown option $1" >&2; usage ;;
   esac
@@ -81,6 +86,13 @@ put() { # file service [mode]
   echo "wrote $1"
 }
 toml_list() { local out="" x; for x in "$@"; do out="$out\"$x\", "; done; echo "[${out%, }]"; }
+# the wss URIs a service is reached at on port $1, under every name of this host: a client's hello is accepted only when
+# it names one of them (§13.2)
+serve_uri() { local n out=(); for n in "$NAME" "${HOSTS[@]+"${HOSTS[@]}"}"; do [[ $n != *:* ]] || n="[$n]"; out+=("wss://$n:$1/dsip"); done; toml_list "${out[@]}"; }
+older_clients() { # the transition settings of a TLS service, with --older-clients
+  [ -z "$OLDER" ] || printf '%s\n' 'hello_uri = "optional"             # --older-clients: they name no uri' \
+    'delegation_lifetime = "optional"   # --older-clients: their delegations last a year'
+}
 changed() { [[ $CHANGED == *" $1 "* ]]; }
 wait_for() { # seconds description command...
   local n=$1 what=$2; shift 2
@@ -108,12 +120,20 @@ put /etc/letsencrypt/renewal-hooks/deploy/dsip-one-host hook 0755 <<HOOK
 /usr/libexec/dsip-mailbox/install-certificate "\$RENEWED_LINEAGE"
 HOOK
 
-# ---- the hints node: only the one key the relay in front of it needs ----------------------------------------------
+# ---- the hints node: only the key the relay in front of it needs, and the one of --older-clients -------------------
 NODE_CONF=/etc/dsip-node/config.toml
 grep -q '^trust_x_forwarded_for *=' "$NODE_CONF" || die "no trust_x_forwarded_for in $NODE_CONF ([limits])"
 if ! grep -q '^trust_x_forwarded_for *= *true' "$NODE_CONF"; then
   put "$NODE_CONF" dsip-node < <(sed 's/^trust_x_forwarded_for *=.*/trust_x_forwarded_for = true/' "$NODE_CONF")
 fi
+# --older-clients: their reachability hints carry a delegation that lasts a year
+if [ -n "$OLDER" ]; then LIFETIME='delegation_lifetime = "optional"'; else LIFETIME='# delegation_lifetime = "required"'; fi
+if ! grep -q '^#* *delegation_lifetime *=' "$NODE_CONF"; then
+  [ -z "$OLDER" ] || put "$NODE_CONF" dsip-node < <(sed "s/^\[node\].*/&\n$LIFETIME/" "$NODE_CONF")
+elif [ -n "$OLDER" ] || grep -q '^delegation_lifetime *= *"optional"' "$NODE_CONF"; then
+  put "$NODE_CONF" dsip-node < <(sed "s/^#* *delegation_lifetime *=.*/$LIFETIME/" "$NODE_CONF")
+fi
+[ -z "$OLDER" ] || grep -q '^delegation_lifetime = "optional"' "$NODE_CONF" || die "no [node] section in $NODE_CONF"
 NODE_HTTP=$(sed -n '/^\[http\]/,/^\[/s/^listen *= *"\(.*\)".*/\1/p' "$NODE_CONF")
 [ -n "$NODE_HTTP" ] || die "no [http] listen in $NODE_CONF"
 NODE_PORT=${NODE_HTTP##*:}
@@ -130,6 +150,8 @@ put /etc/dsip-mailbox/mailbox.toml dsip-mailbox < <(
   echo 'cert = "/var/lib/dsip-mailbox/tls/fullchain.pem"'
   echo 'key = "/var/lib/dsip-mailbox/tls/privkey.pem"'
   echo "host = $(toml_list "$NAME" "${HOSTS[@]+"${HOSTS[@]}"}")             # the first: the blob endpoint's host (M§4.3)"
+  echo "serve_uri = $(serve_uri "$MPORT")"
+  older_clients
   [ ${#OWNERS[@]} -eq 0 ] || echo "owner = $(toml_list "${OWNERS[@]}")"
   [ -z "$SERVE_ANY" ] || echo "serve_any = $SERVE_ANY"
   echo "release_idle = $RELEASE_IDLE"
@@ -202,6 +224,7 @@ put /etc/dsip-relay/client.json dsip-relay < <(
   echo "{"
   echo "  \"nodes\": [$nodes],"
   echo "  \"publish_hint\": true,"
+  [ -z "$OLDER" ] || echo '  "delegation_lifetime": "optional", "grant_claims": "omitted",'
   echo "  \"mailbox\": {\"uri\": \"wss://$NAME:$MPORT/dsip\", \"did\": \"$MAILBOX_DID\"}"
   echo "}"
 )
@@ -213,6 +236,8 @@ put /etc/dsip-relay/relay.toml dsip-relay < <(
   echo 'status_listen = "127.0.0.1:9101"'
   echo 'cert = "/var/lib/dsip-relay/tls/fullchain.pem"'
   echo 'key = "/var/lib/dsip-relay/tls/privkey.pem"'
+  echo "serve_uri = $(serve_uri "$PORT")"
+  older_clients
   echo "www = \"$WWW\""
   echo 'client_config = "/etc/dsip-relay/client.json"'
   echo "node_proxy = \"127.0.0.1:$NODE_PORT\""
