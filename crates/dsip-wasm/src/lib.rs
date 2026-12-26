@@ -481,10 +481,11 @@ pub fn verification_basis(identity_did: &str, claims: Ts<Json>) -> Result<String
     Ok(dsip_core::trust::verification_basis(identity_did, &claims))
 }
 
-/// The `tel` caller headline for a call surface, or `""` if the claim is not a `tel` claim.
+/// The `tel` caller headline for a call surface, or `""` if the claim is not a `tel` claim of the gateway `identity_did`,
+/// who signed what it came in (G§5).
 #[wasm_bindgen]
-pub fn tel_caller_line(claim: Ts<Json>) -> Result<String, JsError> {
-    Ok(dsip_core::trust::tel_caller_line(&claim.to_rust()?.0).unwrap_or_default())
+pub fn tel_caller_line(identity_did: &str, claim: Ts<Json>) -> Result<String, JsError> {
+    Ok(dsip_core::trust::tel_caller_line(identity_did, &claim.to_rust()?.0).unwrap_or_default())
 }
 
 /// A human summary of a `gateway.downgraded` error's losses.

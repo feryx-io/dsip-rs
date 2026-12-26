@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::checks::{check_external_join, check_roster_change, check_standalone_proposal};
+use crate::checks::{check_commit_form, check_direct_group, check_external_join, check_roster_change, check_standalone_proposal};
 
 /// Hub state for one group.
 #[derive(Clone, Serialize, Deserialize)]
@@ -474,6 +474,13 @@ impl Hub {
             }
         }
         let roster: Vec<Value> = self.roster.iter().flat_map(|(i, devs)| devs.iter().map(move |dev| json!({"identity": i, "device": dev}))).collect();
+        // M§6.5 rule 2 (2.0, spec-gap 261): nothing in a commit that the profile has no use for
+        let form = check_commit_form(&json!({"external": commit["external"], "proposals": commit["proposals"]}));
+        // M§7.2 (2.0, spec-gap 263): a direct conversation is of two identities
+        let direct = check_direct_group(&json!({"kind": self.kind, "leaves": roster, "adds": commit["adds"], "removes": commit["removes"]}));
+        if form["verdict"] != "accept" || direct["verdict"] != "accept" {
+            return Self::error(d, "policy.blocked");
+        }
         let v = check_roster_change(&json!({"committer": ident, "roster": roster, "adds": commit["adds"], "removes": commit["removes"]}));
         if v["verdict"] != "accept" {
             return Self::error(d, "policy.blocked"); // M§7.3: the rule every member checks too (spec-gap 126)

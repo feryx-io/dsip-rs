@@ -670,7 +670,7 @@ pub async fn run(opts: ConsoleOpts, mode: Mode) -> Result<()> {
                             // caller (a `tel` claim) shows the caller headline and the attestation.
                             let claims: Vec<serde_json::Value> = payload.pointer("/identity/claims").and_then(|c| c.as_array()).cloned().unwrap_or_default();
                             if matches!(message.msg_type.as_str(), "invite" | "introduction") {
-                                if let Some(line) = claims.iter().find_map(dsip_core::trust::tel_caller_line) {
+                                if let Some(line) = claims.iter().find_map(|c| dsip_core::trust::tel_caller_line(&identity, c)) {
                                     println!("  ☎  {line}   (via gateway {})", short(&identity));
                                 }
                                 // Number Attestation N§4–N§5: the caller's own bound numbers, verified against the

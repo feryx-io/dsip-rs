@@ -241,12 +241,28 @@ impl<'a> Inbound<'a> {
         }
         out.into_iter()
             .map(|(group, held, through)| {
-                self.held_items.remove(&group);
-                self.resume.rejoined(&group, through);
-                self.gaps.remove(&group);
+                self.passed(&group, through);
                 (group, held)
             })
             .collect()
+    }
+
+    /// The commit at `seq` in `group`, next in order, could not be processed: the device re-joins (the host does it), what
+    /// it held there is dropped and every seq it has seen is passed.
+    ///
+    /// Spec: M§6.5 "A commit a device cannot process" (2.0, spec-gap 261).
+    pub fn left_behind(&mut self, group: &str, seq: i64, now: i64) {
+        let gap = gap_tracker(self.gaps, self.resume, self.gap_timeout, group, seq, now);
+        gap.step(&json!({"unprocessable": seq}));
+        let through = gap.snapshot()["contiguous"].as_i64().unwrap_or(seq);
+        self.passed(group, through);
+    }
+
+    /// Every seq of `group` up to `through` is passed, and nothing is held there.
+    fn passed(&mut self, group: &str, through: i64) {
+        self.held_items.remove(group);
+        self.resume.rejoined(group, through);
+        self.gaps.remove(group);
     }
 
     /// This device was removed from `group` (spec-gap 127): a welcome adding it back is a join again, and its gap
