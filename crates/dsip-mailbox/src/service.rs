@@ -414,11 +414,12 @@ impl Service {
         for owner in self.owned.keys().cloned().collect::<Vec<_>>() {
             let behind = now - self.owned[&owner].mailbox.now();
             if behind > 0 {
-                let mailbox = &mut self.owned.get_mut(&owner).expect("owner").mailbox;
+                let Owned { mailbox, store } = self.owned.get_mut(&owner).expect("owner");
                 let emissions = mailbox.quietly().step(&json!({"advance": behind}));
                 if !emissions.is_empty() || !mailbox.changes().1.is_empty() {
                     mailbox.mark(); // a clock brought to now is nothing to save
                 }
+                store.drop_ended_key_packages(mailbox.now());
                 self.close_bindings(&emissions);
                 let outs = self.mailbox_out(&owner, emissions, now);
                 self.send_local(outs);
@@ -2628,20 +2629,37 @@ fn dispatch(
             let packages: Vec<String> = p["key_packages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
             let count = packages.len() as i64;
             let last = p["last_resort"].as_str().map(String::from);
-            // Impl (M§4.4: what a mailbox keeps for its owner is bounded): more bytes than KeyPackages have are refused whole;
-            // of more than the machine counts, the first are kept
+            // Impl (M§4.4: what a mailbox keeps for its owner is bounded): more bytes than KeyPackages have are refused whole
             let new: usize = packages.iter().chain(last.as_ref()).map(String::len).sum();
             if st.owned.get(&identity).is_some_and(|o| o.store.key_package_bytes(&device) + new > KEY_PACKAGE_BYTES) {
                 return vec![Out::Device(device.clone(), wire::error(&st.key, &device, now, Some(&id), "mailbox.quota-exceeded", None))];
             }
-            let had = st.owned.get(&identity).map_or(0, |o| o.mailbox.one_time_key_packages(&device));
-            let event = json!({"kp_upload": {"id": id, "device": device, "count": count, "last_resort": last.is_some()}});
+            // M§5.5: each is the device's, and its leaf authenticates (M§6.2); they end with the first of them that does
+            let ends = {
+                let ctx = st.ctx_of_leaves(resolver);
+                let end = |kp: &String| {
+                    let bytes = dsip_core::b64::decode(kp).ok_or_else(|| dsip_mls::MlsError("not base64url".into()))?;
+                    dsip_mls::verify_uploaded_key_package(&bytes, &device, &identity, &ctx)
+                };
+                packages.iter().chain(last.as_ref()).map(end).collect::<std::result::Result<Vec<i64>, _>>()
+            };
+            let until = match ends {
+                Ok(ends) => ends.into_iter().min(),
+                Err(e) => {
+                    tracing::info!("key-packages from {device} refused: {e}");
+                    return vec![Out::Device(device.clone(), wire::error(&st.key, &device, now, Some(&id), "policy.blocked", Some("a KeyPackage does not verify")))];
+                }
+            };
+            let mut event = json!({"kp_upload": {"id": id, "device": device, "count": count, "last_resort": last.is_some()}});
+            if let Some(until) = until {
+                event["kp_upload"]["until"] = json!(until);
+            }
             let before = st.owned.get(&identity).map(|o| Mailbox::clone(&o.mailbox));
             let emissions = st.step(&identity, &event);
             let mut added = None;
             if let Some(o) = st.owned.get_mut(&identity).filter(|_| emissions.iter().any(|e| e.get("accepted").is_some())) {
-                let counted = o.mailbox.one_time_key_packages(&device).saturating_sub(had);
-                added = Some(o.store.add_key_packages(&device, packages.into_iter().take(counted).collect(), last));
+                let keep = o.mailbox.one_time_key_packages(&device);
+                added = Some(o.store.add_key_packages(&device, packages, last, until, keep));
             }
             if let Some(added) = added.filter(|_| !st.persist()) {
                 // undone, not kept: the device sends the same ones again, and none of them may be handed out twice (M§5.5)

@@ -14,7 +14,14 @@ use dsip_messaging::wire;
 use dsip_messaging_device::messenger::Messenger;
 use dsip_schema::own_key_agreement::{issue, replace};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 const DAY: i64 = 86_400;
 /// Not in the order an identity directory has them, and one more: a renewal names exactly these.
 const CAPS: &[&str] = &["dsip.messaging", "dsip.signaling", "dsip.events"];
@@ -86,16 +93,16 @@ struct World {
 
 impl World {
     /// Alice's devices, each with whether it holds the controller key, all in her personal group. Each delegation was
-    /// issued at `NOW` for 30 days.
+    /// issued at `today()` for 30 days.
     fn new(devices: &[(&'static str, bool)]) -> World {
-        let mut w = World { key: key("mailbox"), now: NOW, seqs: BTreeMap::new(), epochs: BTreeMap::new(), cursor: 0, devs: vec![], away: BTreeSet::new(), waiting: vec![],
+        let mut w = World { key: key("mailbox"), now: today(), seqs: BTreeMap::new(), epochs: BTreeMap::new(), cursor: 0, devs: vec![], away: BTreeSet::new(), waiting: vec![],
                             personal: String::new(), renewed: vec![], refuse: false, group_info: Value::Null };
         for (name, holds_key) in devices {
-            let given = delegation(&key(name), CAPS, NOW, DELEGATION_MAX_LIFETIME_S);
+            let given = delegation(&key(name), CAPS, today(), DELEGATION_MAX_LIFETIME_S);
             let m = w.open(name, *holds_key, &given, None);
             w.devs.push(Dev { m, name, did: key(name).did(), holds_key: *holds_key, given, skew: 0, told: vec![] });
         }
-        let out = w.devs[0].m.create_personal(NOW as f64).unwrap();
+        let out = w.devs[0].m.create_personal(today() as f64).unwrap();
         w.run(0, out);
         w.personal = w.devs[0].m.personal().unwrap();
         let personal = w.personal.clone();
@@ -303,16 +310,16 @@ fn the_other_devices_are_renewed_at_half_and_every_leaf_of_theirs_follows() {
     let mut w = World::new(&[("phone", true), ("laptop", false), ("tablet", false)]);
     // a conversation with Bob, which the laptop is in too
     let (bob, bob_phone) = (key("bob"), key("bob-phone"));
-    let bobs = sign(&delegation_payload(&bob.did(), &bob_phone.did(), NOW, NOW + 30 * DAY, CAPS, Some(&bob_phone.mls_public())), &bob, &bob.kid());
+    let bobs = sign(&delegation_payload(&bob.did(), &bob_phone.did(), today(), today() + 30 * DAY, CAPS, Some(&bob_phone.mls_public())), &bob, &bob.kid());
     let bobs = dsip_mls::Device::new(bob_phone, format!("{}.{}.{}", bobs.protected, bobs.payload, bobs.signature));
     let kps = |d: &dsip_mls::Device| json!({"type": "key-packages", "key_packages": [dsip_core::b64::encode(&d.key_package().unwrap())]});
-    let frame = w.devs[1].m.key_packages_frame(1, NOW as f64).unwrap();
+    let frame = w.devs[1].m.key_packages_frame(1, today() as f64).unwrap();
     let laptops = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
-    let out = w.devs[0].m.create_direct(&bob.did(), &kps(&bobs), Some(&json!({"type": "key-packages", "key_packages": laptops["key_packages"]})), NOW as f64).unwrap();
+    let out = w.devs[0].m.create_direct(&bob.did(), &kps(&bobs), Some(&json!({"type": "key-packages", "key_packages": laptops["key_packages"]})), today() as f64).unwrap();
     w.run(0, out);
-    assert_eq!(w.devs[1].m.conversations(NOW as f64).len(), 2, "the laptop is in both");
+    assert_eq!(w.devs[1].m.conversations(today() as f64).len(), 2, "the laptop is in both");
 
-    let half = NOW + 15 * DAY;
+    let half = today() + 15 * DAY;
     w.tick(half - 62);
     assert!(w.renewed.is_empty(), "not before half its lifetime: {:?}", w.renewed);
     w.tick(half);
@@ -329,7 +336,7 @@ fn the_other_devices_are_renewed_at_half_and_every_leaf_of_theirs_follows() {
         assert_eq!(capabilities(&held), CAPS);
         assert_eq!(mls_key(&held), Some(key(w.devs[i].name).mls_public()));
         let (issued, expires) = times(&held).unwrap();
-        assert!(issued > NOW && issued <= half && expires - issued == DELEGATION_MAX_LIFETIME_S, "{issued} {expires}");
+        assert!(issued > today() && issued <= half && expires - issued == DELEGATION_MAX_LIFETIME_S, "{issued} {expires}");
         assert!(w.devs[i].m.leaves_to_renew().is_empty(), "an Update in every group (M§6.2)");
         // the hello of its next binding presents it
         let hello = Envelope::from_frame(&w.devs[i].m.hello_frame(MAILBOX, w.now as f64)).unwrap();
@@ -340,10 +347,10 @@ fn the_other_devices_are_renewed_at_half_and_every_leaf_of_theirs_follows() {
     // nothing more, and past the end of the delegation they had they are members as before
     phone_renews_its_own(&mut w, half);
     w.tick(half + 5 * DAY);
-    w.tick(NOW + 29 * DAY);
+    w.tick(today() + 29 * DAY);
     assert_eq!((w.sent_for(1), w.sent_for(2)), (1, 1));
     // half of the renewal is where the delegation before it ends: they are renewed again
-    w.tick(NOW + 31 * DAY);
+    w.tick(today() + 31 * DAY);
     assert_eq!((w.sent_for(1), w.sent_for(2)), (2, 2));
     for i in 0..3 {
         assert!(w.leaf_authenticates(i), "{}", w.devs[i].name);
@@ -358,12 +365,12 @@ fn the_other_devices_are_renewed_at_half_and_every_leaf_of_theirs_follows() {
 fn a_device_that_is_away_is_renewed_once_whichever_sibling_does_it_and_whatever_restarts() {
     let mut w = World::new(&[("phone", true), ("desk", true), ("tablet", false)]);
     w.away.insert(2);
-    let half = NOW + 15 * DAY;
+    let half = today() + 15 * DAY;
     w.tick(half);
     assert_eq!(w.sent_for(2), 1, "one of the two that hold the key: {:?}", w.renewed);
     for i in [0, 1] {
         let held = w.devs[i].m.delegation().clone();
-        assert!(times(&held).unwrap().0 > NOW, "each renewed the other");
+        assert!(times(&held).unwrap().0 > today(), "each renewed the other");
         w.restart(i, held);
         w.caught_up(i);
     }
@@ -372,10 +379,10 @@ fn a_device_that_is_away_is_renewed_once_whichever_sibling_does_it_and_whatever_
     }
     assert_eq!(w.sent_for(2), 1, "what was sent, and what a sibling sent, is remembered: {:?}", w.renewed);
     // back a day before its delegation ends, it takes the one sent two weeks ago
-    w.now = NOW + 29 * DAY;
+    w.now = today() + 29 * DAY;
     w.back(2);
     assert_eq!(w.told(2, "delegation_renewed").len(), 1, "{:?}", w.devs[2].told);
-    w.tick(NOW + 31 * DAY);
+    w.tick(today() + 31 * DAY);
     assert!(w.leaf_authenticates(2));
 }
 
@@ -383,11 +390,11 @@ fn a_device_that_is_away_is_renewed_once_whichever_sibling_does_it_and_whatever_
 fn a_device_nobody_uses_ends_with_its_delegation() {
     let mut w = World::new(&[("phone", true), ("tablet", false)]);
     w.away.insert(1);
-    w.tick(NOW + 15 * DAY);
-    phone_renews_its_own(&mut w, NOW + 15 * DAY);
+    w.tick(today() + 15 * DAY);
+    phone_renews_its_own(&mut w, today() + 15 * DAY);
     // its leaf ran out; and then so did the renewal
     for days in [31, 35, 40] {
-        w.tick(NOW + days * DAY);
+        w.tick(today() + days * DAY);
     }
     assert_eq!(w.sent_for(1), 1, "none for a leaf that has lapsed");
 }
@@ -399,7 +406,7 @@ fn a_revoked_device_gets_none() {
         let mut w = World::new(&[("phone", true), ("laptop", false), ("tablet", false)]);
         let (alice, tablet) = (key("alice"), w.devs[2].did.clone());
         w.away.insert(2);
-        let half = NOW + 15 * DAY;
+        let half = today() + 15 * DAY;
         w.now = half - DAY;
         if by_document {
             let dsip = json!({"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []});
@@ -408,7 +415,7 @@ fn a_revoked_device_gets_none() {
             let compact = format!("{}.{}.{}", rev.protected, rev.payload, rev.signature);
             w.devs[0].m.add_document(dsip_core::did::DidDocument { id: alice.did(), delegation_revocations: vec![json!(compact)], ..Default::default() });
         } else {
-            let first = issue(None, &alice.did(), &alice, &alice.kid(), [7; 32], NOW).unwrap();
+            let first = issue(None, &alice.did(), &alice, &alice.kid(), [7; 32], today()).unwrap();
             let ka = replace(Some(&first), &alice.did(), &alice, &alice.kid(), [8; 32], &[(tablet.clone(), w.now)], w.now).unwrap();
             let out = w.devs[0].m.set_key_agreement(ka, w.now as f64);
             w.run(0, out);
@@ -418,7 +425,7 @@ fn a_revoked_device_gets_none() {
         w.now = half + DAY;
         w.back(2);
         assert!(w.told(2, "delegation_renewed").is_empty());
-        assert_eq!(times(w.devs[2].m.delegation()).unwrap().0, NOW, "it holds the one it had");
+        assert_eq!(times(w.devs[2].m.delegation()).unwrap().0, today(), "it holds the one it had");
     }
 }
 
@@ -427,7 +434,7 @@ fn one_ahead_of_the_clock_is_kept_across_a_restart_and_taken_when_its_time_comes
     let mut w = World::new(&[("phone", true), ("laptop", false)]);
     // the phone's clock is ten minutes ahead
     w.devs[0].skew = 600;
-    w.now = NOW + 15 * DAY;
+    w.now = today() + 15 * DAY;
     let at = w.at(0);
     let out = w.devs[0].m.tick(at);
     w.run(0, out);
@@ -460,11 +467,11 @@ fn one_ahead_of_the_clock_is_kept_across_a_restart_and_taken_when_its_time_comes
 
 #[test]
 fn what_a_sibling_sent_counts_only_when_the_device_would_take_it() {
-    let half = NOW + 15 * DAY;
+    let half = today() + 15 * DAY;
     let laptop = key("laptop");
     let good = delegation(&laptop, CAPS, half - DAY, DELEGATION_MAX_LIFETIME_S);
     let less = delegation(&laptop, &["dsip.messaging"], half - DAY, DELEGATION_MAX_LIFETIME_S);
-    let too_late = delegation(&laptop, CAPS, NOW + 30 * DAY, DELEGATION_MAX_LIFETIME_S);
+    let too_late = delegation(&laptop, CAPS, today() + 30 * DAY, DELEGATION_MAX_LIFETIME_S);
     for (what, seen, sends) in [("one it takes", good, 0), ("one with a capability less", less, 1), ("one it could take only once its own has ended", too_late, 1)] {
         let mut w = World::new(&[("phone", true), ("laptop", false)]);
         let mut saved: Value = serde_json::from_str(&w.devs[0].m.save()).unwrap();
@@ -482,7 +489,7 @@ fn one_sent_before_the_device_joined_again_does_not_count() {
     for restarted in [false, true] {
         let mut w = World::new(&[("phone", true), ("desk", true), ("tablet", false)]);
         w.away.insert(2);
-        let half = NOW + 15 * DAY;
+        let half = today() + 15 * DAY;
         w.tick(half);
         assert_eq!(w.sent_for(2), 1);
         if restarted {
@@ -512,7 +519,7 @@ fn one_sent_before_the_device_joined_again_does_not_count() {
 fn one_sent_before_the_device_that_asks_joined_again_does_not_count() {
     let mut w = World::new(&[("phone", true), ("desk", true), ("tablet", false)]);
     w.away.insert(2);
-    let half = NOW + 15 * DAY;
+    let half = today() + 15 * DAY;
     w.tick(half);
     assert_eq!(w.sent_for(2), 1);
     // the phone removes the desk and adds it back; the desk keeps its state
@@ -535,7 +542,7 @@ fn one_sent_before_the_device_that_asks_joined_again_does_not_count() {
 #[test]
 fn a_renewal_the_hub_refuses_is_made_again_later() {
     let mut w = World::new(&[("phone", true), ("laptop", false)]);
-    let half = NOW + 15 * DAY;
+    let half = today() + 15 * DAY;
     w.refuse = true;
     w.tick(half);
     assert_eq!((w.sent_for(1), w.told(1, "delegation_renewed").len()), (1, 0));
@@ -547,14 +554,14 @@ fn a_renewal_the_hub_refuses_is_made_again_later() {
 fn a_device_without_the_key_warns_in_its_last_week() {
     let mut w = World::new(&[("phone", true), ("laptop", false)]);
     w.away.insert(0); // the one that holds the key does not come online
-    w.tick(NOW + 23 * DAY - 62);
+    w.tick(today() + 23 * DAY - 62);
     assert!(w.told(1, "delegation_expiring").is_empty());
-    w.tick(NOW + 23 * DAY);
-    w.tick(NOW + 23 * DAY + 3600);
+    w.tick(today() + 23 * DAY);
+    w.tick(today() + 23 * DAY + 3600);
     let said = w.told(1, "delegation_expiring");
     assert_eq!(said.len(), 1, "once a day: {said:?}");
-    assert_eq!(said[0]["expires_at"], json!(NOW + 30 * DAY));
-    w.tick(NOW + 24 * DAY + 61);
+    assert_eq!(said[0]["expires_at"], json!(today() + 30 * DAY));
+    w.tick(today() + 24 * DAY + 61);
     assert_eq!(w.told(1, "delegation_expiring").len(), 1);
 }
 
@@ -569,6 +576,6 @@ fn a_state_saved_before_renewals_opens() {
         w.devs[i].m = w.open(w.devs[i].name, w.devs[i].holds_key, &w.devs[i].given, Some(saved.to_string()));
         w.caught_up(i);
     }
-    w.tick(NOW + 15 * DAY);
+    w.tick(today() + 15 * DAY);
     assert_eq!(w.told(1, "delegation_renewed").len(), 1);
 }

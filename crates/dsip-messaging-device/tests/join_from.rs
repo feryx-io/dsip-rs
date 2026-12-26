@@ -17,7 +17,14 @@ use dsip_messaging::wire;
 use dsip_messaging_device::messenger::Messenger;
 use dsip_mls::Device;
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 const CAPS: &[&str] = &["dsip.signaling", "dsip.messaging"];
 
 fn key(name: &str) -> KeyPair {
@@ -28,9 +35,9 @@ fn compact(e: &Envelope) -> String {
     format!("{}.{}.{}", e.protected, e.payload, e.signature)
 }
 
-/// A delegation of `device` by `subject`, signed by `signer`, live until `NOW + lives`.
+/// A delegation of `device` by `subject`, signed by `signer`, live until `today() + lives`.
 fn delegation(subject: &KeyPair, device: &KeyPair, signer: &KeyPair, lives: i64) -> Envelope {
-    sign(&delegation_payload(&subject.did(), &device.did(), NOW - 3600, NOW + lives, CAPS, Some(&device.mls_public())), signer, &signer.kid())
+    sign(&delegation_payload(&subject.did(), &device.did(), today() - 3600, today() + lives, CAPS, Some(&device.mls_public())), signer, &signer.kid())
 }
 
 /// A device driven by hand, on real MLS: `device` of `identity`.
@@ -84,7 +91,7 @@ impl Net {
         let device = key(name);
         let id = json!({"identity": identity.did(), "display_name": name, "device_seed_hex": device.secret_hex(),
                         "controller_seed_hex": identity.secret_hex(), "delegation": delegation(identity, &device, identity, 7 * 86400).frame()});
-        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, NOW as f64).unwrap(), did: device.did() }
+        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, today() as f64).unwrap(), did: device.did() }
     }
 
     /// The next seq of `group`.
@@ -97,7 +104,7 @@ impl Net {
     /// An item for delivery, under the next cursor.
     fn item(&mut self, class: &str, group: &str, mls: &str, seq: Option<i64>) -> Value {
         self.cursor += 1;
-        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": NOW, "class": class, "group": group, "mls": mls});
+        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": today(), "class": class, "group": group, "mls": mls});
         if let Some(seq) = seq {
             item["seq"] = json!(seq);
         }
@@ -106,8 +113,8 @@ impl Net {
 
     /// Hand `item` to `d`: what the device returned.
     fn deliver(&mut self, d: &mut Dev, item: Value) -> Vec<Value> {
-        let frame = wire::items(&self.key, &d.did, NOW, None, vec![item], Value::Null).frame();
-        events(d.m.inbound(&frame, NOW as f64))
+        let frame = wire::items(&self.key, &d.did, today(), None, vec![item], Value::Null).frame();
+        events(d.m.inbound(&frame, today() as f64))
     }
 
     /// Send what device `from` returned, answer it, hand it on, and go on until nothing more is sent: what each
@@ -139,8 +146,8 @@ impl Net {
                     items.push(self.item("welcome", &group, w, Some(seq)));
                 }
             }
-            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), NOW, p["id"].as_str().unwrap(), extra);
-            queue.extend(events(devs[i].m.inbound(&reply.frame(), NOW as f64)).into_iter().map(|e| (i, e)));
+            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), today(), p["id"].as_str().unwrap(), extra);
+            queue.extend(events(devs[i].m.inbound(&reply.frame(), today() as f64)).into_iter().map(|e| (i, e)));
             for item in items {
                 for (j, d) in devs.iter_mut().enumerate().filter(|(j, _)| *j != i) {
                     let out = self.deliver(d, item.clone());
@@ -170,8 +177,8 @@ impl Bob {
 
     /// A text of Bob's, as the application message he would deposit.
     fn text(&mut self, conversation: &str, text: &str) -> String {
-        let obj = json!({"object": "content", "id": dsip_core::ulid::Ulid::generate_at(NOW as u64 * 1000).as_str(), "conversation": conversation,
-                         "sender": key("bob").did(), "sent_at": NOW, "kind": "text", "purpose": "message", "content_type": "text/plain", "text": text});
+        let obj = json!({"object": "content", "id": dsip_core::ulid::Ulid::generate_at(today() as u64 * 1000).as_str(), "conversation": conversation,
+                         "sender": key("bob").did(), "sent_at": today(), "kind": "text", "purpose": "message", "content_type": "text/plain", "text": text});
         b64(&Self::bytes(&self.group.create_message(self.device.provider(), &self.device.signer(), &serde_json::to_vec(&obj).unwrap()).unwrap()))
     }
 
@@ -218,11 +225,11 @@ fn world() -> World {
     let bob_device = raw(&bob, &key("bob-phone"), 7 * 86400);
     let mut laptop_told = vec![];
 
-    let out = phone.m.create_personal(NOW as f64).unwrap();
+    let out = phone.m.create_personal(today() as f64).unwrap();
     net.run(&mut [&mut phone, &mut laptop, &mut tablet], 0, out);
     let personal = phone.m.personal().unwrap();
 
-    let out = phone.m.create_direct(&bob.did(), &key_packages_of(&bob_device), None, NOW as f64).unwrap();
+    let out = phone.m.create_direct(&bob.did(), &key_packages_of(&bob_device), None, today() as f64).unwrap();
     let told = net.run(&mut [&mut phone, &mut laptop, &mut tablet], 0, out);
     let direct = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
     let welcome = dsip_core::b64::decode(net.last("handshake", &direct)["welcome"].as_str().unwrap()).unwrap();
@@ -230,11 +237,11 @@ fn world() -> World {
     let conversation = phone.m.state()["convs"][&direct]["conversation"].as_str().unwrap().to_string();
 
     // the laptop uploads a KeyPackage, and the phone adds it to the personal group from it (M§12.3 step 3)
-    let frame = laptop.m.key_packages_frame(1, NOW as f64).unwrap();
+    let frame = laptop.m.key_packages_frame(1, today() as f64).unwrap();
     let uploaded = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
     net.run(&mut [&mut phone, &mut laptop, &mut tablet], 1, json!([frame]));
     let answer = json!({"type": "key-packages", "key_packages": uploaded["key_packages"]});
-    let out = json!([phone.m.add_device(&personal, &laptop.did, &answer, NOW as f64).unwrap()]);
+    let out = json!([phone.m.add_device(&personal, &laptop.did, &answer, today() as f64).unwrap()]);
     let told = net.run(&mut [&mut phone, &mut laptop, &mut tablet], 0, out);
     laptop_told.extend(told[1].clone());
     assert_eq!(laptop.m.personal(), Some(personal.clone()), "the laptop joined the personal group: {:?}", told[1]);
@@ -243,7 +250,7 @@ fn world() -> World {
 }
 
 fn in_group(d: &Dev, group: &str) -> bool {
-    d.m.conversations(NOW as f64).iter().any(|c| c.group == group)
+    d.m.conversations(today() as f64).iter().any(|c| c.group == group)
 }
 
 fn refused<'a>(events: &'a [Value], group: &str) -> Option<&'a str> {
@@ -273,13 +280,13 @@ fn with_a_record_a_device_joins_and_without_one_only_its_personal_group() {
     let mut w = world();
 
     // the tablet knows nothing of the conversation: it is not joined, and the application is told why (M§12.3)
-    let out = events(w.tablet.m.external_join(&w.direct, NOW as f64).unwrap());
+    let out = events(w.tablet.m.external_join(&w.direct, today() as f64).unwrap());
     assert_eq!(refused(&out, &w.direct), Some("external-join-from-unknown-group"), "{out:?}");
     assert!(!out.iter().any(|e| e.get("send").is_some()), "nothing is deposited: {out:?}");
     assert!(w.tablet.m.state()["joining"].as_object().unwrap().is_empty());
 
     // its identity's personal group needs no record
-    let out = w.tablet.m.external_join(&w.personal, NOW as f64).unwrap();
+    let out = w.tablet.m.external_join(&w.personal, today() as f64).unwrap();
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop, &mut w.tablet], 2, out);
     let joined = ui(&told[2], "joined");
     assert!(joined.iter().any(|j| j["group"] == json!(w.personal) && j["external"] == true), "{:?}", told[2]);
@@ -287,7 +294,7 @@ fn with_a_record_a_device_joins_and_without_one_only_its_personal_group() {
 
     // its siblings saw it join and told it of the conversation; now it joins that too
     assert!(ui(&told[2], "group_record").iter().any(|r| r["group"] == json!(w.direct)), "{:?}", told[2]);
-    let out = w.tablet.m.external_join(&w.direct, NOW as f64).unwrap();
+    let out = w.tablet.m.external_join(&w.direct, today() as f64).unwrap();
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop, &mut w.tablet], 2, out);
     assert!(ui(&told[2], "joined").iter().any(|j| j["group"] == json!(w.direct) && j["external"] == true), "{:?}", told[2]);
     assert!(in_group(&w.tablet, &w.direct));
@@ -307,7 +314,7 @@ fn a_group_info_with_a_leaf_that_does_not_authenticate_is_refused() {
     let item = w.net.item("group-info", &w.direct, &w.bob.group_info(), None);
     w.net.deliver(&mut w.laptop, item);
 
-    let out = events(w.laptop.m.external_join(&w.direct, NOW as f64).unwrap());
+    let out = events(w.laptop.m.external_join(&w.direct, today() as f64).unwrap());
     assert_eq!(refused(&out, &w.direct), Some("external-join-from-unauthenticated-leaf"), "{out:?}");
     assert!(!out.iter().any(|e| e.get("send").is_some()) && !in_group(&w.laptop, &w.direct));
     assert!(w.laptop.m.state()["joining"].as_object().unwrap().is_empty() && w.laptop.m.state()["pending"].as_object().unwrap().is_empty());
@@ -321,7 +328,7 @@ fn an_identity_that_came_while_the_device_was_away_is_rendered_at_the_join() {
     let item = w.net.item("group-info", &w.direct, &w.bob.group_info(), None);
     w.net.deliver(&mut w.laptop, item);
 
-    let out = w.laptop.m.external_join(&w.direct, NOW as f64).unwrap();
+    let out = w.laptop.m.external_join(&w.direct, today() as f64).unwrap();
     let told = w.net.run(&mut [&mut w.laptop], 0, out);
     assert!(in_group(&w.laptop, &w.direct), "{:?}", told[0]);
     let roster = ui(&told[0], "roster");
@@ -348,7 +355,7 @@ fn phone_falls_behind(w: &mut World) -> (String, Vec<Value>) {
     let item = w.net.item("handshake", &w.direct, &behind, Some(seq));
     let out = w.net.deliver(&mut w.phone, item);
     assert_eq!(ui(&out, "hold").len(), 1, "{out:?}");
-    (text, events(w.phone.m.tick(NOW as f64 + 301.0)))
+    (text, events(w.phone.m.tick(today() as f64 + 301.0)))
 }
 
 #[test]
@@ -356,13 +363,13 @@ fn a_group_info_of_another_group_is_not_joined_from_and_the_held_group_is_kept()
     let mut w = world();
     // another group of the phone's, and its GroupInfo handed over under the conversation's id
     let other = raw(&key("carol"), &key("carol-phone"), 7 * 86400);
-    let out = w.phone.m.create_direct(&key("carol").did(), &key_packages_of(&other), None, NOW as f64).unwrap();
+    let out = w.phone.m.create_direct(&key("carol").did(), &key_packages_of(&other), None, today() as f64).unwrap();
     let told = w.net.run(&mut [&mut w.phone], 0, out);
     let second = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
     let of_second = w.net.last("group-info", &second)["mls"].as_str().unwrap().to_string();
     let item = w.net.item("group-info", &w.direct, &of_second, None);
     w.net.deliver(&mut w.phone, item);
-    let epoch = w.phone.m.conversations(NOW as f64).into_iter().find(|c| c.group == w.direct).unwrap().epoch;
+    let epoch = w.phone.m.conversations(today() as f64).into_iter().find(|c| c.group == w.direct).unwrap().epoch;
 
     let (text, out) = phone_falls_behind(&mut w);
     assert_eq!(ui(&out, "gap_timeout").len(), 1, "{out:?}");
@@ -370,13 +377,13 @@ fn a_group_info_of_another_group_is_not_joined_from_and_the_held_group_is_kept()
     assert!(!out.iter().any(|e| e.get("send").is_some()), "no commit is deposited: {out:?}");
 
     // the group it held is still held, at its epoch, in memory and in the store
-    let held = w.phone.m.conversations(NOW as f64).into_iter().find(|c| c.group == w.direct).expect("still in the conversation");
+    let held = w.phone.m.conversations(today() as f64).into_iter().find(|c| c.group == w.direct).expect("still in the conversation");
     assert_eq!((held.epoch, held.members.len()), (epoch, 2));
     let again = Messenger::new(&json!({"identity": key("alice").did(), "display_name": "p", "device_seed_hex": key("alice-phone").secret_hex(),
         "controller_seed_hex": key("alice").secret_hex(),
         "delegation": delegation(&key("alice"), &key("alice-phone"), &key("alice"), 7 * 86400).frame()}).to_string(),
-        &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), NOW as f64).unwrap();
-    assert_eq!(again.conversations(NOW as f64).into_iter().find(|c| c.group == w.direct).map(|c| c.epoch), Some(epoch));
+        &w.net.did(), "wss://mbx.example/dsip", Some(w.phone.m.save()), today() as f64).unwrap();
+    assert_eq!(again.conversations(today() as f64).into_iter().find(|c| c.group == w.direct).map(|c| c.epoch), Some(epoch));
     // and it still reads what was said in that epoch
     let seq = w.net.next(&w.direct);
     let item = w.net.item("application", &w.direct, &text, Some(seq));
@@ -387,7 +394,7 @@ fn a_group_info_of_another_group_is_not_joined_from_and_the_held_group_is_kept()
 #[test]
 fn the_held_group_is_kept_until_the_groups_hub_accepts_the_join() {
     let mut w = world();
-    let epoch = w.phone.m.conversations(NOW as f64).into_iter().find(|c| c.group == w.direct).unwrap().epoch;
+    let epoch = w.phone.m.conversations(today() as f64).into_iter().find(|c| c.group == w.direct).unwrap().epoch;
     // its mailbox hands the phone the conversation's GroupInfo, as it stood before Bob's commits
     let stood = w.net.last("group-info", &w.direct)["mls"].as_str().unwrap().to_string();
     let item = w.net.item("group-info", &w.direct, &stood, None);
@@ -397,12 +404,12 @@ fn the_held_group_is_kept_until_the_groups_hub_accepts_the_join() {
     let frame = out.iter().find_map(|e| e["send"].as_str()).unwrap_or_else(|| panic!("an external commit: {out:?}")).to_string();
     let deposit = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
     assert_eq!((deposit["class"].as_str(), deposit["group"].as_str(), deposit["to"].as_str()), (Some("handshake"), Some(w.direct.as_str()), Some(w.net.did().as_str())));
-    let epoch_of = |d: &Dev| d.m.conversations(NOW as f64).into_iter().find(|c| c.group == w.direct).map(|c| c.epoch);
+    let epoch_of = |d: &Dev| d.m.conversations(today() as f64).into_iter().find(|c| c.group == w.direct).map(|c| c.epoch);
     assert_eq!(epoch_of(&w.phone), Some(epoch), "the state it held is the state it has while the join is not complete");
 
     // an `accepted` that is not the hub's completes nothing
-    let elsewhere = wire::accepted(&key("carol-mailbox"), &w.phone.did, NOW, deposit["id"].as_str().unwrap(), json!({"seq": 99}));
-    let out = events(w.phone.m.inbound(&elsewhere.frame(), NOW as f64));
+    let elsewhere = wire::accepted(&key("carol-mailbox"), &w.phone.did, today(), deposit["id"].as_str().unwrap(), json!({"seq": 99}));
+    let out = events(w.phone.m.inbound(&elsewhere.frame(), today() as f64));
     assert!(ui(&out, "joined").is_empty() && out.iter().any(|e| e.get("drop").is_some()), "{out:?}");
     assert_eq!(epoch_of(&w.phone), Some(epoch));
     assert!(w.phone.m.state()["joining"].get(&w.direct).is_some(), "the join is still under way");
@@ -413,8 +420,8 @@ fn the_held_group_is_kept_until_the_groups_hub_accepts_the_join() {
     assert!(ui(&out, "message").iter().any(|m| m["text"] == "still here"), "{out:?}");
 
     // the hub refuses the commit for its epoch: the joined state is discarded, the held state stays, and a sync is asked
-    let stale = wire::error(&w.net.key, &w.phone.did, NOW, Some(deposit["id"].as_str().unwrap()), "mailbox.stale-epoch", None);
-    let out = events(w.phone.m.inbound(&stale.frame(), NOW as f64));
+    let stale = wire::error(&w.net.key, &w.phone.did, today(), Some(deposit["id"].as_str().unwrap()), "mailbox.stale-epoch", None);
+    let out = events(w.phone.m.inbound(&stale.frame(), today() as f64));
     assert!(out.iter().any(|e| e["sync"] == true) && ui(&out, "conflict").len() == 1, "{out:?}");
     assert_eq!(epoch_of(&w.phone), Some(epoch));
     assert!(w.phone.m.state()["joining"].as_object().unwrap().is_empty());
@@ -422,8 +429,8 @@ fn the_held_group_is_kept_until_the_groups_hub_accepts_the_join() {
     // from the GroupInfo of the group as it is now, the join is made again and the hub's `accepted` completes it
     let item = w.net.item("group-info", &w.direct, &w.bob.group_info(), None);
     w.net.deliver(&mut w.phone, item);
-    let caught_up = wire::items(&w.net.key, &w.phone.did, NOW, Some("01J0000000000000000000SYNC"), vec![], Value::Null).frame();
-    let out = events(w.phone.m.inbound(&caught_up, NOW as f64));
+    let caught_up = wire::items(&w.net.key, &w.phone.did, today(), Some("01J0000000000000000000SYNC"), vec![], Value::Null).frame();
+    let out = events(w.phone.m.inbound(&caught_up, today() as f64));
     assert_eq!(ui(&out, "repropose").len(), 1, "{out:?}");
     let told = w.net.run(&mut [&mut w.phone], 0, out);
     assert!(ui(&told[0], "joined").iter().any(|j| j["group"] == json!(w.direct) && j["external"] == true), "{:?}", told[0]);
@@ -434,12 +441,12 @@ fn the_held_group_is_kept_until_the_groups_hub_accepts_the_join() {
 #[test]
 fn an_accepted_from_elsewhere_does_not_complete_a_new_devices_join() {
     let mut w = world();
-    let out = events(w.laptop.m.external_join(&w.direct, NOW as f64).unwrap());
+    let out = events(w.laptop.m.external_join(&w.direct, today() as f64).unwrap());
     let frame = out.iter().find_map(|e| e["send"].as_str()).unwrap_or_else(|| panic!("an external commit: {out:?}")).to_string();
     let deposit = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
 
-    let elsewhere = wire::accepted(&key("carol-mailbox"), &w.laptop.did, NOW, deposit["id"].as_str().unwrap(), json!({"seq": 99}));
-    let out = events(w.laptop.m.inbound(&elsewhere.frame(), NOW as f64));
+    let elsewhere = wire::accepted(&key("carol-mailbox"), &w.laptop.did, today(), deposit["id"].as_str().unwrap(), json!({"seq": 99}));
+    let out = events(w.laptop.m.inbound(&elsewhere.frame(), today() as f64));
     assert!(ui(&out, "joined").is_empty() && !in_group(&w.laptop, &w.direct), "{out:?}");
 
     // the device restarts with the join under way, and the hub's answer completes it
@@ -447,13 +454,13 @@ fn an_accepted_from_elsewhere_does_not_complete_a_new_devices_join() {
     let id = json!({"identity": key("alice").did(), "display_name": "l", "device_seed_hex": key("alice-laptop").secret_hex(),
         "controller_seed_hex": key("alice").secret_hex(),
         "delegation": delegation(&key("alice"), &key("alice-laptop"), &key("alice"), 7 * 86400).frame()}).to_string();
-    w.laptop.m = Messenger::new(&id, &w.net.did(), "wss://mbx.example/dsip", Some(saved), NOW as f64).unwrap();
+    w.laptop.m = Messenger::new(&id, &w.net.did(), "wss://mbx.example/dsip", Some(saved), today() as f64).unwrap();
     // §12.9 (2.0, spec-gap 235): what it had before the restart it does not take again after it
-    let again = events(w.laptop.m.inbound(&elsewhere.frame(), NOW as f64));
+    let again = events(w.laptop.m.inbound(&elsewhere.frame(), today() as f64));
     assert_eq!(again[0]["rejected"]["code"], "duplicate-id", "{again:?}");
     let seq = w.net.next(&w.direct);
-    let hub = wire::accepted(&w.net.key, &w.laptop.did, NOW, deposit["id"].as_str().unwrap(), json!({"seq": seq}));
-    let out = events(w.laptop.m.inbound(&hub.frame(), NOW as f64));
+    let hub = wire::accepted(&w.net.key, &w.laptop.did, today(), deposit["id"].as_str().unwrap(), json!({"seq": seq}));
+    let out = events(w.laptop.m.inbound(&hub.frame(), today() as f64));
     assert!(ui(&out, "joined").iter().any(|j| j["group"] == json!(w.direct) && j["external"] == true), "{out:?}");
     assert!(in_group(&w.laptop, &w.direct));
     // joined, it reads the group: Bob follows the commit and says something in the new epoch
@@ -473,7 +480,7 @@ fn a_record_is_sent_when_a_group_is_made_and_when_its_roster_changes() {
     let mut w = world();
     let (bob2, carol) = (raw(&key("bob"), &key("bob-laptop"), 7 * 86400), raw(&key("carol"), &key("carol-phone"), 7 * 86400));
     let targets = std::collections::BTreeMap::from([(key("bob").did(), key_packages_of(&bob2))]);
-    let out = w.phone.m.create_group(&targets, None, NOW as f64).unwrap();
+    let out = w.phone.m.create_group(&targets, None, today() as f64).unwrap();
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
     let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
     let records: Vec<(u64, bool)> = ui(&told[1], "group_record").iter().filter(|r| r["group"] == json!(group))
@@ -483,12 +490,12 @@ fn a_record_is_sent_when_a_group_is_made_and_when_its_roster_changes() {
     assert_eq!(w.laptop.m.state()["group_records"][&group]["roster"], sorted(vec![key("alice").did(), key("bob").did()]));
 
     // a commit that changes the roster: a record; one that does not: none
-    let out = json!([w.phone.m.add_member(&group, &key("carol").did(), &key_packages_of(&carol), NOW as f64).unwrap()]);
+    let out = json!([w.phone.m.add_member(&group, &key("carol").did(), &key_packages_of(&carol), today() as f64).unwrap()]);
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
     assert_eq!(ui(&told[1], "group_record").len(), 1, "{:?}", told[1]);
     assert_eq!(w.laptop.m.state()["group_records"][&group]["roster"], sorted(vec![key("alice").did(), key("bob").did(), key("carol").did()]));
     assert_eq!(w.laptop.m.state()["group_records"][&group]["epoch"], 2);
-    let out = json!([w.phone.m.rekey(&group, NOW as f64).unwrap()]);
+    let out = json!([w.phone.m.rekey(&group, today() as f64).unwrap()]);
     let told = w.net.run(&mut [&mut w.phone, &mut w.laptop], 0, out);
     assert!(ui(&told[1], "group_record").is_empty(), "{:?}", told[1]);
 
@@ -504,15 +511,15 @@ fn a_leaf_that_does_not_authenticate_is_listed_and_flagged() {
     let mut net = net;
     // Bob's delegation lapses in a hundred seconds
     let bob = raw(&key("bob"), &key("bob-phone"), 100);
-    let out = phone.m.create_direct(&key("bob").did(), &key_packages_of(&bob), None, NOW as f64).unwrap();
+    let out = phone.m.create_direct(&key("bob").did(), &key_packages_of(&bob), None, today() as f64).unwrap();
     let told = net.run(&mut [&mut phone], 0, out);
     let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
 
-    let conv = phone.m.conversations(NOW as f64).into_iter().find(|c| c.group == group).unwrap();
+    let conv = phone.m.conversations(today() as f64).into_iter().find(|c| c.group == group).unwrap();
     assert_eq!(conv.leaves.len(), 2);
     assert!(conv.leaves.iter().all(|l| l.authenticated));
 
-    let conv = phone.m.conversations(NOW as f64 + 200.0).into_iter().find(|c| c.group == group).unwrap();
+    let conv = phone.m.conversations(today() as f64 + 200.0).into_iter().find(|c| c.group == group).unwrap();
     assert_eq!(conv.members, vec![key("alice").did()], "the identities whose leaves authenticate");
     assert_eq!(conv.leaves.len(), 2, "every leaf is listed");
     let lapsed = conv.leaves.iter().find(|l| l.device == key("bob-phone").did()).expect("Bob's leaf is not left out");

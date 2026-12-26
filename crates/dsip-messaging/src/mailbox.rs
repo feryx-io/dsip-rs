@@ -134,10 +134,62 @@ struct Item {
     counted: Option<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+/// The KeyPackages held for a device, each as the time it ends at, `None` for one that has no end.
+///
+/// Spec: M§5.5 "How long a KeyPackage is kept" (2.0, spec-gap 260).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "SavedKeyPackages")]
 struct KeyPackages {
-    one_time: i64,
-    last_resort: bool,
+    /// The one-time ones, in the order they came.
+    one_time: Vec<Option<i64>>,
+    /// The last-resort one, or none.
+    last_resort: Vec<Option<i64>>,
+}
+
+impl KeyPackages {
+    /// Drop those that have ended at `now` (§12.9: the end is the first instant they have).
+    fn end(&mut self, now: i64) {
+        for ends in [&mut self.one_time, &mut self.last_resort] {
+            ends.retain(|until| until.is_none_or(|t| t > now));
+        }
+    }
+
+    /// Whether any has ended at `now`.
+    fn ended(&self, now: i64) -> bool {
+        self.one_time.iter().chain(&self.last_resort).flatten().any(|t| *t <= now)
+    }
+}
+
+/// [`KeyPackages`] as a state holds them: a state from before their ends were kept has how many there are, and whether
+/// there is a last-resort one.
+#[derive(Deserialize)]
+struct SavedKeyPackages {
+    one_time: Ends,
+    last_resort: Ends,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Ends {
+    Has(bool),
+    Count(i64),
+    Each(Vec<Option<i64>>),
+}
+
+impl From<Ends> for Vec<Option<i64>> {
+    fn from(e: Ends) -> Self {
+        match e {
+            Ends::Has(has) => vec![None; usize::from(has)],
+            Ends::Count(n) => vec![None; n.max(0) as usize],
+            Ends::Each(ends) => ends,
+        }
+    }
+}
+
+impl From<SavedKeyPackages> for KeyPackages {
+    fn from(s: SavedKeyPackages) -> KeyPackages {
+        KeyPackages { one_time: s.one_time.into(), last_resort: s.last_resort.into() }
+    }
 }
 
 /// Mailbox state for one served owner.
@@ -278,11 +330,9 @@ impl Mailbox {
             .map(|m| {
                 m.iter()
                     .map(|(d, k)| {
-                        let k = KeyPackages {
-                            one_time: k["one_time"].as_i64().unwrap_or(0),
-                            last_resort: k["last_resort"].as_bool().unwrap_or(false),
-                        };
-                        (d.clone(), k)
+                        let one_time = Ends::Count(k["one_time"].as_i64().unwrap_or(0));
+                        let last_resort = Ends::Has(k["last_resort"].as_bool().unwrap_or(false));
+                        (d.clone(), SavedKeyPackages { one_time, last_resort }.into())
                     })
                     .collect()
             })
@@ -765,6 +815,9 @@ impl Mailbox {
             self.groups.remove(&g);
             self.drop_items(|it| !(it.group == g && it.class != "archive"));
         }
+        for k in self.kp.values_mut().filter(|k| k.ended(now)) {
+            k.end(now); // M§5.5 (2.0, spec-gap 260)
+        }
         out
     }
 
@@ -974,7 +1027,17 @@ impl Mailbox {
 
     /// How many one-time KeyPackages of `device` may be served (M§5.5).
     pub fn one_time_key_packages(&self, device: &str) -> usize {
-        self.kp.get(device).map_or(0, |k| k.one_time.max(0) as usize)
+        self.kp.get(device).map_or(0, |k| k.one_time.len())
+    }
+
+    /// The KeyPackages the host holds, by device: when each one-time one ends, in the order they came, and the last-resort
+    /// one, if there is one. In place of what a saved state said of them, which may be from before their ends were kept.
+    ///
+    /// Spec: M§5.5 "How long a KeyPackage is kept" (2.0, spec-gap 260).
+    pub fn key_packages_held(&mut self, held: impl IntoIterator<Item = (String, Vec<Option<i64>>, Option<Option<i64>>)>) {
+        self.kp = held.into_iter()
+            .map(|(device, one_time, last)| (device, KeyPackages { one_time, last_resort: last.into_iter().collect() }))
+            .collect();
     }
 
     /// How many senders the first-contact window follows now.
@@ -1094,10 +1157,18 @@ impl Mailbox {
         if !self.devices.contains(&dev) {
             return Self::error(&e["device"], &e["id"], "policy.blocked");
         }
-        let k = self.kp.entry(dev).or_insert(KeyPackages { one_time: 0, last_resort: false });
-        k.one_time = (k.one_time + e["count"].as_i64().unwrap_or(0)).min(KEY_PACKAGES_PER_DEVICE);
+        let until = e["until"].as_i64();
+        if until.is_some_and(|t| t <= self.now) {
+            return Self::error(&e["device"], &e["id"], "policy.blocked"); // M§5.5 (2.0, spec-gap 260)
+        }
+        let k = self.kp.entry(dev).or_default();
+        k.end(self.now);
+        let count = e["count"].as_i64().unwrap_or(0).clamp(0, KEY_PACKAGES_PER_DEVICE);
+        k.one_time.extend(std::iter::repeat_n(until, count as usize));
+        let over = k.one_time.len().saturating_sub(KEY_PACKAGES_PER_DEVICE as usize);
+        k.one_time.drain(..over); // the oldest give way to the new ones (M§5.5)
         if e["last_resort"].as_bool().unwrap_or(false) {
-            k.last_resort = true;
+            k.last_resort = vec![until];
         }
         vec![json!({"accepted": {"to": e["device"], "in_reply_to": e["id"]}})]
     }
@@ -1114,16 +1185,14 @@ impl Mailbox {
         }
         let mut served = serde_json::Map::new();
         for d in &self.devices {
-            // M§5.5: one per device, single use, then the last resort
-            match self.kp.get_mut(d) {
-                Some(k) if k.one_time > 0 => {
-                    k.one_time -= 1;
-                    served.insert(d.clone(), json!("one-time"));
-                }
-                Some(k) if k.last_resort => {
-                    served.insert(d.clone(), json!("last-resort"));
-                }
-                _ => {}
+            // M§5.5: one per device that has not ended, single use, then the last resort
+            let Some(k) = self.kp.get_mut(d) else { continue };
+            k.end(self.now);
+            if !k.one_time.is_empty() {
+                k.one_time.remove(0);
+                served.insert(d.clone(), json!("one-time"));
+            } else if !k.last_resort.is_empty() {
+                served.insert(d.clone(), json!("last-resort"));
             }
         }
         if served.is_empty() {
@@ -1138,7 +1207,7 @@ impl Mailbox {
         let kps: serde_json::Map<String, Value> = self
             .kp
             .iter()
-            .map(|(d, k)| (d.clone(), json!({"one_time": k.one_time, "last_resort": k.last_resort})))
+            .map(|(d, k)| (d.clone(), json!({"one_time": k.one_time.len(), "last_resort": !k.last_resort.is_empty()})))
             .collect();
         let mut snap = json!({"items": self.items.iter().map(|it| it.cursor.as_str()).collect::<Vec<_>>(), "groups": groups, "key_packages": kps});
         if self.quota.is_some() {

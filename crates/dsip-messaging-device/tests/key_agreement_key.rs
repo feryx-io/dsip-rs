@@ -13,7 +13,14 @@ use dsip_messaging::wire;
 use dsip_messaging_device::messenger::Messenger;
 use dsip_schema::own_key_agreement::{issue, replace, KeyAgreement};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 const CAPS: &[&str] = &["dsip.signaling", "dsip.messaging"];
 
 fn key(name: &str) -> KeyPair {
@@ -21,7 +28,7 @@ fn key(name: &str) -> KeyPair {
 }
 
 fn delegation(subject: &KeyPair, device: &KeyPair) -> Envelope {
-    sign(&delegation_payload(&subject.did(), &device.did(), NOW - 3600, NOW + 7 * 86400, CAPS, Some(&device.mls_public())), subject, &subject.kid())
+    sign(&delegation_payload(&subject.did(), &device.did(), today() - 3600, today() + 7 * 86400, CAPS, Some(&device.mls_public())), subject, &subject.kid())
 }
 
 fn events(out: impl serde::Serialize) -> Vec<Value> {
@@ -35,7 +42,7 @@ fn ui<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
 /// The key of `[n; 32]`, made by Alice in place of `held` when `revoked` was revoked.
 fn made(held: &KeyAgreement, n: u8, revoked: &str) -> KeyAgreement {
     let a = key("alice");
-    replace(Some(held), &a.did(), &a, &a.kid(), [n; 32], &[(revoked.to_string(), NOW)], NOW).unwrap()
+    replace(Some(held), &a.did(), &a, &a.kid(), [n; 32], &[(revoked.to_string(), today())], today()).unwrap()
 }
 
 /// One of Alice's devices.
@@ -66,7 +73,7 @@ impl Net {
         let device = key(name);
         let id = json!({"identity": identity.did(), "display_name": name, "device_seed_hex": device.secret_hex(),
                         "controller_seed_hex": identity.secret_hex(), "delegation": delegation(identity, &device).frame(), "key_agreement": ka});
-        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, NOW as f64).unwrap(), did: device.did() }
+        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, today() as f64).unwrap(), did: device.did() }
     }
 
     /// The next seq of `group`.
@@ -79,7 +86,7 @@ impl Net {
     /// An item for delivery, under the next cursor.
     fn item(&mut self, class: &str, group: &str, mls: &str, seq: Option<i64>) -> Value {
         self.cursor += 1;
-        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": NOW, "class": class, "group": group, "mls": mls});
+        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": today(), "class": class, "group": group, "mls": mls});
         if let Some(seq) = seq {
             item["seq"] = json!(seq);
         }
@@ -88,8 +95,8 @@ impl Net {
 
     /// Hand `item` to `d`: what the device returned.
     fn deliver(&mut self, d: &mut Dev, item: Value) -> Vec<Value> {
-        let frame = wire::items(&self.key, &d.did, NOW, None, vec![item], Value::Null).frame();
-        events(d.m.inbound(&frame, NOW as f64))
+        let frame = wire::items(&self.key, &d.did, today(), None, vec![item], Value::Null).frame();
+        events(d.m.inbound(&frame, today() as f64))
     }
 
     /// Send what device `from` returned, answer it, hand it on, and go on until nothing more is sent: what each
@@ -120,8 +127,8 @@ impl Net {
                     items.push(self.item("welcome", &group, w, Some(seq)));
                 }
             }
-            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), NOW, p["id"].as_str().unwrap(), extra);
-            queue.extend(events(devs[i].m.inbound(&reply.frame(), NOW as f64)).into_iter().map(|e| (i, e)));
+            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), today(), p["id"].as_str().unwrap(), extra);
+            queue.extend(events(devs[i].m.inbound(&reply.frame(), today() as f64)).into_iter().map(|e| (i, e)));
             for item in items {
                 for (j, d) in devs.iter_mut().enumerate().filter(|(j, _)| *j != i) {
                     let out = self.deliver(d, item.clone());
@@ -154,20 +161,20 @@ impl World {
 
 fn world() -> World {
     let alice = key("alice");
-    let first = issue(None, &alice.did(), &alice, &alice.kid(), [7; 32], NOW - 1000).unwrap();
+    let first = issue(None, &alice.did(), &alice, &alice.kid(), [7; 32], today() - 1000).unwrap();
     let net = Net::new();
     let devs = ["alice-phone", "alice-laptop", "alice-tablet"].map(|n| net.device(&alice, n, &first));
     let mut w = World { net, devs, personal: String::new(), first };
-    let out = w.devs[0].m.create_personal(NOW as f64).unwrap();
+    let out = w.devs[0].m.create_personal(today() as f64).unwrap();
     w.run(0, out);
     w.personal = w.devs[0].m.personal().unwrap();
     for i in 1..3 {
-        let frame = w.devs[i].m.key_packages_frame(1, NOW as f64).unwrap();
+        let frame = w.devs[i].m.key_packages_frame(1, today() as f64).unwrap();
         let uploaded = wire::payload_of(&Envelope::from_frame(&frame).unwrap()).unwrap();
         w.run(i, json!([frame]));
         let answer = json!({"type": "key-packages", "key_packages": uploaded["key_packages"]});
         let (did, personal) = (w.devs[i].did.clone(), w.personal.clone());
-        let add = w.devs[0].m.add_device(&personal, &did, &answer, NOW as f64).unwrap();
+        let add = w.devs[0].m.add_device(&personal, &did, &answer, today() as f64).unwrap();
         w.run(0, json!([add]));
         assert_eq!(w.devs[i].m.personal(), Some(personal));
     }
@@ -181,13 +188,13 @@ fn the_new_key_reaches_the_devices_that_stay_and_not_the_one_removed() {
     let second = made(&w.first, 8, &lost);
 
     // while the revoked device has a leaf there, nothing is sent
-    let out = events(w.devs[0].m.set_key_agreement(second, NOW as f64));
+    let out = events(w.devs[0].m.set_key_agreement(second, today() as f64));
     assert!(out.is_empty(), "{out:?}");
-    assert!(events(w.devs[0].m.tick(NOW as f64)).iter().all(|e| e["ui"] != "key_agreement_key_sent"));
+    assert!(events(w.devs[0].m.tick(today() as f64)).iter().all(|e| e["ui"] != "key_agreement_key_sent"));
     assert_eq!(w.secret(1), [7; 32]);
 
     // its leaf goes; then the key follows, in the epoch it is not in
-    let out = w.devs[0].m.remove_device(&lost, NOW as f64).unwrap();
+    let out = w.devs[0].m.remove_device(&lost, today() as f64).unwrap();
     let told = w.run(0, out);
     let at = |k: &str| told[0].iter().position(|e| e["ui"] == k).unwrap_or_else(|| panic!("no {k}: {:?}", told[0]));
     assert!(at("committed") < at("key_agreement_key_sent"));
@@ -203,7 +210,7 @@ fn the_new_key_reaches_the_devices_that_stay_and_not_the_one_removed() {
     assert_eq!(w.secret(2), [7; 32], "the removed device has the key it had");
 
     // sent once
-    assert!(events(w.devs[0].m.tick(NOW as f64 + 60.0)).iter().all(|e| e["ui"] != "key_agreement_key_sent"));
+    assert!(events(w.devs[0].m.tick(today() as f64 + 60.0)).iter().all(|e| e["ui"] != "key_agreement_key_sent"));
 }
 
 #[test]
@@ -217,9 +224,9 @@ fn a_restart_between_the_revocation_and_the_removal_loses_nothing() {
         let device = key("alice-phone");
         let id = json!({"identity": key("alice").did(), "display_name": "Alice", "device_seed_hex": device.secret_hex(),
                         "delegation": delegation(&key("alice"), &device).frame(), "key_agreement": second});
-        Dev { m: Messenger::new(&id.to_string(), &w.net.did(), "wss://mbx.example/dsip", Some(saved), NOW as f64).unwrap(), did: device.did() }
+        Dev { m: Messenger::new(&id.to_string(), &w.net.did(), "wss://mbx.example/dsip", Some(saved), today() as f64).unwrap(), did: device.did() }
     };
-    let out = w.devs[0].m.remove_device(&lost, NOW as f64).unwrap();
+    let out = w.devs[0].m.remove_device(&lost, today() as f64).unwrap();
     let told = w.run(0, out);
     assert_eq!(ui(&told[1], "key_agreement_key").len(), 1, "{:?}", told[1]);
 
@@ -230,7 +237,7 @@ fn a_restart_between_the_revocation_and_the_removal_loses_nothing() {
     let device = key("alice-laptop");
     let id = json!({"identity": key("alice").did(), "display_name": "Alice", "device_seed_hex": device.secret_hex(),
                     "delegation": delegation(&key("alice"), &device).frame(), "key_agreement": w.first});
-    let m = Messenger::new(&id.to_string(), &w.net.did(), "wss://mbx.example/dsip", Some(saved), NOW as f64).unwrap();
+    let m = Messenger::new(&id.to_string(), &w.net.did(), "wss://mbx.example/dsip", Some(saved), today() as f64).unwrap();
     assert_eq!(m.key_agreement().unwrap().secrets().collect::<Vec<_>>(), vec![[8; 32], [7; 32]]);
 }
 
@@ -238,13 +245,13 @@ fn a_restart_between_the_revocation_and_the_removal_loses_nothing() {
 fn two_devices_that_made_a_key_at_once_are_told_to_replace_it_once_more() {
     let mut w = world();
     let lost = w.devs[2].did.clone();
-    let out = w.devs[0].m.remove_device(&lost, NOW as f64).unwrap();
+    let out = w.devs[0].m.remove_device(&lost, today() as f64).unwrap();
     w.run(0, out);
     // each revoked another device at the same moment
     let (x, y) = (key("x").did(), key("y").did());
     let (a, b) = (made(&w.first, 8, &x), made(&w.first, 9, &y));
-    let out_b = events(w.devs[1].m.set_key_agreement(b, NOW as f64));
-    let out_a = events(w.devs[0].m.set_key_agreement(a, NOW as f64));
+    let out_b = events(w.devs[1].m.set_key_agreement(b, today() as f64));
+    let out_a = events(w.devs[0].m.set_key_agreement(a, today() as f64));
     let mut told = w.run(0, out_a);
     for (i, t) in w.run(1, out_b).into_iter().enumerate() {
         told[i].extend(t);
@@ -255,8 +262,8 @@ fn two_devices_that_made_a_key_at_once_are_told_to_replace_it_once_more() {
     }
     // the phone's host, which holds the identity key, replaces it once more
     let (held, a) = (w.devs[0].m.key_agreement().unwrap().clone(), key("alice"));
-    let last = replace(Some(&held), &a.did(), &a, &a.kid(), [10; 32], &[], NOW + 1).unwrap();
-    let out = events(w.devs[0].m.set_key_agreement(last, NOW as f64 + 1.0));
+    let last = replace(Some(&held), &a.did(), &a, &a.kid(), [10; 32], &[], today() + 1).unwrap();
+    let out = events(w.devs[0].m.set_key_agreement(last, today() as f64 + 1.0));
     let told = w.run(0, out);
     assert_eq!(ui(&told[1], "key_agreement_key")[0]["due"], false);
     assert_eq!(w.secret(1), [10; 32]);
@@ -271,11 +278,11 @@ fn a_host_s_copy_of_the_state_is_joined_with_the_device_s() {
     let (x, y) = (key("x").did(), key("y").did());
     let one = made(&w.first, 8, &x);
     let mut host = one.clone();
-    host.withheld = [(x.clone(), NOW - 50), (y.clone(), NOW)].into();
-    events(w.devs[0].m.set_key_agreement(one, NOW as f64));
-    events(w.devs[0].m.set_key_agreement(host, NOW as f64));
+    host.withheld = [(x.clone(), today() - 50), (y.clone(), today())].into();
+    events(w.devs[0].m.set_key_agreement(one, today() as f64));
+    events(w.devs[0].m.set_key_agreement(host, today() as f64));
     let held = w.devs[0].m.key_agreement().unwrap();
-    assert_eq!(held.withheld, [(x, NOW), (y, NOW)].into());
+    assert_eq!(held.withheld, [(x, today()), (y, today())].into());
     assert!(held.due.is_empty());
 }
 
@@ -288,17 +295,17 @@ fn the_expired_delegation_of_someone_dealt_with_is_kept_and_a_stranger_s_is_not(
         let id = json!({"identity": alice.did(), "display_name": "Alice", "device_seed_hex": device.secret_hex(), "delegation": delegation(&alice, &device).frame()});
         Messenger::new(&id.to_string(), &net.did(), "wss://mbx.example/dsip", saved, now as f64).unwrap()
     };
-    let mut m = open(None, NOW);
+    let mut m = open(None, today());
     for who in [&bob, &carol] {
         assert!(m.hold_key_record(&who.record_b64()));
-        let ka = issue(None, &who.did(), who, &who.kid(), [5; 32], NOW).unwrap();
-        assert!(m.hold_key_agreement(&serde_json::to_value(&ka.delegation).unwrap(), NOW));
+        let ka = issue(None, &who.did(), who, &who.kid(), [5; 32], today()).unwrap();
+        assert!(m.hold_key_agreement(&serde_json::to_value(&ka.delegation).unwrap(), today()));
     }
     // the user has dealt with Bob on the calling side: nothing else is known of him here (M§5.7, spec-gap 240)
     m.dealt_with(&[bob.did()]);
-    let year = NOW + 366 * 86_400;
+    let year = today() + 366 * 86_400;
     let held = |m: &Messenger| m.state()["key_agreements"].as_array().unwrap().iter().filter_map(dsip_schema::key_agreement::subject_of).collect::<Vec<_>>();
-    let m = open(Some(m.save()), NOW + 60);
+    let m = open(Some(m.save()), today() + 60);
     assert_eq!(held(&m).len(), 2, "both, until they expire");
     let m = open(Some(m.save()), year);
     assert_eq!(held(&m), [bob.did()], "core §7.3: kept for as long as anything else is");

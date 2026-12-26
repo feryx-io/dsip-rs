@@ -184,9 +184,15 @@ impl<P: OpenMlsProvider> Device<P> {
         Ok(LeafNodeParameters::builder().with_capabilities(capabilities()).with_extensions(self.leaf_extensions()?).build())
     }
 
-    /// A fresh KeyPackage for upload to the mailbox (M§5.5), TLS-serialized.
+    /// A fresh KeyPackage for upload to the mailbox (M§5.5), TLS-serialized. It lasts as long as the MLS library has one
+    /// last, and no longer than the delegation in it.
+    ///
+    /// Spec: M§6.7 — the lifetime extension is set no later than the delegation's `expires_at`.
     pub fn key_package(&self) -> Result<Vec<u8>, MlsError> {
+        let most = Lifetime::default();
+        let ends = self.delegation.split('.').nth(1).and_then(payload_end).map_or(most.not_after(), |t| most.not_after().min(t.max(0) as u64));
         let bundle = KeyPackage::builder()
+            .key_package_lifetime(Lifetime::init(most.not_before(), ends))
             .leaf_node_capabilities(capabilities())
             .leaf_node_extensions(self.leaf_extensions()?)
             .build(CIPHERSUITE, &self.provider, &self.signer(), self.credential_with_key())
@@ -402,6 +408,43 @@ pub fn authenticate_key_package<P: OpenMlsProvider>(bytes: &[u8], provider: &P, 
     let kp = kp_in.validate(provider.crypto(), ProtocolVersion::Mls10).map_err(err("key package"))?;
     let who = authenticate_leaf_node(kp.leaf_node(), ctx).map_err(|c| MlsError(format!("leaf authentication: {c}")))?;
     Ok((kp, who))
+}
+
+/// Verify a KeyPackage that `device` of `identity` uploads: it is valid, and its leaf authenticates and names them. Returns
+/// when it ends: with its MLS lifetime or the delegation in its leaf, whichever is first.
+///
+/// Spec: M§5.5 (the mailbox verifies each KeyPackage; "How long a KeyPackage is kept", 2.0, spec-gap 260), M§6.2.
+pub fn verify_uploaded_key_package(bytes: &[u8], device: &str, identity: &str, ctx: &Context) -> Result<i64, MlsError> {
+    let (kp, who) = authenticate_key_package(bytes, &OpenMlsRustCrypto::default(), ctx)?;
+    if who.device != device || who.identity != identity {
+        return Err(MlsError(format!("key package: of {} for {}", who.device, who.identity)));
+    }
+    Ok(key_package_ends(&kp))
+}
+
+/// When a KeyPackage that was taken before its end was kept ends ([`verify_uploaded_key_package`]): `None` for bytes that
+/// are not a KeyPackage, 0 for one whose lifetime is over. The delegation in it is not verified again.
+///
+/// Spec: M§5.5 "How long a KeyPackage is kept" (2.0, spec-gap 260). Impl: what cannot be read has no end known and stays
+/// until newer ones displace it; whoever fetches it verifies it (M§5.5) and does not use it.
+pub fn stored_key_package_end(bytes: &[u8]) -> Option<i64> {
+    let kp = KeyPackageIn::tls_deserialize(&mut &bytes[..]).ok()?;
+    match kp.validate(OpenMlsRustCrypto::default().crypto(), ProtocolVersion::Mls10) {
+        Ok(kp) => Some(key_package_ends(&kp)),
+        Err(KeyPackageVerifyError::LifetimeError(_)) => Some(0),
+        Err(_) => None,
+    }
+}
+
+fn key_package_ends(kp: &KeyPackage) -> i64 {
+    let lifetime = i64::try_from(kp.life_time().not_after()).unwrap_or(i64::MAX);
+    let delegation = leaf_delegation(kp.leaf_node()).and_then(|d| payload_end(&d.payload));
+    delegation.map_or(lifetime, |t| t.min(lifetime))
+}
+
+/// The `expires_at` of a delegation's payload, base64url as it came, unverified.
+fn payload_end(payload: &str) -> Option<i64> {
+    serde_json::from_slice::<Value>(&dsip_core::b64::decode(payload)?).ok()?["expires_at"].as_i64()
 }
 
 /// Authenticate every member of a group; the first failure is returned with its leaf index.

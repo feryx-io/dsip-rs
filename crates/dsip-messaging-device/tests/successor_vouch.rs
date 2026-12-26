@@ -18,16 +18,23 @@ use dsip_core::keys::KeyPair;
 use dsip_messaging::wire;
 use dsip_messaging_device::messenger::{Messenger, SUCCESSOR_WAIT_S};
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 const CAPS: &[&str] = &["dsip.signaling", "dsip.messaging"];
 
 fn key(name: &str) -> KeyPair {
     KeyPair::from_fixture_name(name)
 }
 
-/// A delegation of `device` by `subject`, signed by `signer`, live until `NOW + lives`.
+/// A delegation of `device` by `subject`, signed by `signer`, live until `today() + lives`.
 fn delegation(subject: &KeyPair, device: &KeyPair, signer: &KeyPair, lives: i64) -> Envelope {
-    sign(&delegation_payload(&subject.did(), &device.did(), NOW - 3600, NOW + lives, CAPS, Some(&device.mls_public())), signer, &signer.kid())
+    sign(&delegation_payload(&subject.did(), &device.did(), today() - 3600, today() + lives, CAPS, Some(&device.mls_public())), signer, &signer.kid())
 }
 
 fn events(out: impl serde::Serialize) -> Vec<Value> {
@@ -70,7 +77,7 @@ impl Net {
         let device = key(name);
         let id = json!({"identity": identity.did(), "display_name": name, "device_seed_hex": device.secret_hex(),
                         "controller_seed_hex": identity.secret_hex(), "delegation": delegation(identity, &device, identity, 7 * 86400).frame()});
-        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, NOW as f64).unwrap(), did: device.did(), id: id.to_string() }
+        Dev { m: Messenger::new(&id.to_string(), &self.did(), "wss://mbx.example/dsip", None, today() as f64).unwrap(), did: device.did(), id: id.to_string() }
     }
 
     /// The next seq of `group`.
@@ -83,7 +90,7 @@ impl Net {
     /// An item for delivery, under the next cursor.
     fn item(&mut self, class: &str, group: &str, mls: &str, seq: Option<i64>) -> Value {
         self.cursor += 1;
-        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": NOW, "class": class, "group": group, "mls": mls});
+        let mut item = json!({"cursor": format!("c{:08}", self.cursor), "stored_at": today(), "class": class, "group": group, "mls": mls});
         if let Some(seq) = seq {
             item["seq"] = json!(seq);
         }
@@ -92,8 +99,8 @@ impl Net {
 
     /// Hand `item` to `d`: what the device returned.
     fn deliver(&mut self, d: &mut Dev, item: Value) -> Vec<Value> {
-        let frame = wire::items(&self.key, &d.did, NOW, None, vec![item], Value::Null).frame();
-        events(d.m.inbound(&frame, NOW as f64))
+        let frame = wire::items(&self.key, &d.did, today(), None, vec![item], Value::Null).frame();
+        events(d.m.inbound(&frame, today() as f64))
     }
 
     /// Send what device `from` returned, answer it, hand it on, and go on until nothing more is sent: what each
@@ -125,8 +132,8 @@ impl Net {
                     items.push(self.item("welcome", &group, w, Some(seq)));
                 }
             }
-            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), NOW, p["id"].as_str().unwrap(), extra);
-            queue.extend(events(devs[i].m.inbound(&reply.frame(), NOW as f64)).into_iter().map(|e| (i, e)));
+            let reply = wire::accepted(&self.key, p["from"].as_str().unwrap(), today(), p["id"].as_str().unwrap(), extra);
+            queue.extend(events(devs[i].m.inbound(&reply.frame(), today() as f64)).into_iter().map(|e| (i, e)));
             for item in items {
                 for (j, d) in devs.iter_mut().enumerate().filter(|(j, _)| *j != i) {
                     let out = self.deliver(d, item.clone());
@@ -144,7 +151,7 @@ fn payload(compact: &str) -> Value {
 
 /// The `key-packages` answer a mailbox would give for `d`, from what it uploads.
 fn key_packages(d: &mut Dev) -> Value {
-    let upload = wire::payload_of(&Envelope::from_frame(&d.m.key_packages_frame(1, NOW as f64).unwrap()).unwrap()).unwrap();
+    let upload = wire::payload_of(&Envelope::from_frame(&d.m.key_packages_frame(1, today() as f64).unwrap()).unwrap()).unwrap();
     json!({"type": "key-packages", "key_packages": upload["key_packages"]})
 }
 
@@ -160,19 +167,19 @@ fn a_members_device_grants_the_creator_of_a_successor_of_its_own_accord() {
     }
     // Alice's group with Bob and Carol; Mallory is in nothing
     let targets = [(bob.did(), key_packages(&mut b)), (carol.did(), key_packages(&mut c))].into();
-    let out = a.m.create_group(&targets, None, NOW as f64).unwrap();
+    let out = a.m.create_group(&targets, None, today() as f64).unwrap();
     net.run(&mut [&mut a, &mut b, &mut c], 0, out);
     let gid = net.log.iter().find(|p| p["class"] == "handshake").expect("the commit")["group"].as_str().unwrap().to_string();
     assert!(b.m.state()["convs"].get(&gid).is_some() && c.m.state()["convs"].get(&gid).is_some(), "both joined");
 
     // Bob re-forms it: he holds a grant from neither member, so each is to be sent an introduction
-    let mut ask = b.m.successor_grants(&gid, NOW as f64);
+    let mut ask = b.m.successor_grants(&gid, today() as f64);
     ask.ask.sort();
     let mut both = vec![alice.did(), carol.did()];
     both.sort();
     assert_eq!((ask.ask, ask.waiting), (both, vec![]));
-    let intro = b.m.introduce_successor(&alice.did(), &gid, "re-forming", NOW as f64).unwrap();
-    let asked = b.m.successor_grants(&gid, NOW as f64);
+    let intro = b.m.introduce_successor(&alice.did(), &gid, "re-forming", today() as f64).unwrap();
+    let asked = b.m.successor_grants(&gid, today() as f64);
     assert_eq!((asked.ask, asked.waiting), (vec![carol.did()], vec![alice.did()]));
     // the dead group is named in the sealed plaintext only (M§14.1)
     let p = payload(&intro.envelope);
@@ -183,7 +190,7 @@ fn a_members_device_grants_the_creator_of_a_successor_of_its_own_accord() {
     let mut cursor = 900;
     let mut introduction = |envelope: &str| {
         cursor += 1;
-        json!({"cursor": format!("c{cursor:08}"), "stored_at": NOW, "class": "introduction", "envelope": envelope})
+        json!({"cursor": format!("c{cursor:08}"), "stored_at": today(), "class": "introduction", "envelope": envelope})
     };
     let told = net.deliver(&mut a, introduction(&intro.envelope));
     let vouched = ui(&told, "successor_vouched");
@@ -197,44 +204,44 @@ fn a_members_device_grants_the_creator_of_a_successor_of_its_own_accord() {
     assert_eq!(a.m.state()["vouched"][&gid], json!([bob.did()]), "kept with the device's state");
 
     // once per identity and predecessor: Bob's next one naming the group is a request like any other
-    let again = b.m.introduce_successor(&alice.did(), &gid, "once more", NOW as f64 + 1.0).unwrap();
+    let again = b.m.introduce_successor(&alice.did(), &gid, "once more", today() as f64 + 1.0).unwrap();
     let told = net.deliver(&mut a, introduction(&again.envelope));
     assert!(ui(&told, "successor_vouched").is_empty(), "{told:?}");
     assert_eq!((ui(&told, "request").len(), told[0]["purpose"].as_str()), (1, Some("once more")), "{told:?}");
     // a grant the host could not deposit is not counted
     a.m.vouch_failed(&gid, &bob.did());
-    let third = b.m.introduce_successor(&alice.did(), &gid, "a third", NOW as f64 + 2.0).unwrap();
+    let third = b.m.introduce_successor(&alice.did(), &gid, "a third", today() as f64 + 2.0).unwrap();
     assert_eq!(ui(&net.deliver(&mut a, introduction(&third.envelope)), "successor_vouched").len(), 1);
 
     // an identity that is not in the roster held, a group the device does not hold, and a blocked member: requests
-    let outsider = m.m.introduce_successor(&alice.did(), &gid, "let me in", NOW as f64).unwrap();
-    let unknown = c.m.introduce_successor(&alice.did(), &dsip_core::b64::encode(b"01JZZZZZZZZZZZZZZZZZZZZZZZ"), "another group", NOW as f64).unwrap();
+    let outsider = m.m.introduce_successor(&alice.did(), &gid, "let me in", today() as f64).unwrap();
+    let unknown = c.m.introduce_successor(&alice.did(), &dsip_core::b64::encode(b"01JZZZZZZZZZZZZZZZZZZZZZZZ"), "another group", today() as f64).unwrap();
     for (envelope, from) in [(&outsider.envelope, &mallory), (&unknown.envelope, &carol)] {
         let told = net.deliver(&mut a, introduction(envelope));
         assert!(ui(&told, "successor_vouched").is_empty(), "{told:?}");
         assert_eq!((ui(&told, "request").len(), &told[0]["from"]), (1, &json!(from.did())), "{told:?}");
     }
     a.m.set_blocked(&[carol.did()]);
-    let blocked = c.m.introduce_successor(&alice.did(), &gid, "re-forming", NOW as f64).unwrap();
+    let blocked = c.m.introduce_successor(&alice.did(), &gid, "re-forming", today() as f64).unwrap();
     let told = net.deliver(&mut a, introduction(&blocked.envelope));
     assert!(ui(&told, "successor_vouched").is_empty() && ui(&told, "request").len() == 1, "{told:?}");
     a.m.set_blocked(&[]);
-    let unblocked = c.m.introduce_successor(&alice.did(), &gid, "re-forming", NOW as f64 + 1.0).unwrap();
+    let unblocked = c.m.introduce_successor(&alice.did(), &gid, "re-forming", today() as f64 + 1.0).unwrap();
     assert_eq!(ui(&net.deliver(&mut a, introduction(&unblocked.envelope)), "successor_vouched").len(), 1);
 
     // the grant reaches Bob: Alice is no longer waited for, and his fetch of her KeyPackages presents it
     assert_eq!(b.m.successors_waiting_on(&alice.did()), vec![gid.clone()]);
-    let told = net.deliver(&mut b, json!({"cursor": "c00000990", "stored_at": NOW, "class": "grant", "envelope": vouched[0]["envelope"]}));
+    let told = net.deliver(&mut b, json!({"cursor": "c00000990", "stored_at": today(), "class": "grant", "envelope": vouched[0]["envelope"]}));
     assert_eq!(ui(&told, "granted").len(), 1, "{told:?}");
-    let left = b.m.successor_grants(&gid, NOW as f64);
+    let left = b.m.successor_grants(&gid, today() as f64);
     assert_eq!((left.ask, left.waiting), (vec![carol.did()], vec![]));
-    let fetch = wire::payload_of(&Envelope::from_frame(&b.m.fetch_frame("did:key:alices-mailbox", &alice.did(), NOW as f64, Some(gid.clone()))).unwrap()).unwrap();
+    let fetch = wire::payload_of(&Envelope::from_frame(&b.m.fetch_frame("did:key:alices-mailbox", &alice.did(), today() as f64, Some(gid.clone()))).unwrap()).unwrap();
     assert_eq!((&fetch["grant"], &fetch["successor_of"]), (&vouched[0]["envelope"], &json!(gid)));
 }
 
 /// An introduction as a mailbox hands it to its owner's device.
 fn introduction(cursor: u64, envelope: &str) -> Value {
-    json!({"cursor": format!("c{cursor:08}"), "stored_at": NOW, "class": "introduction", "envelope": envelope})
+    json!({"cursor": format!("c{cursor:08}"), "stored_at": today(), "class": "introduction", "envelope": envelope})
 }
 
 /// Alice, Bob and Carol in one group, hubbed at the mailbox of all three; every device holds every key record.
@@ -247,7 +254,7 @@ fn three(net: &mut Net) -> ([KeyPair; 3], Dev, Dev, Dev, String) {
         }
     }
     let targets = [(bob.did(), key_packages(&mut b)), (carol.did(), key_packages(&mut c))].into();
-    let out = a.m.create_group(&targets, None, NOW as f64).unwrap();
+    let out = a.m.create_group(&targets, None, today() as f64).unwrap();
     net.run(&mut [&mut a, &mut b, &mut c], 0, out);
     let gid = net.log.iter().find(|p| p["class"] == "handshake").expect("the commit")["group"].as_str().unwrap().to_string();
     assert!(b.m.state()["convs"].get(&gid).is_some() && c.m.state()["convs"].get(&gid).is_some(), "both joined");
@@ -260,7 +267,7 @@ fn vouch(net: &mut Net, from: &mut Dev, to: &mut Dev, envelope: &str, cursor: u6
     let told = net.deliver(to, introduction(cursor, envelope));
     let vouched = ui(&told, "successor_vouched");
     assert_eq!(vouched.len(), 1, "{told:?}");
-    net.deliver(from, json!({"cursor": format!("c{:08}", cursor + 1), "stored_at": NOW, "class": "grant", "envelope": vouched[0]["envelope"]}))
+    net.deliver(from, json!({"cursor": format!("c{:08}", cursor + 1), "stored_at": today(), "class": "grant", "envelope": vouched[0]["envelope"]}))
 }
 
 fn texts(d: &Dev, gid: &str) -> Vec<String> {
@@ -271,7 +278,7 @@ fn texts(d: &Dev, gid: &str) -> Vec<String> {
 fn a_successor_is_created_without_a_member_that_has_not_granted_and_adds_it_when_it_does() {
     let mut net = Net::new();
     let ([alice, bob, carol], mut a, mut b, mut c, gid) = three(&mut net);
-    let t0 = NOW as f64;
+    let t0 = today() as f64;
 
     // Alice re-forms the group: she holds a grant from neither member, asks both, and only Bob's device answers
     let first = a.m.successor_grants(&gid, t0);
@@ -370,7 +377,7 @@ fn a_successor_is_created_without_a_member_that_has_not_granted_and_adds_it_when
 fn a_successor_waits_while_nobody_has_granted_and_is_whole_when_everyone_has() {
     let mut net = Net::new();
     let ([_alice, bob, carol], mut a, mut b, mut c, gid) = three(&mut net);
-    let t0 = NOW as f64;
+    let t0 = today() as f64;
     let to_bob = a.m.introduce_successor(&bob.did(), &gid, "re-forming", t0).unwrap();
     let to_carol = a.m.introduce_successor(&carol.did(), &gid, "re-forming", t0).unwrap();
 
@@ -395,7 +402,7 @@ fn a_successor_waits_while_nobody_has_granted_and_is_whole_when_everyone_has() {
 fn a_creator_that_converges_on_a_lower_successor_adds_no_one_and_forgets_who_it_left_out() {
     let mut net = Net::new();
     let ([alice, bob, carol], mut a, mut b, mut c, gid) = three(&mut net);
-    let t0 = NOW as f64;
+    let t0 = today() as f64;
     let to_bob = a.m.introduce_successor(&bob.did(), &gid, "re-forming", t0).unwrap();
     let to_carol = a.m.introduce_successor(&carol.did(), &gid, "re-forming", t0).unwrap();
     vouch(&mut net, &mut a, &mut b, &to_bob.envelope, 900);

@@ -15,11 +15,18 @@ use dsip_messaging::mls_wire::LeafIdentity;
 use dsip_messaging_device::{archive, blob, calls, key_packages, recording};
 use dsip_mls::Device;
 
-const NOW: i64 = 1_790_000_000;
+/// The time these tests start at, one for all of them: MLS judges a KeyPackage's lifetime, which ends with the delegation in
+/// it (M§6.7), by the system's clock.
+fn today() -> i64 {
+    static AT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    });
+    *AT
+}
 
 fn device(identity: &str, dev: &str, caps: &[&str]) -> (String, String, Device) {
     let (i, d) = (KeyPair::from_fixture_name(identity), KeyPair::from_fixture_name(dev));
-    let p = delegation_payload(&i.did(), &d.did(), NOW - 3600, NOW + 7 * 86400, caps, Some(&d.mls_public()));
+    let p = delegation_payload(&i.did(), &d.did(), today() - 3600, today() + 7 * 86400, caps, Some(&d.mls_public()));
     let e = sign(&p, &i, &i.kid());
     let did = d.did();
     (i.did(), did, Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature)))
@@ -31,7 +38,7 @@ const RECORDER: &[&str] = &["dsip.signaling", "dsip.messaging", "dsip.record"];
 #[test]
 fn key_packages_authenticated_then_selected() {
     let resolver = StaticResolver::default();
-    let ctx = Context::new(NOW, &resolver);
+    let ctx = Context::new(today(), &resolver);
     let (alice, alice_phone, alice_dev) = device("alice", "alice-phone", PLAIN);
     let (bob, bob_phone_did, bob_phone) = device("bob", "bob-phone", PLAIN);
     let (_, bob_rec_did, bob_rec) = device("bob", "bob-recorder", RECORDER);
@@ -92,10 +99,10 @@ fn blob_sealed_opened_and_fetch_decided() {
     let key_b64 = dsip_core::b64::encode(&key);
     let up = blob::Uploaded { uri: "https://mbx.example/blob/x", sha256: &sealed.sha256, size: sealed.bytes.len() as u64, key: &key_b64,
                               content_type: "audio/ogg; codecs=opus" };
-    let obj = blob::audio_content("01J", "conv", "did:a", NOW, "voicemail", 1200, &up, Some("sess"));
+    let obj = blob::audio_content("01J", "conv", "did:a", today(), "voicemail", 1200, &up, Some("sess"));
     assert_eq!(obj["blob"]["alg"], "A256GCM");
     assert_eq!(obj["session"], "sess");
-    assert!(blob::audio_content("01J", "conv", "did:a", NOW, "voice-message", 1200, &up, None).get("session").is_none());
+    assert!(blob::audio_content("01J", "conv", "did:a", today(), "voice-message", 1200, &up, None).get("session").is_none());
 
     // M§8.4 rule 7: the content's bytes open; other bytes do not
     assert_eq!(blob::open(&obj, &sealed.bytes).unwrap(), b"OggS opus");
@@ -130,7 +137,7 @@ fn archive_record_sealed_to_its_group_and_seq() {
     let group = dsip_core::b64::encode(b"group-1");
     let payload = json!({"object": "content", "id": "01J", "kind": "text", "text": "hi"});
     let rec = archive::record(&archive::Received { conversation: "conv", group: &group, seq: 42, sender: "did:a", sender_device: "did:a1",
-                                                   received_at: NOW }, &payload);
+                                                   received_at: today() }, &payload);
     assert_eq!(rec["object"], "archive-record");
     let fields = archive::seal_record(&key, &[1; 12], "ak1", &rec).unwrap();
     assert_eq!((fields["akid"].as_str(), fields["ref_seq"].as_i64()), (Some("ak1"), Some(42)));
@@ -151,22 +158,22 @@ fn archive_record_sealed_to_its_group_and_seq() {
 fn call_events_and_records() {
     let ended = |alerted, answered_here, ended_by, reason| calls::Ended { session: "s1", peer: "did:b", alerted, answered_here, ended_by, reason };
     // M§13.3: missed and declined are recorded; answered here, answered elsewhere and never alerted are not
-    assert_eq!(calls::call_event(&ended(true, false, "remote", ""), NOW).unwrap()["outcome"], "missed");
-    assert_eq!(calls::call_event(&ended(true, false, "local", "user.declined"), NOW).unwrap()["outcome"], "declined");
-    assert!(calls::call_event(&ended(true, true, "local", ""), NOW).is_none());
-    assert!(calls::call_event(&ended(true, false, "remote", "session.answered-elsewhere"), NOW).is_none());
-    assert!(calls::call_event(&ended(false, false, "remote", ""), NOW).is_none());
+    assert_eq!(calls::call_event(&ended(true, false, "remote", ""), today()).unwrap()["outcome"], "missed");
+    assert_eq!(calls::call_event(&ended(true, false, "local", "user.declined"), today()).unwrap()["outcome"], "declined");
+    assert!(calls::call_event(&ended(true, true, "local", ""), today()).is_none());
+    assert!(calls::call_event(&ended(true, false, "remote", "session.answered-elsewhere"), today()).is_none());
+    assert!(calls::call_event(&ended(false, false, "remote", ""), today()).is_none());
 
     // C§9: answered_at only when answered; ended_at never before the answer (a peer's clock ahead of ours)
     let dev = KeyPair::from_fixture_name("alice-phone").did();
-    let leg = json!({"session": "01K742SG00XZRF7H1Z8WN9CGAD", "direction": "outbound", "peer": "did:web:b.example", "invited_at": NOW - 30, "answered": true,
-                     "answered_at": NOW + 5, "ended_by": "local", "relay": "", "media": []});
-    let rec = calls::call_record(&leg, &dev, NOW).unwrap_or_else(|c| panic!("{c}"));
-    assert_eq!((rec["outcome"].as_str(), rec["answered_at"].as_i64(), rec["ended_at"].as_i64()), (Some("answered"), Some(NOW + 5), Some(NOW + 5)));
+    let leg = json!({"session": "01K742SG00XZRF7H1Z8WN9CGAD", "direction": "outbound", "peer": "did:web:b.example", "invited_at": today() - 30, "answered": true,
+                     "answered_at": today() + 5, "ended_by": "local", "relay": "", "media": []});
+    let rec = calls::call_record(&leg, &dev, today()).unwrap_or_else(|c| panic!("{c}"));
+    assert_eq!((rec["outcome"].as_str(), rec["answered_at"].as_i64(), rec["ended_at"].as_i64()), (Some("answered"), Some(today() + 5), Some(today() + 5)));
     assert!(rec.get("relay").is_none() && rec.get("media").is_none(), "empty optionals are left out");
-    let missed = json!({"session": "01K742SG00XZRF7H1Z8WN9CGAD", "direction": "inbound", "peer": "did:web:b.example", "invited_at": NOW - 30, "answered": false,
-                        "answered_at": NOW - 20, "ended_by": "remote"});
-    let rec = calls::call_record(&missed, &dev, NOW).unwrap_or_else(|c| panic!("{c}"));
+    let missed = json!({"session": "01K742SG00XZRF7H1Z8WN9CGAD", "direction": "inbound", "peer": "did:web:b.example", "invited_at": today() - 30, "answered": false,
+                        "answered_at": today() - 20, "ended_by": "remote"});
+    let rec = calls::call_record(&missed, &dev, today()).unwrap_or_else(|c| panic!("{c}"));
     assert!(rec.get("answered_at").is_none());
-    assert_eq!(rec["ended_at"], NOW);
+    assert_eq!(rec["ended_at"], today());
 }
