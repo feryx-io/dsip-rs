@@ -363,6 +363,8 @@ pub struct Messenger<S: Store> {
     conn: Option<Connection>,
     /// Taken offline on purpose: the clock leaves it there until something connects again.
     held_offline: bool,
+    /// The store failed while a frame was processed: the engine is ahead of what it holds until it is read again.
+    behind: bool,
     /// Unexpected connection loss: redial at this time (§13.2 backoff).
     reconnect_at: Option<i64>,
     /// The current backoff ceiling, seconds (§13.2: initial 1, factor 2, max 60).
@@ -535,7 +537,7 @@ impl<S: Store> Messenger<S> {
         let bounds = Downloads::default();
         let fetcher = Fetcher::new(&bounds, cfg.ca.as_deref())?;
         let pending_blobs = pending_blobs.iter().map(Attachment::read).collect();
-        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
+        let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, behind: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs, downloading: BTreeMap::new(), downloads: tokio::task::JoinSet::new(),
                                  bounds, fetcher, blob_endpoint: None,
                                  pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
@@ -800,7 +802,9 @@ impl<S: Store> Messenger<S> {
 
     /// Write the engine's state and the host's, in one transaction (spec-gap 44).
     pub fn save(&self, host: &impl Host<S>) -> Result<()> {
-        let st = self.m.state();
+        if self.behind {
+            return Err(dsip_mls::MlsError("not written: the store failed, and was not read again since".into()).into());
+        }
         let mut saved = match host.saved() {
             Value::Object(o) => Value::Object(o),
             _ => json!({}),
@@ -810,11 +814,19 @@ impl<S: Store> Messenger<S> {
         saved["pending_blobs"] = self.pending_blobs.iter().chain(self.downloading.values()).chain(queued).map(Attachment::write).collect();
         let db = self.m.store();
         db.atomically(|| {
-            db.put("messenger", &st)?;
-            // the item transactions write the delivery state under its own key too: this keeps the two equal
-            db.put("resume", &st["resume"])?;
+            self.m.keep_state()?;
             db.put(&self.cfg.host_key, &saved)
-        })?;
+        }).inspect_err(|_| self.m.state_not_kept())?;
+        Ok(())
+    }
+
+    /// After the store failed: go back to what it holds ([`Engine::reopen`]).
+    fn read_again(&mut self) -> Result<()> {
+        if self.behind {
+            self.m.reopen(Self::now())?;
+            self.behind = false;
+            self.refresh_docs();
+        }
         Ok(())
     }
 
@@ -824,6 +836,7 @@ impl<S: Store> Messenger<S> {
         if self.conn.is_some() {
             return Ok(());
         }
+        self.read_again()?;
         // M§12.3 (2.0, spec-gap 256): a renewal kept until its time, which has come: this hello presents it
         self.take_kept_renewals(host).await;
         let params = ConnectParams {
@@ -1174,8 +1187,20 @@ impl<S: Store> Messenger<S> {
         }
         self.refresh_docs();
         host.frame_in(&self.m, &p);
-        let out = self.m.inbound(frame, Self::now());
+        // written before anything of it is answered, acknowledged or shown (M§5.4, M§10.2)
+        let out = self.m.inbound_kept(frame, Self::now());
         host.frame_done(&self.m);
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                self.behind = true;
+                host.output(&self.m, Output::Error(format!("a frame of the mailbox could not be stored, and is asked for again: {e}"))).await;
+                let _ = self.read_again(); // else tried at the next connect
+                host.output(&self.m, Output::Disconnected).await;
+                self.lost_connection();
+                return;
+            }
+        };
         if let Err(e) = self.handle(host, out).await {
             host.output(&self.m, Output::Error(e.to_string())).await;
         }

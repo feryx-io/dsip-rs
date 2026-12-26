@@ -2,7 +2,7 @@
 // hello replaces the first tab's connection at the relay. The relay says `transport.replaced` on the old connection; the
 // first tab stops instead of reconnecting (which would replace the second in turn, and so on), and says why. The second
 // tab stays bound. Run by test/run.sh.
-import { launch, person, ready, until, checker, dump, sleep, URL, which } from './lib.mjs';
+import { launch, person, ready, until, checker, dump, sleep, URL, which, withoutLocks } from './lib.mjs';
 
 const check = checker();
 const binds = (page) => page.evaluate(() => (document.getElementById('log').textContent.match(/← hello {8}relay .* bound/g) || []).length);
@@ -13,6 +13,7 @@ try {
   alice = await person(browser, 'Alice');
   const first = alice.page;
   const second = await alice.ctx.newPage();
+  await second.addInitScript(withoutLocks);   // both tabs run, as in a browser that has no Web Locks (host/one-page.js)
   second.on('pageerror', (e) => console.log(`  [Alice, tab 2] page error: ${e.message}`));
   await second.goto(URL);
   await ready(second);

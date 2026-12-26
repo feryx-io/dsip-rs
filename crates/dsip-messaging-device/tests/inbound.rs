@@ -192,3 +192,19 @@ fn an_unprocessable_item_is_rolled_back_then_committed_as_handled() {
     assert_eq!(p.cursor(), json!("c:1"));
     assert_eq!(p.route(&it, true, false), Route::Duplicate);
 }
+
+/// M§6.2, M§6.5: a Welcome that could not be processed, or was refused, joined nothing: the next one for the group is
+/// routed, and after one that joined it a redelivery is a duplicate.
+#[test]
+fn a_welcome_that_joined_nothing_does_not_stand_in_the_way_of_the_next() {
+    let mut p = Parts::new(json!({}));
+    let store = MemoryStore::default();
+    let of = |n: i64| item(&format!("c:{n}"), "welcome", n, b"x");
+    let outcomes = [Err(MlsError("cannot decrypt".into())), Ok(Outcome::Dropped("welcome refused".into())), Ok(Outcome::Nothing)];
+    for (n, outcome) in (1..).zip(outcomes) {
+        assert_ne!(p.route(&of(n), false, false), Route::Duplicate, "Welcome {n}");
+        let _ = p.inbound().commit_processed(&store, &of(n), || outcome);
+        assert_eq!(p.cursor(), json!(format!("c:{n}")), "acknowledged either way");
+    }
+    assert_eq!(p.route(&of(4), true, false), Route::Duplicate);
+}

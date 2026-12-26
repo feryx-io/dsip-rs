@@ -1503,6 +1503,7 @@ dependencies = [
  "openmls",
  "openmls_rust_crypto",
  "openmls_traits",
+ "rusqlite",
  "serde",
  "serde_json",
  "tsify",

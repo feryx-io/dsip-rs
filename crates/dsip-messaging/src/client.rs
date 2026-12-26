@@ -962,6 +962,21 @@ impl GapTracker {
         }
     }
 
+    /// A tracker from its `context`, for a device that starts again: with the seqs it processed beyond the gap (`passed`)
+    /// and those it holds, the first of them since `since`.
+    ///
+    /// Spec: M§6.5 (spec-gap 69).
+    pub fn resumed(ctx: &Value, passed: impl IntoIterator<Item = i64>, mut held: Vec<i64>, since: i64) -> GapTracker {
+        held.sort_unstable();
+        let seen = passed.into_iter().chain(held.iter().copied()).collect();
+        GapTracker { seen, gap_since: (!held.is_empty()).then_some(since), held, ..GapTracker::new(ctx) }
+    }
+
+    /// Set how long a gap may stay open, seconds.
+    pub fn set_timeout(&mut self, seconds: i64) {
+        self.timeout = seconds;
+    }
+
     /// Apply one event (`item`, `advance`).
     pub fn step(&mut self, ev: &Value) -> Vec<Value> {
         if let Some(n) = ev.get("advance").and_then(Value::as_i64) {

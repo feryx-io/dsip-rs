@@ -27,6 +27,28 @@ pub trait Store: OpenMlsProvider {
     /// Run `f`: every MLS write and [`Store::put`] inside it is kept together, or, if `f` fails, none is. A caller
     /// must reload any `MlsGroup` it holds in memory after a failure, since that view may be ahead of the store.
     fn atomically<T>(&self, f: impl FnOnce() -> Result<T, MlsError>) -> Result<T, MlsError>;
+    /// Begin one transaction for all that is written until [`Store::commit`] or [`Store::rollback`], each
+    /// [`Store::atomically`] in it a part of it. A store its host saves whole has nothing to do.
+    fn begin(&self) -> Result<(), MlsError> {
+        Ok(())
+    }
+    /// Keep what was written since [`Store::begin`], all of it or, when this fails, none.
+    fn commit(&self) -> Result<(), MlsError> {
+        Ok(())
+    }
+    /// Keep nothing written since [`Store::begin`].
+    fn rollback(&self) {}
+    /// Whether `e` is the store's own failure, which may pass, and not that of what was done with it.
+    fn failed(&self, _e: &MlsError) -> bool {
+        false
+    }
+    /// Another handle on the same store, to open a device from what it holds ([`crate::messenger::Messenger::reopen`]).
+    fn again(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -45,6 +67,26 @@ impl Store for dsip_mls::sqlite::SqliteProvider {
 
     fn atomically<T>(&self, f: impl FnOnce() -> Result<T, MlsError>) -> Result<T, MlsError> {
         dsip_mls::sqlite::SqliteProvider::atomically(self, f)
+    }
+
+    fn begin(&self) -> Result<(), MlsError> {
+        dsip_mls::sqlite::SqliteProvider::begin(self)
+    }
+
+    fn commit(&self) -> Result<(), MlsError> {
+        dsip_mls::sqlite::SqliteProvider::commit(self)
+    }
+
+    fn rollback(&self) {
+        dsip_mls::sqlite::SqliteProvider::rollback(self);
+    }
+
+    fn failed(&self, e: &MlsError) -> bool {
+        dsip_mls::sqlite::SqliteProvider::failed(self, e)
+    }
+
+    fn again(&self) -> Option<Self> {
+        Some(dsip_mls::sqlite::SqliteProvider::again(self))
     }
 }
 

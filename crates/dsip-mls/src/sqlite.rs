@@ -9,6 +9,7 @@
 //! Group state is encoded as JSON.
 
 use std::path::Path;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use openmls_rust_crypto::RustCrypto;
@@ -35,12 +36,17 @@ impl Codec for JsonCodec {
     }
 }
 
+/// The error of a transaction that SQLite ended by itself.
+const ENDED: &str = "the database ended the transaction";
+
 /// An OpenMLS provider whose storage is a SQLite file, plus a small key-value table for the
 /// application's own durable state in the same database.
 pub struct SqliteProvider {
     crypto: RustCrypto,
     storage: SqliteStorageProvider<JsonCodec, Rc<Connection>>,
     conn: Rc<Connection>,
+    /// A transaction [`SqliteProvider::begin`] began is not ended yet.
+    open: Cell<bool>,
 }
 
 impl SqliteProvider {
@@ -53,24 +59,80 @@ impl SqliteProvider {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS dsip_device_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             .map_err(err("state table"))?;
         let conn = Rc::new(conn);
-        Ok(SqliteProvider { crypto: RustCrypto::default(), storage: SqliteStorageProvider::new(conn.clone()), conn })
+        Ok(SqliteProvider { crypto: RustCrypto::default(), storage: SqliteStorageProvider::new(conn.clone()), conn, open: Cell::new(false) })
+    }
+
+    /// Another provider over the same open database.
+    pub fn again(&self) -> SqliteProvider {
+        SqliteProvider { crypto: RustCrypto::default(), storage: SqliteStorageProvider::new(self.conn.clone()), conn: self.conn.clone(), open: Cell::new(false) }
+    }
+
+    /// Begin a transaction that holds everything written until [`SqliteProvider::commit`] or [`SqliteProvider::rollback`],
+    /// each [`SqliteProvider::atomically`] being a part of it.
+    pub fn begin(&self) -> Result<(), MlsError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(err("begin"))?;
+        self.open.set(true);
+        Ok(())
+    }
+
+    /// End the transaction [`SqliteProvider::begin`] began: all of it is kept, or, when this fails, none.
+    pub fn commit(&self) -> Result<(), MlsError> {
+        let ended = self.ended();
+        self.open.set(false);
+        if ended {
+            return Err(MlsError(ENDED.into()));
+        }
+        self.conn.execute_batch("COMMIT").map_err(err("commit")).inspect_err(|_| self.undo())
+    }
+
+    /// End the transaction [`SqliteProvider::begin`] began: none of it is kept.
+    pub fn rollback(&self) {
+        self.open.set(false);
+        self.undo();
+    }
+
+    /// SQLite ended the transaction there is by itself, as it may when the disk is full or cannot be written.
+    fn ended(&self) -> bool {
+        self.open.get() && self.conn.is_autocommit()
+    }
+
+    fn undo(&self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+
+    /// Whether `e` is the database's failure (it is locked, the disk is full or cannot be written) and not that of what
+    /// was done with it: the same may go well later.
+    ///
+    /// Impl: [`MlsError`] carries text, and OpenMLS hands its storage's errors on inside its own, so this reads the name
+    /// `rusqlite` gives them. What SQLite would refuse again (a constraint, a value too big) is none.
+    pub fn failed(&self, e: &MlsError) -> bool {
+        let refused = ["ConstraintViolation", "TooBig", "TypeMismatch", "ApiMisuse", "ParameterOutOfRange"];
+        e.0 == ENDED || self.ended() || (e.0.contains("SqliteFailure(") && !refused.iter().any(|r| e.0.contains(&format!("code: {r}"))))
     }
 
     /// Run `f` in one transaction: every MLS write and [`SqliteProvider::put_state`] inside it commits
     /// together, or, if `f` fails, none does. The caller must reload any in-memory `MlsGroup` after a
     /// failure, since OpenMLS's in-memory view may be ahead of the rolled-back database.
+    ///
+    /// Inside [`SqliteProvider::begin`] it is a part of that transaction: kept with it, or undone by itself.
     pub fn atomically<T>(&self, f: impl FnOnce() -> Result<T, MlsError>) -> Result<T, MlsError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(err("begin"))?;
-        match f() {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT").map_err(err("commit"))?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        if !self.open.get() {
+            self.conn.execute_batch("BEGIN IMMEDIATE").map_err(err("begin"))?;
+            let done = f().and_then(|v| self.conn.execute_batch("COMMIT").map_err(err("commit")).map(|()| v));
+            return done.inspect_err(|_| self.undo());
         }
+        if self.ended() {
+            return Err(MlsError(ENDED.into())); // what comes now would be kept without what came before it
+        }
+        self.conn.execute_batch("SAVEPOINT part").map_err(err("begin"))?;
+        let done = f().and_then(|v| self.conn.execute_batch("RELEASE part").map_err(err("commit")).map(|()| v));
+        done.inspect_err(|_| {
+            if !self.ended() {
+                let _ = self.conn.execute_batch("ROLLBACK TO part; RELEASE part");
+            }
+        })
     }
 
     /// Store an application state value under `key`.
@@ -125,5 +187,68 @@ impl OpenMlsProvider for SqliteProvider {
 
     fn rand(&self) -> &Self::RandProvider {
         &self.crypto
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(name: &str) -> (std::path::PathBuf, SqliteProvider) {
+        let path = std::env::temp_dir().join(format!("dsip-mls-sqlite-{name}-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let p = SqliteProvider::open(&path).unwrap();
+        p.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        (path, p)
+    }
+
+    #[test]
+    fn a_part_is_undone_by_itself_and_the_whole_with_all_its_parts() {
+        let (path, p) = at("parts");
+        let put = |k: &str| p.put_state(k, &serde_json::json!(1));
+        p.begin().unwrap();
+        p.atomically(|| put("a")).unwrap();
+        let e = p.atomically(|| put("b").and_then(|()| Err::<(), _>(MlsError("no".into())))).unwrap_err();
+        assert!(!p.failed(&e));
+        p.commit().unwrap();
+        p.begin().unwrap();
+        p.atomically(|| put("c")).unwrap();
+        p.rollback();
+        assert_eq!(p.list_state("").unwrap().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), ["a"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_commit_that_fails_leaves_no_transaction_and_is_the_databases_failure() {
+        let (path, p) = at("busy");
+        p.put_state("a", &serde_json::json!(1)).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let reading = |f: &dyn Fn() -> Result<(), MlsError>| {
+            other.execute_batch("BEGIN; SELECT * FROM dsip_device_state").unwrap();
+            let e = f().unwrap_err();
+            assert!(p.failed(&e), "{e}");
+            assert!(p.conn.is_autocommit());
+            other.execute_batch("ROLLBACK").unwrap();
+        };
+        reading(&|| p.atomically(|| p.put_state("b", &serde_json::json!(1))));
+        reading(&|| p.begin().and_then(|()| p.put_state("b", &serde_json::json!(1))).and_then(|()| p.commit()));
+        p.atomically(|| p.put_state("c", &serde_json::json!(1))).unwrap();
+        assert_eq!(p.get_state("b").unwrap(), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_is_the_databases_failure_and_a_constraint_is_not() {
+        let (path, p) = at("full");
+        let pages: i64 = p.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        p.conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        p.begin().unwrap();
+        let big = serde_json::json!("x".repeat(200_000));
+        let e = p.atomically(|| p.put_state("big", &big)).unwrap_err();
+        assert!(p.failed(&e), "{e}");
+        p.rollback();
+        let e = p.conn.execute("INSERT INTO dsip_device_state (key, value) VALUES ('k', NULL)", []).map_err(err("put")).unwrap_err();
+        assert!(!p.failed(&e), "{e}");
+        std::fs::remove_file(path).unwrap();
     }
 }

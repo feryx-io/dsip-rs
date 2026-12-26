@@ -137,9 +137,12 @@ fn build_inline<P: OpenMlsProvider>(mls: &Device<P>, group: &mut MlsGroup, chang
     })
 }
 
-/// The leaves of `group` that authenticate as `identity` (M§6.2), every device of it.
-pub fn identity_leaves(group: &MlsGroup, ctx: &Context, identity: &str) -> Vec<LeafNodeIndex> {
-    group.members().filter(|m| member_identity(group, m.index, ctx).is_ok_and(|w| w.identity == identity)).map(|m| m.index).collect()
+/// The leaves of `group` that are `identity`'s, every device of it, whether or not its delegation is still live.
+///
+/// Spec: M§7.3 — another identity is removed whole, and one that leaves proposes the removal of every leaf of it; M§7.5
+/// (spec-gap 139) — a lapsed leaf is its identity's until a commit removes it.
+pub fn identity_leaves(group: &MlsGroup, identity: &str) -> Vec<LeafNodeIndex> {
+    group.members().filter(|m| dsip_mls::leaf_subject(group, m.index).as_deref() == Some(identity)).map(|m| m.index).collect()
 }
 
 /// The leaves of `group` whose credential names `device`, whether or not their delegation still verifies: a lapsed

@@ -308,6 +308,8 @@ export async function published(page) {
 }
 
 export const until = (page, fn, arg = null, timeout = 20000) => page.waitForFunction(fn, arg, { timeout });
+/** For `addInitScript`: the page finds no Web Locks. */
+export const withoutLocks = () => { Object.defineProperty(Navigator.prototype, 'locks', { value: undefined }); };
 /** Until what `page` has asked to be stored so far is stored. */
 export const saved = (page) => page.evaluate(() => window.dsip.saved());
 export const state = (p) => p.page.evaluate(() => window.dsip.state());

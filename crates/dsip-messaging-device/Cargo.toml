@@ -32,3 +32,10 @@ ts = ["dep:tsify", "dep:wasm-bindgen"]
 [[test]]
 name = "store"
 required-features = ["sqlite"]
+
+[[test]]
+name = "kept"
+required-features = ["sqlite"]
+
+[dev-dependencies]
+rusqlite = "0.37"

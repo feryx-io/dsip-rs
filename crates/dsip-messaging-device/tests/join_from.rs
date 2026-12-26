@@ -321,6 +321,35 @@ fn a_group_info_with_a_leaf_that_does_not_authenticate_is_refused() {
 }
 
 #[test]
+fn whose_a_group_info_is_is_read_from_the_object_and_bytes_after_it_are_refused() {
+    let mut w = world();
+    // a group made under the same name and conversation by somebody who is not in it, with Bob and at a later epoch
+    let carol = raw(&key("carol"), &key("carol-phone"), 7 * 86400);
+    let conversation = dsip_mls::conversation_extension(&w.bob.group).unwrap();
+    let mut g = carol.create_group(w.bob.group.group_id().as_slice(), &conversation).unwrap();
+    let kp = KeyPackageIn::tls_deserialize(&mut &w.bob.device.key_package().unwrap()[..]).unwrap()
+        .validate(carol.provider().crypto(), ProtocolVersion::Mls10).unwrap();
+    g.add_members(carol.provider(), &carol.signer(), &[kp]).unwrap();
+    g.merge_pending_commit(carol.provider()).unwrap();
+    for _ in 0..3 {
+        g.self_update(carol.provider(), &carol.signer(), LeafNodeParameters::default()).unwrap();
+        g.merge_pending_commit(carol.provider()).unwrap();
+    }
+    let info = Bob::bytes(&g.export_group_info(carol.provider().crypto(), &carol.signer(), true).unwrap());
+    let bobs = g.members().find(|m| BasicCredential::try_from(m.credential.clone()).unwrap().identity() == key("bob-phone").did().as_bytes()).unwrap().index;
+    // as it is, and with what reads from the end as Bob's leaf and a signature
+    let after = [info.clone(), bobs.u32().to_be_bytes().to_vec(), vec![0; 2422]].concat();
+    for (bytes, why) in [(info, "external-join-from-unknown-signer"), (after, "")] {
+        let item = w.net.item("group-info", &w.direct, &b64(&bytes), None);
+        w.net.deliver(&mut w.laptop, item);
+        let out = w.laptop.m.external_join(&w.direct, today() as f64).map(events).unwrap_or_default();
+        assert_eq!(refused(&out, &w.direct).unwrap_or(""), why, "{out:?}");
+        assert!(!out.iter().any(|e| e.get("send").is_some()), "nothing is deposited: {out:?}");
+        assert!(w.laptop.m.state()["joining"].as_object().unwrap().is_empty() && !in_group(&w.laptop, &w.direct));
+    }
+}
+
+#[test]
 fn an_identity_that_came_while_the_device_was_away_is_rendered_at_the_join() {
     let mut w = world();
     let carol = raw(&key("carol"), &key("carol-phone"), 7 * 86400);

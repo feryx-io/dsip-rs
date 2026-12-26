@@ -329,6 +329,26 @@ impl Store for Db {
             Ok(v)
         })
     }
+
+    fn begin(&self) -> Result<(), MlsError> {
+        self.inner.begin()
+    }
+
+    fn commit(&self) -> Result<(), MlsError> {
+        self.inner.commit()
+    }
+
+    fn rollback(&self) {
+        self.inner.rollback();
+    }
+
+    fn failed(&self, e: &MlsError) -> bool {
+        self.inner.failed(e)
+    }
+
+    fn again(&self) -> Option<Db> {
+        Some(Db { inner: self.inner.again(), crash: self.crash.clone(), processing: self.processing.clone(), classes: self.classes.clone() })
+    }
 }
 
 /// The state dsip-msg kept before it hosted the `Messenger`, read once and rewritten in the `Messenger`'s shape: the
