@@ -17,8 +17,25 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 ### Added
 - `dsip-mls`: `verify_uploaded_key_package`, `stored_key_package_end`. `dsip-messaging`: `Mailbox::key_packages_held`, and
   `until` in a mailbox's `kp_upload`.
+- `dsip-messaging-device`: `Messenger::inbound_kept`, which stores what a frame did and the state after it in one transaction
+  before the caller sends any of it, `Messenger::keep_state` and `Messenger::reopen`; `Store` has `begin`, `commit`,
+  `rollback`, `failed` and `again`, each with a default. `dsip-mls`: the same of `SqliteProvider`. `dsip-messaging`:
+  `GapTracker::resumed`, `GapTracker::set_timeout`.
 
 ### Fixed
+- `dsip-messenger`, `dsip-messaging-device`: a frame's items, and the state after them, are stored before they are
+  acknowledged (M§5.4) and before `delivered` is sent (M§10.2). A database that is locked, full or cannot be written leaves
+  the frame unacknowledged: the device goes back to what is stored and syncs again, where it took the item it was at for
+  one that cannot be processed and went on without it. A device that starts again while a `seq` gap is open keeps
+  counting its time and releases what it holds when the gap fills (M§6.5).
+- `dsip-messaging-device`: a Welcome that cannot be processed, or is refused, no longer has the next one for its group taken for a duplicate.
+- `dsip-mls`: a transaction whose commit fails is rolled back.
+- `dsip-mls`, `dsip-messaging-device`, `dsip-mailbox`: an MLS object is the whole of the bytes it came in; bytes after it
+  refuse it. The signer of a GroupInfo is read from the object.
+- `dsip-mls`, `dsip-messaging-device`, `dsip-mailbox`: removing a member removes every device of theirs, one whose delegation
+  has run out too, and members and hub hold a commit to that (M§7.3).
+- `dsip-web`: one tab at a time uses what the browser keeps. Another says so, goes on when that one is closed, and can have it
+  give way.
 - `dsip-mailbox`: a state from 0.8.2 or earlier may hold more one-time KeyPackages of a device than the mailbox counts and
   serves (it stored every upload whole). Past 4 MiB of them, 0.9.0 refused that device's uploads
   `mailbox.quota-exceeded`, its last-resort KeyPackage with them. The mailbox drops what is past the count when it opens

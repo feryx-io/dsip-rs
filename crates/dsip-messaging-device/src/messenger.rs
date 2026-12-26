@@ -506,6 +506,8 @@ pub struct Messenger<S: Store = MemoryStore> {
     /// Whether a sync has caught this device up with its mailbox since it last bound: until then the groups it holds
     /// may be behind, and it proposes no removal of a lapsed leaf. Not saved.
     caught_up: bool,
+    /// The digest of the state last written ([`Messenger::keep_state`]).
+    state_kept: std::cell::Cell<Option<String>>,
     /// When the release of this identity waiting at its mailbox takes effect, as the mailbox's last `hello` said it
     /// (M§4.3 `release_at`; 2.0, spec-gap 237).
     release_at: Option<i64>,
@@ -670,6 +672,7 @@ impl<S: Store> Messenger<S> {
             key_packages_due: st["key_packages_due"] == json!(true),
             expiring_said: None,
             caught_up: false,
+            state_kept: Default::default(),
             // another mailbox's release is not this one's
             release_at: st["release_at"].as_i64().filter(|_| st["mailbox"] == mailbox_did),
             release_asked: st["release_asked"] == json!(true) && st["mailbox"] == mailbox_did,
@@ -739,6 +742,7 @@ impl<S: Store> Messenger<S> {
             let peers: Vec<String> = m.convs.iter().filter(|(g, c)| c.kind == "direct" && mine.contains(*g)).filter_map(|(_, c)| c.peer.clone()).collect();
             m.dealt_with(&peers);
         }
+        m.gaps = crate::inbound::gaps_at_start(&m.held_items, &m.resume, m.gap_timeout, now_i);
         let _ = m.recording_changes(now_i); // what each conversation is recorded by at start is not a change
         Ok(m)
     }
@@ -883,6 +887,7 @@ impl<S: Store> Messenger<S> {
     /// Seconds a seq gap may stay open before the group counts as lost (M§6.5, spec-gap 69).
     pub fn set_gap_timeout(&mut self, seconds: i64) {
         self.gap_timeout = seconds;
+        self.gaps.values_mut().for_each(|g| g.set_timeout(seconds));
     }
 
     /// Seconds after which a deposit with no answer at all counts as the hub unreachable (M§9.4, spec-gap 72), 60 unless
@@ -1769,14 +1774,13 @@ impl<S: Store> Messenger<S> {
     /// The Remove proposals for every leaf of this identity in `gid`, deposited: this device's own by `leave_group`
     /// (MLS lets a member propose, never commit, its own removal), a sibling's by `propose_remove_member`.
     fn propose_leave(&mut self, gid: &str, now: i64) -> Vec<Event> {
-        let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let (provider, signer) = (self.mls.provider(), self.mls.signer());
         let me = self.keys.identity.clone();
         let mut bytes = vec![];
         let mut errors = vec![];
         if let Some(c) = self.convs.get_mut(gid) {
             let own = c.group.own_leaf_index();
-            let mine = commits::identity_leaves(&c.group, &ctx, &me);
+            let mine = commits::identity_leaves(&c.group, &me);
             for idx in mine {
                 let msg = if idx == own {
                     c.group.leave_group(provider, &signer).map_err(|e| format!("{e:?}"))
@@ -2664,6 +2668,79 @@ impl<S: Store> Messenger<S> {
         self.recorder_sends = on;
     }
 
+    /// [`Messenger::inbound`], and keep what it did: the MLS effects of the frame and the state after it
+    /// ([`Messenger::keep_state`]) are written in one transaction, before the caller sends or shows anything of what is
+    /// returned. When the store fails nothing of the frame is kept: this device is ahead of its store then, and goes on
+    /// only after [`Messenger::reopen`], with a sync from where that is. The items come again; none was acknowledged.
+    ///
+    /// Spec: M§5.4 (an item is acknowledged once it is durably handled), M§10.2 (`delivered`: decrypted and stored).
+    pub fn inbound_kept(&mut self, frame: &str, now: f64) -> Result<Vec<Event>, MlsError> {
+        self.mls.provider().begin()?;
+        let out = self.inbound(frame, now);
+        let store = self.mls.provider();
+        let failed = out.iter().find_map(|e| match e {
+            Event::Error { error, .. } => Some(MlsError(error.clone())).filter(|e| store.failed(e)),
+            _ => None,
+        });
+        let kept = match failed {
+            Some(e) => Err(e),
+            None => self.keep_state().and_then(|()| store.commit()),
+        };
+        if kept.is_err() {
+            store.rollback();
+            self.state_kept.set(None);
+        }
+        kept.map(|()| out)
+    }
+
+    /// Write [`Messenger::state`] under the keys a device is opened from (`messenger`, and `resume`, which the transaction
+    /// of an item writes too), unless it is what was written last.
+    pub fn keep_state(&self) -> Result<(), MlsError> {
+        let st = self.state();
+        let digest = dsip_mls::digest(st.to_string().as_bytes());
+        if self.state_kept.take().as_ref() != Some(&digest) {
+            let store = self.mls.provider();
+            store.put("messenger", &st)?;
+            store.put("resume", &st["resume"])?;
+        }
+        self.state_kept.set(Some(digest));
+        Ok(())
+    }
+
+    /// What [`Messenger::keep_state`] wrote was not kept: the transaction around it failed.
+    pub fn state_not_kept(&self) {
+        self.state_kept.set(None);
+    }
+
+    /// Go back to what the store holds, as a device started again does, with the settings and documents this one was given.
+    /// For a device whose store failed while it processed something ([`Messenger::inbound_kept`]).
+    pub fn reopen(&mut self, now: f64) -> Result<(), Error> {
+        let store = self.mls.provider().again().ok_or_else(|| Error::from("this store is opened by its host"))?;
+        let state = store.get("messenger").map_err(|e| err(e.0))?.unwrap_or_default();
+        let id = json!({"identity": self.keys.identity, "display_name": self.keys.display_name, "device_seed_hex": self.keys.device.secret_hex(),
+                        "controller_seed_hex": self.renewals.controller().map(KeyPair::secret_hex), "delegation": self.keys.delegation.frame(),
+                        "key_agreement": self.key_agreement});
+        let mut m = Messenger::open(&id.to_string(), &self.mailbox.0, &self.mailbox.1, store, &state, now)?;
+        if let Some(gid) = state["convs"].as_object().into_iter().flatten().map(|(g, _)| g).find(|g| !m.convs.contains_key(*g)) {
+            if self.convs.contains_key(gid) {
+                return Err(Error::from(format!("the group {gid} could not be read")));
+            }
+        }
+        m.other_secrets = std::mem::take(&mut self.other_secrets);
+        m.resolver = std::mem::take(&mut self.resolver);
+        m.revocations = std::mem::take(&mut self.revocations);
+        m.supported = self.supported.clone();
+        m.delegation_lifetime = self.delegation_lifetime;
+        m.blob_endpoint = self.blob_endpoint.take();
+        m.pending.no_answer = self.pending.no_answer;
+        m.outbox.hub_timeout = self.outbox.hub_timeout;
+        (m.policy, m.read_disclosed) = (self.policy.clone(), self.read_disclosed);
+        (m.want_live, m.recorder_sends, m.counter) = (self.want_live, self.recorder_sends, self.counter);
+        m.set_gap_timeout(self.gap_timeout);
+        *self = m;
+        Ok(())
+    }
+
     /// Process one frame from the mailbox. Returns the emissions: `{send: frame}` (to the mailbox), `{ui: …}`
     /// events, `{sync: true}` when a refused commit asks for one (spec-gap 58), `{refused: …}`, `{error: …}`.
     pub fn inbound(&mut self, frame: &str, now: f64) -> Vec<Event> {
@@ -2695,7 +2772,12 @@ impl<S: Store> Messenger<S> {
                 for item in p["items"].as_array().into_iter().flatten() {
                     match self.item(item, now_i) {
                         Ok(more) => out.extend(more),
-                        Err(e) => out.push(Event::error(format!("item {}: {}", item["cursor"], e.0))),
+                        Err(e) => {
+                            out.push(Event::error(format!("item {}: {}", item["cursor"], e.0)));
+                            if self.mls.provider().failed(&e) {
+                                return out; // not handled, so nothing after it is either (M§5.4)
+                            }
+                        }
                     }
                 }
                 out.extend(self.receipts_batch(now_i));
@@ -2998,7 +3080,7 @@ impl<S: Store> Messenger<S> {
         let c = self.convs.get_mut(gid).ok_or_else(|| Error::from("group"))?;
         // M§7.3: another identity is removed whole, every leaf of it (the rule every member checks, spec-gap 126)
         let leaves = match op {
-            Op::Remove { identity } => commits::identity_leaves(&c.group, &ctx, identity),
+            Op::Remove { identity } => commits::identity_leaves(&c.group, identity),
             Op::RemoveDevice { device, .. } => commits::device_leaves(&c.group, device),
             _ => vec![],
         };
@@ -3260,7 +3342,7 @@ impl<S: Store> Messenger<S> {
                 out.extend(self.replay(&gid, j.items, now));
             }
             Pending::Commit { gid, op, .. } => {
-                let before_ids = self.member_identities(&gid, now);
+                let before_ids = self.roster_of(&gid);
                 let known_before = self.known_of(&gid);
                 let left: Vec<String> = match &op {
                     Some(Op::Leave { identity }) => vec![identity.clone()],
@@ -3287,7 +3369,7 @@ impl<S: Store> Messenger<S> {
                 }
                 if let Some(epoch) = self.convs.get(&gid).map(|c| c.group.epoch().as_u64()) {
                     let me = self.keys.identity.clone();
-                    out.extend(self.log_roster(&gid, (p["seq"].as_i64(), epoch), &me, &before_ids, &left, now));
+                    out.extend(self.log_roster(&gid, (p["seq"].as_i64(), epoch), &me, &before_ids, &left));
                 }
                 if let Some(seq) = p["seq"].as_i64() {
                     self.resume.sent(&gid, seq);
@@ -3498,7 +3580,7 @@ impl<S: Store> Messenger<S> {
                 // M§7.3: the proposals lapsed with the epoch the conflict moved past; the leaver proposes again
                 Op::Leave { .. } => false,
                 // M§7.3: still needed while any leaf of the identity remains
-                Op::Remove { identity } => self.member_identities(&gid, now).contains(identity),
+                Op::Remove { identity } => self.roster_of(&gid).contains(identity),
                 // M§7.4: still needed while the group is hubbed elsewhere
                 Op::MoveHub { hub } => self.convs.get(&gid).is_some_and(|c| c.hub.0 != s_of(&hub["did"])),
                 // fresh key material is always still wanted
@@ -3676,7 +3758,7 @@ impl<S: Store> Messenger<S> {
             }
             Route::Process { bytes, released, .. } => (bytes, released),
         };
-        let before_ids = self.member_identities(&gid, now);
+        let before_ids = self.roster_of(&gid);
         let known_before = self.known_of(&gid);
         let result = {
             let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
@@ -3712,6 +3794,7 @@ impl<S: Store> Messenger<S> {
         };
         let outcome = match result {
             Ok(o) => o,
+            Err(e) if self.mls.provider().failed(&e) => return Err(e), // the store's failure, not the item's
             Err(e) => {
                 // rolled back, and committed as handled (spec-gap 138): the in-memory group may be ahead of the store
                 if let Some(c) = self.convs.get_mut(&gid) {
@@ -3765,7 +3848,7 @@ impl<S: Store> Messenger<S> {
                     // M§7.4: a device that processes the moving commit tells its mailbox
                     out.extend(self.hub_moved(&gid, &h, (item["seq"].as_i64().unwrap_or(0), epoch), &by, now));
                 }
-                out.extend(self.log_roster(&gid, (item["seq"].as_i64(), epoch), &by, &before_ids, &left, now));
+                out.extend(self.log_roster(&gid, (item["seq"].as_i64(), epoch), &by, &before_ids, &left));
                 // M§6.8 (2.0, spec-gap 220): a record when the commit changed the group's roster or hub; and one for
                 // every group, in the first epoch after this device saw a device join the personal group
                 out.extend(self.record_after_commit(&gid, known_before, now));
@@ -4145,12 +4228,11 @@ impl<S: Store> Messenger<S> {
         out
     }
 
-    /// The identities with a verified leaf in `gid`, sorted.
     /// Record a merged commit's roster change by identity, from the member identities before it, and say so to the UI
     /// (M§7.3: every roster change rendered, attributed to the committing identity). Nothing when no identity came or
     /// went (a device of a member added or removed, a path update).
-    fn log_roster(&mut self, gid: &str, (seq, epoch): (Option<i64>, u64), by: &str, before: &[String], left: &[String], now: i64) -> Vec<Event> {
-        let after = self.member_identities(gid, now);
+    fn log_roster(&mut self, gid: &str, (seq, epoch): (Option<i64>, u64), by: &str, before: &[String], left: &[String]) -> Vec<Event> {
+        let after = self.roster_of(gid);
         let added: Vec<String> = after.iter().filter(|i| !before.contains(i)).cloned().collect();
         let gone: Vec<String> = before.iter().filter(|i| !after.contains(i)).cloned().collect();
         if added.is_empty() && gone.is_empty() {
@@ -4167,6 +4249,12 @@ impl<S: Store> Messenger<S> {
         Ui::Roster { group: gid.to_string(), seq, epoch, by: by.to_string(), added, removed, left, at_join: false }.into()
     }
 
+    /// The identities with a leaf in `gid`, live or not, sorted: a member is one until a commit removes it (M§7.5, spec-gap 139).
+    fn roster_of(&self, gid: &str) -> Vec<String> {
+        self.convs.get(gid).and_then(|c| commits::roster(&c.group)).unwrap_or_default()
+    }
+
+    /// The identities with a verified leaf in `gid`, sorted.
     fn member_identities(&self, gid: &str, now: i64) -> Vec<String> {
         let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
         let mut ids: Vec<String> = self.convs.get(gid).map(|c| c.group.members().filter_map(|m| member_identity(&c.group, m.index, &ctx).ok())

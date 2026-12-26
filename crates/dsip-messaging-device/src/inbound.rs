@@ -84,6 +84,22 @@ fn gap_tracker<'g>(gaps: &'g mut BTreeMap<String, GapTracker>, resume: &Resume, 
     gaps.entry(group.to_string()).or_insert_with(|| GapTracker::new(&json!({"now": now, "contiguous": contiguous, "gap_timeout": gap_timeout})))
 }
 
+/// The gap trackers of a device that starts again with `held_items`: each gap is open, with what is held behind it, since
+/// the first of them was held.
+///
+/// Spec: M§6.5 (spec-gap 69) — a gap that does not fill in time ends in a re-join. Impl: the items held were acknowledged,
+/// so nothing else brings them again. One held by an earlier version does not say since when: it counts from now.
+pub fn gaps_at_start(held_items: &BTreeMap<String, Vec<Value>>, resume: &Resume, gap_timeout: i64, now: i64) -> BTreeMap<String, GapTracker> {
+    let at = resume.snapshot();
+    held_items.iter().filter(|(_, items)| !items.is_empty()).map(|(group, items)| {
+        let since = items.iter().filter_map(|i| i["held_at"].as_i64()).min().unwrap_or(now).min(now);
+        let held: Vec<i64> = items.iter().filter_map(|i| i["seq"].as_i64()).collect();
+        let context = json!({"now": now, "contiguous": at["groups"][group]["contiguous"].as_i64().unwrap_or(0), "gap_timeout": gap_timeout});
+        let passed = at["groups"][group]["seen"].as_array().into_iter().flatten().filter_map(Value::as_i64);
+        (group.clone(), GapTracker::resumed(&context, passed, held, since))
+    }).collect()
+}
+
 impl<'a> Inbound<'a> {
     /// This group's gap tracker, starting from the seq position this device has committed, or, for a device that has
     /// just joined and processed nothing, from `first_seq`: what came before its welcome is not its gap (M§6.5, M§12.3
@@ -142,6 +158,7 @@ impl<'a> Inbound<'a> {
             if hold {
                 let mut held = item.clone();
                 held["held_release"] = json!(true);
+                held["held_at"] = json!(now);
                 self.held_items.entry(group).or_default().push(held);
                 self.resume.commit(item, true);
                 return Route::Held;
@@ -182,20 +199,25 @@ impl<'a> Inbound<'a> {
     ///
     /// Impl (spec-gap 138): an item that fails processing once fails it again on every redelivery, so committing it as
     /// handled lets the device acknowledge it instead of receiving it after every sync. The error is still returned
-    /// for the host to report.
+    /// for the host to report. That is so of the item, not of a store that is locked or full ([`Store::failed`]): then the
+    /// item is not handled, and nothing after it may be, so the host stops there and syncs again from what is stored.
     pub fn commit_processed<S: Store>(&mut self, store: &S, item: &Value,
                                       process: impl FnOnce() -> Result<Outcome, MlsError>) -> Result<Outcome, MlsError> {
         let before = self.resume.clone();
         let resume = &mut *self.resume;
         let result = store.atomically(|| {
             let outcome = process()?;
-            resume.commit(item, matches!(outcome, Outcome::NotForDevice));
+            // a Welcome that was refused joined nothing: the next one for its group is no duplicate
+            let refused = item["class"] == "welcome" && matches!(outcome, Outcome::Dropped(_));
+            resume.commit(item, refused || matches!(outcome, Outcome::NotForDevice));
             store.put("resume", &resume.snapshot())?;
             Ok(outcome)
         });
-        if result.is_err() {
+        if let Err(e) = &result {
             *self.resume = before;
-            self.resume.commit(item, false);
+            if !store.failed(e) {
+                self.resume.commit(item, item["class"] == "welcome");
+            }
         }
         result
     }

@@ -499,6 +499,41 @@ fn the_leaf_of_a_revoked_device_is_removed_by_another_members_device() {
 }
 
 #[test]
+fn a_member_is_removed_with_the_devices_whose_delegation_ran_out() {
+    // Bob has two devices in the conversation; the delegation of one runs out in a hundred seconds
+    let mut net = Net::new();
+    let mut phone = net.device("alice-phone", 29 * DAY);
+    let bob = key("bob");
+    let of = |name: &str, lives: i64| Device::new(key(name), compact(&delegation(&bob, &key(name), &bob, lives)));
+    let (short, long) = (of("bob-phone", 100), of("bob-laptop", 29 * DAY));
+    let answer = json!({"type": "key-packages", "key_packages": [b64(&short.key_package().unwrap()), b64(&long.key_package().unwrap())]});
+    let out = phone.m.create_direct(&bob.did(), &answer, None, today() as f64).unwrap();
+    let told = net.run(&mut [&mut phone], 0, out);
+    let group = ui(&told[0], "committed")[0]["group"].as_str().unwrap().to_string();
+    let joined = short.join(&dsip_core::b64::decode(net.last("handshake", &group)["welcome"].as_str().unwrap()).unwrap()).unwrap();
+    let mut gone = Bob { device: short, group: joined };
+    net.now = today() + 200;
+    let leaves = |d: &Dev| d.m.conversations(today() as f64 + 200.0).into_iter().find(|c| c.group == group).unwrap().leaves;
+    assert_eq!(leaves(&phone).iter().filter(|l| !l.authenticated).count(), 1);
+
+    let out = json!([phone.m.remove_member(&group, &bob.did(), net.now as f64).unwrap()]);
+    let told = net.run(&mut [&mut phone], 0, out);
+    assert_eq!(ui(&told[0], "roster").iter().map(|r| r["removed"].clone()).collect::<Vec<_>>(), [json!([bob.did()])], "{:?}", told[0]);
+    assert_eq!(leaves(&phone).len(), 1, "every leaf of his is gone");
+    let deposit = net.last("handshake", &group).clone();
+    gone.follow(&deposit, net.now);
+    assert!(!gone.group.is_active(), "the device whose delegation ran out is out of the group too");
+
+    // and one all of whose devices ran out is a member still, to be removed
+    let mut w = world(29 * DAY, 100);
+    w.net.now = today() + 200;
+    let out = json!([w.phone.m.remove_member(&w.group, &bob.did(), w.net.now as f64).unwrap()]);
+    let told = w.net.run(&mut [&mut w.phone], 0, out);
+    assert_eq!(ui(&told[0], "roster").iter().map(|r| r["removed"].clone()).collect::<Vec<_>>(), [json!([bob.did()])], "{:?}", told[0]);
+    assert!(w.bobs_leaf().is_none());
+}
+
+#[test]
 fn a_removal_another_device_made_first_is_not_proposed_again() {
     // Alice's phone and laptop in a group with Bob
     let mut net = Net::new();

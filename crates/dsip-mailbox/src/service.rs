@@ -2935,7 +2935,7 @@ fn hub_deposit(
                     // tree hash and the confirmed transcript hash are the view's and the signer is the depositing
                     // device's leaf, authenticating (M§6.2), and no roster otherwise
                     let same = st.views.get(&group).is_some_and(|own| own.same_state(&view))
-                        && view.group_info_signer(&bytes, &ctx).as_deref() == Some(device);
+                        && view.group_info_signer(&ctx).as_deref() == Some(device);
                     read = json!({"group": of, "epoch": view.epoch(), "roster": if same { hub.snapshot()["roster"].clone() } else { json!({}) }});
                 }
             }
@@ -3052,7 +3052,7 @@ fn hub_deposit(
         let gi_bytes = gi.as_str().and_then(dsip_core::b64::decode).unwrap_or_default();
         let tree = deposited_tree(st, p, &group);
         let read = HubView::from_group_info_with_tree(&gi_bytes, tree.as_deref()).ok().map(|of| {
-            let same = st.views.get(&group).is_some_and(|own| own.same_state(&of)) && of.group_info_signer(&gi_bytes, &ctx).as_deref() == Some(device);
+            let same = st.views.get(&group).is_some_and(|own| own.same_state(&of)) && of.group_info_signer(&ctx).as_deref() == Some(device);
             let roster = if same { st.hubs[&group].roster_after(&deposit["commit"]) } else { json!({}) };
             json!({"group": dsip_core::b64::encode(of.group_id()), "epoch": of.epoch(), "roster": roster})
         });

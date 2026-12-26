@@ -71,6 +71,11 @@ pub(super) struct Renewals {
 }
 
 impl Renewals {
+    /// The identity's controller key, when this device holds it.
+    pub(super) fn controller(&self) -> Option<&KeyPair> {
+        self.controller.as_ref()
+    }
+
     /// As [`Renewals::to_json`] saved them; a state from before has none.
     pub(super) fn from_json(v: &Value, controller: Option<KeyPair>) -> Renewals {
         Renewals {

@@ -67,12 +67,12 @@ fn built_merged_and_found() {
     assert!(commits::has_member(&g, &ctx, &alice, None));
 
     // Bob's leaves: every device of him by identity, one by credential
-    assert_eq!(commits::identity_leaves(&g, &ctx, &bob).len(), 2);
+    assert_eq!(commits::identity_leaves(&g, &bob).len(), 2);
     assert_eq!(commits::device_leaves(&g, &bob_phone_did).len(), 1);
-    assert!(commits::identity_leaves(&g, &ctx, "did:web:carol.example").is_empty());
+    assert!(commits::identity_leaves(&g, "did:web:carol.example").is_empty());
 
     // a Remove of the whole identity: no welcome, no grants field (M§7.3, spec-gap 126)
-    let leaves = commits::identity_leaves(&g, &ctx, &bob);
+    let leaves = commits::identity_leaves(&g, &bob);
     let built = commits::build(&alice_dev, &mut g, Change::Remove(&leaves)).unwrap();
     assert_eq!(built.fields(&[]).as_object().unwrap().keys().collect::<Vec<_>>(), vec!["mls"]);
     g.merge_pending_commit(alice_dev.provider()).unwrap();

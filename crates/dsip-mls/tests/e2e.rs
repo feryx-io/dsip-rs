@@ -104,6 +104,44 @@ fn a_key_package_ends_with_the_delegation_in_it() {
     assert_eq!(dsip_mls::stored_key_package_end(b"no KeyPackage"), None);
 }
 
+/// M§7.3: another identity is removed whole, the devices whose delegation ran out with the rest (M§7.5: they are its until a
+/// commit removes them); one that ran out is removed by itself all the same.
+#[test]
+fn a_member_checks_that_an_identity_is_removed_with_the_devices_that_ran_out() {
+    let resolver = StaticResolver::default();
+    let caps = ["dsip.messaging"];
+    let (alice, alice_dev) = device("alice", "alice-phone", &caps);
+    let (bob, laptop) = device("bob", "bob-laptop", &caps);
+    let (i, d) = (KeyPair::from_fixture_name("bob"), KeyPair::from_fixture_name("bob-phone"));
+    let p = delegation_payload(&i.did(), &d.did(), now() - 3600, now() + 100, &caps, Some(&d.mls_public()));
+    let e = sign(&p, &i, &i.kid());
+    let phone = Device::new(d, format!("{}.{}.{}", e.protected, e.payload, e.signature));
+    let conv = json!({"conversation": ulid(2), "kind": "group", "hub": {"did": HUB, "uri": "wss://mbx.alice.example/dsip"}, "successor_of": null});
+    let mut g = alice_dev.create_group(b"g", &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let ctx = Context::new(now(), &resolver);
+    let kps: Vec<KeyPackage> = [&laptop, &phone].iter()
+        .map(|d| authenticate_key_package(&d.key_package().unwrap(), alice_dev.provider(), &ctx).unwrap().0).collect();
+    g.add_members(alice_dev.provider(), &alice_dev.signer(), &kps).unwrap();
+    g.merge_pending_commit(alice_dev.provider()).unwrap();
+    // the phone's delegation has run out
+    let ctx = Context::new(now() + 200, &resolver);
+    let index = |g: &MlsGroup, d: &Device| g.members().find(|m| BasicCredential::try_from(m.credential.clone()).unwrap().identity() == d.did().as_bytes()).unwrap().index;
+    for (removed, verdict) in [(vec![&laptop], "reject"), (vec![&laptop, &phone], "accept"), (vec![&phone], "accept")] {
+        let leaves: Vec<LeafNodeIndex> = removed.iter().map(|d| index(&g, d)).collect();
+        let info = bytes(&g.export_group_info(alice_dev.provider().crypto(), &alice_dev.signer(), true).unwrap());
+        let (commit, ..) = g.remove_members(alice_dev.provider(), &alice_dev.signer(), &leaves).unwrap();
+        // the hub reads the same of the commit, and a roster by which it asks the same rule
+        let seen = HubView::from_group_info(&info).unwrap().observe_commit(&bytes(&commit), &ctx).unwrap();
+        assert!(seen["valid"] == true && seen["removes"].as_array().unwrap().iter().all(|r| r["identity"] == json!(bob)), "{seen}");
+        let change = dsip_mls::roster_change(&g, g.pending_commit().unwrap(), &ctx, &dsip_mls::KeptKeys::new(), &alice);
+        assert!(change["removes"].as_array().unwrap().iter().all(|r| r["identity"] == json!(bob)), "{change}");
+        assert_eq!(dsip_messaging::checks::check_roster_change(&change)["verdict"], verdict, "{change}");
+        let at_hub = json!({"committer": alice, "roster": change["roster"], "adds": [], "removes": seen["removes"]});
+        assert_eq!(dsip_messaging::checks::check_roster_change(&at_hub)["verdict"], verdict, "{at_hub}");
+        g.clear_pending_commit(alice_dev.provider().storage()).unwrap();
+    }
+}
+
 #[test]
 fn messaging_end_to_end_on_real_mls() {
     let resolver = StaticResolver::default();
