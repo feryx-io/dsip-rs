@@ -2157,10 +2157,8 @@ async function startEngine() {
       // a session placed through the peer's own relay stays there, an introduction through the relay their hint
       // named (keyed by their DID); everything else goes through ours
       const via = callRelays.get(meta.session) || callRelays.get(meta.to);
-      const bound = (via || relay)?.bound;
-      (via || relay).send(frame);
       const p = payloadOf(frame);
-      if (meta.type === 'grant' && bound) engine.ep.grant_sent(p.id);   // §19.4: the next grant to them follows this one
+      (via || relay).send(frame, () => { if (meta.type === 'grant') engine.ep.grant_sent(p.id); });   // §19.4: the next grant to them follows this one
       // P§7, P§12.5: the engine revokes a share's grants at our relay, the authority, before what changes it
       if (meta.type === 'grant-revocation') log(`→ grant-revocation of our grant …${p.grant.slice(-8)} to ${short(p.grantee)} to our relay`, 'P§7 · §19.4');
       else log(`→ ${meta.type.padEnd(12)} to ${short(meta.to)}${via ? ` via ${via.url}` : ''}${p.sealed ? ' · sealed (§10.4)' : ''}${p.presence_keys ? ' · with presence keys (P§12.3)' : ''}`, '§12.4');

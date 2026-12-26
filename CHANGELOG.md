@@ -151,6 +151,9 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   - Browser client: the revocation goes to the mailbox too, and every `hello` to it presents this identity's revocations.
   - Browser client: it reads why a mailbox refuses its `hello`, says so, and stops when the key or the delegation is not
     accepted. It asked again every fifteen seconds without a word.
+  - Browser client: what is sent between a `hello` and its answer waits for the answer. A grant with new presence keys sent
+    in that moment was taken for lost, the next one followed the grant before it, and the contact, who no longer held that
+    one, could not read our presence.
   - `dsip-messaging-device`: `Messenger::revoke_device` and `set_revocations`; `dsip-wasm` has the same two. `dsip-messenger`
     presents what `set_revocations` was given.
   - `dsip-mailbox`: a revocation in a `mailbox-config` ends every connection of the device, as one in a `hello` did, not

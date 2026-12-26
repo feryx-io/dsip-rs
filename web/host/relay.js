@@ -46,6 +46,8 @@ export class Relay {
     /** @type {((r: Relay) => void)[]} who waits for a peer relay to bind */
     this.waiting = [];
     this.helloAgainSent = false;  // a hello was said again on the bound socket and its answer has not come
+    /** @type {{ frame: string, sent?: () => unknown }[]} given to `send` between our hello and its answer */
+    this.held = [];
   }
 
   connect() {
@@ -64,6 +66,7 @@ export class Relay {
           ws.close(); return;
         }
         this.bound = true; this.backoff = 1000; this.rejected = null;
+        for (const h of this.held.splice(0)) this.send(h.frame, h.sent);   // before the owner sends what follows them
         this.on.bound?.(r);
         return;
       }
@@ -83,6 +86,7 @@ export class Relay {
       const rejected = /^transport\.hello-rejected: (.*)$/.exec(ev.reason || '');
       if (rejected) this.refusedFor(rejected[1]);
       this.on.closed?.(was);
+      for (const h of this.held.splice(0)) this.on.dropped?.(h.frame);
       // a close() between now and the retry cancels it: a replaced connection must not come back
       if (!this.closedByUs) { this.retry = setTimeout(() => { this.retry = null; if (!this.closedByUs) this.connect(); }, this.backoff); this.backoff = Math.min(this.backoff * 2, 15000); }
     };
@@ -98,8 +102,16 @@ export class Relay {
     this.on.rejected?.(code);
   }
 
-  /** @param {string} frame */
-  send(frame) { if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(frame); else this.on.dropped?.(frame); }
+  /** Send `frame`; `sent` is called once it has gone out on a bound connection. One given while our hello waits for its
+   *  answer goes out when that comes, and is dropped with the connection if it does not (§13.2: until then nobody has
+   *  said they take it).
+   *  @param {string} frame
+   *  @param {() => unknown} [sent] */
+  send(frame, sent) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) this.on.dropped?.(frame);
+    else if (!this.bound) this.held.push({ frame, sent });
+    else { this.ws.send(frame); sent?.(); }
+  }
 
   /** Say hello again on the bound socket, with the delegation the engine holds now (§7.4, §13.2; 2.0, spec-gap 234:
    *  a binding lasts as long as the delegation its hello presented, and a device renews by sending hello again with

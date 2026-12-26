@@ -109,6 +109,16 @@ try {
   await until(bob.page, (k) => window.dsip.keyAgreement().key !== k, now1.key);
   const now2 = await key(bob);
   await saved(bob.page);
+  // the relay's answer to the hello takes longer than a tick of the engine, which makes the change's grants: they wait for it
+  await bob.page.addInitScript(([url, ms]) => {
+    const Real = window.WebSocket;
+    window.WebSocket = class extends Real {
+      set onmessage(f) {
+        let after = this.url === url ? new Promise((r) => { this.addEventListener('message', () => setTimeout(r, ms), { once: true }); }) : Promise.resolve();
+        super.onmessage = (ev) => { after = after.then(() => f(ev)); };
+      }
+    };
+  }, [relayUrl, 1500]);
   await bob.page.reload();
   await bob.page.waitForSelector('#view-contacts:not(.hidden)');
   await bob.page.evaluate((u) => window.dsip.setNetwork({ relay: u }), relayUrl);
