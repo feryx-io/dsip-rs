@@ -929,6 +929,21 @@ impl Client {
                "read_through": self.read_through, "activity": self.shown})
     }
 
+    /// How far each identity has read (M§10.3): the content id and its `seq`.
+    pub fn read_marks(&self) -> impl Iterator<Item = (&str, &str, i64)> {
+        self.read_seq.iter().filter_map(|(who, seq)| Some((who.as_str(), self.read_through.get(who)?.as_str(), *seq)))
+    }
+
+    /// Book again that `who` has read through content `through` at `seq`, as kept from before a restart.
+    ///
+    /// Spec: M§10.3 (monotone). Impl: with its `seq`, so that it stands when that content was deleted here since.
+    pub fn restore_read(&mut self, who: &str, through: &str, seq: i64) {
+        if seq > self.read_seq.get(who).copied().unwrap_or(0) {
+            self.read_seq.insert(who.into(), seq);
+            self.read_through.insert(who.into(), through.into());
+        }
+    }
+
     /// The machine's clock, seconds; a host advances it to wall time with `advance` events.
     pub fn now(&self) -> i64 {
         self.now

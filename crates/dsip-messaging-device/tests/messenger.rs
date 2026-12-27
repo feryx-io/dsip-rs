@@ -371,6 +371,45 @@ fn messages_deleted_on_this_device_stay_deleted() {
     assert_eq!(texts(&m), ["four"]);
 }
 
+#[test]
+fn how_far_each_member_has_read_survives_a_restart() {
+    let (alice, phone, bob, bob_phone) = (KeyPair::from_fixture_name("alice"), KeyPair::from_fixture_name("alice-phone"),
+                                          KeyPair::from_fixture_name("bob"), KeyPair::from_fixture_name("bob-phone"));
+    let mut hub = Hub::new();
+    let id = identity_json(&alice, &phone);
+    let hub_did = hub.did();
+    let open = |saved: Option<String>| Messenger::new(&id, &hub_did, "wss://mbx.example/dsip", saved, today() as f64).unwrap();
+    let mut m = open(None);
+    let out = m.create_personal(today() as f64).unwrap();
+    hub.drive(&mut m, &out);
+    let out = m.create_direct(&bob.did(), &key_packages(&bob, &bob_phone, PLAIN), None, today() as f64).unwrap();
+    let ev = hub.drive(&mut m, &out);
+    let gid = ui(&ev, "committed")[0]["group"].as_str().unwrap().to_string();
+    for text in ["one", "two", "three"] {
+        let frame = m.send_text(&gid, text, today() as f64).unwrap();
+        hub.drive(&mut m, &[frame]);
+    }
+    let ids: Vec<String> = m.thread(&gid).iter().map(|x| x["object"]["id"].as_str().unwrap().to_string()).collect();
+    let sent = |ev: Vec<Value>| ui(&ev, "receipt_sent").len();
+    // M§10.5: not disclosed, so it goes to the personal group
+    assert_eq!(sent(events(m.read_through(&gid, &ids[1], today() as f64))), 1);
+    assert_eq!(m.read_marks(&gid), json!({ alice.did(): ids[1] }));
+
+    let mut again = open(Some(m.save()));
+    assert_eq!(again.read_marks(&gid), json!({ alice.did(): ids[1] }), "kept");
+    // M§10.3: what was read is not read again, and what was not still is
+    assert_eq!(sent(events(again.read_through(&gid, &ids[0], today() as f64))), 0);
+    assert_eq!(sent(events(again.read_through(&gid, &ids[2], today() as f64))), 1);
+    // the message read last, deleted here: what came before it stays read
+    assert!(again.forget_message(&gid, &ids[2]));
+    let mut again = open(Some(again.save()));
+    assert_eq!(again.read_marks(&gid), json!({ alice.did(): ids[2] }));
+    // and disclosing from now on sends nothing about what was read before
+    again.set_read_disclosed(true, today() as f64);
+    assert_eq!(again.read_marks(&gid), json!({ alice.did(): ids[2] }));
+    assert_eq!(sent(events(again.read_through(&gid, &ids[2], today() as f64))), 0);
+}
+
 /// The deposit id of the frame `send`.
 fn deposit_id(send: &str) -> String {
     wire::payload_of(&Envelope::from_frame(send).unwrap()).unwrap()["id"].as_str().unwrap().to_string()

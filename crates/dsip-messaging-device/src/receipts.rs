@@ -134,6 +134,40 @@ impl Receipts {
         self.event(now, json!({"restore": {"items": items}}))
     }
 
+    /// The `seq` through which `who` has read (M§10.3), if they said so.
+    pub fn read_seq(&self, who: &str) -> Option<i64> {
+        self.0.read_marks().find(|(w, ..)| *w == who).map(|(_, _, seq)| seq)
+    }
+
+    /// Who has received and played what, and read how far, to keep across a restart ([`Receipts::restore_marks`]).
+    pub fn marks(&self) -> Value {
+        let s = self.0.snapshot();
+        let read: serde_json::Map<String, Value> =
+            self.0.read_marks().map(|(who, through, seq)| (who.to_string(), json!({"through": through, "seq": seq}))).collect();
+        json!({"delivered": s["delivered"], "played": s["played"], "read": read})
+    }
+
+    /// The [`marks`](Receipts::marks) kept, booked again once the content they name is restored: as history (spec-gap
+    /// 64), so nothing is sent for them.
+    ///
+    /// Spec: M§10.2, M§10.3 (a watermark is monotone: one kept is not gone back on), M§10.4.
+    pub fn restore_marks(&mut self, now: i64, marks: &Value) {
+        let mut items = vec![];
+        for kind in ["delivered", "played"] {
+            for (id, by) in marks[kind].as_object().into_iter().flatten() {
+                for (who, at) in by.as_object().into_iter().flatten() {
+                    items.push(json!({"object": {"object": "receipt", "kind": kind, "sender": who, "targets": [id], "sent_at": at}}));
+                }
+            }
+        }
+        let _ = self.restore(now, items);
+        for (who, m) in marks["read"].as_object().into_iter().flatten() {
+            if let (Some(through), Some(seq)) = (m["through"].as_str(), m["seq"].as_i64()) {
+                self.0.restore_read(who, through, seq);
+            }
+        }
+    }
+
     /// The user read through content `through` (M§10.3).
     pub fn read(&mut self, now: i64, through: &Value) -> Vec<Emission> {
         self.event(now, json!({"read": {"through": through}}))

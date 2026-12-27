@@ -745,6 +745,11 @@ impl<S: Store> Messenger<S> {
             };
             m.convs.insert(gid.clone(), conv);
         }
+        // M§10: the content held is known to each conversation's receipts again, and what was booked for it
+        m.rebuild_receipts(now_i);
+        for (gid, c) in m.convs.iter_mut() {
+            c.receipts.restore_marks(now_i, &st["convs"][gid]["marks"]);
+        }
         m.prune_key_agreements(now_i);
         if !m.held.knows_dealings() {
             // M§5.7 (2.0, spec-gap 240): a state from before says only this of whom the user has dealt with
@@ -762,6 +767,7 @@ impl<S: Store> Messenger<S> {
     pub fn state(&self) -> Value {
         let convs: serde_json::Map<String, Value> = self.convs.iter().map(|(g, c)| (g.clone(), json!({
             "conversation": c.conversation, "kind": c.kind, "hub": {"did": c.hub.0, "uri": c.hub.1}, "peer": c.peer, "joined_epoch": c.joined_epoch,
+            "marks": c.receipts.marks(),
         }))).collect();
         let archive: serde_json::Map<String, Value> = self.archive_keys.iter().map(|(a, (k, at))| (a.clone(), json!({"key": b64(k), "created_at": at}))).collect();
         let tree_uploads: serde_json::Map<String, Value> =
@@ -1021,8 +1027,8 @@ impl<S: Store> Messenger<S> {
     }
 
     /// The policy is the machine's construction (vector context): each conversation gets a fresh machine, and the
-    /// content it had shown is restored into it as history (spec-gap 64: nothing is sent or archived again).
-    /// Receipts booked so far are not carried over; they arrive again only if re-sent, so the marks reset.
+    /// content it had shown is restored into it as history (spec-gap 64: nothing is sent or archived again), with the
+    /// receipts booked so far.
     fn rebuild_receipts(&mut self, now: i64) {
         let me = self.keys.identity.clone();
         let policy = self.policy.clone();
@@ -1031,6 +1037,7 @@ impl<S: Store> Messenger<S> {
             let items: Vec<Value> = self.messages.iter().filter(|m| m["group"] == *gid && m["seq"].is_i64())
                 .map(|m| json!({"seq": m["seq"], "object": m["object"]})).collect();
             let _ = fresh.restore(now, items);
+            fresh.restore_marks(now, &c.receipts.marks());
             c.receipts = fresh;
         }
     }
@@ -2649,6 +2656,18 @@ impl<S: Store> Messenger<S> {
     /// one reaches us through the personal group, M§10.5).
     pub fn read_marks(&self, gid: &str) -> Value {
         self.convs.get(gid).map(|c| c.receipts.snapshot()["read_through"].clone()).unwrap_or_else(|| json!({}))
+    }
+
+    /// How many messages of others in the group `gid` came after what this identity has read (M§10.3).
+    ///
+    /// Impl: what the identity sent it wrote having seen what came before, so its own last message counts as read
+    /// through too; without that, everything held from before read watermarks were sent would be unread.
+    pub fn unread(&self, gid: &str) -> usize {
+        let Some(c) = self.convs.get(gid) else { return 0 };
+        let mark = c.receipts.read_seq(&self.keys.identity).unwrap_or(i64::MIN);
+        let here = || self.messages.iter().filter(|m| m["group"] == gid && m["object"]["object"] == "content").filter_map(|m| Some((m["seq"].as_i64()?, m)));
+        let seen = here().filter(|(_, m)| m["mine"] == true).map(|(seq, _)| seq).max().unwrap_or(i64::MIN).max(mark);
+        here().filter(|(seq, m)| *seq > seen && m["mine"] != true).count()
     }
 
     /// Introductions delivered through the mailbox and not yet answered (M§14.1), `{id: {from, purpose, sealed,

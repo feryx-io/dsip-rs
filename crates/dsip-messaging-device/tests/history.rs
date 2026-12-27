@@ -7,7 +7,7 @@
 //! Spec: M§10.2, M§10.3, M§10.5 (spec-gap 52), M§11.2, M§12.1 (spec-gap 140), M§12.2 (spec-gaps 51, 64, 68, 63), M§12.3,
 //! M§8.5.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use dsip_messaging_device::archive::{self, Received};
 use dsip_messaging_device::history::{self, Decision, Restored};
@@ -180,4 +180,34 @@ fn the_first_archive_key_under_an_akid_is_kept() {
     // spec-gap 140: another key under that akid never replaces it
     assert_eq!(archive::take_key(&mut held, "a1", vec![2; 32], 11), archive::KeyArrival::Conflict);
     assert_eq!(held["a1"], (vec![1; 32], 10));
+}
+
+/// What was booked for a conversation is kept and booked again, and a receipt that comes after is booked as before.
+///
+/// Spec: M§10.2, M§10.3, M§10.4.
+#[test]
+fn receipts_booked_are_kept() {
+    let policy = json!({"delivered": true, "read": false, "played": false, "activity": false});
+    let content = |id: &str, seq: i64, kind: &str| json!({"seq": seq, "object": {"object": "content", "id": id, "sender": "alice", "kind": kind}});
+    let receipt = |kind: &str, what: Value| {
+        let mut o = json!({"object": "receipt", "kind": kind, "sender": "bob", "sent_at": NOW});
+        o[if kind == "read" { "through" } else { "targets" }] = what;
+        json!({"seq": 9, "object": o})
+    };
+    let shown = vec![content("a", 1, "text"), content("b", 2, "audio")];
+    let mut r = Receipts::new("alice", &policy, NOW);
+    r.sync(NOW, shown.clone());
+    r.sync(NOW, vec![receipt("delivered", json!(["a", "b"])), receipt("played", json!(["b"])), receipt("read", json!("a"))]);
+    let marks = r.marks();
+    assert_eq!(marks, json!({"delivered": {"a": {"bob": NOW}, "b": {"bob": NOW}}, "played": {"b": {"bob": NOW}}, "read": {"bob": {"through": "a", "seq": 1}}}));
+
+    let mut again = Receipts::new("alice", &policy, NOW + 60);
+    assert!(again.restore(NOW + 60, shown).is_empty());
+    again.restore_marks(NOW + 60, &marks);
+    assert_eq!(again.marks(), marks);
+    again.sync(NOW + 60, vec![receipt("read", json!("b"))]);
+    assert_eq!(again.marks()["read"], json!({"bob": {"through": "b", "seq": 2}}));
+    // a state from before they were kept has none
+    again.restore_marks(NOW + 60, &Value::Null);
+    assert_eq!(again.marks()["read"], json!({"bob": {"through": "b", "seq": 2}}));
 }
