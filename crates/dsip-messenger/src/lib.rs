@@ -528,6 +528,28 @@ pub async fn peer_exchange(conn: &mut Connection, frame: &str) -> Result<Value> 
     wire::read_payload(&envelope(&reply)?).ok_or_else(|| Error::Frame("an answer with no payload".into()))
 }
 
+/// A hint schedule on its way to the mailbox, message by message ([`Messenger::hint_schedule_part`]).
+///
+/// Spec: W§4.5.
+pub struct ScheduleUpload {
+    batches: std::collections::VecDeque<Vec<Value>>,
+    bundle: Option<String>,
+    begun: bool,
+}
+
+impl ScheduleUpload {
+    /// `hints`, in the order of their times, with the credential bundle they name.
+    pub fn new(hints: &[dsip_core::envelope::Envelope], credentials: Option<&dsip_transport::hints::Credentials>) -> ScheduleUpload {
+        let bundle = credentials.map(|c| c.text.clone());
+        ScheduleUpload { batches: dsip_wake::schedule_batches(hints, bundle.as_deref()).into(), bundle, begun: false }
+    }
+
+    /// How many messages are still to go.
+    pub fn left(&self) -> usize {
+        self.batches.len()
+    }
+}
+
 impl<S: Store> Messenger<S> {
     /// A messenger around `engine`, not yet connected ([`Messenger::connect`]). `pending_blobs` is what
     /// [`Config::host_key`] held when the device last stopped.
@@ -1098,18 +1120,29 @@ impl<S: Store> Messenger<S> {
     /// Spec: W§4.5 (2.0, spec-gap 205).
     pub async fn hint_schedule(&mut self, host: &mut impl Host<S>, hints: &[dsip_core::envelope::Envelope],
                                credentials: Option<&dsip_transport::hints::Credentials>) -> Result<dsip_transport::wake::Answer> {
-        let bundle = credentials.map(|c| c.text.as_str());
-        let batches = dsip_wake::schedule_batches(hints, bundle);
-        let mut answer = dsip_transport::wake::Answer::Accepted { handle: None };
-        for (i, batch) in batches.iter().enumerate() {
-            // Impl: the first message carries the bundle; the mailbox holds it for the ones that follow
-            let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, batch, i == 0, if i == 0 { bundle } else { None }, Self::now() as i64);
-            answer = self.wake_request(host, msg).await?;
-            if !matches!(answer, dsip_transport::wake::Answer::Accepted { .. }) {
-                break;
+        let mut upload = ScheduleUpload::new(hints, credentials);
+        loop {
+            if let Some(answer) = self.hint_schedule_part(host, &mut upload).await? {
+                return Ok(answer);
             }
         }
-        Ok(answer)
+    }
+
+    /// Send the next message of `upload` and wait for the mailbox's answer: `None` while more are to go, then what
+    /// [`Messenger::hint_schedule`] returns. A schedule of a week is some megabytes; a host that calls this between its
+    /// other work has messages sent and received meanwhile. Given up part way, the mailbox keeps the hints it has.
+    /// Spec: W§4.5.
+    pub async fn hint_schedule_part(&mut self, host: &mut impl Host<S>, upload: &mut ScheduleUpload) -> Result<Option<dsip_transport::wake::Answer>> {
+        let Some(batch) = upload.batches.pop_front() else {
+            return Ok(Some(dsip_transport::wake::Answer::Accepted { handle: None }));
+        };
+        // Impl: the first message carries the bundle and replaces; the mailbox holds the bundle for the ones that follow
+        let first = !std::mem::replace(&mut upload.begun, true);
+        let bundle = upload.bundle.as_deref().filter(|_| first);
+        let msg = dsip_wake::schedule_message(&self.cfg.device.did(), &self.cfg.mailbox.0, &batch, first, bundle, Self::now() as i64);
+        let answer = self.wake_request(host, msg).await?;
+        let over = upload.batches.is_empty() || !matches!(answer, dsip_transport::wake::Answer::Accepted { .. });
+        Ok(over.then_some(answer))
     }
 
     async fn wake_request(&mut self, host: &mut impl Host<S>, msg: Value) -> Result<dsip_transport::wake::Answer> {
