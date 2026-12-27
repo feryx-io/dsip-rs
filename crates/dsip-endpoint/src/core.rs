@@ -55,12 +55,19 @@ pub struct IdentityKeys {
     pub display_name: String,
 }
 
+/// T-Establish as asked for, within its bounds. Spec: §12.9.
+fn establish_s(asked: i64) -> i64 {
+    let (_, min, max) = dsip_session::endpoint::T_ESTABLISH;
+    asked.clamp(min, max)
+}
+
 /// Core configuration.
 #[derive(Debug, Clone, Default)]
 pub struct CoreConfig {
     /// Offer video in invites.
     pub video: bool,
-    /// Timer overrides (seconds).
+    /// T-Establish, seconds (§12.9: 5 to 60, 15 when unset): how long an invite waits for its first `progress` or
+    /// `answer`. One longer than an invite's usual 30 s is also how long the invite is valid.
     pub t_establish: Option<i64>,
     /// T-Ring override.
     pub t_ring: Option<i64>,
@@ -677,7 +684,7 @@ impl Core {
             "start": now,
         }));
         if let Some(t) = cfg.t_establish {
-            c.t_establish = t.clamp(5, 60);
+            c.t_establish = establish_s(t);
         }
         if let Some(t) = cfg.t_ring {
             c.t_ring = t.clamp(30, 300);
@@ -2645,6 +2652,10 @@ impl Core {
                 }
             }
             "invite" => {
+                // §12.9 "Invite validity": 30 s, with no bounds given.
+                // Impl: an invite whose initiator waits longer lasts as long as the wait. A relay holds it for a device
+                // it wakes until it expires (§13.3, W§5.1): expired sooner, the rest of the wait could come to nothing
+                ttl = self.cfg.t_establish.map_or(ttl, |t| establish_s(t).max(ttl));
                 let video = self.invite_patch.as_ref().and_then(|p| p.video).unwrap_or(self.cfg.video);
                 let offer = self.media_offer(video);
                 self.keep_offer(&session, &session, offer.clone());

@@ -758,6 +758,7 @@ pub struct PhoneBuilder {
     recording: Option<AcceptPolicy>,
     media: Media,
     added: AddedMedia,
+    establish: Option<std::time::Duration>,
     configure: Option<Configure>,
     hints: Option<dsip_transport::hints::HintsClient>,
     turn: Option<dsip_transport::turn::TurnClient>,
@@ -818,6 +819,17 @@ impl PhoneBuilder {
     /// What happens when the far end adds media to a call under way; [`AddedMedia::Ask`] when unset.
     pub fn added_media(mut self, policy: AddedMedia) -> PhoneBuilder {
         self.added = policy;
+        self
+    }
+
+    /// How long a call placed waits for the callee's phone to say anything, before it ends `session.timeout`: 5 to 60
+    /// seconds (one outside is taken as the nearer), 15 when unset. A phone that sleeps is woken by a push first, which
+    /// may take longer than that to reach it: an application that calls such phones gives it more. The call's invite
+    /// is held for the callee as long. Once the phone rings, how long it does is another matter.
+    ///
+    /// Spec: §12.9 (T-Establish; invite validity), W§5.1.
+    pub fn establish_timeout(mut self, wait: std::time::Duration) -> PhoneBuilder {
+        self.establish = Some(wait);
         self
     }
 
@@ -917,7 +929,7 @@ impl PhoneBuilder {
             // apps whose answer to a video offer their caller refuses (dsip-rs before 2026-11-14 described a refused
             // section, B§2.1)
             video: false,
-            t_establish: None,
+            t_establish: self.establish.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
             t_ring: None,
             t_ring_local: None,
             first_contact_required: false,

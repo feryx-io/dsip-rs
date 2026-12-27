@@ -7,6 +7,51 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-27] — workspace release
+
+A call may wait longer for a phone that has to be woken. No service changed since `v2026.12.26.1`: there is nothing to
+upgrade on a server. DSIP spec: `poc-v2.0.5`. The browser client is `dsip-web` 0.3.0.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 |
+| `dsip-cli` | 0.5.1 |
+| `dsip-core` | 0.8.0 |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.12.1 (was 0.12.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.3.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.10.0 |
+| `dsip-media` | 0.6.0 |
+| `dsip-messaging-device` | 0.10.0 |
+| `dsip-messaging` | 0.11.0 |
+| `dsip-messenger` | 0.11.1 |
+| `dsip-mls` | 0.4.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.18.0 (was 0.17.0) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.7.0 |
+| `dsip-schema` | 0.6.0 |
+| `dsip-session` | 0.7.0 |
+| `dsip-testkit` | 0.6.0 |
+| `dsip-transport` | 0.22.0 |
+| `dsip-wake` | 0.6.0 |
+| `dsip-wasm` | 0.7.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes**: none.
+
+### Added
+- `dsip-phone`: `PhoneBuilder::establish_timeout`, how long a call placed waits for the callee's phone to say anything
+  (T-Establish, §12.9): 5 to 60 seconds, 15 when unset, as before.
+
+### Changed
+- `dsip-endpoint`: an invite whose initiator waits longer than 30 seconds (`CoreConfig::t_establish`) is valid as long as the
+  wait, so a relay holds it, and wakes the phone it is for, until then (§12.9, W§5.1).
+
 ## [2026-12-26.1] — workspace release
 
 DSIP Core 2.0 (draft) as it stands after spec-gaps 260 to 265: how long a mailbox keeps a KeyPackage, what a commit may carry,
