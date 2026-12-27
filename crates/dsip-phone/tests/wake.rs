@@ -255,3 +255,48 @@ async fn a_relay_with_no_hints_node_keeps_no_schedules_and_says_so() {
     let refused = bob.hint_schedule(std::slice::from_ref(&hint.hint), Some(&hint.credentials)).await.expect("an answer");
     assert!(matches!(&refused, Answer::Refused { reason, .. } if reason == "transport.routing-refused"), "{refused:?}");
 }
+
+/// §12.9 T-Establish and invite validity: a phone that waits longer for the callee's holds its invite as long, so a
+/// device woken after the usual 30 s still gets the call.
+#[tokio::test]
+async fn a_call_waits_as_long_as_it_is_told_for_a_phone_to_wake() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    let bob = phone(&net, "Bob").await;
+    let (answer, _) = register(&gw, &net, &bob, "fcm-token-bob").await;
+    assert_eq!(answer, Answer::Accepted { handle: None });
+    let bob_identity = bob.identity().to_string();
+    bob.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut placed = vec![];
+    // (asked for, whether the call goes on after 17 s, how long its invite lasts)
+    for (name, wait, goes_on, valid_s) in [("Alice", Some(45), true, 45), ("Carol", None, false, 30), ("Dave", Some(1), false, 30), ("Erin", Some(600), true, 60)] {
+        let mut b = Phone::builder().identity(net.identity(name)).relay(net.url()).dialer(net.dialer());
+        if let Some(s) = wait {
+            b = b.establish_timeout(Duration::from_secs(s));
+        }
+        let p = b.build().await.expect("phone");
+        p.hold_key_records(net.key_records());
+        let before = dsip_transport::now_s();
+        let call = p.call(&bob_identity).await.expect("placed");
+        let session = call.session().to_string();
+        placed.push((name, p, call, goes_on, valid_s, session, before));
+    }
+    // the push says until when the relay holds the invite: its `expires_at`
+    let pushed = pushes(&gw, placed.len()).await;
+    for (name, _, call, _, valid_s, session, before) in &placed {
+        let push = pushed.iter().find(|p| p["data"]["dsip-wake"]["session"].as_str() == Some(session)).expect("a push for the call");
+        let lasts = push["deliver_by"].as_i64().expect("deliver_by") - before;
+        assert!((*valid_s..valid_s + 5).contains(&lasts), "{name}'s invite lasts {lasts} s");
+        assert_eq!(call.state(), dsip_phone::CallState::Calling, "{name}");
+    }
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    for (name, _, call, goes_on, ..) in &placed {
+        let calling = call.state() == dsip_phone::CallState::Calling;
+        assert_eq!(calling, *goes_on, "{name}: {:?}", call.state());
+        if !goes_on {
+            assert!(format!("{:?}", call.state()).contains("session.timeout"), "{name}: {:?}", call.state());
+        }
+    }
+}

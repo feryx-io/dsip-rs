@@ -55,6 +55,9 @@ pub struct IdentityKeys {
     pub display_name: String,
 }
 
+/// How long an invite is valid, seconds, unless [`Core::set_invite_validity`] says longer. Spec: §12.9.
+pub const INVITE_VALIDITY_S: i64 = 30;
+
 /// Core configuration.
 #[derive(Debug, Clone, Default)]
 pub struct CoreConfig {
@@ -553,6 +556,8 @@ impl From<LocalEvent> for Command {
 pub struct Core {
     keys: IdentityKeys,
     cfg: CoreConfig,
+    /// Seconds an invite is valid ([`Core::set_invite_validity`]).
+    invite_validity: i64,
     supported: Supported,
     resolver: StaticResolver,
     /// Verified key agreement delegations of other identities (§7.3, spec-gap 179), from their hints: what is sealed
@@ -707,6 +712,7 @@ impl Core {
         Core {
             keys,
             cfg,
+            invite_validity: INVITE_VALIDITY_S,
             key_agreements: vec![],
             presence_secret: None,
             grants_unsent: BTreeSet::new(),
@@ -1355,6 +1361,16 @@ impl Core {
     /// supplies, and a host decides that per call).
     pub fn set_video(&mut self, video: bool) {
         self.cfg.video = video;
+    }
+
+    /// How long the invites from now on are valid, seconds: [`INVITE_VALIDITY_S`] unless told, at least that and at most
+    /// T-Establish's longest, 60 s. A relay holds an invite for a device it wakes until the invite expires (§13.3, W§5.1),
+    /// so one that is to wait longer for such a device lasts longer.
+    ///
+    /// Spec: §12.9 (invite validity).
+    /// Impl: §12.9 gives 30 s and no bounds; past T-Establish nobody waits for the invite any more.
+    pub fn set_invite_validity(&mut self, seconds: i64) {
+        self.invite_validity = seconds.clamp(INVITE_VALIDITY_S, dsip_session::endpoint::T_ESTABLISH.2);
     }
 
     /// Whether the invites from now on present the signed grants held in `claims` ([`GrantClaims`]).
@@ -2645,6 +2661,7 @@ impl Core {
                 }
             }
             "invite" => {
+                ttl = self.invite_validity; // §12.9
                 let video = self.invite_patch.as_ref().and_then(|p| p.video).unwrap_or(self.cfg.video);
                 let offer = self.media_offer(video);
                 self.keep_offer(&session, &session, offer.clone());
