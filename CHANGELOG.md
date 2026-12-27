@@ -7,6 +7,10 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+- `dsip-messaging`: a hub sends a `welcome` for every device a commit adds, also when the same commit removed the device
+  first (spec-gap 267, M§6.5). It sent none, and the device could not follow the group.
+
 ## [2026-12-27] — workspace release
 
 A call may wait longer for a phone that has to be woken. No service changed since `v2026.12.26.1`: there is nothing to

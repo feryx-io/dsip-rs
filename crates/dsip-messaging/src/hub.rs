@@ -521,12 +521,9 @@ impl Hub {
         }
         if !external {
             // an external joiner joined by its own commit; welcomes go only to identities others added — every identity
-            // that gained a device, including a member adding its own new device (spec-gap 50)
-            let gained: BTreeSet<String> = adds
-                .iter()
-                .filter(|a| !before.get(&s(&a["identity"])).is_some_and(|devs| devs.contains(&s(&a["device"]))))
-                .map(|a| s(&a["identity"]))
-                .collect();
+            // that gained a device, including a member adding its own new device (spec-gap 50), and one whose leaf the same
+            // commit removed (2.0, spec-gap 267): the Adds decide, not which devices are new to the roster
+            let gained: BTreeSet<String> = adds.iter().map(|a| s(&a["identity"])).collect();
             // spec-gap 87: only an identity the commit brought in has no registration to receive sequenced items with
             self.unregistered.extend(gained.iter().filter(|i| !before.contains_key(*i)).cloned());
             let seq = self.digests[&s(&d["digest"])];
