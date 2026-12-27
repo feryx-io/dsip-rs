@@ -10,6 +10,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 ### Fixed
 - `dsip-messaging`: a hub sends a `welcome` for every device a commit adds, also when the same commit removed the device
   first (spec-gap 267, M§6.5). It sent none, and the device could not follow the group.
+- `dsip-phone`: when both ends of a call ask for video at the same moment, both cameras come on. One of the two updates is
+  refused `session.glare` (§12.8 rule 3), and its sender took that for the other's no.
 
 ## [2026-12-27] — workspace release
 

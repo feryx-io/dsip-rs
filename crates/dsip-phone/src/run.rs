@@ -38,6 +38,9 @@ struct Track {
     bodies: watch::Sender<Option<bool>>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
     asked: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Our update lost to theirs, sent at the same moment (§12.8 rule 3): the video it asked for is still wanted.
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    again: bool,
 }
 
 pub(crate) struct Runner {
@@ -154,6 +157,7 @@ impl Runner {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
+            self.ask_again().await?;
             self.say_held_grants();
             if self.presence.active() {
                 self.presence.tick(&mut self.agent).await;
@@ -195,6 +199,27 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Ask again for the video whose update lost to the far end's, once theirs is settled, unless its answer took ours.
+    ///
+    /// Spec: §12.8 rule 3 (the losing sender re-evaluates whether its change is still needed).
+    async fn ask_again(&mut self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let endpoint = self.agent.endpoint();
+        let settled: Vec<String> = self.calls.iter().filter(|(_, t)| t.again).map(|(s, _)| s.clone())
+            .filter(|s| endpoint.session(s).is_none_or(|x| x.state != SessionState::Active || x.outstanding.is_none())).collect();
+        for session in settled {
+            let active = self.agent.endpoint().session(&session).is_some_and(|x| x.state == SessionState::Active);
+            let Some(t) = self.calls.get_mut(&session) else { continue };
+            t.again = false;
+            if t.camera.load(Relaxed) || !active {
+                t.asked.store(crate::VideoAsk::No as u8, Relaxed);
+            } else {
+                self.command(Cmd::Call(CallCommand::AddVideo { session })).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Say which grants are held now, when that changed.
@@ -437,7 +462,7 @@ impl Runner {
         // §10.4: what the call's first message was is known by now for an incoming call, and for one placed without media
         let (bodies_tx, bodies) = watch::channel(self.agent.bodies_sealed(&session));
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
-                                                   video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked),
+                                                   video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked), again: false,
                                                    camera: std::sync::Arc::clone(&camera), added: added_tx, bodies: bodies_tx,
                                                    pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
         Call { session, via: None, state: rx, error, heard, video, camera, added, bodies, asked, pq, security, line: self.line.clone() }
@@ -518,7 +543,17 @@ impl Runner {
                 // Impl: an update that adds no media is answered as it comes, and so is one that adds what this
                 // phone's media cannot take: its answer refuses that section (B§2.1), and there is nothing to ask.
                 AgentEvent::Call(dsip_endpoint::CallEvent::UpdateOffered { session, adds, .. }) => {
-                    let policy = if adds.is_empty() || !self.takes_added() { AddedMedia::Receive } else { self.on_added };
+                    // §12.8 rule 3: ours lost to this one, and asked for what it asks: it is taken with our own video,
+                    // and nobody is asked for what they just asked for
+                    let ours = adds.iter().all(|m| m.media == "video") && !adds.is_empty()
+                        && self.calls.get(&session).is_some_and(|t| t.again);
+                    let policy = if ours {
+                        AddedMedia::Exchange
+                    } else if adds.is_empty() || !self.takes_added() {
+                        AddedMedia::Receive
+                    } else {
+                        self.on_added
+                    };
                     match policy {
                         AddedMedia::Ask => {
                             if let Some(t) = self.calls.get(&session) {
@@ -677,6 +712,9 @@ impl Runner {
         // answered (§12.8 rule 1); one refused leaves the call as it was (rule 5).
         let rollback = matches!(req, MediaRequest::Rollback { .. });
         let session = media_session(&req);
+        // §12.8 rule 3: ours is discarded for theirs, which is outstanding now; nobody refused it
+        let lost = rollback && session.as_ref().and_then(|s| self.agent.endpoint().session(s)).and_then(|s| s.outstanding.as_ref())
+            .is_some_and(|o| o.direction == dsip_session::Direction::Inbound);
         let video = match &req {
             MediaRequest::Offer { session, .. }
                 if !self.agent.endpoint().session(session).is_some_and(|x| x.state == SessionState::Active) =>
@@ -691,10 +729,12 @@ impl Runner {
         self.legs.request(&mut self.agent, req).await?;
         if let Some((session, carried, settles)) = video {
             let on = self.legs.video(&session) && carried;
-            if let Some(t) = self.calls.get(&session) {
+            if let Some(t) = self.calls.get_mut(&session) {
                 t.video.store(on, Relaxed);
                 // what was asked for is settled: taken, or not
-                if settles && t.asked.load(Relaxed) == crate::VideoAsk::Asked as u8 {
+                if lost && t.asked.load(Relaxed) == crate::VideoAsk::Asked as u8 {
+                    t.again = true;
+                } else if settles && t.asked.load(Relaxed) == crate::VideoAsk::Asked as u8 {
                     let settled = if on && !rollback { crate::VideoAsk::No } else { crate::VideoAsk::Refused };
                     t.asked.store(settled as u8, Relaxed);
                 }

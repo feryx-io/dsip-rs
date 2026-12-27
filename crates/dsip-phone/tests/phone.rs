@@ -596,6 +596,26 @@ async fn added_video_waits_for_the_persons_yes_and_starts_no_camera_of_theirs() 
 }
 
 #[tokio::test]
+async fn video_asked_for_by_both_at_once_is_on_both_ways() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
+        return;
+    }
+    let net = Network::new();
+    let (mut alice, mut bob, call, theirs, cameras) = audio_call(&net).await;
+    // §12.8 rule 3: the two updates cross and one is refused `session.glare`; each asked for what the other did
+    call.add_video();
+    theirs.add_video();
+    until("both cameras are on", || call.sends_video() && theirs.sends_video()).await;
+    within("video at Alice", alice.received.recv()).await.unwrap();
+    within("video at Bob", bob.received.recv()).await.unwrap();
+    assert_eq!((call.video_ask(), theirs.video_ask()), (VideoAsk::No, VideoAsk::No), "nobody was refused");
+    assert!(call.added_media().borrow().is_empty() && theirs.added_media().borrow().is_empty(), "nobody is asked for what they asked for");
+    call.hang_up();
+    cameras.iter().for_each(|c| c.abort());
+}
+
+#[tokio::test]
 async fn added_video_declined_leaves_the_call_as_it_was() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if !dsip_media::Backend::available().contains(&dsip_media::Backend::Forge) {
