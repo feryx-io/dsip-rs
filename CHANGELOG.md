@@ -7,6 +7,43 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-27.1] — workspace release
+
+A device that a commit removes and adds again gets its welcome, both cameras come on when both ends ask at once, and a host can
+count unread messages. On a server only `dsip-mailbox` changed. DSIP spec: `poc-v2.0.6` (was `poc-v2.0.5`). The browser client is `dsip-web` 0.3.0.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 |
+| `dsip-cli` | 0.5.1 |
+| `dsip-core` | 0.8.0 |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.13.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.3.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.11.0 (was 0.10.0) |
+| `dsip-media` | 0.6.0 |
+| `dsip-messaging-device` | 0.11.0 (was 0.10.0) |
+| `dsip-messaging` | 0.12.0 (was 0.11.0) |
+| `dsip-messenger` | 0.12.0 (was 0.11.1) |
+| `dsip-mls` | 0.4.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.18.1 (was 0.18.0) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.7.0 |
+| `dsip-schema` | 0.6.0 |
+| `dsip-session` | 0.8.0 (was 0.7.0) |
+| `dsip-testkit` | 0.6.0 |
+| `dsip-transport` | 0.23.0 |
+| `dsip-wake` | 0.6.0 |
+| `dsip-wasm` | 0.7.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes**: none.
+
 ### Fixed
 - `dsip-messaging`: a hub sends a `welcome` for every device a commit adds, also when the same commit removed the device
   first (spec-gap 267, M§6.5). It sent none, and the device could not follow the group.
@@ -19,6 +56,7 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - `dsip-messenger`: `ScheduleUpload` and `Messenger::hint_schedule_part` send a hint schedule message by message, so that
   a host does its other work in between.
 - `dsip-messaging-device`: `Messenger::unread`, the messages of others after what the identity has read (M§10.3).
+- `dsip-session`: `Direction` is exported.
 
 ## [2026-12-27] — workspace release
 
