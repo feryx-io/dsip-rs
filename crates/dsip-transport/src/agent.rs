@@ -955,6 +955,11 @@ impl Agent {
         self.core.set_grant_claims(claims);
     }
 
+    /// How long the invites from now on are valid, seconds ([`dsip_endpoint::Core::set_invite_validity`]).
+    pub fn set_invite_validity(&mut self, seconds: i64) {
+        self.core.set_invite_validity(seconds);
+    }
+
     /// This side's recording declaration from now on (Recording Profile C§3).
     pub fn set_recording(&mut self, declaration: Option<serde_json::Value>) {
         self.core.set_recording(declaration);

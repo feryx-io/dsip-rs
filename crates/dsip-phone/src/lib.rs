@@ -922,6 +922,7 @@ impl PhoneBuilder {
         if let Some(r) = self.recording {
             calls.recording = r;
         }
+        let establish_s = self.establish.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         let mut cfg = AgentConfig {
             relay_url,
             tls: self.tls,
@@ -929,7 +930,7 @@ impl PhoneBuilder {
             // apps whose answer to a video offer their caller refuses (dsip-rs before 2026-11-14 described a refused
             // section, B§2.1)
             video: false,
-            t_establish: self.establish.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+            t_establish: establish_s,
             t_ring: None,
             t_ring_local: None,
             first_contact_required: false,
@@ -949,6 +950,9 @@ impl PhoneBuilder {
         let lifetime = cfg.delegation_lifetime;
         let mut agent = dsip_transport::agent::Agent::connect(id, cfg, dsip_core::did::StaticResolver::default()).await?;
         agent.set_grant_claims(self.grant_claims);
+        if let Some(s) = establish_s {
+            agent.set_invite_validity(s); // the invite is held for as long as the call waits
+        }
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
         let relay_did = agent.relay().did.clone();

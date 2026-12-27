@@ -18,7 +18,7 @@ upgrade on a server. DSIP spec: `poc-v2.0.5`. The browser client is `dsip-web` 0
 | `dsip-cli` | 0.5.1 |
 | `dsip-core` | 0.8.0 |
 | `dsip-dht` | 0.5.0 |
-| `dsip-endpoint` | 0.12.1 (was 0.12.0) |
+| `dsip-endpoint` | 0.13.0 (was 0.12.0) |
 | `dsip-events` | 0.2.0 |
 | `dsip-gateway` | 0.3.0 |
 | `dsip-kt` | 0.1.0 (the workspace's) |
@@ -37,7 +37,7 @@ upgrade on a server. DSIP spec: `poc-v2.0.5`. The browser client is `dsip-web` 0
 | `dsip-schema` | 0.6.0 |
 | `dsip-session` | 0.7.0 |
 | `dsip-testkit` | 0.6.0 |
-| `dsip-transport` | 0.22.0 |
+| `dsip-transport` | 0.23.0 (was 0.22.0) |
 | `dsip-wake` | 0.6.0 |
 | `dsip-wasm` | 0.7.0 |
 | `dsip-webrtc-binding` | 0.3.0 |
@@ -46,11 +46,10 @@ upgrade on a server. DSIP spec: `poc-v2.0.5`. The browser client is `dsip-web` 0
 
 ### Added
 - `dsip-phone`: `PhoneBuilder::establish_timeout`, how long a call placed waits for the callee's phone to say anything
-  (T-Establish, §12.9): 5 to 60 seconds, 15 when unset, as before.
-
-### Changed
-- `dsip-endpoint`: an invite whose initiator waits longer than 30 seconds (`CoreConfig::t_establish`) is valid as long as the
-  wait, so a relay holds it, and wakes the phone it is for, until then (§12.9, W§5.1).
+  (T-Establish, §12.9): 5 to 60 seconds, 15 when unset, as before. The call's invite is valid as long as the wait when that
+  is longer than 30 seconds, so a relay holds it, and wakes the phone it is for, until then (W§5.1).
+- `dsip-endpoint`, `dsip-transport`: `Core::set_invite_validity` and `Agent::set_invite_validity`, how long an invite is valid
+  (§12.9): 30 seconds unless told, as before, and up to 60.
 
 ## [2026-12-26.1] — workspace release
 

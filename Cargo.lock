@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-endpoint"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "dsip-core",
  "dsip-recording",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-transport"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "clap",

@@ -26,5 +26,5 @@ pub mod verify;
 
 pub use calls::{AnswerPolicy, CallCommand, CallEvent, CallOut, Calls, CallsConfig, MediaRequest, MediaResult, OfferedMedia};
 pub use error::{Error, Result};
-pub use core::{Command, ContactFile, Core, CoreConfig, CoreEvent, GrantClaims, Holdings, IdentityKeys, Invite, InvitePatch, PresenceSealing};
+pub use core::{Command, ContactFile, Core, CoreConfig, CoreEvent, GrantClaims, Holdings, IdentityKeys, Invite, InvitePatch, PresenceSealing, INVITE_VALIDITY_S};
 pub use sealing::RecipientKey;
