@@ -255,6 +255,24 @@ async fn a_sleeping_identity_is_found_through_the_hints_its_mailbox_publishes_fo
     alice.send_frames(&mut a_ears, &frames).await.unwrap();
     alice.settle(&mut a_ears).await;
     pump(&mut bob, &mut b_ears, "Bob joins, found through his scheduled hint", |e| e.joined.contains(&group)).await;
+
+    // the hints of two days take several messages, and what else Bob has to do goes in between
+    let credentials = dsip_transport::hints::credentials(&bob_did, &bob_id.device, &bob_id.delegation, None);
+    let ahead = dsip_transport::hints::schedule(&bob_did, &bob_id.device, &credentials, &advertised, now_s(), 60, now + 30 * 86_400, &[]);
+    let mut upload = dsip_messenger::ScheduleUpload::new(&ahead, Some(&credentials));
+    let messages = upload.left();
+    assert!(messages > 2, "{} hints in {messages}", ahead.len());
+    assert_eq!(bob.hint_schedule_part(&mut b_ears, &mut upload).await.unwrap(), None, "more to go");
+    let frame = bob.engine_mut().send_text(&group, "in between", now_s() as f64).unwrap();
+    bob.send_frame(&mut b_ears, &frame).await.unwrap();
+    bob.settle(&mut b_ears).await;
+    assert_eq!(upload.left(), messages - 1);
+    let last = loop {
+        if let Some(answer) = bob.hint_schedule_part(&mut b_ears, &mut upload).await.unwrap() {
+            break answer;
+        }
+    };
+    assert!(matches!(last, dsip_transport::wake::Answer::Accepted { .. }) && upload.left() == 0, "{last:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

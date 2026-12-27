@@ -16,6 +16,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   receipts for messages from before the restart were passed over. A policy change keeps it too.
 
 ### Added
+- `dsip-messenger`: `ScheduleUpload` and `Messenger::hint_schedule_part` send a hint schedule message by message, so that
+  a host does its other work in between.
 - `dsip-messaging-device`: `Messenger::unread`, the messages of others after what the identity has read (M§10.3).
 
 ## [2026-12-27] — workspace release
