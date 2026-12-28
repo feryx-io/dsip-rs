@@ -859,6 +859,11 @@ impl<S: Store> Messenger<S> {
             return Ok(());
         }
         self.read_again()?;
+        // §7.4: this device's own delegation is under its identity's key, and it checks its own leaf in a welcome as it
+        // does the others' (M§6.2): a `did:web`'s is in its document. Fetched again at each connection, as a key replaced
+        // there is found no other way
+        let own = self.cfg.identity.clone();
+        self.document_of(&own).await;
         // M§12.3 (2.0, spec-gap 256): a renewal kept until its time, which has come: this hello presents it
         self.take_kept_renewals(host).await;
         let params = ConnectParams {
