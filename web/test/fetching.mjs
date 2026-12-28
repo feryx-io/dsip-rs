@@ -120,16 +120,17 @@ try {
   serve.set('/a/did.json', { to: '/b/did.json' }); serve.set('/b/did.json', Buffer.from('{}')); serve.set('/c/did.json', 'endless');
   const resolve = async (did) => { await bob.page.evaluate((d) => window.dsip.resolveDid(d), did); return (await logOf(bob)).split('\n').filter((l) => l.includes(`resolve`) && l.includes(did)).pop() || ''; };
   check('a document is fetched', /resolved did:web/.test(await resolve(`${web}:b`)) && count('/b/did.json') === 1, await resolve(`${web}:b`));
-  const over = await resolve(`${web}:c`);
-  check('one over the bound is given up', /could not resolve .*over 262144 bytes/.test(over) && sent['/c/did.json'] < 32 << 20, over);
-  const before = count('/b/did.json');
-  check('a redirect to another is not followed', /could not resolve/.test(await resolve(`${web}:a`)) && count('/a/did.json') === 1 && count('/b/did.json') === before);
+  // before the host fails below: one that did is left alone for a minute
   const member = (did, ms) => bob.page.evaluate(([d, n]) => window.dsip.memberDocument(d, n), [did, ms]);
   setTimeout(() => serve.set('/m/did.json', Buffer.from(JSON.stringify({ id: `${web}:m`, verificationMethod: [] }))), 1500);
   const doc = await member(`${web}:m`, 15000);
   check("a member's document is asked for until it is there (M§6.2)", doc?.id === `${web}:m` && count('/m/did.json') > 1, `${JSON.stringify(doc)} ${count('/m/did.json')}`);
   serve.set('/n/did.json', Buffer.from(JSON.stringify({ id: `${web}:m`, verificationMethod: [] })));
   check("and another's is not taken for it", (await member(`${web}:n`, 1500)) === null && count('/n/did.json') > 0);
+  const over = await resolve(`${web}:c`);
+  check('one over the bound is given up', /could not resolve .*over 262144 bytes/.test(over) && sent['/c/did.json'] < 32 << 20, over);
+  const before = count('/b/did.json');
+  check('a redirect to another is not followed', /could not resolve/.test(await resolve(`${web}:a`)) && count('/a/did.json') === 1 && count('/b/did.json') === before);
   const inside = await resolve('did:web:printer.local');
   check('a host on a private network is not asked', /printer\.local is not asked: a name on a private network/.test(inside), inside);
 } catch (e) {
