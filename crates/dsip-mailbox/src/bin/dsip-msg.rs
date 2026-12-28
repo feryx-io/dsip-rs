@@ -730,6 +730,7 @@ impl Console {
             Ui::Prejoin { class, seq } => println!("PREJOIN {class} seq={}", opt(seq)),
             Ui::Hold { class, seq } => println!("HOLD {class} seq={} (waiting for the gap to fill)", opt(seq)),
             Ui::TreeWanted { group, sha256 } => println!("TREE-WANTED group={group} sha256={sha256} (the welcome's ratchet tree is a blob, M§6.4)"),
+            Ui::DocumentsWanted { group, identities } => println!("DOCUMENTS-WANTED group={group} of={} (waits for their DID documents, M§6.2)", identities.join(",")),
             Ui::Released { class, seq } => println!("RELEASED {} seq={seq}", s(class)),
             Ui::ReleaseWaiting { at, asked_here } => println!("RELEASE-WAITING at {at}{}: everything the mailbox holds for this identity is deleted then; release-cancel to keep it",
                 if *asked_here { "" } else { " (not asked on this device)" }),

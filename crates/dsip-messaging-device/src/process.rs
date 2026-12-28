@@ -51,6 +51,10 @@ pub enum Outcome {
     /// M§6.2: content from a member leaf whose delegation no longer verifies (revoked, expired) — not rendered, not
     /// archived. Expected, not an error: a device can send just before its revocation is known.
     Unauthenticated(String),
+    /// M§6.2 (2.0, spec-gap 269): the DID documents of these identities are needed to judge the item, and are not held.
+    /// Nothing of it was refused, and nothing of it may stay: a host undoes what processing wrote and loads the group
+    /// again ([`crate::inbound::Inbound::commit_processed`] rolls the store back), keeps the item, and processes it again when it has them.
+    Unresolved(Vec<String>),
     /// C§5: `content` from a recorder leaf, treated as from an unauthenticated leaf: not rendered, not archived. Its
     /// other objects are processed as any member's (dsip-rs 3j-3c: dsip-msg dropped them too).
     RecorderContent {
@@ -194,7 +198,8 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         let no_keys = dsip_mls::KeptKeys::new();
         let leaves = dsip_mls::welcome_leaves(&joined, ctx, held.kept.unwrap_or(&no_keys));
         let v = dsip_messaging::checks::check_welcome_leaves(&json!({"leaves": leaves}));
-        if v["verdict"] != "accept" {
+        let waits = v["code"] == "welcome-leaf-unresolved"; // once nothing else refuses it (2.0, spec-gap 269)
+        if v["verdict"] != "accept" && !waits {
             joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
             let why = authenticate_members(&joined, ctx).err().map(|e| format!(" ({e})")).unwrap_or_default();
             return Ok(Outcome::Dropped(format!("welcome refused: {}{why}", v["code"])));
@@ -203,6 +208,10 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         if v["verdict"] != "accept" {
             joined.delete(mls.provider().storage()).map_err(mls_err("delete the refused group"))?;
             return Ok(Outcome::Dropped(format!("welcome refused: {}", v["code"])));
+        }
+        if waits {
+            joined.delete(mls.provider().storage()).map_err(mls_err("delete the group that waits"))?;
+            return Ok(Outcome::Unresolved(dsip_mls::unresolved(&leaves)));
         }
         let members: Vec<String> = leaves.iter().filter_map(|l| l["identity"].as_str().map(String::from)).collect();
         let by = member_identity(&joined, adder, ctx).map(|w| w.identity).unwrap_or_default();
@@ -237,6 +246,11 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         from = now_leaves.iter().position(|l| l.is_object() && l["device"] == v["device"] && l["identity"] == v["identity"]).map(|i| LeafNodeIndex::new(i as u32));
     }
     let who = from.and_then(|idx| member_identity(group, idx, ctx).ok());
+    // M§6.2 (2.0, spec-gap 269): or whose identity's document is not held, which says nothing of it yet
+    let none_kept = dsip_mls::KeptKeys::new();
+    let sender_waits: Option<Vec<String>> = from.filter(|_| who.is_none())
+        .filter(|idx| dsip_mls::leaf_standing_at(group, *idx, ctx, held.kept.unwrap_or(&none_kept)) == "unresolved")
+        .map(|idx| dsip_mls::leaf_subject(group, idx).into_iter().collect());
     // M§6.2: a member leaf whose credential no longer authenticates (delegation revoked or expired)
     let lapsed_leaf = from.filter(|_| who.is_none()).map(|idx| leaf_device(group, idx));
     let committer = match processed.sender() {
@@ -255,6 +269,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 Err(v) if v.code == Some(dsip_core::RejectCode::PayloadFloat) => return Ok(Outcome::Dropped("payload-float".into())),
                 Err(v) => return Err(MlsError(format!("content json: {:?}", v.code))),
             };
+            if let Some(identities) = sender_waits {
+                return Ok(Outcome::Unresolved(identities));
+            }
             if let Some(device) = lapsed_leaf {
                 return Ok(Outcome::Unauthenticated(format!("{} from {device}: its delegation no longer verifies", obj["id"])));
             }
@@ -285,6 +302,14 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
         }
         ProcessedMessageContent::StagedCommitMessage(staged) => {
             let mut joined_externally = vec![];
+            if let Some(joiner) = dsip_mls::external_joiner(&staged, ctx).filter(|l| external && l["delegation"] == "unresolved") {
+                // M§6.2 (2.0, spec-gap 269): that the joiner names an identity of the group needs no document
+                let named = dsip_mls::tree_leaves(group).iter().any(|l| l["identity"] == joiner["identity"]);
+                if !named && !(kind == "personal" && joiner["identity"] == json!(me)) {
+                    return Ok(Outcome::Dropped("external join refused: \"external-join-not-member\"".into()));
+                }
+                return Ok(Outcome::Unresolved(dsip_mls::unresolved([&joiner])));
+            }
             if external {
                 // M§6.8 (spec-gap 62): every member checks an external join as the hub did, before applying it
                 let described = match external_commit(group, &staged, ctx) {
@@ -305,7 +330,7 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 sender = described["joiner"]["identity"].as_str().unwrap_or("").to_string();
                 joined_externally.push(format!("{}#{}", sender, described["joiner"]["device"].as_str().unwrap_or("")));
             }
-            let mut brought = vec![];
+            let (mut brought, mut waits) = (vec![], vec![]);
             if let Some(idx) = committer {
                 // M§6.2 (2.0, spec-gap 222): a member does not merge a commit that brings a leaf whose delegation its
                 // subject did not sign for that device and key, that replaces a leaf with another's, or that comes
@@ -316,7 +341,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 let no_keys = dsip_mls::KeptKeys::new();
                 let described = dsip_mls::commit_leaves(group.public_group(), &staged, idx, ctx, held.kept.unwrap_or(&no_keys), "member");
                 let v = dsip_messaging::checks::check_commit_leaves(&described);
-                if v["verdict"] != "accept" {
+                if v["code"] == "commit-leaf-unresolved" {
+                    waits = dsip_mls::unresolved_in_commit(&described); // once nothing below refuses it (2.0, spec-gap 269)
+                } else if v["verdict"] != "accept" {
                     return Ok(Outcome::Dropped(format!("commit refused: {}", v["code"])));
                 }
                 if sender.is_empty() {
@@ -380,6 +407,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
                 }
                 hub = Some(update["effective"]["hub"].clone());
             }
+            if !waits.is_empty() {
+                return Ok(Outcome::Unresolved(waits));
+            }
             group.merge_staged_commit(mls.provider(), *staged).map_err(mls_err("merge commit"))?;
             if !group.is_active() {
                 return Ok(Outcome::Removed { by: sender, remaining });
@@ -392,6 +422,9 @@ pub fn process_in_epoch<P: OpenMlsProvider>(mls: &Device<P>, group: Option<(&mut
             let v = dsip_messaging::checks::check_standalone_proposal(&dsip_mls::describe_proposal(group.public_group(), &qp));
             if v["verdict"] != "accept" {
                 return Ok(Outcome::Dropped(format!("proposal refused: {}", v["code"])));
+            }
+            if let Some(identities) = sender_waits {
+                return Ok(Outcome::Unresolved(identities));
             }
             // M§7.3 "Leaving" (spec-gap 125): stored for the commit that covers it; the decision is the caller's
             group.store_pending_proposal(mls.provider().storage(), *qp).map_err(mls_err("store proposal"))?;

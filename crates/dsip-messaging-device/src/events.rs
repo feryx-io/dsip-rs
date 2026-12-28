@@ -938,6 +938,14 @@ pub enum Ui {
         /// Hex SHA-256 of the tree.
         sha256: String,
     },
+    /// An item of the group, or its external join, waits for the DID documents of these identities, which the host is to
+    /// fetch ([`crate::messenger::Messenger::documents_wanted`]; M§6.2, 2.0, spec-gap 269).
+    DocumentsWanted {
+        /// The group.
+        group: String,
+        /// The identities.
+        identities: Vec<String>,
+    },
     /// A welcome for another device of this identity (M§12.3 step 5).
     SiblingWelcome {
         /// Its cursor.

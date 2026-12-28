@@ -205,14 +205,25 @@ impl<'a> Inbound<'a> {
                                       process: impl FnOnce() -> Result<Outcome, MlsError>) -> Result<Outcome, MlsError> {
         let before = self.resume.clone();
         let resume = &mut *self.resume;
+        let mut waits = None;
         let result = store.atomically(|| {
             let outcome = process()?;
+            if let Outcome::Unresolved(identities) = outcome {
+                waits = Some(identities);
+                return Err(MlsError("a DID document is not held".into())); // rolls back what processing wrote
+            }
             // a Welcome that was refused joined nothing: the next one for its group is no duplicate
             let refused = item["class"] == "welcome" && matches!(outcome, Outcome::Dropped(_));
             resume.commit(item, refused || matches!(outcome, Outcome::NotForDevice));
             store.put("resume", &resume.snapshot())?;
             Ok(outcome)
         });
+        if let Some(identities) = waits {
+            // M§6.2 (2.0, spec-gap 269): acknowledged, as it is kept; not processed, so that it is no duplicate later
+            *self.resume = before;
+            self.resume.commit(item, true);
+            return Ok(Outcome::Unresolved(identities));
+        }
         if let Err(e) = &result {
             *self.resume = before;
             if !store.failed(e) {
@@ -226,9 +237,12 @@ impl<'a> Inbound<'a> {
     /// held items and tracker, and its seq positions pass everything seen (the items behind the gap are for epochs
     /// this device can no longer reach); it is returned, with the seqs it held, for the host to re-join by external
     /// commit (M§6.8).
-    pub fn gap_timeouts(&mut self, now: i64) -> Vec<(String, Value)> {
+    ///
+    /// Spec: M§6.2 (2.0, spec-gap 269) — the timer of a group in `waiting`, whose items are kept for a DID document, does
+    /// not run: what it lacks may be among them.
+    pub fn gap_timeouts(&mut self, waiting: &std::collections::BTreeSet<String>, now: i64) -> Vec<(String, Value)> {
         let mut out = vec![];
-        for (group, g) in self.gaps.iter_mut() {
+        for (group, g) in self.gaps.iter_mut().filter(|(group, _)| !waiting.contains(*group)) {
             let delta = now - g.now();
             if delta <= 0 {
                 continue;

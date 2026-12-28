@@ -495,6 +495,12 @@ impl Messenger {
         obj(&Events(self.0.tree_upload_failed(sha256, why, now)))
     }
 
+    /// The identities whose DID documents what is kept here waits for (M§6.2, 2.0, spec-gap 269): the host fetches each
+    /// and hands it in with `add_document`, then `tick`s; it tries again for as long as one is listed.
+    pub fn documents_wanted(&self) -> Vec<String> {
+        self.0.documents_wanted()
+    }
+
     /// The ratchet trees to fetch (M§6.4): a welcome, or the GroupInfo of an external join, names its tree as a blob.
     /// The host `GET`s each `uri` and hands the bytes to [`Messenger::tree_fetched`]; a fetch that finds nothing is
     /// tried again as a content blob's is ([`Messenger::blob_fetch_decision`] over `{blob: {sha256, size}}`), and
