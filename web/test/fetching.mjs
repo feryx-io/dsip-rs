@@ -65,6 +65,8 @@ try {
   check('its host and size are shown, with a button', (await button().textContent()) === `Load from ${HOST}` && (await bob.page.textContent('#thread')).includes(`voice message at ${HOST}, 4 kB`), await bob.page.textContent('#thread'));
   await button().click();
   const got = await reaches(bob, one.sha256, 'ready');
+  const keys = await bob.page.evaluate(() => window.dsip.mediaKeys());
+  check('a blob is known by its conversation, its sender and its id', keys.length === 1 && keys[0][0] === group && keys[0][1] === alice.did && keys[0][2] === got.id, JSON.stringify(keys));
   check('asked for, it is fetched from there, verified and opened', got?.state === 'ready' && got.from === `${BASE}/${one.sha256}` && count(`/b/${one.sha256}`) === 1, JSON.stringify(got));
   const how = asked.find((a) => a.path === `/b/${one.sha256}`);
   check('without a cookie or a referrer', how && !how.cookie && !how.referer, JSON.stringify(how));

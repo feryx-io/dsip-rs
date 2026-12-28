@@ -7,6 +7,26 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Changed
+- `dsip-messenger` (breaking): `Start::MailboxesInUse` is `Start::OwnMailbox`. What is fetched without the user comes from
+  this identity's own mailbox alone; the hub of the conversation, which a member chose, waits to be asked for like any other
+  host (M§8.4, M§15.1). An attachment over 25 MiB waits too, and so does any once 250 MiB were written within a day
+  (`Downloads::unasked_blob_bytes`, `Downloads::unasked_day_bytes`).
+- `dsip-messenger`, `dsip-mls`: on Unix, the device's database and the attachments' files are their owner's alone (0600, the
+  folder 0700), and what is deleted from the database is overwritten.
+
+- Browser client: a voice message comes unasked from our own mailbox alone, as above. What the page has to say shows on
+  every screen, and what failed stays until it is dismissed; text that was not sent is still there to send again. The log
+  keeps its last 2,000 lines.
+
+### Fixed
+- Browser client: a voice message is known by its conversation, sender and id, not by its id alone, which its sender chose.
+- Browser client: importing an identity removes the conversations of the one before from the browser, after asking.
+
+### Added
+- `dsip-messenger`: `Messenger::forget_message` and `Messenger::forget_thread` delete the attachments' files with the
+  messages, and give up their downloads.
+
 ## [2026-12-27.1] — workspace release
 
 A device that a commit removes and adds again gets its welcome, both cameras come on when both ends ask at once, and a host can

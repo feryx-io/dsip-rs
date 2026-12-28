@@ -49,10 +49,35 @@ pub struct SqliteProvider {
     open: Cell<bool>,
 }
 
+/// Make the file at `path`, when there is none, and leave it to its owner alone.
+#[cfg(unix)]
+fn owner_only(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// The folder's own access list decides, which in a user's profile is that user's.
+#[cfg(not(unix))]
+fn owner_only(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 impl SqliteProvider {
     /// Open (or create) the database at `path` and run the OpenMLS migrations.
+    ///
+    /// Impl: it holds the device's keys and messages, so on Unix only its owner reads the file (SQLite gives its journal
+    /// the same mode), and what is deleted from it is overwritten.
     pub fn open(path: &Path) -> Result<SqliteProvider, MlsError> {
+        owner_only(path).map_err(err("open database"))?;
         let mut conn = Connection::open(path).map_err(err("open database"))?;
+        conn.execute_batch("PRAGMA secure_delete = ON").map_err(err("secure_delete"))?;
         SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut conn)
             .run_migrations()
             .map_err(err("openmls migrations"))?;
@@ -200,6 +225,25 @@ mod tests {
         let p = SqliteProvider::open(&path).unwrap();
         p.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
         (path, p)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_its_owner_reads_the_file_and_what_is_deleted_is_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, p) = at("private");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        p.put_state("a", &serde_json::json!("a word nobody else has written")).unwrap();
+        p.put_state("a", &serde_json::json!("x")).unwrap();
+        drop(p);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(10).any(|w| w == b"a word nob"));
+        // one from before is taken from the others
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(SqliteProvider::open(&path).unwrap());
+        assert_eq!(mode(), 0o600);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
