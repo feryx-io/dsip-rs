@@ -155,6 +155,19 @@ async function agedWithoutKey(days) {
   playAudio: async (id) => { const a = /** @type {HTMLAudioElement | null} */ (document.querySelector(`audio[data-id="${id}"]`)); if (!a) return false; await a.play().catch(() => {}); return true; },
   blobEndpoint,
   resolveDid,
+  /** The document of a member the Messenger is made to say it waits for (M§6.2, spec-gap 269), once handed in; `null` when it was not within `ms`. */
+  memberDocument: async (did, ms) => {
+    const real = messenger;
+    let doc = null;
+    messenger = Object.create(real, {
+      documents_wanted: { value: () => (doc ? [] : [did]) }, blob_retry_delay_s: { value: () => 0.3 },
+      add_document: { value: (d) => { doc = d; } },
+    });
+    await driveMailbox([]);
+    for (let i = 0; i < ms / 100 && !doc; i++) await new Promise((r) => setTimeout(r, 100));
+    messenger = real;
+    return doc;
+  },
   // an audio content whose blob lies at `base` (not uploaded there: the test serves it), declaring `size` if given
   sendAudioAt: async (gid, base, size = null) => {
     const s = messenger.seal_blob(b64u.encode(new Uint8Array(3000).buffer));
