@@ -384,7 +384,7 @@ async fn our_mailboxs_copy_is_fetched_without_asking() {
 async fn a_large_attachment_and_one_past_the_days_measure_wait_for_the_user() {
     // 36 bytes as stored: too large to be fetched unasked; small enough, but the day has no room for it
     for bounds in [Downloads { unasked_blob_bytes: 35, ..Downloads::default() }, Downloads { unasked_day_bytes: 35, ..Downloads::default() }] {
-        let mut w = Box::pin(world("large", false, Downloads { addresses: Addresses::Any, ..bounds })).await;
+        let mut w = Box::pin(world("measure", false, Downloads { addresses: Addresses::Any, ..bounds })).await;
         let uri = format!("{}/elsewhere", w.source.base);
         Box::pin(w.send_file(&uri, b"the plan", None)).await;
         // at once: our mailbox is not asked first
