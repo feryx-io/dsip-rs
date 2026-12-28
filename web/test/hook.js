@@ -146,7 +146,12 @@ async function agedWithoutKey(days) {
   outages: () => messenger.outages(),
   joinAvailable,
   timeline: (gid) => messenger.timeline(gid || activeConv),
-  media: (id) => (media[id] ? { state: media[id].state, from: media[id].from, size: media[id].size, why: media[id].why } : null),
+  // of the message shown with that content id, in whichever conversation
+  media: (id) => { const m = Object.entries(media).find(([k]) => JSON.parse(k)[2] === id)?.[1]; return m ? { state: m.state, from: m.from, size: m.size, why: m.why } : null; },
+  mediaKeys: () => Object.keys(media).map((k) => JSON.parse(k)),
+  log: (line) => log(line),
+  notices: () => [...document.querySelectorAll('#notices .notice')].map((n) => ({ text: n.querySelector('span').textContent, stays: n.classList.contains('stays') })),
+  notify: (text, stays) => notify(text, stays),
   playAudio: async (id) => { const a = /** @type {HTMLAudioElement | null} */ (document.querySelector(`audio[data-id="${id}"]`)); if (!a) return false; await a.play().catch(() => {}); return true; },
   blobEndpoint,
   resolveDid,

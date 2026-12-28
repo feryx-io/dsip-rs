@@ -105,9 +105,12 @@ let mailboxInfo = null;                       // its verified hello
 let activeConv = null;                        // the group id open on the Messages screen
 const waiters = [];                           // {pred, resolve}: one-shot waits for a Messenger emission on the mailbox connection
 let messagingTick = null;                     // advances the receipts machines (M§10.3: a held read goes out when 5 s pass)
+/** Which message's blob it is. Impl: a content id is its sender's to choose, so it names nothing by itself (M§8.5): the group
+ *  and the sender go with it, or one member's recording could be played as another's. */
+const mediaKey = (gid, m) => JSON.stringify([gid, m.mine ? '' : m.sender, m.object.id, m.object.blob?.sha256]);
 const lastRead = {};                          // group → the content id this screen last reported read (M§10.3)
 let reconciling = null;                       // the device reconciliation in progress (M§12.3), one at a time
-const media = {};                             // content id → {url, state: 'fetching'|'ready'|'failed', attempt, why}: blobs fetched and opened (M§8.4)
+const media = {};                             // [`mediaKey`] → {url, state: 'fetching'|'ready'|'failed', attempt, why}: blobs fetched and opened (M§8.4)
 let recorder = null;                          // {rec, chunks, started, stream} while a voice message is being recorded
 const VOICEMAIL_MAX_S = 180;                  // what this client's owner accepts as voicemail (M§4.2 `voicemail.max_duration_s`)
 const EXTERNAL_JOIN_WAIT_S = 30;              // Impl: how long a device that knows of siblings waits to be added (M§12.3) before joining by external commit; M§6.8 leaves it to the device (v0.13, spec-gap 120)
@@ -125,10 +128,15 @@ const payloadOf = (frame) => { try { return JSON.parse(atob(JSON.parse(frame).pa
 
 // ---------------------------------------------------------------- log
 
+const LOG_LINES = 2000, LOG_LINE = 1000;   // what the log keeps: the last lines, each cut there
+
+/** A line for the log panel. Impl: much of what is logged is another party's words, so a line is one line (a control
+ *  character is a space), and the log is bounded: nobody fills the page's memory by sending. */
 function log(line, sec = '') {
-  const el = $('log');
-  el.textContent += `${new Date().toLocaleTimeString()}  ${line}${sec ? '   ' + sec : ''}\n`;
-  el.scrollTop = el.scrollHeight;
+  const el = $('log'), text = String(line).slice(0, LOG_LINE + 1).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+  el.append(document.createTextNode(`${new Date().toLocaleTimeString()}  ${text.length > LOG_LINE ? `${text.slice(0, LOG_LINE)}…` : text}${sec ? '   ' + sec : ''}\n`));
+  while (el.childNodes.length > LOG_LINES) el.firstChild.remove();
+  if (!$('log-panel').classList.contains('hidden')) el.scrollTop = el.scrollHeight;
 }
 
 // ---------------------------------------------------------------- views
@@ -771,7 +779,7 @@ async function onMediaRequest(m) {
     // the call ended while a step above waited (on TURN credentials, on the person's yes to the microphone): what the
     // step gave was closed, and there is no call to end
     if (call !== leg) { log(`media for a call that is over: ${err.message || err}`); return; }
-    notify(`${call?.role === 'responder' ? 'cannot answer' : 'cannot call'}: ${err.message || err}`);
+    notify(`${call?.role === 'responder' ? 'cannot answer' : 'cannot call'}: ${err.message || err}`, true);
     const sid = m.session, st = engine.state(sid);
     if (st === 'ALERTING' || st === 'OFFERED') await engine.call('decline', sid);
     else if (st === 'ACTIVE') await engine.call('hangup', sid);
@@ -861,11 +869,27 @@ async function onEmission(e) {
     return;
   }
   if (e.drop) { log(`· dropped: ${e.drop}`); return; }
-  if (e.refused) { log(`✗ refused: ${e.refused}`); notify(`Refused: ${e.refused}`); return; }
+  if (e.refused) { log(`✗ refused: ${e.refused}`); notify(`Refused: ${e.refused}`, true); return; }
   if (e.queue) log(`queued ${e.queue.type} for ${short(e.queue.to)}`);
 }
 
-function notify(text) { $('call-note').textContent = text; log(text); }
+const NOTICES = 4, NOTICE_S = 12;
+
+/** Say `text` to the person: beside the call when that is the screen, else as a notice over whatever screen is up. It goes
+ *  by itself after a while, unless it `stays` until dismissed: what failed, and what changed without the person. */
+function notify(text, stays = false) {
+  $('call-note').textContent = text; log(text);
+  if (!stays && !$('view-call').classList.contains('hidden')) return;
+  const all = $('notices');
+  for (const n of [...all.children]) if (n.querySelector('span').textContent === text) n.remove();   // said again: once is enough
+  const n = document.createElement('div'), said = document.createElement('span'), ok = document.createElement('button');
+  n.className = `notice${stays ? ' stays' : ''}`; said.textContent = text;
+  ok.type = 'button'; ok.textContent = '×'; ok.setAttribute('aria-label', 'dismiss'); ok.onclick = () => n.remove();
+  n.append(said, ok); all.append(n);
+  if (!stays) setTimeout(() => n.remove(), NOTICE_S * 1000);
+  // one that goes by itself makes room first
+  while (all.children.length > NOTICES) (all.querySelector('.notice:not(.stays)') || all.firstElementChild).remove();
+}
 
 /** Whether the engine holds `sid` as a session not yet ended. */
 function live(sid) { const st = engine.state(sid); return !!st && st !== 'ENDED'; }
@@ -967,7 +991,7 @@ async function placeCall(to, video, destination) {
     call.sid = placed.session;
     if (r) { callRelays.delete(route); callRelays.set(placed.session, r); }
     await placed.go();
-  } catch (err) { notify(`cannot call: ${err.message || err}`); endCall(); }
+  } catch (err) { notify(`cannot call: ${err.message || err}`, true); endCall(); }
   renderCall();
 }
 
@@ -1177,7 +1201,7 @@ function relayReplaced(relayDid) {
     relay.replaced();
     renderRelay('this device is connected to the relay elsewhere (another tab or window): reload to use it here', 'bad');
     log(`✗ relay ${short(relayDid)} replaced this connection: this device bound there on another one; not reconnecting`, '§13.2');
-    notify('This device connected to your relay from another tab or window, which now has it. Reload this one to take it back.');
+    notify('This device connected to your relay from another tab or window, which now has it. Reload this one to take it back.', true);
     return;
   }
   const peer = [...peerRelays.values()].find((c) => c.did === relayDid);
@@ -1293,7 +1317,7 @@ async function sendUpdate(escalate) {
   const leg = call;
   if (!leg?.media) return;
   if (!escalate) {
-    try { await leg.media.addVideo(); } catch (e) { return notify(`no video: ${e.message || e}`); }
+    try { await leg.media.addVideo(); } catch (e) { return notify(`no video: ${e.message || e}`, true); }
     if (call !== leg) return;
     $('local').srcObject = leg.media.localStream;
   }
@@ -1340,7 +1364,7 @@ async function joinAvailable() {
   for (const g of groups) {
     if (g.kind !== 'personal' && !g.known) {
       log(`the ${g.kind} group ${short(g.group)} is not joined: no device of this identity has told this one of it. It is joined once one does, or once one adds this device`, 'M§12.3');
-      notify('A conversation cannot be joined from this device yet: another of your devices has to add it');
+      notify('A conversation cannot be joined from this device yet: another of your devices has to add it', true);
       continue;
     }
     if (await joinGroup(g)) joined.push(g.group);
@@ -1436,7 +1460,7 @@ async function leaveConversation(gid) {
     if (activeConv === gid) activeConv = null;
     log(`left ${short(gid)}: the removal of this identity's ${out.filter((e) => 'send' in e && e.send).length} leaf(s) proposed; another member commits it`, 'M§7.3');
     notify('You left the conversation');
-  } catch (e) { notify(`cannot leave: ${e.message || e}`); }
+  } catch (e) { notify(`cannot leave: ${e.message || e}`, true); }
   renderMessages();
 }
 
@@ -1475,7 +1499,7 @@ async function renewDelegation() {
       : st.expires_at && st.expires_at <= now() ? `ran out on ${ends}` : `runs out on ${ends}`;
     const over = st.over_bound || !st.expires_at || st.expires_at <= now();
     log(`this device's delegation ${why}; it holds no identity key and cannot renew it: ${over ? 'enrol it again from the identity file' : 'a device of yours that holds the key has to come online'}`, '§7.4 · M§12.3');
-    notify(`This device's delegation ${why}. ${over ? 'Enrol it again from the identity file to keep using it.' : 'Open DSIP on the device that holds your identity: it renews this one.'}`);
+    notify(`This device's delegation ${why}. ${over ? 'Enrol it again from the identity file to keep using it.' : 'Open DSIP on the device that holds your identity: it renews this one.'}`, true);
     return false;
   }
   await holdDelegation(redelegate(JSON.stringify(identity), now()), `delegation renewed for 30 days${st.over_bound ? ' (the one before lasted longer than §7.4 allows)' : ''}`);
@@ -1795,6 +1819,7 @@ async function upgradeFrom1() {
  *  runs yet (the welcome screen), goes on. */
 async function importFromText(text, done = null) {
   if (!done && !mayReload()) return;
+  if (identity && !confirm('This browser becomes a new device of the identity in the file. The conversations it has now are removed from this browser. Export your identity first if you have no file of it. Go on?')) return;
   const pass = prompt('Passphrase of the identity file:');
   if (pass === null) return;
   try {
@@ -1803,11 +1828,16 @@ async function importFromText(text, done = null) {
   } catch (err) { alert(err.message); }
 }
 
+/** What is kept for one identity whatever device of it this browser is. */
+const OF_ONE_IDENTITY = ['contacts', 'peer-keys', 'purposes', 'grant-audiences', 'links', 'hint_seq'];
+
 /** Enrol this browser as a device of the identity in a file: a fresh device key, its delegation signed by the
  *  identity key (§7.4), all locally. The file's own device key stays with the device that exported it; the file's
  *  device list and revocations come along. Impl: every import makes a new device (a restore too): a key that was in
- *  a file is not known to be only here. */
+ *  a file is not known to be only here. What this browser kept as the device it was goes: its groups have the old device's
+ *  leaves, which the new one cannot sign for, and another person's messages are not the next one's to read. */
 async function enrol(file) {
+  const was = /** @type {typeof identity} */ (await store.get(key('identity')));
   let fresh = JSON.parse(create_identity(file.controller_seed_hex, null, file.display_name || '', now()));
   if (/^did:web:/.test(file.identity || '')) fresh = JSON.parse(rehome(JSON.stringify(fresh), file.identity, now()));   // §7.2: the file's did:web name, the same key
   // §7.3: the identity's key agreement key, when it was replaced, and those before it: the identity key does not give them
@@ -1815,10 +1845,13 @@ async function enrol(file) {
   const known = (file.devices || []).filter((d) => d.device !== fresh.device);
   if (file.device && !known.some((d) => d.device === file.device)) known.push({ device: file.device });
   known.push({ device: fresh.device, enrolled: Math.floor(now()) });
+  // the Messenger writes no more: what it held would come back
+  await messengerQueue; messenger = null;
+  // before the identity: cut short here, this browser is still who it was
+  for (const k of ['messenger', 'engine.contacts', ...(was && was.identity !== fresh.identity ? OF_ONE_IDENTITY : [])]) await store.del(key(k));
   await store.set(key('identity'), fresh);
   await store.set(key('devices'), known);
   await store.set(key('revoked'), file.revoked || []);
-  await store.del(key('engine.contacts'));
   return fresh;
 }
 
@@ -1843,10 +1876,12 @@ async function revoke(device) {
   await store.set(key('revoked'), revoked);
   await store.set(key('devices'), devices);
   engine.ep.hold_revocation(frame);
-  relay.send(frame);
+  const told = !!relay?.bound;
+  relay?.send(frame);
   if (messenger) await driveMailbox(messenger.revoke_device(frame, now()));   // M§12.4: the mailbox ends that device's binding too
   log(`→ delegation-revocation of ${short(device)} (${reason}) to the relay; held here`, '§7.4');
-  notify(`device ${short(device)} revoked: the relay ends its binding and refuses its next hello`);
+  notify(told ? `device ${short(device)} revoked: the relay ends its binding and refuses its next hello`
+    : `device ${short(device)} is revoked here. The relay is not connected: it is told when it is, and refuses the device from then on`, true);
   renderDevices();
   await keyAgreementChanged();
 }
@@ -1863,7 +1898,7 @@ async function keyAgreementChanged() {
   renderSealing();
   presenceDrain();   // the audiences' records, under their new tags
   log('the identity has a new key agreement key: presence keys changed, the grants that carry them follow', '§7.3 · P§12.5');
-  if (identity.identity.startsWith('did:web:')) notify('Your identity has a new key: download your DID document and host it again (Settings).');
+  if (identity.identity.startsWith('did:web:')) notify('Your identity has a new key: download your DID document and host it again (Settings).', true);
   publishReachability().catch(() => {});
   if (!messenger) return;
   await driveMailbox(messenger.set_key_agreement(text, now()));
@@ -1934,7 +1969,7 @@ function connect() {
       renderRelay(revokedHere ? 'this device was revoked: its delegation no longer verifies (§7.4)'
         : `relay refused our hello: ${code}${final ? ' (not reconnecting: this browser\'s key or delegation is not accepted)' : ''}`, 'bad');
       log(`✗ relay refused our hello: ${code}${revokedHere ? '; this device is revoked, not reconnecting' : final ? '; not reconnecting' : ''}`, '§13.2 · §7.4');
-      if (revokedHere) notify('This device was revoked by your identity. If that was a mistake, enrol it again from the identity file (a new delegation).');
+      if (revokedHere) notify('This device was revoked by your identity. If that was a mistake, enrol it again from the identity file (a new delegation).', true);
     },
     frame: (text) => engine.inbound(text),
     closed: () => {
@@ -2383,11 +2418,11 @@ async function driveNow(m, list) {
     if (e.send) { mailboxConn.send(e.send); const p = payloadOf(e.send); log(`→ ${(p.type || '').padEnd(12)} to ${p.to === mailboxOf()?.did ? 'mailbox' : 'hub ' + short(p.to)}${p.class ? ` (${p.class})` : ''}`, 'M§5'); }
     else if (e.sync) { const f = messenger.sync_frame(false, now()); mailboxConn.send(f); log('→ sync         after a refused deposit (M§6.5 spec-gap 58; M§7.4 a group that moved)', 'M§6.5'); }
     else if (e.ui) onMessagingUi(e);
-    else if (e.refused) { log(`✗ refused: ${e.refused}`, 'M§16'); notify(`Messaging: ${e.refused}`); }
+    else if (e.refused) { log(`✗ refused: ${e.refused}`, 'M§16'); notify(`Messaging: ${e.refused}`, true); }
     else if (e.error?.startsWith('mailbox.not-served')) {
       // M§4.1 (spec-gap 130): the mailbox enrols no more identities; nothing here will be kept until one has room
       log(`✗ the mailbox does not serve this identity: it has no room for another one (mailbox.not-served)`, 'M§4.1');
-      notify('Messaging: this mailbox has no room for your identity. Choose another mailbox in Settings.');
+      notify('Messaging: this mailbox has no room for your identity. Choose another mailbox in Settings.', true);
     } else if (e.error) log(`✗ messaging error: ${e.error}`, 'M§5');
     else if (e.rejected) log(`✗ mailbox frame rejected: ${e.rejected.code}${e.rejected.reason ? ' ' + e.rejected.reason : ''}`, '§10.2');
     else if (e.drop) log(`· mailbox: ${e.drop}`);
@@ -2484,7 +2519,7 @@ function onMessagingUi(e) {
   if (e.ui === 'message') { if (!activeConv) activeConv = e.group; notify(`Message from ${nameOf(e.from) || short(e.from)}`); }
   if (e.ui === 'joined' && e.kind === 'direct' && e.members.includes(settings.record_keeper)) setTimeout(flushRecords, 0);
   if (e.ui === 'leave_committing') notify(`${nameOf(e.identity) || short(e.identity)} left a conversation; this device commits their removal`);
-  if (e.ui === 'release_waiting') notify(`${e.asked_here ? 'This device' : 'Another of your devices'} asked your mailbox to delete everything it holds for you on ${new Date(e.at * 1000).toLocaleString()}${e.asked_here ? '' : '. If that was not you, keep your mailbox under Messages'}`);
+  if (e.ui === 'release_waiting') notify(`${e.asked_here ? 'This device' : 'Another of your devices'} asked your mailbox to delete everything it holds for you on ${new Date(e.at * 1000).toLocaleString()}${e.asked_here ? '' : '. If that was not you, keep your mailbox under Messages'}`, true);
   if (e.ui === 'release_over' && !e.due) notify('Your mailbox is kept: nothing will be deleted');
   if (e.ui === 'left') notify('another of your devices left a conversation');
   if (e.ui === 'call_record') notify(`call record from ${nameOf(e.from) || short(e.from)}: ${e.outcome}`);
@@ -2505,8 +2540,8 @@ function onMessagingUi(e) {
     }, 0);
   }
   if (e.ui === 'joined' && e.kind === 'group') { activeConv = activeConv || e.group; notify(`you were added to a group with ${e.members.filter((m) => m !== identity.identity).map((m) => nameOf(m) || short(m)).join(', ')}`); }
-  if (e.ui === 'removed' && !e.left) notify(`${e.by ? nameOf(e.by) || short(e.by) : 'a member'} removed you from a conversation`);
-  if (e.ui === 'hub_down') notify(`the hub of a conversation is unreachable: messages wait (M§9.4)`);
+  if (e.ui === 'removed' && !e.left) notify(`${e.by ? nameOf(e.by) || short(e.by) : 'a member'} removed you from a conversation`, true);
+  if (e.ui === 'hub_down') notify(`the hub of a conversation is unreachable: messages wait (M§9.4)`, true);
   if (e.ui === 'hub_back') notify('the hub answers again: pending messages sent');
   if (e.ui === 'successor') { if (activeConv === e.of) activeConv = e.group; notify(`the conversation continues in a successor group (its old hub is gone, M§7.5)`); }
   if (e.ui === 'history') notify(`history: ${e.from === identity.identity ? 'you' : nameOf(e.from) || short(e.from)} #${e.seq}`);
@@ -2518,7 +2553,7 @@ function onMessagingUi(e) {
     for (const dead of messenger.successors_waiting_on(e.by)) setTimeout(() => successorDue(successorDues.get(dead) || { group: dead, peers: [] }), 0);
   }
   if (e.ui === 'delegation_renewed') setTimeout(() => takeDelegation().catch(delegationNotTaken), 0);
-  if (e.ui === 'delegation_renewal_sent') notify(`renewed your device ${short(e.device)} for 30 days. If you no longer have it, revoke it.`);
+  if (e.ui === 'delegation_renewal_sent') notify(`renewed your device ${short(e.device)} for 30 days. If you no longer have it, revoke it.`, true);
   if (e.ui === 'key_agreement_key') setTimeout(() => takeKeyAgreement().catch(keyAgreementNotTaken), 0);
   if (e.ui === 'successor_vouched') setTimeout(() => depositVouch(e), 0);
 }
@@ -2632,7 +2667,7 @@ async function messagePeer(did) {
     await driveMailbox(frames);
     log(`conversation with ${short(did)} created at our mailbox (hub); the add goes out once the hub holds the group`, 'M§7.2 · M§6.5');
     activeConv = messenger.conversations(now()).find((c) => c.kind === 'direct' && c.peer === did)?.group || activeConv;
-  } catch (e) { notify(`cannot message ${nameOf(did) || short(did)}: ${e.message || e}`); log(`✗ ${e.message || e}`, 'M§7.2'); }
+  } catch (e) { notify(`cannot message ${nameOf(did) || short(did)}: ${e.message || e}`, true); log(`✗ ${e.message || e}`, 'M§7.2'); }
   renderMessages();
 }
 
@@ -2660,7 +2695,7 @@ async function createGroup(dids) {
     await driveMailbox(messenger.create_group(targets, own || undefined, now()));
     activeConv = messenger.conversations(now()).find((c) => !before.has(c.group))?.group || activeConv;
     log(`group with ${dids.map((d) => nameOf(d) || short(d)).join(', ')} created at our mailbox (hub); the adds go out once the hub holds it`, 'M§7.3 · M§6.5');
-  } catch (e) { notify(`cannot create the group: ${e.message || e}`); log(`✗ ${e.message || e}`, 'M§7.3'); }
+  } catch (e) { notify(`cannot create the group: ${e.message || e}`, true); log(`✗ ${e.message || e}`, 'M§7.3'); }
   show('messages');
   renderMessages();
 }
@@ -2675,7 +2710,7 @@ async function addMember(gid, did) {
     const kps = await fetchFromMailbox(mb, did);
     await driveMailbox([{ send: messenger.add_member(gid, did, kps, now()) }]);
     log(`adding ${short(did)} to ${short(gid)}`, 'M§7.3');
-  } catch (e) { notify(`cannot add ${nameOf(did) || short(did)}: ${e.message || e}`); }
+  } catch (e) { notify(`cannot add ${nameOf(did) || short(did)}: ${e.message || e}`, true); }
   renderMessages();
 }
 
@@ -2685,7 +2720,7 @@ async function removeMember(gid, did) {
   try {
     await driveMailbox([{ send: messenger.remove_member(gid, did, now()) }]);
     log(`removing ${short(did)} from ${short(gid)}: every device of it`, 'M§7.3');
-  } catch (e) { notify(`cannot remove ${nameOf(did) || short(did)}: ${e.message || e}`); }
+  } catch (e) { notify(`cannot remove ${nameOf(did) || short(did)}: ${e.message || e}`, true); }
   renderMessages();
 }
 
@@ -2696,7 +2731,7 @@ async function moveHub(gid) {
   try {
     await driveMailbox([{ send: messenger.move_hub(gid, now()) }]);
     log(`moving ${short(gid)} to our mailbox as its hub`, 'M§7.4');
-  } catch (e) { notify(`cannot move the conversation: ${e.message || e}`); }
+  } catch (e) { notify(`cannot move the conversation: ${e.message || e}`, true); }
   renderMessages();
 }
 
@@ -2706,7 +2741,7 @@ async function rekey(gid) {
   try {
     await driveMailbox([{ send: messenger.rekey(gid, now()) }]);
     log(`refreshing our keys in ${short(gid)}`, 'M§6.5');
-  } catch (e) { notify(`cannot refresh the keys: ${e.message || e}`); }
+  } catch (e) { notify(`cannot refresh the keys: ${e.message || e}`, true); }
 }
 
 /** One roster change as members see it (M§7.3: attributed to the committing identity), or a hub move (M§7.4). */
@@ -2936,12 +2971,12 @@ async function toggleVoice(opts = {}) {
       r.stream.getTracks().forEach((t) => t.stop());
       $('compose-voice').textContent = 'Record voice'; $('compose-voice-state').textContent = 'sealing and uploading…';
       try { await sendVoice(r.gid, new Blob(r.chunks, { type: rec.mimeType || mime || 'audio/webm' }), Math.min(Date.now() - r.started, (opts.max_s || 1e9) * 1000), r.purpose, r.session); }
-      catch (e) { notify(`voice message not sent: ${e.message || e}`); log(`✗ voice message: ${e.message || e}`, 'M§8.4'); }
+      catch (e) { notify(`voice message not sent: ${e.message || e}`, true); log(`✗ voice message: ${e.message || e}`, 'M§8.4'); }
       $('compose-voice-state').textContent = '';
     };
     rec.start(250);
     $('compose-voice').textContent = 'Stop and send'; $('compose-voice-state').textContent = 'recording…';
-  } catch (e) { notify(`cannot record: ${e.message || e}`); }
+  } catch (e) { notify(`cannot record: ${e.message || e}`, true); }
 }
 
 /** M§8.4 rules 1–4 and M§5.6: seal under a fresh key, PUT the ciphertext to our mailbox with a signed blob-put, then
@@ -2965,9 +3000,9 @@ async function sendVoice(gid, blob, durationMs, purpose = 'voice-message', sessi
 /** `https://host:port` of an `https:` or `wss:` address, '' when it is none. */
 function originOf(uri) { try { return new URL(String(uri).replace(/^wss:/i, 'https:')).origin; } catch { return ''; } }
 
-/** The origins of the mailboxes this page uses anyway: ours, its blob endpoint, and the hub of `conv`. */
-function mailboxOrigins(conv = null) {
-  return [mailboxOf()?.uri, blobEndpoint(), conv?.hub?.uri].map((u) => (u ? originOf(u) : '')).filter(Boolean);
+/** The origins of this identity's own mailbox: where it binds, and its blob endpoint. */
+function mailboxOrigins() {
+  return [mailboxOf()?.uri, blobEndpoint()].map((u) => (u ? originOf(u) : '')).filter(Boolean);
 }
 
 /** A source answered with something longer than the blob is: other bytes (M§8.4 rule 7), which it would serve again. */
@@ -2986,7 +3021,7 @@ function conversationKnown(gid) {
 /** The conversation of the group `gid`, or the one that continues it (M§7.5). */
 function conversationOf(gid) { return messenger.conversations(now()).find((c) => c.group === gid || c.predecessors?.includes(gid)); }
 
-const blobsAllowed = new Set();   // content ids whose blob the person asked for, wherever it lies
+const blobsAllowed = new Set();   // the messages ([`mediaKey`]) whose blob the person asked for, wherever it lies
 
 /** Where the blob of `m` is fetched from now, in order, and the sources that wait for the person (`others`).
  *
@@ -2994,15 +3029,17 @@ const blobsAllowed = new Set();   // content ids whose blob the person asked for
  *  devices "then fetch only from their own mailbox", falling back to the content's `uri`; rule 5: our copy's address is
  *  `{blob_endpoint}/{sha256}`.
  *  Impl: nothing says how a device would know that a `uri` is at the sender's mailbox, and the sender writes it: fetching
- *  it tells a host of the sender's choosing where and when this person reads. So without asking only the mailboxes in use
- *  are asked, ours for its copy whether or not the item says there is one yet (`guessed`: it does not). */
+ *  it tells a host of the sender's choosing where and when this person reads. The hub of the conversation is such a host
+ *  too: a member chose it, and this page's deposits go through our mailbox so that no hub sees its address (M§15.1). So
+ *  without asking only our own mailbox is asked, for its copy whether or not the item says there is one yet (`guessed`: it
+ *  does not). */
 function blobSources(gid, m) {
   const sources = messenger.blob_sources(m.object, m.blobs || null), sha = m.object.blob.sha256;
   const own = blobEndpoint() && /^[0-9a-f]{64}$/.test(sha) ? `${blobEndpoint().replace(/\/$/, '')}/${sha}` : null;
   const guessed = own && !sources.includes(own) ? own : null;
   if (guessed) sources.unshift(guessed);
-  const used = mailboxOrigins(conversationOf(gid));
-  if (blobsAllowed.has(m.object.id)) return { from: sources, others: [], guessed };
+  const used = mailboxOrigins();
+  if (blobsAllowed.has(mediaKey(gid, m))) return { from: sources, others: [], guessed };
   if (!m.mine && !conversationKnown(gid)) return { from: [], others: sources, guessed };
   return { from: sources.filter((u) => used.includes(originOf(u))), others: sources.filter((u) => !used.includes(originOf(u))), guessed };
 }
@@ -3011,22 +3048,22 @@ function blobSources(gid, m) {
  *  before it is decrypted; a source with nothing to serve is tried again as the pinned decision says (spec-gap 106). A
  *  source elsewhere waits for the person: `ask` is its host, shown with a button. */
 async function fetchBlob(gid, m, attempt = 1) {
-  const id = m.object.id, size = m.object.blob.size;
-  if (media[id] && (media[id].state !== 'retry' || media[id].attempt !== attempt)) return;
+  const id = m.object.id, at = mediaKey(gid, m), size = m.object.blob.size;
+  if (media[at] && (media[at].state !== 'retry' || media[at].attempt !== attempt)) return;
   if (size > BLOB_MAX_BYTES) {
-    media[id] = { state: 'failed', why: `${bytesText(size)}, more than this page opens (${bytesText(BLOB_MAX_BYTES)})` };
-    log(`blob for ${short(id)} not fetched: ${media[id].why}`, 'M§8.4'); renderMessages(); return;
+    media[at] = { state: 'failed', why: `${bytesText(size)}, more than this page opens (${bytesText(BLOB_MAX_BYTES)})` };
+    log(`blob for ${short(id)} not fetched: ${media[at].why}`, 'M§8.4'); renderMessages(); return;
   }
   const { from, others, guessed } = blobSources(gid, m);
   const elsewhere = others.length ? originOf(others[others.length - 1]).replace(/^https:\/\//, '') : '';
-  if (!from.length && !blobsAllowed.has(id)) {
+  if (!from.length && !blobsAllowed.has(at)) {
     // our mailbox's endpoint is known once it is bound: until then its copy cannot be asked for
     const waits = !mailboxInfo && mailboxOf() && conversationKnown(gid);
-    media[id] = { state: 'ask', ask: elsewhere, bound: !waits, known: conversationKnown(gid) };
+    media[at] = { state: 'ask', ask: elsewhere, bound: !waits, known: conversationKnown(gid) };
     if (!waits) log(`blob for ${short(id)} (${bytesText(size)}) lies at ${elsewhere}: not fetched before you ask for it`, 'M§8.4');
     renderMessages(); return;
   }
-  media[id] = { state: 'fetching', attempt, ask: elsewhere };
+  media[at] = { state: 'fetching', attempt, ask: elsewhere };
   const tried = [];
   for (const uri of from) {
     try {
@@ -3038,40 +3075,42 @@ async function fetchBlob(gid, m, attempt = 1) {
       try {
         const plain = messenger.open_blob(m.object, b64u.encode(stored));
         const url = URL.createObjectURL(new Blob([b64u.decode(plain)], { type: m.object.blob?.content_type || 'audio/webm' }));
-        media[id] = { state: 'ready', url, from: uri, size: stored.byteLength };
+        media[at] = { state: 'ready', url, from: uri, size: stored.byteLength };
         log(`blob for ${short(id)} fetched from ${uri}: size and SHA-256 verified, decrypted under the content's key`, 'M§8.4 rule 7');
         renderMessages();
         return;
       } catch (why) { tried.push(messenger.blob_tried(uri, 200, b64u.encode(stored))); log(`blob source ${uri}: ${why}`, 'M§8.4 rule 7'); }
     } catch (e) { tried.push(messenger.blob_tried(uri, answeredOther(e) ? 200 : 0, '')); log(`blob source ${uri}: ${e.message}`, 'M§8.4'); }
   }
-  if (media[id]?.attempt !== attempt || media[id].state !== 'fetching') return;   // asked for meanwhile: that fetch goes on
+  if (media[at]?.attempt !== attempt || media[at].state !== 'fetching') return;   // asked for meanwhile: that fetch goes on
   const d = messenger.blob_fetch_decision(m.object, tried, attempt);
   if (d.action === 'retry') {
     const delay = messenger.blob_retry_delay_s(attempt) * 1000;
-    media[id] = { state: 'retry', attempt: attempt + 1, ask: elsewhere };
+    media[at] = { state: 'retry', attempt: attempt + 1, ask: elsewhere };
     log(`blob for ${short(id)}: nothing served yet, trying again in ${delay / 1000} s (attempt ${attempt})`, 'spec-gap 106');
     setTimeout(() => fetchBlob(gid, m, attempt + 1), delay);
     renderMessages();
   } else if (elsewhere) {
-    media[id] = { state: 'ask', ask: elsewhere, bound: true, known: true };
+    media[at] = { state: 'ask', ask: elsewhere, bound: true, known: true };
     log(`blob for ${short(id)}: our mailbox has no copy; it lies at ${elsewhere}, not fetched before you ask for it`, 'M§8.4'); renderMessages();
-  } else { const why = 'reason' in d ? d.reason : d.action; media[id] = { state: 'failed', why }; log(`blob for ${short(id)} given up: ${why}`, 'M§8.4'); renderMessages(); }
+  } else { const why = 'reason' in d ? d.reason : d.action; media[at] = { state: 'failed', why }; log(`blob for ${short(id)} given up: ${why}`, 'M§8.4'); renderMessages(); }
 }
 
 /** The person asked for the blob of `m`: fetched from every source it has. */
 function askedForBlob(gid, m) {
-  blobsAllowed.add(m.object.id);
-  delete media[m.object.id];
+  blobsAllowed.add(mediaKey(gid, m));
+  delete media[mediaKey(gid, m)];
   fetchBlob(gid, m);
   renderMessages();
 }
 
 const bytesText = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1000)} kB`);
 
+/** Send `text` in the conversation shown. Whether it is on its way; a failure is said. */
 async function sendText(text) {
-  if (!messenger || !activeConv || !text.trim()) return;
-  try { await driveMailbox([{ send: messenger.send_text(activeConv, text.trim(), now()) }]); } catch (e) { notify(`not sent: ${e.message || e}`); }
+  if (!text.trim()) return true;
+  if (!messenger || !activeConv) return false;
+  try { await driveMailbox([{ send: messenger.send_text(activeConv, text.trim(), now()) }]); return true; } catch (e) { notify(`not sent: ${e.message || e}`, true); return false; }
 }
 
 /** A group conversation's name: its other members (M§7.3). */
@@ -3204,12 +3243,12 @@ function renderMessages() {
     d.innerHTML = '<span class="who"></span><span class="text"></span><span class="seq"></span><span class="read"></span>';
     d.querySelector('.who').textContent = m.mine ? 'you' : nameOf(m.sender) || short(m.sender);
     if (m.object.kind === 'audio' && m.object.blob) {
-      const id = m.object.id, st = media[id];
+      const id = m.object.id, at = mediaKey(m.group, m), st = media[at];
       const text = d.querySelector('.text');
       if (st?.state === 'ready') {
         // one player per message, kept across re-renders (replacing it mid-play aborts the playback)
         if (!st.el) {
-          const a = document.createElement('audio'); a.controls = true; a.src = st.url; a.dataset.id = id;
+          const a = document.createElement('audio'); a.controls = true; a.src = st.url; a.dataset.id = id; a.dataset.sender = m.mine ? '' : m.sender;
           a.onplay = () => { if (!m.mine) driveMailbox(messenger.played(m.group, id, now())).catch(() => {}); };   // M§10.4
           st.el = a;
         }
@@ -3223,7 +3262,7 @@ function renderMessages() {
       } else text.textContent = st?.state === 'failed' ? `(voice message: ${st.why})` : '(voice message, fetching…)';
       text.append(` ${Math.round((m.object.duration_ms || 0) / 1000)} s${m.object.purpose === 'voicemail' ? ` voicemail${m.object.session ? ` for call ${short(m.object.session)}` : ''}` : ''}`);
       // what waited only for our mailbox to bind, or for somebody here to become a contact, is taken up again
-      if (st?.state === 'ask' && ((!st.bound && mailboxInfo) || (!st.known && conversationKnown(m.group)))) { delete media[id]; setTimeout(() => fetchBlob(m.group, m), 0); }
+      if (st?.state === 'ask' && ((!st.bound && mailboxInfo) || (!st.known && conversationKnown(m.group)))) { delete media[at]; setTimeout(() => fetchBlob(m.group, m), 0); }
       if (!st) setTimeout(() => fetchBlob(m.group, m), 0);
     } else d.querySelector('.text').textContent = m.object.text || `(${m.object.kind})`;
     d.querySelector('.seq').textContent = m.seq == null ? 'pending' : `#${m.seq}${m.mine && m.delivered && Object.keys(m.delivered).length ? ' ✓✓' : ''}`;
@@ -3309,7 +3348,7 @@ async function boot() {
   log(`device   ${identity.device} (delegated, §7.4)`);
 
   for (const b of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll('nav button[data-view]'))) b.onclick = () => { if (!call) { show(b.dataset.view); if (b.dataset.view === 'messages') renderMessages(); } else notify('finish the call first'); };
-  $('btn-log-toggle').onclick = () => $('log-panel').classList.toggle('hidden');
+  $('btn-log-toggle').onclick = () => { $('log-panel').classList.toggle('hidden'); $('log').scrollTop = $('log').scrollHeight; };
   $('me-did').onclick = () => navigator.clipboard?.writeText(identity.identity).then(() => notify('your DID is on the clipboard'));
   // the form is read and cleared before the save is awaited: clearing after it wiped whatever was typed meanwhile
   $('contact-add').onsubmit = async (e) => {
@@ -3325,7 +3364,7 @@ async function boot() {
   $('btn-add-document').onclick = async () => { await addDocument($('set-document').value); $('set-document').value = ''; };
   $('introduce-form').onsubmit = (e) => { e.preventDefault(); sendIntroduction($('introduce-form').dataset.to, $('introduce-purpose').value.trim()); };
   $('introduce-cancel').onclick = () => $('introduce-form').classList.add('hidden');
-  $('compose').onsubmit = async (e) => { e.preventDefault(); const t = $('compose-text').value; $('compose-text').value = ''; await sendText(t); };
+  $('compose').onsubmit = async (e) => { e.preventDefault(); const t = $('compose-text').value; $('compose-text').value = ''; if (!(await sendText(t)) && !$('compose-text').value) $('compose-text').value = t; };   // what was not sent is there to send again
   $('compose-voice').onclick = () => toggleVoice();
   $('btn-keep-mailbox').onclick = () => mailboxRelease(false);
   $('btn-new-group').onclick = () => {

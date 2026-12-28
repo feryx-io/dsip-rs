@@ -15,6 +15,14 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - `dsip-messenger`, `dsip-mls`: on Unix, the device's database and the attachments' files are their owner's alone (0600, the
   folder 0700), and what is deleted from the database is overwritten.
 
+- Browser client: a voice message comes unasked from our own mailbox alone, as above. What the page has to say shows on
+  every screen, and what failed stays until it is dismissed; text that was not sent is still there to send again. The log
+  keeps its last 2,000 lines.
+
+### Fixed
+- Browser client: a voice message is known by its conversation, sender and id, not by its id alone, which its sender chose.
+- Browser client: importing an identity removes the conversations of the one before from the browser, after asking.
+
 ### Added
 - `dsip-messenger`: `Messenger::forget_message` and `Messenger::forget_thread` delete the attachments' files with the
   messages, and give up their downloads.

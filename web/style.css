@@ -68,3 +68,8 @@ video { width:100%; background:#000; border-radius:8px; aspect-ratio: 4/3; }
 .list li .presence.busy::before, .list li .presence.dnd::before { background:var(--bad); }
 .list li .presence.away::before { background:var(--warn); }
 .list li .presence.claim::before { background:transparent; border:1px solid var(--ok); }
+
+#notices { position:fixed; left:16px; bottom:16px; max-width:min(480px, calc(100vw - 32px)); display:flex; flex-direction:column; gap:8px; z-index:20; pointer-events:none; }
+.notice { background:var(--card); border:1px solid var(--muted); border-radius:10px; padding:8px 12px; display:flex; gap:10px; align-items:start; justify-content:space-between; overflow-wrap:anywhere; }
+.notice.stays { border-color:var(--warn); }
+.notice button { pointer-events:auto; padding:0 8px; }
