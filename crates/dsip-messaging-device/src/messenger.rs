@@ -152,6 +152,8 @@ enum JoinStart {
     Sent(String),
     /// The GroupInfo's ratchet tree is fetched first (M§6.4); the commit follows it.
     TreeWanted,
+    /// DID documents of these identities are to be fetched first (M§6.2, spec-gap 269).
+    DocumentsWanted(Vec<String>),
     /// The GroupInfo was refused (M§6.8): the event that says so. Nothing was joined and nothing changed.
     Refused(Box<Event>),
 }
@@ -164,6 +166,37 @@ struct TreeWait {
     blob: Value,
     /// The welcome, then the group's handshake and application items after it, as they came.
     items: Vec<Value>,
+}
+
+/// What waits for DID documents this device does not hold (M§6.2, 2.0, spec-gap 269).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DocumentWait {
+    /// The identities whose documents it waits for.
+    identities: BTreeSet<String>,
+    /// When the first item was kept.
+    since: i64,
+    /// The item that needs them, then the group's items after it, as they came; none for an external join. Each with
+    /// `kept_at`.
+    items: Vec<Value>,
+}
+
+/// The documents held, and for an identity in `given_up` that has none, an empty one: its leaves are then judged by the
+/// keys this device kept.
+///
+/// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269), "For how long".
+struct Judging<'a> {
+    held: &'a StaticResolver,
+    given_up: &'a BTreeSet<String>,
+}
+
+impl dsip_core::did::Resolver for Judging<'_> {
+    fn resolve(&self, did: &str) -> Option<dsip_core::did::DidDocument> {
+        self.held.resolve(did).or_else(|| self.given_up.contains(did).then(|| dsip_core::did::DidDocument { id: did.to_string(), ..Default::default() }))
+    }
+
+    fn key_record(&self, did: &str) -> Option<Vec<u8>> {
+        self.held.key_record(did)
+    }
 }
 
 /// A ratchet tree the host has still to upload (M§6.4), and the deposits that name it.
@@ -487,6 +520,12 @@ pub struct Messenger<S: Store = MemoryStore> {
     trees_uploaded: Vec<String>,
     /// Welcomes waiting for their ratchet tree, by group (M§6.4).
     tree_wait: BTreeMap<String, TreeWait>,
+    /// Items kept until DID documents are held, by group (M§6.2, spec-gap 269).
+    document_wait: BTreeMap<String, DocumentWait>,
+    /// External joins that wait for DID documents, by group.
+    join_documents: BTreeMap<String, DocumentWait>,
+    /// Identities whose documents were waited for in vain: judged without until one is held.
+    given_up: BTreeSet<String>,
     /// Groups this device joins by external commit once the tree of their GroupInfo is fetched (M§6.4, M§6.8).
     rejoin_wait: BTreeSet<String>,
     /// Ratchet trees the host fetched, checked against their reference, by SHA-256, until used. Not saved.
@@ -672,6 +711,9 @@ impl<S: Store> Messenger<S> {
                 .collect(),
             trees_uploaded: serde_json::from_value(st["trees_uploaded"].clone()).unwrap_or_default(),
             tree_wait: serde_json::from_value(st["tree_wait"].clone()).unwrap_or_default(),
+            document_wait: serde_json::from_value(st["member_documents"]["items"].clone()).unwrap_or_default(),
+            join_documents: serde_json::from_value(st["member_documents"]["joins"].clone()).unwrap_or_default(),
+            given_up: serde_json::from_value(st["member_documents"]["given_up"].clone()).unwrap_or_default(),
             rejoin_wait: serde_json::from_value(st["rejoin_wait"].clone()).unwrap_or_default(),
             trees: BTreeMap::new(),
             group_info_tree: serde_json::from_value(st["group_info_tree"].clone()).unwrap_or_default(),
@@ -773,9 +815,11 @@ impl<S: Store> Messenger<S> {
         let tree_uploads: serde_json::Map<String, Value> =
             self.tree_uploads.iter().map(|(sha, u)| (sha.clone(), json!({"tree": b64(&u.tree), "uri": u.uri, "deposits": u.deposits}))).collect();
         let adds_waiting: serde_json::Map<String, Value> = self.adds_waiting.iter().map(|(g, op)| (g.clone(), op.to_json())).collect();
+        let member_documents = json!({"items": self.document_wait, "joins": self.join_documents, "given_up": self.given_up});
         let mut st = json!({
             "adds_waiting": adds_waiting,
             "tree_uploads": tree_uploads, "trees_uploaded": self.trees_uploaded,
+            "member_documents": member_documents,
             "tree_wait": self.tree_wait, "rejoin_wait": self.rejoin_wait, "group_info_tree": self.group_info_tree,
             "convs": convs, "personal": self.personal, "resume": self.resume.snapshot(), "own": self.own, "outbox": self.outbox.items,
             "messages": self.messages, "grants_held": self.grants_held, "archive_keys": archive, "group_info": self.group_info,
@@ -1071,7 +1115,9 @@ impl<S: Store> Messenger<S> {
             out.extend(self.outage_emissions(&gid, ems, now_i));
         }
         // M§6.5 (spec-gap 69): a gap that has not filled in time makes this device re-join (M§6.8)
-        for (gid, held) in self.delivery().gap_timeouts(now_i) {
+        out.extend(self.documents_due(now_i));
+        let waiting: BTreeSet<String> = self.document_wait.keys().cloned().collect();
+        for (gid, held) in self.delivery().gap_timeouts(&waiting, now_i) {
             out.push(Ui::GapTimeout { group: gid.clone(), held }.into());
             out.extend(self.rejoin(&gid, now_i));
         }
@@ -1655,6 +1701,10 @@ impl<S: Store> Messenger<S> {
                 self.retries.insert(gid.to_string(), (Retry::default(), Op::Rejoin));
                 Ok(vec![])
             }
+            JoinStart::DocumentsWanted(identities) => {
+                self.retries.insert(gid.to_string(), (Retry::default(), Op::Rejoin));
+                Ok(vec![Ui::DocumentsWanted { group: gid.to_string(), identities }.into()])
+            }
             JoinStart::Refused(event) => Ok(vec![*event]),
         }
     }
@@ -1670,6 +1720,10 @@ impl<S: Store> Messenger<S> {
             Ok(JoinStart::TreeWanted) => {
                 self.retries.entry(gid.to_string()).or_insert_with(|| (Retry::default(), Op::Rejoin));
                 vec![]
+            }
+            Ok(JoinStart::DocumentsWanted(identities)) => {
+                self.retries.entry(gid.to_string()).or_insert_with(|| (Retry::default(), Op::Rejoin));
+                vec![Ui::DocumentsWanted { group: gid.to_string(), identities }.into()]
             }
             Ok(JoinStart::Refused(event)) => {
                 self.retries.remove(gid);
@@ -1704,7 +1758,7 @@ impl<S: Store> Messenger<S> {
     fn rejoin(&mut self, gid: &str, now: i64) -> Vec<Event> {
         self.rejoin_held.insert(gid.to_string());
         let out = self.start_join(gid, now);
-        if self.joining.contains_key(gid) || self.rejoin_wait.contains(gid) {
+        if self.joining.contains_key(gid) || self.rejoin_wait.contains(gid) || self.join_documents.contains_key(gid) {
             self.left_behind.remove(gid);
         } else {
             self.left_behind.insert(gid.to_string());
@@ -2003,7 +2057,87 @@ impl<S: Store> Messenger<S> {
     /// its tick): this call has none.
     pub fn add_document(&mut self, doc: dsip_core::did::DidDocument) {
         self.verified.document(&doc);
+        self.given_up.remove(&doc.id);
         self.resolver.insert(doc);
+    }
+
+    /// The identities whose DID documents this device needs to judge what it keeps, or to stop judging without: the
+    /// host fetches each by its method (§8.1) and hands it in ([`Messenger::add_document`]), and tries again as for a
+    /// content blob ([`Messenger::blob_retry_delay_s`]) for as long as it is listed. What waited is processed at the next
+    /// [`Messenger::tick`], which also ends a wait that lasted too long. Kept with the state, so a host asks again
+    /// after a restart.
+    ///
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269).
+    pub fn documents_wanted(&self) -> Vec<String> {
+        let waits = self.document_wait.values().chain(self.join_documents.values()).flat_map(|w| &w.identities);
+        let all: BTreeSet<&String> = waits.chain(&self.given_up).collect();
+        all.into_iter().filter(|did| dsip_core::did::Resolver::resolve(&self.resolver, did).is_none()).cloned().collect()
+    }
+
+    /// Process what waited for DID documents that are held now, and what waited for long enough.
+    ///
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269), the pinned `document-wait`.
+    fn documents_due(&mut self, now: i64) -> Vec<Event> {
+        let mut out = vec![];
+        for joins in [false, true] {
+            let waits = if joins { &self.join_documents } else { &self.document_wait };
+            let mut due = vec![];
+            for (gid, w) in waits {
+                let missing: Vec<String> = w.identities.iter().filter(|d| dsip_core::did::Resolver::resolve(&self.resolver, d).is_none()).cloned().collect();
+                let v = dsip_messaging::checks::document_wait(&json!({"since": w.since, "now": now, "resolved": missing.is_empty()}));
+                match v["then"].as_str() {
+                    Some("wait") => {}
+                    Some("judge") => due.push((gid.clone(), missing)),
+                    _ => due.push((gid.clone(), vec![])),
+                }
+            }
+            for (gid, missing) in due {
+                self.given_up.extend(missing);
+                if joins {
+                    self.join_documents.remove(&gid);
+                    out.extend(self.rejoin_after_documents(&gid, now));
+                    continue;
+                }
+                let Some(w) = self.document_wait.remove(&gid) else { continue };
+                // the items were acknowledged when they were kept: the cursor stays where the mailbox's delivery reached
+                let cursor = self.resume.snapshot()["cursor"].clone();
+                for mut item in w.items {
+                    item["cursor"] = cursor.clone();
+                    match self.item(&item, now) {
+                        Ok(more) => out.extend(more),
+                        Err(e) => out.push(Event::error(format!("item of {gid}: {}", e.0))),
+                    }
+                }
+            }
+        }
+        if !self.given_up.is_empty() {
+            // somebody who is in no group here is waited for as anybody, the next time
+            let mut there = self.group_identities();
+            there.extend(self.join_documents.values().flat_map(|w| w.identities.iter().cloned()));
+            self.given_up.retain(|did| there.contains(did));
+        }
+        if !out.is_empty() {
+            out.extend(self.receipts_batch(now));
+            out.extend(self.apply_restored(now));
+            out.extend(self.recording_changes(now));
+        }
+        out
+    }
+
+    /// Start the external join that waited for DID documents: again for a group this device holds, else as asked.
+    fn rejoin_after_documents(&mut self, gid: &str, now: i64) -> Vec<Event> {
+        if self.convs.contains_key(gid) { self.rejoin(gid, now) } else { self.start_join(gid, now) }
+    }
+
+    /// Keep `item` of `gid` with what waits there, if anything does.
+    fn keep_waiting(&mut self, gid: &str, item: &Value, now: i64) -> bool {
+        let Some(w) = self.document_wait.get_mut(gid) else { return false };
+        let mut kept = item.clone();
+        if kept["kept_at"].as_i64().is_none() {
+            kept["kept_at"] = json!(now);
+        }
+        w.items.push(kept);
+        true
     }
 
     /// Hold a `key-rotation` record (§7.5), compact or JSON: whether it was taken. It says why and when an identity
@@ -3757,6 +3891,12 @@ impl<S: Store> Messenger<S> {
                 out.push(Ui::Hold { class, seq: item["seq"].as_i64() }.into());
                 return Ok(out);
             }
+            if self.keep_waiting(&gid, item, now) {
+                // M§6.2 (2.0, spec-gap 269): behind an item that needs a DID document; processed after it, in order
+                self.resume.commit(item, true);
+                out.push(Ui::Hold { class, seq: item["seq"].as_i64() }.into());
+                return Ok(out);
+            }
             if let Some(blob) = item.get("ratchet_tree_blob").filter(|b| class == "welcome" && b.is_object() && joined.is_none()) {
                 let sha = s_of(&blob["sha256"]);
                 tree = self.trees.get(&sha).filter(|t| blob["size"].as_u64() == Some(t.len() as u64)).cloned();
@@ -3823,7 +3963,8 @@ impl<S: Store> Messenger<S> {
         let before_ids = self.roster_of(&gid);
         let known_before = self.known_of(&gid);
         let result = {
-            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
+            let judging = Judging { held: &self.resolver, given_up: &self.given_up };
+            let ctx = Context::new(now, &judging).with_delegation_lifetime(self.delegation_lifetime);
             let me = self.keys.identity.clone();
             let device = self.keys.device.did();
             let mls = &self.mls;
@@ -3911,6 +4052,22 @@ impl<S: Store> Messenger<S> {
                 out.extend(self.send_group_record(&group, now));
             }
             Outcome::Object { sender, sender_device, object } => out.extend(self.object_in(&gid, item, &sender, &sender_device, object, now)),
+            Outcome::Unresolved(identities) => {
+                // rolled back, so the in-memory group may be ahead of the store
+                if let Some(c) = self.convs.get_mut(&gid) {
+                    if let Some(g) = self.mls.load_group(&dsip_core::b64::decode(&gid).unwrap_or_default())? {
+                        c.group = g;
+                    }
+                }
+                let since = item["kept_at"].as_i64().unwrap_or(now);
+                self.document_wait.insert(gid.clone(), DocumentWait { identities: identities.iter().cloned().collect(), since, items: vec![] });
+                self.keep_waiting(&gid, item, now);
+                for r in &released {
+                    self.keep_waiting(&gid, r, now); // what its seq released from behind a gap comes after it
+                }
+                out.push(Ui::DocumentsWanted { group: gid, identities }.into());
+                return Ok(out);
+            }
             Outcome::Dropped(why) => out.push(Ui::Dropped { why }.into()),
             Outcome::Unauthenticated(what) => out.push(Ui::Unauthenticated { what }.into()),
             Outcome::RecorderContent { device, id } => out.push(Ui::RecorderContent { device, id }.into()),
@@ -4153,7 +4310,8 @@ impl<S: Store> Messenger<S> {
         }
         let refused = |code: &str| JoinStart::Refused(Box::new(Ui::JoinRefused { group: gid.to_string(), code: code.to_string() }.into()));
         let described = {
-            let ctx = Context::new(now, &self.resolver).with_delegation_lifetime(self.delegation_lifetime);
+            let judging = Judging { held: &self.resolver, given_up: &self.given_up };
+            let ctx = Context::new(now, &judging).with_delegation_lifetime(self.delegation_lifetime);
             match dsip_mls::describe_group_info(&gi, tree.as_deref(), &ctx, self.verified.retired(), self.convs.get(gid).map(|c| &c.group)) {
                 Ok(d) => d,
                 Err(e) => return Err(err(format!("the GroupInfo of {gid}: {}", e.0))),
@@ -4167,7 +4325,8 @@ impl<S: Store> Messenger<S> {
             inp["record"] = record;
         }
         let v = dsip_messaging::checks::check_external_join_from(&inp);
-        if v["verdict"] != "accept" {
+        let waits = v["code"] == "external-join-from-unresolved-leaf"; // once nothing below refuses it (spec-gap 269)
+        if v["verdict"] != "accept" && !waits {
             return Ok(refused(v["code"].as_str().unwrap_or("external-join-from")));
         }
         if described["group"] != json!(gid) {
@@ -4186,6 +4345,14 @@ impl<S: Store> Messenger<S> {
         if direct["verdict"] != "accept" {
             return Ok(refused(direct["code"].as_str().unwrap_or("direct-group")));
         }
+        if waits {
+            // M§6.2 (2.0, spec-gap 269): no join is made from this GroupInfo before the documents are held
+            let identities = dsip_mls::unresolved(described["leaves"].as_array().into_iter().flatten());
+            let since = self.join_documents.get(gid).map_or(now, |w| w.since);
+            self.join_documents.insert(gid.to_string(), DocumentWait { identities: identities.iter().cloned().collect(), since, items: vec![] });
+            return Ok(JoinStart::DocumentsWanted(identities));
+        }
+        self.join_documents.remove(gid);
         let store = MemoryStore::default();
         let (group, commit) = self.mls.external_join_in(&store, &gi, tree.as_deref()).map_err(|e| err(e.0))?;
         // the hub's URI as this device knows it, when it holds the group at that hub; else as the GroupInfo says it

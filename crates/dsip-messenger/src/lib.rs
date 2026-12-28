@@ -353,7 +353,11 @@ impl Attachment {
 enum Done {
     Blob(String, downloads::Got),
     Tree { fetch: TreeFetch, attempt: i64, got: std::result::Result<Vec<u8>, Miss> },
+    Document(String, Option<dsip_core::did::DidDocument>),
 }
+
+/// How many DID documents the engine waits for are asked for at once.
+const DOCUMENTS_AT_ONCE: usize = 4;
 
 /// A messaging device: the engine, its mailbox connection, and the work it does on the network.
 pub struct Messenger<S: Store> {
@@ -393,6 +397,8 @@ pub struct Messenger<S: Store> {
     pending_trees: Vec<(TreeFetch, i64, i64)>,
     /// SHA-256 of the trees being fetched or waiting to be fetched again.
     trees_wanted: HashSet<String>,
+    /// The identities whose DID documents the engine waits for: the attempt, and when it is made (`None`: under way).
+    documents: HashMap<String, (i64, Option<i64>)>,
     /// Ids of the deposits whose ratchet tree could not be uploaded (M§6.4): the engine discarded them, and their
     /// frames are not sent.
     unsent: HashSet<String>,
@@ -562,7 +568,7 @@ impl<S: Store> Messenger<S> {
         let mut mx = Messenger { m: engine, cfg, tls, conn: None, held_offline: false, behind: false, reconnect_at: None, reconnect_ceiling: 1, hello_due: false, hello_sent: None, release_sent: None,
                                  seen: SeenIds::default(), replies: HashMap::new(), jobs: vec![], pending_blobs, downloading: BTreeMap::new(), downloads: tokio::task::JoinSet::new(),
                                  bounds, fetcher, blob_endpoint: None,
-                                 pending_trees: vec![], trees_wanted: HashSet::new(), unsent: HashSet::new(), http,
+                                 pending_trees: vec![], trees_wanted: HashSet::new(), documents: HashMap::new(), unsent: HashSet::new(), http,
                                  web: None, hints: None, hinted: HashMap::new() };
         mx.follow_delegation();
         mx.refresh_docs();
@@ -750,6 +756,54 @@ impl<S: Store> Messenger<S> {
         for fetch in self.m.tree_fetches() {
             if self.trees_wanted.insert(fetch.sha256.clone()) {
                 self.jobs.push(Job::Tree { fetch, attempt: 1 });
+            }
+        }
+    }
+
+    /// Ask for the DID documents the engine keeps items for, each by its method (§8.1), those that are due.
+    ///
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269) — asked for before the leaf is judged, and
+    /// again with the backoff of a content blob's retries (M§8.4).
+    /// Impl: without `did:web` fetching nothing is asked; a document may still come with the resolver files.
+    fn fetch_documents(&mut self) {
+        let wanted = self.m.documents_wanted();
+        self.documents.retain(|did, _| wanted.contains(did));
+        let Some(web) = &self.web else { return };
+        let now = now_s();
+        for did in wanted {
+            if self.documents.values().filter(|(_, at)| at.is_none()).count() >= DOCUMENTS_AT_ONCE {
+                return;
+            }
+            let (attempt, at) = self.documents.get(&did).copied().unwrap_or((1, Some(now)));
+            if at.is_none_or(|at| at > now) {
+                continue;
+            }
+            self.documents.insert(did.clone(), (attempt, None));
+            let web = web.clone();
+            self.downloads.spawn(async move {
+                web.fetch(std::slice::from_ref(&did)).await;
+                let doc = web.held(&did);
+                Done::Document(did, doc)
+            });
+        }
+    }
+
+    /// A DID document the engine waits for was fetched, and what waited is processed; or it was not, and is asked for again.
+    async fn document_done(&mut self, host: &mut impl Host<S>, did: String, doc: Option<dsip_core::did::DidDocument>) -> Result<()> {
+        match doc {
+            Some(doc) => {
+                self.documents.remove(&did);
+                self.m.add_document(doc);
+                let out = self.m.tick(Self::now());
+                self.handle(host, out).await?;
+                self.save(host)
+            }
+            None => {
+                if let Some((attempt, at)) = self.documents.get_mut(&did) {
+                    *at = Some(now_s() + blob::retry_delay_s(*attempt));
+                    *attempt += 1;
+                }
+                Ok(())
             }
         }
     }
@@ -1329,6 +1383,7 @@ impl<S: Store> Messenger<S> {
         if self.conn.is_some() {
             self.refresh_docs();
             self.retry_trees();
+            self.fetch_documents();
             let out = self.m.tick(Self::now());
             if let Err(e) = self.handle(host, out).await {
                 host.output(&self.m, Output::Error(e.to_string())).await;
@@ -1864,6 +1919,7 @@ impl<S: Store> Messenger<S> {
         let result = match done {
             Ok(Done::Blob(key, got)) => self.blob_done(host, &key, got).await,
             Ok(Done::Tree { fetch, attempt, got }) => Box::pin(self.tree_done(host, fetch, attempt, got)).await,
+            Ok(Done::Document(did, doc)) => Box::pin(self.document_done(host, did, doc)).await,
             Err(e) => Err(Error::Blob(format!("a download ended: {e}"))),
         };
         if let Err(e) = result {

@@ -841,3 +841,180 @@ fn a_member_whose_delegation_lasts_a_year_is_followed_in_transition_and_not_with
         }
     }
 }
+
+// ---- M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269)
+
+impl World {
+    /// The phone starts again from what it saved, holding no document.
+    fn restart(&mut self) {
+        self.phone.m = Messenger::new(&identity_json("alice-phone", 29 * DAY), &self.net.did(), "wss://mbx.example/dsip", Some(self.phone.m.save()), self.net.now as f64).unwrap();
+    }
+
+    /// The clock moves to `now`, and the phone is told.
+    fn tick(&mut self, now: i64) -> Vec<Value> {
+        self.net.now = now;
+        events(self.phone.m.tick(now as f64))
+    }
+
+    /// Bob's text `text`, ordered by the hub and handed to the phone.
+    fn bob_says(&mut self, text: &str) -> Vec<Value> {
+        let mut obj = json!({"object": "content", "id": "", "conversation": self.conversation, "sender": BOB_WEB, "sent_at": self.net.now, "kind": "text",
+                             "purpose": "message", "content_type": "text/plain", "text": text});
+        let seq = self.net.next(&self.group);
+        obj["id"] = json!(dsip_core::ulid::Ulid::from_parts(self.net.now as u64 * 1000 + seq as u64, [seq as u8; 10]).as_str());
+        let m = self.bob.group.create_message(self.bob.device.provider(), &self.bob.device.signer(), &serde_json::to_vec(&obj).unwrap()).unwrap();
+        let item = self.net.item("application", &self.group, &b64(&Bob::bytes(&m)), Some(seq));
+        self.net.deliver(&mut self.phone, item)
+    }
+}
+
+fn texts(events: &[Value]) -> Vec<&str> {
+    ui(events, "message").iter().filter_map(|m| m["text"].as_str()).collect()
+}
+
+#[test]
+fn what_a_member_whose_document_is_not_held_sends_waits_for_it_and_is_shown_in_order() {
+    let mut w = web_world();
+    let epoch = w.conv().epoch;
+    w.restart();
+    assert!(w.phone.m.documents_wanted().is_empty(), "nothing needs one yet");
+
+    let out = w.bob_says("one");
+    assert!(texts(&out).is_empty() && ui(&out, "unauthenticated").is_empty(), "{out:?}");
+    assert_eq!(ui(&out, "documents_wanted")[0]["identities"], json!([BOB_WEB]), "{out:?}");
+    assert_eq!(w.phone.m.documents_wanted(), [BOB_WEB]);
+    // his commit and what he says in the epoch after it come behind, also over another restart
+    let commit = w.bob.update(LeafNodeParameters::default());
+    let out = w.net.handshake(&mut w.phone, &w.group.clone(), &commit);
+    assert!(ui(&out, "epoch").is_empty() && ui(&out, "hold").len() == 1, "{out:?}");
+    w.bob.merge();
+    w.restart();
+    assert!(texts(&w.bob_says("two")).is_empty());
+    assert_eq!(w.phone.m.documents_wanted(), [BOB_WEB], "asked for again after a restart");
+    // longer than a gap may stay open: what waits is no gap, and the phone does not join anew
+    let out = w.tick(today() + 3600);
+    assert!(out.is_empty(), "{out:?}");
+
+    w.phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    let out = w.tick(today() + 3601);
+    assert_eq!(texts(&out), ["one", "two"], "{out:?}");
+    assert_eq!(ui(&out, "epoch").len(), 1, "{out:?}");
+    assert_eq!(w.conv().epoch, epoch + 1);
+    assert!(w.phone.m.documents_wanted().is_empty());
+    assert_eq!(texts(&w.bob_says("three")), ["three"]);
+}
+
+#[test]
+fn a_document_that_cannot_be_had_is_waited_for_a_day_and_once() {
+    let mut w = web_world();
+    w.restart();
+    w.bob_says("one");
+    assert!(w.tick(today() + DAY - 1).is_empty(), "not yet a day");
+    let out = w.tick(today() + DAY);
+    assert_eq!(ui(&out, "unauthenticated").len(), 1, "{out:?}");
+    // the group goes on: the next is not waited for, and the document still asked for
+    let out = w.bob_says("two");
+    assert!(ui(&out, "unauthenticated").len() == 1 && ui(&out, "documents_wanted").is_empty(), "{out:?}");
+    w.restart();
+    assert_eq!(ui(&w.bob_says("three"), "unauthenticated").len(), 1, "nor after a restart");
+    assert_eq!(w.phone.m.documents_wanted(), [BOB_WEB]);
+    w.phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    assert_eq!(texts(&w.bob_says("four")), ["four"]);
+}
+
+/// A group Carol made with Bob's `did:web` device and Alice's phone, `leaf` being the delegation in Bob's leaf: the
+/// phone, the network, and the Welcome that waits to be delivered.
+fn invited(leaf: Envelope) -> (Net, Dev, Device, MlsGroup, Value) {
+    let mut net = Net::new();
+    let mut phone = net.device("alice-phone", 29 * DAY);
+    let (carol, carol_phone, bob_phone) = (key("carol"), key("carol-phone"), key("bob-phone"));
+    let by = Device::new(carol_phone.clone(), compact(&delegation(&carol, &carol_phone, &carol, 29 * DAY)));
+    let bob = Device::new(bob_phone, compact(&leaf));
+    let upload = phone.m.key_packages_frame(1, today() as f64).unwrap();
+    let kp = wire::payload_of(&Envelope::from_frame(&upload).unwrap()).unwrap()["key_packages"][0].as_str().and_then(dsip_core::b64::decode);
+    let conv = json!({"conversation": dsip_core::ulid::Ulid::generate_at(today() as u64 * 1000).as_str(), "kind": "group",
+                      "hub": {"did": net.did(), "uri": "wss://mbx.example/dsip"}, "successor_of": null});
+    let mut group = by.create_group(b"a group of three", &serde_json::to_vec(&conv).unwrap()).unwrap();
+    let read = |bytes: &[u8]| KeyPackageIn::tls_deserialize_exact(bytes).unwrap().validate(by.provider().crypto(), ProtocolVersion::Mls10).unwrap();
+    let kps = [read(&bob.key_package().unwrap()), read(&kp.expect("the phone's KeyPackage"))];
+    let (_, welcome, _) = group.add_members(by.provider(), &by.signer(), &kps).unwrap();
+    group.merge_pending_commit(by.provider()).unwrap();
+    let gid = b64(group.group_id().as_slice());
+    let seq = net.next(&gid);
+    let item = net.item("welcome", &gid, &b64(&Bob::bytes(&welcome)), Some(seq));
+    (net, phone, by, group, item)
+}
+
+#[test]
+fn a_welcome_with_a_member_whose_document_is_not_held_waits_for_it() {
+    let (mut net, mut phone, _by, _group, item) = invited(bobs_delegation(&key("bob-phone"), &key("bob"), "key-1", 29 * DAY));
+    let out = net.deliver(&mut phone, item);
+    assert!(ui(&out, "joined").is_empty() && ui(&out, "dropped").is_empty(), "{out:?}");
+    assert_eq!(ui(&out, "documents_wanted").len(), 1, "{out:?}");
+    phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    let out = events(phone.m.tick(net.now as f64 + 1.0));
+    let joined = ui(&out, "joined");
+    assert_eq!(joined.len(), 1, "its KeyPackage was not used up: {out:?}");
+    assert!(joined[0]["members"].as_array().unwrap().contains(&json!(BOB_WEB)));
+}
+
+#[test]
+fn a_welcome_is_refused_at_once_for_a_forged_leaf_and_after_a_day_for_one_never_resolved() {
+    // a leaf that carries another device's delegation needs no document to be refused
+    let (mut net, mut phone, _by, _group, item) = invited(bobs_delegation(&key("bob-old"), &key("bob"), "key-1", 29 * DAY));
+    let out = net.deliver(&mut phone, item);
+    assert!(ui(&out, "dropped")[0]["why"].as_str().unwrap().contains("welcome-unauthenticated-leaf"), "{out:?}");
+    // the document came and does not name the key that signed: refused then
+    let (mut net, mut phone, _by, _group, item) = invited(bobs_delegation(&key("bob-phone"), &key("bob-old"), "key-1", 29 * DAY));
+    net.deliver(&mut phone, item);
+    phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    let out = events(phone.m.tick(net.now as f64 + 1.0));
+    assert!(ui(&out, "dropped")[0]["why"].as_str().unwrap().contains("welcome-unauthenticated-leaf"), "{out:?}");
+    // it never came
+    let (mut net, mut phone, _by, _group, item) = invited(bobs_delegation(&key("bob-phone"), &key("bob"), "key-1", 29 * DAY));
+    net.deliver(&mut phone, item);
+    let out = events(phone.m.tick((net.now + DAY) as f64));
+    assert!(ui(&out, "dropped")[0]["why"].as_str().unwrap().contains("welcome-unauthenticated-leaf"), "{out:?}");
+    assert!(phone.m.documents_wanted().is_empty(), "nobody of a group it is not in is asked for");
+}
+
+#[test]
+fn a_device_left_behind_joins_anew_once_the_members_documents_are_held() {
+    let mut w = web_world();
+    w.restart();
+    // Bob's commit never comes, and the one after it does: a gap, which ends in a join from the hub's GroupInfo
+    w.bob.update(LeafNodeParameters::default());
+    w.bob.merge();
+    w.net.next(&w.group);
+    let commit = w.bob.update(LeafNodeParameters::default());
+    w.net.handshake(&mut w.phone, &w.group.clone(), &commit);
+    w.bob.merge();
+    let info = w.bob.group.export_group_info(w.bob.device.provider().crypto(), &w.bob.device.signer(), true).unwrap();
+    let item = w.net.item("group-info", &w.group, &b64(&Bob::bytes(&info)), None);
+    w.net.deliver(&mut w.phone, item);
+    let out = w.tick(today() + 301);
+    assert!(deposits(&out).is_empty() && ui(&out, "join_refused").is_empty(), "{out:?}");
+    assert_eq!(ui(&out, "documents_wanted").len(), 1, "{out:?}");
+    w.phone.m.add_document(bobs_document(&[("key-1", &key("bob"))]));
+    let out = w.tick(today() + 302);
+    assert_eq!(deposits(&out).iter().filter(|p| p["class"] == "handshake").count(), 1, "{out:?}");
+}
+
+#[test]
+fn the_hub_names_the_documents_a_commit_needs_and_orders_it_with_them() {
+    let mut w = web_world();
+    let info = w.bob.group.export_group_info(w.bob.device.provider().crypto(), &w.bob.device.signer(), true).unwrap();
+    let mut view = dsip_mls::HubView::from_group_info(&Bob::bytes(&info)).unwrap();
+    let commit = dsip_core::b64::decode(&w.bob.update(LeafNodeParameters::default())).unwrap();
+    let (none, mut held) = (StaticResolver::default(), StaticResolver::default());
+    held.insert(bobs_document(&[("key-1", &key("bob"))]));
+    let (without, with) = (Context::new(today(), &none), Context::new(today(), &held));
+    assert_eq!(view.documents_wanted(&commit, &without), [BOB_WEB]);
+    assert_eq!(view.unresolved(&without), [BOB_WEB]);
+    let epoch = view.epoch();
+    let seen = view.observe_commit(&commit, &without).unwrap();
+    assert_eq!((&seen["valid"], &seen["code"], view.epoch()), (&json!(false), &json!("commit-leaf-unresolved"), epoch));
+    assert!(view.documents_wanted(&commit, &with).is_empty() && view.unresolved(&with).is_empty());
+    assert_eq!(view.observe_commit(&commit, &with).unwrap()["valid"], true, "the same bytes, tried again");
+    assert_eq!(view.epoch(), epoch + 1);
+}

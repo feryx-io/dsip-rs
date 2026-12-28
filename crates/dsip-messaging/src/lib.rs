@@ -78,6 +78,7 @@ pub fn run_vector(v: &Value) -> Value {
         "direct-group" => checks::check_direct_group(inp),
         "commit-form" => checks::check_commit_form(inp),
         "welcome-leaves" => checks::check_welcome_leaves(inp),
+        "document-wait" => checks::document_wait(inp),
         "group-records" => checks::group_records(inp),
         "item-form" => checks::check_item_form(inp),
         "epoch-sender" => checks::epoch_sender(inp),

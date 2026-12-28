@@ -543,8 +543,8 @@ pub fn check_external_join_from(inp: &Value) -> Value {
             return reject("external-join-from-older-epoch", None);
         }
     }
-    // any value but `valid` and `lapsed` is `invalid`: a leaf the device cannot name is never passed over
-    if leaves.iter().any(|l| !matches!(l["delegation"].as_str(), Some("valid" | "lapsed"))) {
+    // any value but these is `invalid`: a leaf the device cannot name is never passed over
+    if leaves.iter().any(|l| !matches!(l["delegation"].as_str(), Some("valid" | "lapsed" | "unresolved"))) {
         return reject("external-join-from-unauthenticated-leaf", None);
     }
     if gi["kind"] == "personal" && leaves.iter().any(|l| l["identity"] != *me) {
@@ -557,6 +557,9 @@ pub fn check_external_join_from(inp: &Value) -> Value {
     };
     if !leaves.iter().any(|l| l["device"] == gi["signer"] && before.contains(&l["identity"])) {
         return reject("external-join-from-unknown-signer", None);
+    }
+    if leaves.iter().any(|l| l["delegation"] == "unresolved") {
+        return reject("external-join-from-unresolved-leaf", None); // 2.0, spec-gap 269: not from this one yet
     }
     let mut now: Vec<&Value> = Vec::new();
     for l in &leaves {
@@ -683,12 +686,38 @@ pub fn check_commit_form(inp: &Value) -> Value {
 /// Whether a device joins the group of a Welcome by its `leaves [{delegation}]`, each as [`leaf_delegation`] says it stands.
 ///
 /// Spec: M§6.2 "The leaves of a Welcome" (2.0, spec-gap 265) — an `invalid` one is `welcome-unauthenticated-leaf`; a
-/// `lapsed` one is in the group, unauthenticated.
+/// `lapsed` one is in the group, unauthenticated. With no `invalid` one, an `unresolved` one is `welcome-leaf-unresolved`:
+/// the Welcome is kept until the document is held (2.0, spec-gap 269).
 pub fn check_welcome_leaves(inp: &Value) -> Value {
-    if inp["leaves"].as_array().into_iter().flatten().any(|l| l["delegation"] != "valid" && l["delegation"] != "lapsed") {
+    let leaves = || inp["leaves"].as_array().into_iter().flatten();
+    if leaves().any(|l| !matches!(l["delegation"].as_str(), Some("valid" | "lapsed" | "unresolved"))) {
         return reject("welcome-unauthenticated-leaf", None);
     }
+    if leaves().any(|l| l["delegation"] == "unresolved") {
+        return reject("welcome-leaf-unresolved", None);
+    }
     accept()
+}
+
+/// How long a device keeps what needs a DID document it cannot have, seconds.
+///
+/// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269), RECOMMENDED.
+pub const DOCUMENT_WAIT_S: i64 = 86_400;
+
+/// What becomes of the items kept for a DID document: `{then}`, from `since` (when the first was kept), `now`, `resolved`
+/// (every document they wait for is held) and `max_wait_s?`. `process`; `wait`; or `judge`, without the document.
+///
+/// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269).
+pub fn document_wait(inp: &Value) -> Value {
+    let waited = int(inp, "now").saturating_sub(int(inp, "since"));
+    let then = if inp["resolved"] == json!(true) {
+        "process"
+    } else if waited < inp["max_wait_s"].as_i64().unwrap_or(DOCUMENT_WAIT_S) {
+        "wait"
+    } else {
+        "judge"
+    };
+    json!({"then": then})
 }
 
 /// Which `group-record` of a group counts: of `records [{device, epoch}]`, each with the device that sent it, the one at
@@ -764,7 +793,7 @@ pub const LAPSED_LEAF_REMOVAL_S: i64 = 604_800;
 /// committing leaf before the commit), `path?` (its new leaf, when the commit has an update path), `updates?
 /// [{before {identity, device}, after {identity, device, delegation}}]`, `adds? [{identity, device, delegation}]` and
 /// `removes?`. A `delegation` is `valid`, `lapsed` (signed by its subject for this device and key, no longer live) or,
-/// for any other value, `invalid`.
+/// `unresolved` (its subject's document is not held) or, for any other value, `invalid`.
 ///
 /// Spec: M§6.2 "Leaves a commit brings, and the leaf it comes from" (2.0, spec-gap 222), M§7.3 — a leaf passes at the
 /// hub when `valid`, at a member when `valid` or `lapsed` (members share no clock). The first that applies, each rule
@@ -772,10 +801,12 @@ pub const LAPSED_LEAF_REMOVAL_S: i64 = 604_800;
 /// another identity or device than the leaf it replaces (`commit-leaf-replaced`); a path or an update that does not
 /// pass (`commit-leaf-unauthenticated`); an `invalid` sender (`commit-sender-unauthenticated`); at the hub, a `lapsed`
 /// sender unless the commit has a path and no adds, removes or updates (`commit-sender-lapsed`): the renewal, late.
+/// An `unresolved` leaf passes all of these, and a commit with one that nothing else refuses is
+/// `commit-leaf-unresolved`: a member keeps it, and the hub refuses it for now (2.0, spec-gap 269).
 /// Not for an external commit, which has no sender leaf ([`check_external_join`]).
 pub fn check_commit_leaves(inp: &Value) -> Value {
     let hub = inp["at"] == "hub";
-    let passes = |l: &Value| matches!(l["delegation"].as_str(), Some("valid")) || (!hub && l["delegation"] == "lapsed");
+    let passes = |l: &Value| matches!(l["delegation"].as_str(), Some("valid" | "unresolved")) || (!hub && l["delegation"] == "lapsed");
     let list = |k: &str| inp[k].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let sender = &inp["sender"];
     if list("adds").iter().any(|a| !passes(a)) {
@@ -791,7 +822,7 @@ pub fn check_commit_leaves(inp: &Value) -> Value {
     if replaced.iter().any(|(_, after)| !passes(after)) {
         return reject("commit-leaf-unauthenticated", None);
     }
-    if !matches!(sender["delegation"].as_str(), Some("valid" | "lapsed")) {
+    if !matches!(sender["delegation"].as_str(), Some("valid" | "lapsed" | "unresolved")) {
         return reject("commit-sender-unauthenticated", None); // at the hub and at a member alike: no clock is involved
     }
     if hub && sender["delegation"] == "lapsed" {
@@ -799,6 +830,9 @@ pub fn check_commit_leaves(inp: &Value) -> Value {
         if !renewal {
             return reject("commit-sender-lapsed", None);
         }
+    }
+    if list("adds").iter().chain(replaced.iter().map(|(_, after)| *after)).chain([sender]).any(|l| l["delegation"] == "unresolved") {
+        return reject("commit-leaf-unresolved", None);
     }
     accept()
 }
@@ -826,9 +860,11 @@ pub fn lapsed_leaf(inp: &Value) -> Value {
 /// and [`check_external_join_from`] take. From `binds` (the delegation is a valid compact envelope naming the leaf's
 /// device, carrying `dsip.messaging`, its `mls_key` the leaf's signature key), `signed_by` (`current`: its signature
 /// verifies under the key the subject's document names now; `retired`: under a key this device verified as the
-/// subject's earlier and kept; `unknown`: under neither), `expired` and `revoked`.
+/// subject's earlier and kept; `unresolved`: the subject's method has a document and this device does not hold it;
+/// `unknown`: under neither), `expired` and `revoked`.
 ///
 /// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — the first that applies: `binds` not true → `invalid`;
+/// `signed_by` `unresolved` → `unresolved`, whatever else is said (2.0, spec-gap 269);
 /// `signed_by` neither `current` nor `retired` → `invalid`; `retired` → `lapsed`, whatever the rotation's reason;
 /// `expired` or `revoked` → `lapsed`; else `valid`. `binds`, `expired` and `revoked` are true only as the JSON value
 /// `true`.
@@ -836,6 +872,7 @@ pub fn leaf_delegation(inp: &Value) -> Value {
     let is = |k: &str| inp[k] == json!(true);
     let delegation = match inp["signed_by"].as_str() {
         _ if !is("binds") => "invalid",
+        Some("unresolved") => "unresolved",
         Some("retired") => "lapsed",
         Some("current") if is("expired") || is("revoked") => "lapsed",
         Some("current") => "valid",

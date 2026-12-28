@@ -509,7 +509,7 @@ pub fn pending_adds(group: &MlsGroup) -> Vec<String> {
         .collect()
 }
 
-/// How the delegation of the leaf at `index` stands, `valid`, `lapsed` or `invalid`; `invalid` when there is no leaf.
+/// How the delegation of the leaf at `index` stands, `valid`, `lapsed`, `unresolved` or `invalid`; `invalid` when there is no leaf.
 ///
 /// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228), the pinned `leaf-delegation`.
 pub fn leaf_standing_at(group: &MlsGroup, index: LeafNodeIndex, ctx: &Context, kept: &KeptKeys) -> &'static str {
@@ -708,12 +708,13 @@ struct Standing<'k> {
 }
 
 impl Standing<'_> {
-    /// The pinned check's answer: `valid`, `lapsed` or `invalid`.
+    /// The pinned check's answer: `valid`, `lapsed`, `unresolved` or `invalid`.
     fn delegation(&self) -> &'static str {
         let inp = json!({"binds": self.binds, "signed_by": self.signed_by, "expired": self.expired, "revoked": self.revoked});
         match dsip_messaging::checks::leaf_delegation(&inp)["delegation"].as_str() {
             Some("valid") => "valid",
             Some("lapsed") => "lapsed",
+            Some("unresolved") => "unresolved",
             _ => "invalid",
         }
     }
@@ -726,7 +727,8 @@ impl Standing<'_> {
 /// Spec: M§6.2 "How a delegation stands" (2.0, spec-gap 228) — `binds`: a valid compact envelope naming the leaf's
 /// device, carrying `dsip.messaging`, its `mls_key` the leaf's `signature_key`; `signed_by`: `current` under the key
 /// the subject's document names now (§8.1), `retired` under a key the device verified as the subject's earlier and
-/// kept, or because the same leaf authenticated to it before, else `unknown`.
+/// kept, or because the same leaf authenticated to it before, `unresolved` when the subject is a `did:web` whose
+/// document the resolver does not hold, whatever keys are kept (2.0, spec-gap 269), else `unknown`.
 /// Impl: "binds" also takes what §7.4 asks of any delegation and no clock or key changes: the type, a subject that is
 /// the signer's DID, the `mls_key` rule, and the longest lifetime (§7.4 "Lifetime"; 2.0, spec-gap 231: a delegation
 /// that lasts longer than D-Delegation does not bind). A delegation with no readable lifetime counts as expired, as
@@ -757,6 +759,8 @@ fn leaf_standing<'k>(leaf: &LeafNode, ctx: &Context, kept: &'k KeptKeys, known: 
     let current = dsip_core::envelope::verify_raw_with(&deleg, ctx, &dsip_core::did::KeyRecords::new(), false).is_ok_and(|v| v.signer_did == subject);
     if current {
         st.signed_by = "current";
+    } else if dsip_core::did::did_web_url(&subject).is_some() && ctx.resolver.resolve(&subject).is_none() {
+        st.signed_by = "unresolved";
     } else {
         st.under = kept.signed(&deleg, &subject);
         if st.under.is_some() || known {
@@ -795,6 +799,28 @@ fn names_leaf_key(leaf: &LeafNode) -> bool {
 fn described_leaf(leaf: &LeafNode, ctx: &Context, kept: &KeptKeys, known: bool) -> Value {
     let (delegation, identity) = delegation_state(leaf, ctx, kept, known);
     json!({"identity": identity, "device": leaf_node_device(leaf), "delegation": delegation})
+}
+
+/// The identities whose DID documents are to be had before `leaves` (as [`welcome_leaves`] describes them) are judged.
+///
+/// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269).
+pub fn unresolved<'v>(leaves: impl IntoIterator<Item = &'v Value>) -> Vec<String> {
+    let of: std::collections::BTreeSet<String> =
+        leaves.into_iter().filter(|l| l["delegation"] == "unresolved").filter_map(|l| l["identity"].as_str().map(String::from)).collect();
+    of.into_iter().collect()
+}
+
+/// [`unresolved`] of a commit as [`commit_leaves`] describes it.
+pub fn unresolved_in_commit(described: &Value) -> Vec<String> {
+    let list = |k: &str| described[k].as_array().into_iter().flatten();
+    unresolved([&described["sender"], &described["path"]].into_iter().chain(list("adds")).chain(list("updates").map(|u| &u["after"])))
+}
+
+/// The leaf an external commit brings, its joiner's own, as [`welcome_leaves`] describes one; `None` without one.
+///
+/// Spec: M§6.8, M§6.2 (2.0, spec-gap 269) — how it stands is known before the join is judged.
+pub fn external_joiner(staged: &StagedCommit, ctx: &Context) -> Option<Value> {
+    staged.update_path_leaf_node().map(|leaf| described_leaf(leaf, ctx, &KeptKeys::new(), false))
 }
 
 /// Describe a member's staged commit the way [`dsip_messaging::checks::check_commit_leaves`] takes it, read before
@@ -1296,6 +1322,32 @@ impl HubView {
         conversation_value(&ext.0)
     }
 
+    /// The identities whose DID documents this hub needs before it judges the commit `bytes`, and does not hold; none for
+    /// what is no commit of the group. Nothing of it is kept.
+    ///
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269) — the hub asks for them first.
+    pub fn documents_wanted(&self, bytes: &[u8], ctx: &Context) -> Vec<String> {
+        let Ok(msg) = MlsMessageIn::tls_deserialize_exact(bytes) else { return vec![] };
+        let Some(processed) = msg.try_into_protocol_message().ok().and_then(|pm| self.group.process_message(&self.crypto, pm).ok()) else { return vec![] };
+        let sender = match processed.sender() {
+            Sender::Member(i) => Some(*i),
+            _ => None,
+        };
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else { return vec![] };
+        match sender {
+            Some(i) => unresolved_in_commit(&commit_leaves(&self.group, &staged, i, ctx, &KeptKeys::new(), "hub")),
+            None => unresolved(external_joiner(&staged, ctx).iter()),
+        }
+    }
+
+    /// The identities of this view's leaves whose DID documents are not held.
+    ///
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269).
+    pub fn unresolved(&self, ctx: &Context) -> Vec<String> {
+        let leaves: Vec<Value> = self.group.members().filter_map(|m| self.group.leaf(m.index)).map(|l| described_leaf(l, ctx, &KeptKeys::new(), false)).collect();
+        unresolved(&leaves)
+    }
+
     /// The current epoch.
     pub fn epoch(&self) -> u64 {
         self.group.group_context().epoch().as_u64()
@@ -1316,6 +1368,7 @@ impl HubView {
 
     /// Validate a commit and describe it as the hub state machine's `deposit.commit` (M§6.5, M§7.3, M§7.4):
     /// `{adds: [{identity, device}], removes: [{identity, device, delegation_valid}], valid, external, moves_to?}`.
+    /// One with a leaf whose DID document is not held has the `code` `commit-leaf-unresolved` ([`HubView::documents_wanted`]).
     /// A commit that fails MLS validation, leaf authentication or the pinned `commit-leaves` (then with its `code`) is
     /// `valid: false`; a valid one is merged. A valid
     /// standalone proposal is stored for the commit that covers it and described as
@@ -1357,10 +1410,13 @@ impl HubView {
             // M§6.2 (2.0, spec-gap 222): every leaf a member's commit brings validates, a leaf is replaced only by
             // one of the same device and identity, and the commit comes from a leaf whose delegation is live, or
             // does nothing but replace that leaf with a live one; a commit that fails is not ordered
-            let v = dsip_messaging::checks::check_commit_leaves(&commit_leaves(&self.group, &staged, sender, ctx, &KeptKeys::new(), "hub"));
+            let described = commit_leaves(&self.group, &staged, sender, ctx, &KeptKeys::new(), "hub");
+            let v = dsip_messaging::checks::check_commit_leaves(&described);
             if v["verdict"] != "accept" {
                 return Ok(json!({"adds": [], "removes": [], "valid": false, "code": v["code"]}));
             }
+        } else if external_joiner(&staged, ctx).is_some_and(|l| l["delegation"] == "unresolved") {
+            return Ok(json!({"adds": [], "removes": [], "valid": false, "code": "commit-leaf-unresolved"})); // spec-gap 269
         }
         let mut adds = vec![];
         if external {

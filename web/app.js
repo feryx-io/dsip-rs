@@ -2431,6 +2431,8 @@ async function driveNow(m, list) {
   }
   // M§6.4: a welcome or a GroupInfo that named its ratchet tree waits for it
   if (m && m === messenger) for (const f of m.tree_fetches()) if (!treeFetching.has(f.sha256)) fetchTree(f);
+  // M§6.2 (spec-gap 269): what a member's DID document is needed for waits for it
+  if (m && m === messenger) for (const did of m.documents_wanted()) if (!memberDocuments.has(did)) fetchMemberDocument(did);
   renderMessages();
 }
 
@@ -2471,6 +2473,34 @@ async function uploadTrees() {
     }
   }
   return { skip, events };
+}
+
+const memberDocuments = new Set();               // the identities whose DID documents are being fetched for the Messenger
+
+/** Fetch the DID document of a member the Messenger keeps items for (M§6.2; 2.0, spec-gap 269), and hand it in. While it
+ *  cannot be had it is asked for again, for as long as the Messenger lists it: the Messenger ends the wait. */
+async function fetchMemberDocument(did, attempt = 1) {
+  const m = messenger;
+  memberDocuments.add(did);
+  let doc = documents[did];
+  if (!doc) {
+    const url = didWebUrl(did);
+    try {
+      const r = await otherDocuments.take(new URL(url).host, () => ask(url, { max: DOCUMENT_MAX_BYTES, seconds: DOCUMENT_S, publicOnly: true }));
+      const read = r.status === 200 ? JSON.parse(r.text()) : null;
+      if (read?.id === did) doc = read;
+      log(doc ? `resolved ${did}, a member, from ${url}` : `could not resolve ${did}, a member, from ${url}: HTTP ${r.status}`, '§8.4');
+    } catch (e) { log(`could not resolve ${did}, a member, from ${url}: ${e.message || e}`, '§8.4'); }
+  }
+  if (m !== messenger) { memberDocuments.delete(did); return; }
+  if (doc) {
+    memberDocuments.delete(did);
+    m.add_document(doc);
+    return driveMailbox(m.tick(now()));
+  }
+  setTimeout(() => {
+    if (m === messenger && m.documents_wanted().includes(did)) fetchMemberDocument(did, attempt + 1); else memberDocuments.delete(did);
+  }, m.blob_retry_delay_s(attempt) * 1000);
 }
 
 const treeFetching = new Set();                  // SHA-256 of the ratchet trees being fetched

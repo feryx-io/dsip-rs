@@ -102,6 +102,9 @@ const STATE_FILE: &str = "mailbox-state.json";
 const DB_FILE: &str = "mailbox.sqlite";
 /// `retry_after` on a deposit refused because the state could not be saved (spec-gap 99).
 const SAVE_RETRY_AFTER_S: i64 = 60;
+/// `retry_after` on a deposit refused because a member's DID document could not be had (M§6.2, spec-gap 269): when a fetch
+/// that failed is made again.
+const DOCUMENT_RETRY_AFTER_S: i64 = WebDocuments::RETRY_S as i64;
 /// How long a resolution of a member's mailbox is used again for items with a `seq`, seconds: a member that moves
 /// publishes a newer hint (§8.3), and its deliveries must follow it soon after.
 ///
@@ -2954,6 +2957,9 @@ fn hub_deposit(
                     let env = wire::error(&st.key, device, now, Some(&id), "mailbox.unknown-group", Some("the group names another hub"));
                     return vec![Out::Device(device.to_string(), env)];
                 }
+                if !view.unresolved(&ctx).is_empty() {
+                    return refuse(st, "mailbox.member-unresolved", "a member's DID document could not be had", Some(DOCUMENT_RETRY_AFTER_S));
+                }
                 let roster = view.roster(&ctx).unwrap_or(json!({}));
                 let devices: usize = roster.as_object().into_iter().flatten().filter_map(|(_, of)| of.as_array()).map(Vec::len).sum();
                 if st.limits.group_devices > 0 && devices > st.limits.group_devices {
@@ -3021,6 +3027,10 @@ fn hub_deposit(
             if let Some(code) = c["code"].as_str() {
                 // M§6.2 (2.0, spec-gap 222): the pinned `commit-leaves`; the hub machine refuses it `policy.blocked`
                 tracing::info!("commit from {identity} in {group} fails {code}");
+                if code == "commit-leaf-unresolved" && !st.hubs[&group].is_moved() {
+                    // M§6.2 (2.0, spec-gap 269): nothing was merged and nothing is ordered; it may do later
+                    return refuse(st, "mailbox.member-unresolved", "a member's DID document could not be had", Some(DOCUMENT_RETRY_AFTER_S));
+                }
             }
             if c.get("adds").is_some() {
                 deposit["commit"] = c;
@@ -3174,7 +3184,8 @@ impl Resolver for Documents {
 }
 
 /// Fetch the `did:web` documents `frame` names that the mailbox does not hold, before it is verified under the lock
-/// (a fetch must not hold it); as far as `fetches` goes. Without [`MailboxConfig::did_web`], nothing.
+/// (a fetch must not hold it); as far as `fetches` goes. Without [`MailboxConfig::did_web`], nothing. Then those of the
+/// members a group change in it needs (M§6.2, 2.0, spec-gap 269).
 async fn fetch_documents(service: &Arc<Mutex<Service>>, frame: &str, fetches: &mut Fetches) {
     let (web, dids) = {
         let st = service.lock().await;
@@ -3184,6 +3195,38 @@ async fn fetch_documents(service: &Arc<Mutex<Service>>, frame: &str, fetches: &m
     };
     if !dids.is_empty() {
         web.fetch(&dids).await;
+    }
+    let dids = {
+        let mut st = service.lock().await;
+        let dids = members_wanted(&mut st, frame).into_iter().filter(|did| web.needs(did, &st.resolver())).take(WebDocuments::PER_FRAME).collect();
+        fetches.take(frame, dids, now_s())
+    };
+    if !dids.is_empty() {
+        web.fetch(&dids).await;
+    }
+}
+
+/// The identities whose DID documents the hub needs to judge the group change `frame` deposits, and does not hold.
+///
+/// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269) — the hub asks for them before it judges.
+/// Impl: read before the frame is verified, which its own signer's documents were just fetched for. Only a commit MLS takes
+/// for one of the group names anybody, and `fetches` bounds what a connection may ask for.
+fn members_wanted(st: &mut Service, frame: &str) -> Vec<String> {
+    let Some(p) = Envelope::from_frame(frame).ok().and_then(|e| wire::payload_of(&e)) else { return vec![] };
+    let class = p["class"].as_str().unwrap_or("");
+    if p["type"] != "deposit" || !matches!(class, "handshake" | "group-info") {
+        return vec![];
+    }
+    let (group, bytes) = (p["group"].as_str().unwrap_or(""), p["mls"].as_str().and_then(dsip_core::b64::decode).unwrap_or_default());
+    let resolver = st.resolver();
+    let ctx = st.ctx_of_leaves(&resolver);
+    match st.views.get(group) {
+        Some(view) if class == "handshake" => view.documents_wanted(&bytes, &ctx),
+        None if class == "group-info" => {
+            let tree = p.get("ratchet_tree_blob").filter(|b| b.is_object()).and_then(|b| stored_tree(st, b));
+            HubView::from_group_info_with_tree(&bytes, tree.as_deref()).map(|v| v.unresolved(&ctx)).unwrap_or_default()
+        }
+        _ => vec![],
     }
 }
 

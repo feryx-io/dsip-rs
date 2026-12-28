@@ -19,7 +19,16 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   every screen, and what failed stays until it is dismissed; text that was not sent is still there to send again. The log
   keeps its last 2,000 lines.
 
+- `dsip-messaging-device`, `dsip-mls`, `dsip-messenger`, browser client: a member whose name is a domain's (`did:web`) and
+  whose DID document this device does not hold is no longer taken for one who did not sign their delegation. The document is
+  fetched; until it is there the invitation, the group change or the message waits, with what follows it in the group, for a
+  day at most (M§6.2, spec-gap 269). For a host of the engine: `Messenger::documents_wanted`, `Ui::DocumentsWanted`;
+  `Outcome::Unresolved` is new, and `Inbound::gap_timeouts` takes the groups that wait (breaking).
+- `dsip-mailbox`: the hub fetches the documents a group change needs, and answers `mailbox.member-unresolved` with
+  `retry_after` when it cannot have one.
+
 ### Fixed
+- `dsip-messenger`: a device whose own name is a domain's can join a conversation.
 - Browser client: a voice message is known by its conversation, sender and id, not by its id alone, which its sender chose.
 - Browser client: importing an identity removes the conversations of the one before from the browser, after asking.
 
