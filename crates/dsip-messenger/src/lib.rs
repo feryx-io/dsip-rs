@@ -169,7 +169,7 @@ pub enum Output {
         /// Why.
         why: String,
     },
-    /// A received content's blob is not fetched before the user asks for it ([`Start::MailboxesInUse`]): it is at a host
+    /// A received content's blob is not fetched before the user asks for it ([`Start::OwnMailbox`]): it is at a host
     /// that is none of the mailboxes in use, those have no copy of it, or nobody in the conversation is known. The host
     /// shows where it is and how large, and calls [`Messenger::fetch_blob`] with these when the user wants it. It is said
     /// once; the content stays in its thread.
@@ -280,7 +280,7 @@ pub trait Host<S: Store> {
 
     /// Whether the user knows `identity`, as a contact say, beside those the engine has seen them deal with
     /// ([`Engine::has_dealt_with`]): attachments in a conversation with it are fetched as they arrive
-    /// ([`Start::MailboxesInUse`]).
+    /// ([`Start::OwnMailbox`]).
     fn knows(&self, _identity: &str) -> bool {
         false
     }
@@ -1708,15 +1708,56 @@ impl<S: Store> Messenger<S> {
         self.downloads.len()
     }
 
-    /// Whether the conversation of `group` has somebody known in it ([`Start::MailboxesInUse`]), and its hub.
-    fn conversation_place(&self, host: &impl Host<S>, group: &str) -> (bool, Option<String>) {
+    /// Delete the message `id` of the thread of `group` on this device, with its attachment's file; one waiting or being
+    /// fetched is not fetched. Whether there was such a message. What the engine alone does is [`Engine::forget_message`].
+    /// An error of the file's deletion comes after the message is gone.
+    pub fn forget_message(&mut self, host: &impl Host<S>, group: &str, id: &str) -> Result<bool> {
+        let gone = self.m.thread(group).into_iter().filter(|m| m["object"]["id"] == id).collect();
+        let was = self.m.forget_message(group, id);
+        let files = self.forget_files(gone);
+        self.save(host)?;
+        files?;
+        Ok(was)
+    }
+
+    /// Delete every message of the thread of `group` on this device, as [`Messenger::forget_message`] does one. How many
+    /// there were.
+    pub fn forget_thread(&mut self, host: &impl Host<S>, group: &str) -> Result<usize> {
+        let gone = self.m.thread(group);
+        let were = self.m.forget_thread(group);
+        let files = self.forget_files(gone);
+        self.save(host)?;
+        files?;
+        Ok(were)
+    }
+
+    /// The attachments of the messages `gone`: their files deleted, their fetches given up. One under way ends by itself,
+    /// and what it wrote is deleted then (`blob_done`). The first error, all of them having been tried.
+    fn forget_files(&mut self, gone: Vec<Value>) -> std::io::Result<()> {
+        let mut done = Ok(());
+        for m in gone.iter().filter(|m| m["object"]["blob"].is_object()) {
+            let text = |k: &str| m[k].as_str().unwrap_or("");
+            let key = Attachment::read(&json!({"sender": m["sender"], "object": m["object"]})).key();
+            self.pending_blobs.retain(|p| p.key() != key);
+            self.jobs.retain(|j| !matches!(j, Job::Blob(b) if b.key() == key));
+            self.downloading.remove(&key);
+            let file = self.cfg.media_dir.join(blob::file_name(text("group"), text("sender"), &m["object"]));
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => done = done.and(Err(e)),
+                _ => {}
+            }
+        }
+        done
+    }
+
+    /// Whether the conversation of `group` has somebody known in it ([`Start::OwnMailbox`]).
+    fn knows_somebody_in(&self, host: &impl Host<S>, group: &str) -> bool {
         let Some(c) = self.m.conversations(Self::now()).into_iter().find(|c| c.group == group || c.predecessors.iter().any(|p| p == group)) else {
-            return (false, None);
+            return false;
         };
-        let known = c.kind == "personal"
+        c.kind == "personal"
             || c.members.iter().any(|m| *m != self.cfg.identity && (self.m.has_dealt_with(m) || host.knows(m)))
-            || self.m.thread(&c.group).iter().any(|x| x["mine"] == json!(true));
-        (known, Some(c.hub.uri))
+            || self.m.thread(&c.group).iter().any(|x| x["mine"] == json!(true))
     }
 
     /// Begin a fetch of an attachment, or say that it waits for the user, or that it is not fetched at all.
@@ -1731,9 +1772,19 @@ impl<S: Store> Messenger<S> {
             return host.output(&self.m, give_up(format!("too-large: {size} bytes, over {}", self.bounds.max_blob_bytes))).await;
         }
         let ours = want.sender == self.cfg.identity; // another device of this identity sent it
-        let (known, hub) = if want.asked || self.bounds.start == Start::Everything { (true, None) } else { self.conversation_place(host, &want.group) };
+        let unasked = !want.asked && self.bounds.start == Start::OwnMailbox;
+        if unasked {
+            // what is on its way counts as written
+            let coming: u64 = self.downloading.values().filter_map(|d| d.object["blob"]["size"].as_u64()).sum();
+            if size > self.bounds.unasked_blob_bytes
+                || downloads::written_today(&self.cfg.media_dir).saturating_add(coming).saturating_add(size) > self.bounds.unasked_day_bytes
+            {
+                return host.output(&self.m, want.waits()).await;
+            }
+        }
+        let known = !unasked || self.knows_somebody_in(host, &want.group);
         let own = std::iter::once(self.cfg.mailbox.1.clone()).chain(self.blob_endpoint.clone()).collect();
-        let at = downloads::Place { own, blob_endpoint: self.blob_endpoint.clone(), hub, known: known || ours };
+        let at = downloads::Place { own, blob_endpoint: self.blob_endpoint.clone(), known: known || ours };
         let (sources, others) = downloads::sources(self.bounds.start, want.asked, &want.object, &want.blobs, &at);
         if sources.is_empty() {
             if at.known && self.blob_endpoint.is_none() && self.conn.is_none() {
@@ -1751,7 +1802,13 @@ impl<S: Store> Messenger<S> {
 
     /// What an attachment's sources came to. One that found nothing is kept and tried again (spec-gap 106).
     async fn blob_done(&mut self, host: &mut impl Host<S>, key: &str, got: downloads::Got) -> Result<()> {
-        let Some(mut want) = self.downloading.remove(key) else { return Ok(()) };
+        let Some(mut want) = self.downloading.remove(key) else {
+            // its message was deleted meanwhile
+            if let Some(Ok((path, ..))) = got.opened {
+                let _ = std::fs::remove_file(path);
+            }
+            return Ok(());
+        };
         for (uri, why) in got.rejected {
             host.output(&self.m, Output::BlobSourceRejected { uri, why }).await;
         }

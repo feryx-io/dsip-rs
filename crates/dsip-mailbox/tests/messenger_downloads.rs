@@ -368,9 +368,43 @@ async fn our_mailboxs_copy_is_fetched_without_asking() {
     let frame = w.alice.0.engine_mut().send(&w.group, &object, now as f64).unwrap().send;
     Box::pin(w.alice.0.send_frame(&mut w.alice.1, &frame)).await.unwrap();
     Box::pin(w.alice.0.settle(&mut w.alice.1)).await;
-    // Alice's mailbox is the hub of the conversation, so either may serve it; nobody is asked
+    // from Bob's own mailbox, not from Alice's, which is the hub of the conversation
     pump(&mut w.bob, "Bob has it", 60, |e| !e.opened.is_empty()).await;
     assert!(w.bob.1.waits.is_empty() && w.bob.1.opened[0].1.ends_with(&up.sha256), "{:?}", w.bob.1.opened);
+    assert!(w.bob.1.opened[0].1.starts_with(&w.mailbox_b), "{:?}", w.bob.1.opened);
+    // the message deleted, its file goes too
+    let file = w.bob.1.opened[0].2.clone();
+    assert!(file.exists());
+    assert!(w.bob.0.forget_message(&w.bob.1, &w.group, &id).unwrap());
+    assert!(!file.exists() && w.bob.0.engine().thread(&w.group).iter().all(|m| m["object"]["id"] != id.as_str()));
+    assert!(!w.bob.0.forget_message(&w.bob.1, &w.group, &id).unwrap(), "already gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_attachment_and_one_past_the_days_measure_wait_for_the_user() {
+    // 36 bytes as stored: too large to be fetched unasked; small enough, but the day has no room for it
+    for bounds in [Downloads { unasked_blob_bytes: 35, ..Downloads::default() }, Downloads { unasked_day_bytes: 35, ..Downloads::default() }] {
+        let mut w = Box::pin(world("large", false, Downloads { addresses: Addresses::Any, ..bounds })).await;
+        let uri = format!("{}/elsewhere", w.source.base);
+        Box::pin(w.send_file(&uri, b"the plan", None)).await;
+        // at once: our mailbox is not asked first
+        pump(&mut w.bob, "Bob is told of it", 3, |e| !e.waits.is_empty()).await;
+        assert!(w.bob.1.opened.is_empty() && w.source.asked().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_whose_message_is_deleted_while_it_is_fetched_leaves_no_file() {
+    let mut w = Box::pin(world("deleted", false, everything())).await;
+    w.source.set("/slow", Answer::Silence);
+    let uri = format!("{}/slow", w.source.base);
+    Box::pin(w.send_file(&uri, b"not kept", None)).await;
+    let asked = w.source.asked.clone();
+    pump(&mut w.bob, "Bob asks for it", 20, move |_| !asked.lock().unwrap().0.is_empty()).await;
+    assert_eq!(w.bob.0.downloads_under_way(), 1);
+    assert!(w.bob.0.forget_thread(&w.bob.1, &w.group).unwrap() >= 1);
+    let saved: Value = dsip_messaging_device::Store::get(w.bob.0.engine().store(), "test").unwrap().unwrap();
+    assert_eq!(saved["pending_blobs"], json!([]), "not fetched again after a restart");
 }
 
 #[tokio::test(flavor = "multi_thread")]

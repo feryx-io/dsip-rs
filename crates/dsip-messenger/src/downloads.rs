@@ -19,16 +19,18 @@ use dsip_transport::outbound::{destination, Addresses, Client, Failure, Places};
 /// Which attachments are fetched as they arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Start {
-    /// Those at the mailboxes in use, this identity's own and the hub of the conversation, in a conversation with somebody
-    /// known: one the user has dealt with ([`crate::Engine::has_dealt_with`], [`crate::Host::knows`]), or one this
-    /// identity has written in. Any other waits ([`crate::Output::BlobWaits`]) until the host asks for it
-    /// ([`crate::Messenger::fetch_blob`]).
+    /// Those this identity's own mailbox has, in a conversation with somebody known: one the user has dealt with
+    /// ([`crate::Engine::has_dealt_with`], [`crate::Host::knows`]), or one this identity has written in, and within
+    /// [`Downloads::unasked_blob_bytes`] and [`Downloads::unasked_day_bytes`]. Any other waits
+    /// ([`crate::Output::BlobWaits`]) until the host asks for it ([`crate::Messenger::fetch_blob`]).
     ///
     /// Impl: the default. The sender writes the `uri`, and nothing says how a device would know that it is at the sender's
-    /// mailbox (M§8.4 rule 2): fetching it tells a host of the sender's choosing where and when this person reads. This
-    /// identity's mailbox is asked for its copy (rule 5) whether or not the item names one yet.
+    /// mailbox (M§8.4 rule 2): fetching it tells a host of the sender's choosing where and when this person reads. The hub
+    /// of the conversation is such a host too: a member chose it (M§7.4, M§15.3), and this device's deposits go through its
+    /// own mailbox so that a hub never sees its address (M§15.1). This identity's mailbox is asked for its copy (rule 5)
+    /// whether or not the item names one yet, and again while it may still be taking it (rule 6).
     #[default]
-    MailboxesInUse,
+    OwnMailbox,
     /// Every one, from the sources the item and the content name (M§8.4 "Fetching"): for a tool or a service that has
     /// nobody to ask.
     Everything,
@@ -50,6 +52,15 @@ pub struct Downloads {
     /// can open; the longest recording of M§8.4 has 22.5 MB. An attachment is held in memory twice while it is opened: a
     /// host with little memory sets less.
     pub max_blob_bytes: u64,
+    /// The largest attachment fetched without being asked for ([`Start::OwnMailbox`]); a larger one waits. Default:
+    /// 26,214,400, which takes the longest recording of M§8.4.
+    pub unasked_blob_bytes: u64,
+    /// How much is fetched without being asked for while this much was written to the media folder within a day; past it an
+    /// attachment waits, so that nobody fills the disk by sending. Default: 262,144,000.
+    ///
+    /// Impl: counted from the files there, so it holds over restarts and for all conversations together, and what the user
+    /// asked for counts too.
+    pub unasked_day_bytes: u64,
     /// The largest ratchet tree fetched. Default: 33,554,432. Impl: about 20 KB a leaf, so some 1,600 devices; a mailbox
     /// at its default takes half of that.
     pub max_tree_bytes: u64,
@@ -57,7 +68,8 @@ pub struct Downloads {
 
 impl Default for Downloads {
     fn default() -> Downloads {
-        Downloads { start: Start::default(), addresses: Addresses::Public, max_blob_bytes: 104_857_600, max_tree_bytes: 33_554_432 }
+        Downloads { start: Start::default(), addresses: Addresses::Public, max_blob_bytes: 104_857_600, unasked_blob_bytes: 26_214_400,
+                    unasked_day_bytes: 262_144_000, max_tree_bytes: 33_554_432 }
     }
 }
 
@@ -174,8 +186,6 @@ pub(crate) struct Place {
     pub own: Vec<String>,
     /// That endpoint, once the mailbox said it.
     pub blob_endpoint: Option<String>,
-    /// The hub of the conversation.
-    pub hub: Option<String>,
     /// There is somebody known in it.
     pub known: bool,
 }
@@ -204,8 +214,31 @@ pub(crate) fn sources(start: Start, asked: bool, object: &Value, manifest: &Valu
     if !at.known {
         return (vec![], true);
     }
-    let (now, wait): (Vec<Source>, Vec<Source>) = all.into_iter().partition(|s| s.home || at.hub.as_deref().is_some_and(|h| same(h, &s.uri)));
+    let (now, wait): (Vec<Source>, Vec<Source>) = all.into_iter().partition(|s| s.home);
     (now, !wait.is_empty())
+}
+
+/// The bytes written to files in `dir` within the last day.
+pub(crate) fn written_today(dir: &Path) -> u64 {
+    let Ok(files) = std::fs::read_dir(dir) else { return 0 };
+    files.flatten().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file())
+        // one from the future (the clock was set back) counts
+        .filter(|m| m.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age < Duration::from_secs(86_400)))
+        .map(|m| m.len()).sum()
+}
+
+/// Write `plain` to `path` in `dir`. On Unix both are their owner's alone: the attachment is no longer encrypted.
+fn write(dir: &Path, path: &Path, plain: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(path)?, plain)
 }
 
 /// What the sources of an attachment came to.
@@ -231,7 +264,7 @@ pub(crate) async fn attachment(fetcher: Fetcher, sources: Vec<Source>, object: V
             Ok(stored) => match blob::open(&object, &stored) {
                 Ok(plain) => {
                     let path = dir.join(name);
-                    let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &plain));
+                    let written = write(&dir, &path, &plain);
                     got.opened = Some(written.map(|()| (path, dsip_mls::digest(&plain), uri.clone())).map_err(|e| e.to_string()));
                     return got;
                 }
@@ -264,29 +297,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mailboxes_in_use_are_asked_without_the_user() {
+    fn only_our_mailbox_is_asked_without_the_user() {
         let sha = "ab".repeat(32);
         let copy = format!("https://mine.example:9443/blobs/{sha}");
         let object = |uri: &str| json!({"blob": {"uri": uri, "sha256": sha, "size": 5}});
-        let at = Place { own: vec!["wss://mine.example:9443/dsip".into()], blob_endpoint: Some("https://mine.example:9443/blobs/".into()),
-                         hub: Some("wss://hub.example/dsip".into()), known: true };
+        let at = Place { own: vec!["wss://mine.example:9443/dsip".into()], blob_endpoint: Some("https://mine.example:9443/blobs/".into()), known: true };
         let (theirs, hub) = (object("https://theirs.example/b"), object("https://hub.example:443/b"));
-        let auto = |o: &Value, m: &Value, at: &Place| sources(Start::MailboxesInUse, false, o, m, at);
+        let auto = |o: &Value, m: &Value, at: &Place| sources(Start::OwnMailbox, false, o, m, at);
         // our mailbox's copy, whether or not the item names it; the sender's own address waits
         let s = auto(&theirs, &Value::Null, &at);
         assert_eq!((uris(&s), s.0[0].home, s.0[0].guessed), ((vec![copy.as_str()], true), true, true));
         let named = json!([{"uri": copy, "sha256": sha, "size": 5}]);
         assert_eq!((uris(&auto(&theirs, &named, &at)), auto(&theirs, &named, &at).0[0].guessed), ((vec![copy.as_str()], true), false));
-        // the hub of the conversation is in use too, but it is not ours
-        let s = auto(&hub, &Value::Null, &at);
-        assert_eq!((uris(&s), s.0[1].home), ((vec![copy.as_str(), "https://hub.example:443/b"], false), false));
+        // so does the hub of the conversation: a member chose it
+        assert_eq!(uris(&auto(&hub, &Value::Null, &at)), (vec![copy.as_str()], true));
         // another port is another service, and a manifest cannot make an address ours
         assert!(auto(&object("https://mine.example/b"), &Value::Null, &at).1);
         assert_eq!(uris(&auto(&theirs, &json!([{"uri": "https://else.example/b", "sha256": sha, "size": 5}]), &at)), (vec![copy.as_str()], true));
         // nobody known: nothing, not even from our mailbox
         assert_eq!(uris(&auto(&hub, &named, &Place { known: false, ..at.clone() })), (vec![], true));
         // asked for: every source, ours first. Everything: the pinned order, nothing guessed
-        assert_eq!(uris(&sources(Start::MailboxesInUse, true, &theirs, &Value::Null, &Place { known: false, ..at.clone() })), (vec![copy.as_str(), "https://theirs.example/b"], false));
+        assert_eq!(uris(&sources(Start::OwnMailbox, true, &theirs, &Value::Null, &Place { known: false, ..at.clone() })), (vec![copy.as_str(), "https://theirs.example/b"], false));
         assert_eq!(uris(&sources(Start::Everything, false, &theirs, &Value::Null, &at)), (vec!["https://theirs.example/b"], false));
     }
 
@@ -300,6 +331,25 @@ mod tests {
             assert_eq!(decide(m, 1), blob::Fetch::Retry);
         }
         assert_eq!(decide(Miss::Slow(30), 5), blob::Fetch::GiveUp("unavailable".into()), "a bounded number of times");
+    }
+
+    #[test]
+    fn what_was_written_within_a_day_is_counted() {
+        let dir = std::env::temp_dir().join(format!("dsip-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written_today(&dir), 0, "no folder yet");
+        write(&dir, &dir.join("a"), &[0; 30]).unwrap();
+        write(&dir, &dir.join("old"), &[0; 500]).unwrap();
+        let old = std::fs::File::options().write(true).open(dir.join("old")).unwrap();
+        old.set_modified(std::time::SystemTime::now() - Duration::from_secs(90_000)).unwrap();
+        assert_eq!(written_today(&dir), 30);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&dir.join("a"))), (0o700, 0o600));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
