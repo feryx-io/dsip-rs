@@ -8,8 +8,9 @@
 //! (watches list `presence/0.2`; sealed records open with the keys our grants carried), P§12.5 (a sealing device
 //! watches its own identity for its siblings' epochs, and sends its record again under a new key).
 //!
-//! Impl: a watch whose subscription is refused, or whose relay drops us, is tried again after [`RETRY_S`], or as soon
-//! as our own relay binds us again: that is when the network came back, and a contact is not shown until then. The own
+//! Impl: a watch whose subscription is refused, or whose relay drops us, is tried again after [`RETRY_S`], then
+//! after twice as long each time ([`Watched::wait`]), or as soon as our own relay binds us again (that is when the
+//! network came back, and a contact is not shown until then) or a grant of the target's is taken. The own
 //! watch is not shown unless the host watches its own identity too. An authority that keeps one subscription per
 //! subscriber identity (spec-gap 177) lets only the last of an identity's devices to subscribe hold it, so a sibling's
 //! epoch reaches that device alone.
@@ -26,8 +27,12 @@ use dsip_transport::now_s;
 /// §9.3: the presence event class's cap on `expires_in`; a watch is renewed [`RENEW_EARLY_S`] before it lapses.
 pub(crate) const SUBSCRIBE_S: i64 = 3600;
 const RENEW_EARLY_S: i64 = 300;
-/// How long a refused or unanswered watch waits before it is asked again.
+/// How long a refused or unanswered watch waits before it is asked again; twice as long each time after the first.
 pub(crate) const RETRY_S: i64 = 60;
+/// The longest such wait where we hold a grant of the target's: its relay may only not have seen it yet (§9.3).
+const RETRY_GRANTED_S: i64 = 300;
+/// The longest where we hold none: nothing but a grant changes the answer (P§6), and one is presented when it is taken.
+const RETRY_UNGRANTED_S: i64 = 900;
 /// How long this device's records live; [`Publisher`] refreshes them before they lapse (P§8).
 const LIFETIME_S: i64 = 300;
 /// The ids of the records sent, kept to tell the authority's refusal of one (P§9) from other errors.
@@ -48,12 +53,44 @@ struct Watched {
     presented_until: Option<i64>,
     /// The presence audiences the grants it presented name (P§6).
     presented: BTreeSet<String>,
+    /// The ids of the grants held from it when it was last asked.
+    asked_with: BTreeSet<String>,
+    /// How often it was asked since it was last answered with a `notify`, our relay bound us or a grant was taken.
+    tries: u32,
+}
+
+impl Watched {
+    fn new(target: &str, via: Option<String>, shown: bool) -> Watched {
+        Watched { via, sub: None, watch: Watch::new(target), due: 0, shown, presented_until: None, presented: BTreeSet::new(), asked_with: BTreeSet::new(), tries: 0 }
+    }
+
+    /// Ask at once, and from the first wait again if that is refused.
+    fn at_once(&mut self) {
+        self.due = 0;
+        self.tries = 0;
+    }
+
+    /// How long to wait after the last of `tries` went unanswered or was refused; `granted`: we hold a grant of the
+    /// target's.
+    fn wait(&self, granted: bool) -> i64 {
+        let longest = if granted { RETRY_GRANTED_S } else { RETRY_UNGRANTED_S };
+        (RETRY_S << self.tries.saturating_sub(1).min(4)).min(longest)
+    }
 }
 
 /// The presence audiences the grants among `claims` name; one that names none counts as the empty name.
 fn audiences(claims: &[Value]) -> BTreeSet<String> {
-    let grants = claims.iter().filter_map(|c| serde_json::from_slice::<Value>(&dsip_core::b64::decode(c["grant"]["payload"].as_str()?)?).ok());
-    grants.map(|g| g["presence_audience"].as_str().unwrap_or("").to_string()).collect()
+    grants(claims).map(|g| g["presence_audience"].as_str().unwrap_or("").to_string()).collect()
+}
+
+/// The ids of the grants among `claims`.
+fn ids(claims: &[Value]) -> BTreeSet<String> {
+    grants(claims).filter_map(|g| Some(g["id"].as_str()?.to_string())).collect()
+}
+
+/// The payloads of the grants among `claims`.
+fn grants(claims: &[Value]) -> impl Iterator<Item = Value> + '_ {
+    claims.iter().filter_map(|c| serde_json::from_slice::<Value>(&dsip_core::b64::decode(c["grant"]["payload"].as_str()?)?).ok())
 }
 
 /// The last `valid_until` among `claims` (the `dsip-grant` claims of a subscribe, P§6).
@@ -108,12 +145,12 @@ impl Presence {
         if agent.presence_sealed(None) {
             // P§12.5: our own identity, admitted by P§6 rule 1, shows the epochs our siblings seal at
             let me = agent.identity_did().to_string();
-            self.watched.entry(me.clone()).or_insert_with(|| Watched { via: None, sub: None, watch: Watch::new(&me), due: 0, shown: false, presented_until: None, presented: BTreeSet::new() });
+            self.watched.entry(me.clone()).or_insert_with(|| Watched::new(&me, None, false));
         }
         // a watch through another relay that holds no subscription lost it with the network, or was refused: it is
         // asked now, not at the end of its wait (once for each time we bind)
         for w in self.watched.values_mut().filter(|w| w.via.is_none() || w.sub.is_none()) {
-            w.due = 0;
+            w.at_once();
         }
     }
 
@@ -132,7 +169,7 @@ impl Presence {
         if let Some(url) = &via {
             agent.keep_peer(url, true);
         }
-        let old = self.watched.insert(target.clone(), Watched { via, sub: None, watch: Watch::new(&target), due: 0, shown: true, presented_until: None, presented: BTreeSet::new() });
+        let old = self.watched.insert(target.clone(), Watched::new(&target, via, true));
         if let Some(url) = old.and_then(|o| o.via) {
             self.release(agent, &url);
         }
@@ -196,7 +233,11 @@ impl Presence {
     /// Spec: §9.3, P§6.
     async fn subscribe(&mut self, agent: &mut Agent, target: &str) {
         let Some(w) = self.watched.get_mut(target) else { return };
-        w.due = now_s() + RETRY_S; // until it is answered, not asked again for a while
+        // P§6: presence is private by default; the grants the target gave us admit us
+        let claims = agent.presence_claims(target);
+        w.asked_with = ids(&claims);
+        w.tries = w.tries.saturating_add(1);
+        w.due = now_s() + w.wait(!claims.is_empty()); // until it is answered, not asked again for a while
         let via = w.via.clone();
         let authority = match &via {
             Some(url) => match agent.relay_at(url).await {
@@ -210,8 +251,6 @@ impl Presence {
         let profiles = [dsip_broadcast::PROFILE, dsip_core::presence_seal::PROFILE];
         let mut p = json!({"dsip": dsip_core::version::version_block(&supported, &profiles), "type": "subscribe",
                            "to": authority, "target": target, "events": ["presence"], "expires_in": SUBSCRIBE_S});
-        // P§6: presence is private by default; the grants the target gave us admit us
-        let claims = agent.presence_claims(target);
         let grants = claims.len();
         let presented_until = last_valid_until(&claims);
         let presented = audiences(&claims);
@@ -238,14 +277,17 @@ impl Presence {
     }
 
     /// A grant was taken: a watch whose granter's grants now name another audience than those its subscription
-    /// presented is asked again at once, presenting them, since the authority admits a watcher to the audience named.
+    /// presented is asked again at once, presenting them, since the authority admits a watcher to the audience named; so
+    /// is one that waits to be asked again, if the grants we hold from its target are others than it was last asked with
+    /// (a grant of somebody else's leaves its wait as it is).
     ///
     /// Spec: P§6, P§12.5 "A new key agreement key" (2.0, spec-gap 236).
     pub(crate) fn granted(&mut self, agent: &Agent) {
         for (target, w) in self.watched.iter_mut().filter(|(_, w)| w.shown) {
-            let held = audiences(&agent.presence_claims(target));
-            if !held.is_empty() && held != w.presented {
-                w.due = 0;
+            let claims = agent.presence_claims(target);
+            let changed = if w.sub.is_some() { audiences(&claims) != w.presented } else { ids(&claims) != w.asked_with };
+            if !claims.is_empty() && changed {
+                w.at_once();
             }
         }
     }
@@ -262,6 +304,7 @@ impl Presence {
                 if !w.watch.notify(payload, |f| agent.verify_record(f)) {
                     return true; // stale (§9.3)
                 }
+                w.tries = 0;
                 if target == agent.identity_did() {
                     // P§12.5: our siblings' records, verified, each signed by the device it is about
                     let frames = payload["body"]["records"].as_array().into_iter().flatten().filter_map(|r| r["frame"].as_str());
@@ -293,7 +336,7 @@ impl Presence {
                         // §9.3: unknown and not allowed look the same; P§6: private unless they granted us
                         tracing::info!("presence of {target}: not available from that relay ({}); trying again later", payload["reason"]);
                         w.sub = None;
-                        w.due = now + RETRY_S;
+                        w.due = now + w.wait(!w.presented.is_empty());
                         let target = target.clone();
                         self.shown.send_if_modified(|m| m.remove(&target).is_some());
                         return true;
@@ -370,4 +413,29 @@ fn payload_of(frame: &str) -> Value {
         .and_then(|e| dsip_core::b64::decode(&e.payload))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watch_refused_again_and_again_waits_longer_each_time_to_a_limit() {
+        let mut w = Watched::new("did:web:example.org", None, true);
+        let mut waits = |granted| {
+            w.at_once();
+            (0..7)
+                .map(|_| {
+                    w.tries += 1;
+                    w.wait(granted)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waits(false), [60, 120, 240, 480, 900, 900, 900], "nothing of theirs to present");
+        assert_eq!(waits(true), [60, 120, 240, 300, 300, 300, 300], "their relay may only not have seen them yet");
+        w.tries = u32::MAX;
+        assert_eq!(w.wait(false), 900);
+        w.tries = 0;
+        assert_eq!(w.wait(true), 60, "ended after it was answered");
+    }
 }

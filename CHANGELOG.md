@@ -7,6 +7,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Changed
+
+- `dsip-phone`: a watch of somebody's presence that is refused or not answered is asked again after 60 s, then after twice as long
+  each time: up to 15 minutes where they have granted us nothing, up to 5 where they have. It is still asked at once when the
+  phone's relay binds it again, and now also when a grant of theirs is taken while it waits.
+
 ## [2026-12-29] — workspace release
 
 People whose name is a domain's (`did:web`) are reached where their document says, by those who use other servers too. Everything
