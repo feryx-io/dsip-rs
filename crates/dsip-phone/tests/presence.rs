@@ -191,6 +191,12 @@ async fn presence_is_private_unless_granted() {
         refused.as_array().is_some_and(|r| r.iter().any(|e| e["reason"] == "policy.blocked" && e["detail"] == "subscribe")),
         "{refused}"
     );
+
+    // a grant of Bob's is presented when it is taken, not at the end of the refused watch's wait
+    let taken = std::time::Instant::now();
+    grant(&bob, &alice).await;
+    until(&alice, bob.identity(), "Bob, once he shares", |p| p.state == "away").await;
+    assert!(taken.elapsed() < Duration::from_secs(30), "{:?}", taken.elapsed());
 }
 
 #[tokio::test]
@@ -592,7 +598,7 @@ async fn a_revoked_grant_is_followed_by_a_new_one_without_an_introduction() {
 
     // the grantee holds it in the revoked grant's place, reads Bob's records with the keys it brought, and rings him
     assert!(alice.hold_grant(&sent).await.unwrap(), "the grantee holds the grant that follows");
-    alice.watch(bob.identity()).await;
+    // the watch that ended with the share is asked again by itself, at once and not at the end of its wait
     bob.set_presence(Some("away"));
     let p = until(&alice, bob.identity(), "Bob away, granted again", |p| p.state == "away").await;
     assert_eq!(p.unreadable, 0, "the new grant's keys open the records sealed after the rotation");
