@@ -53,13 +53,15 @@ struct Watched {
     presented_until: Option<i64>,
     /// The presence audiences the grants it presented name (P§6).
     presented: BTreeSet<String>,
+    /// The ids of the grants held from it when it was last asked.
+    asked_with: BTreeSet<String>,
     /// How often it was asked since it was last answered with a `notify`, our relay bound us or a grant was taken.
     tries: u32,
 }
 
 impl Watched {
     fn new(target: &str, via: Option<String>, shown: bool) -> Watched {
-        Watched { via, sub: None, watch: Watch::new(target), due: 0, shown, presented_until: None, presented: BTreeSet::new(), tries: 0 }
+        Watched { via, sub: None, watch: Watch::new(target), due: 0, shown, presented_until: None, presented: BTreeSet::new(), asked_with: BTreeSet::new(), tries: 0 }
     }
 
     /// Ask at once, and from the first wait again if that is refused.
@@ -78,8 +80,17 @@ impl Watched {
 
 /// The presence audiences the grants among `claims` name; one that names none counts as the empty name.
 fn audiences(claims: &[Value]) -> BTreeSet<String> {
-    let grants = claims.iter().filter_map(|c| serde_json::from_slice::<Value>(&dsip_core::b64::decode(c["grant"]["payload"].as_str()?)?).ok());
-    grants.map(|g| g["presence_audience"].as_str().unwrap_or("").to_string()).collect()
+    grants(claims).map(|g| g["presence_audience"].as_str().unwrap_or("").to_string()).collect()
+}
+
+/// The ids of the grants among `claims`.
+fn ids(claims: &[Value]) -> BTreeSet<String> {
+    grants(claims).filter_map(|g| Some(g["id"].as_str()?.to_string())).collect()
+}
+
+/// The payloads of the grants among `claims`.
+fn grants(claims: &[Value]) -> impl Iterator<Item = Value> + '_ {
+    claims.iter().filter_map(|c| serde_json::from_slice::<Value>(&dsip_core::b64::decode(c["grant"]["payload"].as_str()?)?).ok())
 }
 
 /// The last `valid_until` among `claims` (the `dsip-grant` claims of a subscribe, P§6).
@@ -224,6 +235,7 @@ impl Presence {
         let Some(w) = self.watched.get_mut(target) else { return };
         // P§6: presence is private by default; the grants the target gave us admit us
         let claims = agent.presence_claims(target);
+        w.asked_with = ids(&claims);
         w.tries = w.tries.saturating_add(1);
         w.due = now_s() + w.wait(!claims.is_empty()); // until it is answered, not asked again for a while
         let via = w.via.clone();
@@ -266,13 +278,15 @@ impl Presence {
 
     /// A grant was taken: a watch whose granter's grants now name another audience than those its subscription
     /// presented is asked again at once, presenting them, since the authority admits a watcher to the audience named; so
-    /// is one that waits to be asked again.
+    /// is one that waits to be asked again, if the grants we hold from its target are others than it was last asked with
+    /// (a grant of somebody else's leaves its wait as it is).
     ///
     /// Spec: P§6, P§12.5 "A new key agreement key" (2.0, spec-gap 236).
     pub(crate) fn granted(&mut self, agent: &Agent) {
         for (target, w) in self.watched.iter_mut().filter(|(_, w)| w.shown) {
-            let held = audiences(&agent.presence_claims(target));
-            if !held.is_empty() && (held != w.presented || w.sub.is_none()) {
+            let claims = agent.presence_claims(target);
+            let changed = if w.sub.is_some() { audiences(&claims) != w.presented } else { ids(&claims) != w.asked_with };
+            if !claims.is_empty() && changed {
                 w.at_once();
             }
         }

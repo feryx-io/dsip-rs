@@ -161,17 +161,8 @@ async fn a_granted_watcher_is_admitted_after_the_relay_restarts_before_the_watch
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn presence_is_private_unless_granted() {
-    let net = Network::new();
-    let alice = phone(&net, "Alice").await;
-    let bob = phone(&net, "Bob").await;
-    bob.set_presence(Some("away"));
-    // P§6: no grant of Bob's to present; the relay refuses, and nothing is shown
-    alice.watch(bob.identity()).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(alice.presence().borrow().clone(), BTreeMap::new());
-    // the relay's operator sees the refusal in its status, by reason
+/// How many subscribes the relay of `net` has refused as `policy.blocked`, as its status says.
+async fn subscribes_refused(net: &Network) -> i64 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = std::net::TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its address");
     let serving = net.relay().spawn_status(addr);
@@ -186,11 +177,52 @@ async fn presence_is_private_unless_granted() {
     }
     serving.abort();
     let status: serde_json::Value = serde_json::from_str(page.split("\r\n\r\n").nth(1).expect("a body")).expect("json");
-    let refused = &status["totals"]["refused"];
-    assert!(
-        refused.as_array().is_some_and(|r| r.iter().any(|e| e["reason"] == "policy.blocked" && e["detail"] == "subscribe")),
-        "{refused}"
-    );
+    let refused = status["totals"]["refused"].as_array().expect("the refusals").clone();
+    let subscribes = refused.iter().filter(|e| e["reason"] == "policy.blocked" && e["detail"] == "subscribe");
+    subscribes.map(|e| e["count"].as_i64().expect("a count")).sum()
+}
+
+#[tokio::test]
+async fn a_waiting_watch_is_asked_again_for_its_targets_grant_and_not_for_another() {
+    // Bob is at a relay of his own: Alice's has never seen him, so it refuses her watch though he shares with her (§9.3)
+    let (net, elsewhere) = (Network::new(), Network::new());
+    let alice = phone(&net, "Alice").await;
+    let carol = phone(&net, "Carol").await;
+    let bob = phone(&elsewhere, "Bob").await;
+    grant(&bob, &alice).await;
+    alice.watch(bob.identity()).await;
+    let refused = |n: i64| {
+        let net = &net;
+        async move {
+            let until = tokio::time::Instant::now() + dsip_testkit::TIMEOUT;
+            while subscribes_refused(net).await < n {
+                assert!(tokio::time::Instant::now() < until, "{n} refused");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    refused(1).await;
+
+    grant(&carol, &alice).await;
+    tokio::time::sleep(Duration::from_secs(3)).await; // due watches are asked once a second
+    assert_eq!(subscribes_refused(&net).await, 1, "Carol's grant says nothing about Bob");
+
+    grant(&bob, &alice).await;
+    refused(2).await;
+}
+
+#[tokio::test]
+async fn presence_is_private_unless_granted() {
+    let net = Network::new();
+    let alice = phone(&net, "Alice").await;
+    let bob = phone(&net, "Bob").await;
+    bob.set_presence(Some("away"));
+    // P§6: no grant of Bob's to present; the relay refuses, and nothing is shown
+    alice.watch(bob.identity()).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(alice.presence().borrow().clone(), BTreeMap::new());
+    // the relay's operator sees the refusal in its status, by reason
+    assert_eq!(subscribes_refused(&net).await, 1);
 
     // a grant of Bob's is presented when it is taken, not at the end of the refused watch's wait
     let taken = std::time::Instant::now();
