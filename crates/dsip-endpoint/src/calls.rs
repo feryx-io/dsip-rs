@@ -512,6 +512,12 @@ struct Call {
 }
 
 impl Call {
+    /// Whether the user holds the call though the engine does not know it yet: no `update` has said it, or the one that
+    /// will waits for the host's offer.
+    fn to_hold(&self) -> bool {
+        self.wanted.is_some_and(|w| w.hold) || matches!(&self.awaiting, Some(Awaiting::Update { hold, .. }) if hold.hold)
+    }
+
     /// A new description of the other side is applied: its candidates and their end are counted anew (B§4.2: the end is
     /// said once per description).
     fn described(&mut self) {
@@ -636,7 +642,7 @@ impl Calls {
         sessions.sort();
         for sid in sessions.into_iter().cloned().collect::<Vec<_>>() {
             let (Some(s), Some(call)) = (core.endpoint().session(&sid).filter(|s| s.state == SessionState::Active), self.calls.get_mut(&sid)) else { continue };
-            let ours = s.holds || call.wanted.is_some_and(|w| w.hold);
+            let ours = s.holds || call.to_hold();
             let quiet = call.consent.hold_media();
             let now = (ours, s.held, s.playing && !quiet);
             let before = std::mem::replace(&mut call.told, now);
@@ -939,7 +945,7 @@ impl Calls {
             let Some(call) = self.calls.get_mut(&sid) else { continue };
             let hold = call.consent.hold_media();
             // [`Calls::held`] says what a hold does to the media
-            let on_hold = call.wanted.is_some_and(|w| w.hold) || core.endpoint().session(&sid).is_some_and(|s| s.holds || s.held);
+            let on_hold = call.to_hold() || core.endpoint().session(&sid).is_some_and(|s| s.holds || s.held);
             match m {
                 MediaCommand::Start if state == Some(SessionState::Active) && !call.started => {
                     call.started = true;

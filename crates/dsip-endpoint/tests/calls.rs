@@ -1036,6 +1036,28 @@ fn a_hold_waits_for_the_outstanding_update_but_not_the_devices() {
 }
 
 #[test]
+fn a_hold_lasts_while_the_host_makes_its_offer() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.media.clear();
+    a.events.clear();
+    a.auto_media = false;
+    a.command(CallCommand::Hold { session: sid.clone(), audio: false });
+    assert!(a.sent_of("update").is_empty(), "the update waits for the host's offer");
+    // anything else that happens meanwhile, as another call coming in, leaves the call held and its devices off
+    let out = a.calls.observe(&mut a.core, vec![], NOW).unwrap();
+    a.take(out);
+    assert_eq!(a.events, vec![on_hold(&sid, true, false)]);
+    assert!(!a.media.contains(&MediaRequest::DevicesOn { session: sid.clone() }), "{:?}", a.media);
+    a.auto_media = true;
+    a.result(MediaResult::Offer { session: sid.clone(), sdp: sdp("actpass", "inactive") });
+    assert_eq!(a.sent_of("update")[0]["media"][0]["hold"], true);
+    settle(&mut a, &mut b, &sid);
+    assert_eq!(a.events, vec![on_hold(&sid, true, false)]);
+}
+
+#[test]
 fn holds_and_resumes_at_once_from_both_sides_come_to_the_same_end() {
     let (mut a, mut b) = pair(AnswerPolicy::Accept);
     let sid = place(&mut a, &b);
