@@ -7,8 +7,43 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-29] — workspace release
+
 People whose name is a domain's (`did:web`) are reached where their document says, by those who use other servers too. Everything
-here is on the device's side: a relay and a mailbox are as before.
+here is on the device's side: nothing changed in a relay, a mailbox, a push gateway or a node, and a server has no reason to upgrade. DSIP spec:
+`poc-v2.0.7`. The browser client is `dsip-web` 0.4.1 (was 0.4.0): it keeps a first request from such a person until their document is there.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 |
+| `dsip-cli` | 0.5.1 |
+| `dsip-core` | 0.9.0 |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.13.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.3.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.0 |
+| `dsip-media` | 0.6.0 |
+| `dsip-messaging-device` | 0.12.1 (was 0.12.0) |
+| `dsip-messaging` | 0.13.0 |
+| `dsip-messenger` | 0.14.0 (was 0.13.0) |
+| `dsip-mls` | 0.5.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.18.2 (was 0.18.1) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.7.0 |
+| `dsip-schema` | 0.6.0 |
+| `dsip-session` | 0.8.0 |
+| `dsip-testkit` | 0.7.0 (was 0.6.0) |
+| `dsip-transport` | 0.24.0 (was 0.23.0) |
+| `dsip-wake` | 0.6.0 |
+| `dsip-wasm` | 0.8.0 |
+| `dsip-webrtc-binding` | 0.3.0 |
+
+**Breaking changes**: none.
 
 ### Fixed
 
