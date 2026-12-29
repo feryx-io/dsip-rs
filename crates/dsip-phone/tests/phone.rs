@@ -354,6 +354,53 @@ async fn a_did_key_bound_elsewhere_is_called_through_the_relay_its_hint_names() 
     assert_eq!(within("bye at Bob", theirs_call.ended()).await, "user.hangup");
 }
 
+#[tokio::test]
+async fn a_did_web_bound_elsewhere_is_called_through_the_relay_its_document_names() {
+    // §8.1 rule 4: Bob's document names his relay, which is not Alice's; the hints tier is not asked
+    let did = "did:web:bob.example";
+    let folder = Network::new();
+    let mut bob_id = folder.identity("Bob");
+    bob_id.rehome_did_web(did, &[]).unwrap();
+    let document = |relay: Option<&str>| serde_json::from_value(bob_id.did_web_document(relay, None, &[]).unwrap()).unwrap();
+    let holding = |relay: Option<&str>| {
+        let mut r = dsip_core::did::StaticResolver::default();
+        r.insert(document(relay));
+        r
+    };
+    let (mine, theirs) = (Network::new(), Network::with_documents(Default::default(), holding(None)));
+    let documents = std::sync::Arc::new(holding(Some(theirs.url())));
+    // one that names no relay is asked for at the caller's own
+    let bare = dsip_transport::callee::look_up(did, true, None, &holding(None)).await;
+    assert!(bare.document.is_some() && bare.relay().is_none());
+
+    let his = documents.clone();
+    let key = bob_id.key_agreement.clone();
+    let bob = Phone::builder().identity(bob_id).relay(theirs.url()).dialer(theirs.dialer()).answer(AnswerPolicy::Ring)
+        .configure(move |c| c.did_resolver = Some(his)).build().await.unwrap();
+    // what his other devices pass on is verified with his own document, which this phone had no need of yet
+    if let Some(key) = key {
+        assert!(bob.adopt_key_agreement(key).await.is_ok());
+    }
+
+    let peers = Network::peers(&[&mine, &theirs]);
+    let alice = Phone::builder().identity(mine.identity("Alice")).relay(mine.url()).dialer(mine.dialer()).answer(AnswerPolicy::Ring)
+        .configure(move |c| {
+            c.peer_dialer = Some(peers);
+            c.did_resolver = Some(documents);
+        }).build().await.unwrap();
+    // the second time his key is held, and he is still where his document says
+    for _ in 0..2 {
+        let mut call = within("the call", alice.call(did)).await.unwrap();
+        assert_eq!(call.via(), Some(theirs.url()), "through Bob's relay, as his document says");
+        let incoming = within("incoming call at Bob", bob.incoming()).await.unwrap();
+        assert_eq!(incoming.from, alice.identity());
+        let mut theirs_call = incoming.accept();
+        assert_eq!(within("answer", call.outcome()).await, Outcome::Answered { answered_by: "user".into() });
+        call.hang_up();
+        assert_eq!(within("bye at Bob", theirs_call.ended()).await, "user.hangup");
+    }
+}
+
 /// A phone whose media has video: the sender its encoder writes to, and what its decoder is given.
 struct VideoPhone {
     phone: Phone,

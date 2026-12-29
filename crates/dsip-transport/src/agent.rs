@@ -830,6 +830,9 @@ impl Agent {
         }
         if let Some(doc) = &found.document {
             let did = doc.id.clone();
+            if did == self.id.meta.identity {
+                self.resolver.insert(doc.clone()); // what our other devices pass on is verified with it (M§12.4)
+            }
             let out = self.core.resolved(&did, Ok(doc.clone()), now_s())?;
             self.dispatch(out).await?;
         }

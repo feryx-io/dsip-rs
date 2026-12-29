@@ -355,7 +355,8 @@ impl Phone {
     ///
     /// With [`PhoneBuilder::hints`], a callee that has no DID document (a `did:dsip`) is looked up on the hints tier
     /// first (§8.1: discovery before the invite; a hint is used only for an identity with no document, rule 6): when
-    /// its hint names another relay, the call goes through that relay ([`Call::via`]). A callee whose key is not held is
+    /// its hint names another relay, the call goes through that relay ([`Call::via`]). One that has a document is reached
+    /// at the relay its document names (rule 4). A callee whose key is not held is
     /// looked for longer: the nodes that cannot answer now are asked again for a few seconds, and the DID document of one
     /// that has a document is fetched. [`Error::KeyNotFound`] when that brought no key, unless
     /// [`Invite::clear_without_key`] says that the user chose so for this call.
@@ -376,13 +377,15 @@ impl Phone {
     }
 
     /// Look `to` up ([`dsip_transport::callee::look_up`]) and hold what was found: what we seal to it goes to that key
-    /// (§7.3, spec-gap 179). The relay its hint names, when it is not ours (§8.1). `key_wanted`: its key is not held.
+    /// (§7.3, spec-gap 179). The relay its document or its hint names, when it is not ours (§8.1). `key_wanted`: its key is not held.
     async fn relay_for(&self, to: &str, key_wanted: bool) -> Option<String> {
         let found = dsip_transport::callee::look_up(to, key_wanted, self.hints.as_ref(), &*self.documents).await;
         self.line.send(Cmd::HoldCallee(found.clone()));
-        let hint = found.hint?;
-        let relay = dsip_transport::hints::relay_of(&hint)?;
-        tracing::info!("hint for {to}: relay {relay}, seq {}, signed by {} (a hint, not authority, §8.1)", hint.seq, hint.signer);
+        let relay = found.relay()?;
+        match &found.hint {
+            Some(hint) => tracing::info!("hint for {to}: relay {relay}, seq {}, signed by {} (a hint, not authority, §8.1)", hint.seq, hint.signer),
+            None => tracing::info!("the document of {to}: relay {relay} (§8.1)"),
+        }
         (relay != self.relay_url).then_some(relay)
     }
 
@@ -487,6 +490,15 @@ impl Phone {
     ///
     /// Spec: M§12.4 "Receiving" (2.0, spec-gap 251).
     pub async fn adopt_key_agreement(&self, key: KeyAgreement) -> Result<Adopted> {
+        // §8.1: a `did:web`'s document says which key signs its delegations; its own device may not have needed it yet
+        if !self.identity.starts_with(dsip_core::did::DID_DSIP) {
+            match self.documents.resolve(&self.identity).await {
+                Ok(document) => {
+                    self.line.send(Cmd::HoldCallee(dsip_transport::callee::Callee { document: Some(document), ..Default::default() }));
+                }
+                Err(e) => tracing::info!("the document of {}: {e}", self.identity),
+            }
+        }
         let (reply, answer) = oneshot::channel();
         if !self.line.send(Cmd::AdoptKeyAgreement { key: Box::new(key), reply }) {
             return Err(Error::Closed);

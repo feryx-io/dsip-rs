@@ -7,6 +7,25 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+People whose name is a domain's (`did:web`) are reached where their document says, by those who use other servers too. Everything
+here is on the device's side: a relay and a mailbox are as before.
+
+### Fixed
+
+- `dsip-transport`, `dsip-phone`: a call to a `did:web` identity, and a watch of its presence, goes through the relay its DID document
+  names (core §8.1 rule 4). It went to the caller's own relay, which knows nobody of another. The document is looked up for every call,
+  also when the callee's key is held (`callee::look_up`, `Callee::relay`).
+- `dsip-messaging-device`: an introduction or a grant from a `did:web` identity whose document is not held is kept, and judged once the
+  host has fetched it (`Messenger::documents_wanted`, `add_document`, `tick`). It was dropped. At most 64 are kept, for a day at most,
+  with the device's state (DSIP spec-gap 274).
+- `dsip-phone`: `Phone::adopt_key_agreement` on a `did:web` identity fetches the identity's own document first, which the key's delegation
+  is verified with.
+
+### Added
+
+- `dsip-messenger`: `Messenger::document_of`, for what a host reads in an identity's document, such as whether it takes voicemail.
+- `dsip-testkit`: `Network::with_documents`, a relay that `did:web` identities can bind to.
+
 ## [2026-12-28] — workspace release
 
 People whose name is a domain's (`did:web`) can be in conversations with people who never looked them up, and what a device

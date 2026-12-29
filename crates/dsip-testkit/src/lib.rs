@@ -83,7 +83,12 @@ impl Network {
     ///
     /// It holds envelopes for offline devices, as a deployed relay does: without a `cfg.queue_store` it is given one in
     /// the network's directory (§13.3: a relay with no store holds nothing).
-    pub fn with(mut cfg: RelayConfig) -> Network {
+    pub fn with(cfg: RelayConfig) -> Network {
+        Network::with_documents(cfg, StaticResolver::default())
+    }
+
+    /// [`Network::with`], with the DID documents its relay holds: a `did:web` identity among them can bind.
+    pub fn with_documents(mut cfg: RelayConfig, documents: StaticResolver) -> Network {
         let n = NETWORKS.fetch_add(1, Ordering::Relaxed);
         let url = if n == 0 { RELAY_URL.to_string() } else { format!("wss://relay-{n}.testkit.invalid/dsip") };
         cfg.serve_uris.push(url.clone());
@@ -92,7 +97,7 @@ impl Network {
             std::fs::create_dir_all(&dir).expect("the network's directory");
             Arc::new(dsip_relay::store::QueueStore::open(&dir.join("queue.redb")).expect("a store"))
         });
-        let relay = RelayServer::new(KeyPair::generate(), StaticResolver::default(), cfg);
+        let relay = RelayServer::new(KeyPair::generate(), documents, cfg);
         let clock = relay.spawn_clock();
         Network { relay, clock, dir, names: AtomicU64::new(0), url, records: Records::default() }
     }
