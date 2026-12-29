@@ -111,6 +111,8 @@ pub struct ForgeLeg {
     bytes_in: Arc<AtomicU64>,
     frames_out: Arc<AtomicU64>,
     sending: Arc<AtomicBool>,
+    /// Set while what [`ForgeLeg::play`] last started goes on.
+    playing: std::sync::Mutex<Arc<AtomicBool>>,
     tap_in: Option<mpsc::UnboundedSender<Bytes>>,
     tap_out: Option<mpsc::UnboundedSender<Bytes>>,
     /// The video section, from the leg's making or added to a call under way ([`ForgeLeg::add_video`]); shared with
@@ -161,6 +163,7 @@ impl ForgeLeg {
             bytes_in: Arc::new(AtomicU64::new(0)),
             frames_out: Arc::new(AtomicU64::new(0)),
             sending: Arc::new(AtomicBool::new(false)),
+            playing: Default::default(),
             closed: tokio::sync::watch::channel(false).0,
             tap_in: cfg.tap_in,
             tap_out: cfg.tap_out,
@@ -374,8 +377,26 @@ impl ForgeLeg {
         if self.source == Source::None {
             return;
         }
-        let (pc, src, sending, frames) = (self.pc.clone(), self.source.clone(), self.sending.clone(), self.frames_out.clone());
-        let tap_out = self.tap_out.clone();
+        self.transmit(self.source.clone(), self.sending.clone());
+    }
+
+    /// Send `source` in place of the configured one, which must be stopped ([`ForgeLeg::hold_sending`]): what the holding
+    /// party plays (§12.8 "Hold" rule 4). Ends with [`ForgeLeg::stop_playing`]. One already playing is replaced.
+    pub fn play(&self, source: Source) {
+        self.stop_playing();
+        let on = Arc::new(AtomicBool::new(true));
+        *self.playing.lock().unwrap_or_else(|e| e.into_inner()) = on.clone();
+        self.transmit(source, on);
+    }
+
+    /// Stop what [`ForgeLeg::play`] started.
+    pub fn stop_playing(&self) {
+        self.playing.lock().unwrap_or_else(|e| e.into_inner()).store(false, Ordering::SeqCst);
+    }
+
+    /// Drive `src` onto the audio track while `sending` stays set.
+    fn transmit(&self, src: Source, sending: Arc<AtomicBool>) {
+        let (pc, frames, tap_out) = (self.pc.clone(), self.frames_out.clone(), self.tap_out.clone());
         tokio::spawn(async move {
             let sender = match pc.lock().await.sender() {
                 Ok(s) => s,
@@ -414,6 +435,7 @@ impl ForgeLeg {
     /// Stop sending and close the peer connection.
     pub async fn close(&self) {
         self.sending.store(false, Ordering::SeqCst);
+        self.stop_playing();
         self.closed.send_replace(true);
         self.pc.lock().await.close();
     }

@@ -181,6 +181,25 @@ try {
   const kinds = async (p) => JSON.stringify(await p.page.evaluate(() => window.dsip.remoteKinds()));
   check('moved to video: Alice receives audio and video', (await kinds(alice)) === '["audio","video"]', await kinds(alice));
   check('moved to video: Bob receives audio and video', (await kinds(bob)) === '["audio","video"]', await kinds(bob));
+
+  // §12.8 "Hold" (spec-gap 270): nothing of either side's devices goes out; resumed, the voices go on and the cameras wait
+  const packets = (p) => p.page.evaluate(() => window.dsip.inboundPackets());
+  const still = async (p) => { const n = await packets(p); await sleep(1000); return (await packets(p)) - n; };
+  const flows = async (p) => { const n = await packets(p); for (let i = 0; i < 40; i++) { await sleep(250); if ((await packets(p)) > n + 20) return true; } return false; };
+  const button = (p, text) => p.page.waitForFunction((t) => document.getElementById('btn-hold').textContent === t, text);
+  await alice.page.click('#btn-hold');
+  await button(alice, 'Resume');
+  await bob.page.waitForSelector('#call-hold:not(.hidden)');
+  await sleep(700);
+  const quiet = await Promise.all([still(alice), still(bob)]);
+  check('on hold nothing is sent either way, and both cameras are off', quiet.every((n) => n === 0) && (await camera(alice)) === 0 && (await camera(bob)) === 0, `packets ${quiet}`);
+  await alice.page.click('#btn-hold');
+  await bob.page.waitForSelector('#call-hold', { state: 'hidden' });
+  check('resumed: both hear each other again', (await flows(alice)) && (await flows(bob)));
+  check('resumed: the cameras stay off until turned on', (await camera(alice)) === 0 && (await camera(bob)) === 0);
+  await alice.page.click('#btn-add-video');
+  await until(bob.page, () => { const v = /** @type {any} */ (document.getElementById('remote')).srcObject?.getVideoTracks()[0]; return !!v && !v.muted; });
+  check('Alice\'s camera comes back by her choice', (await camera(alice)) === 1 && (await camera(bob)) === 0);
   await bob.page.click('#btn-hangup');
   await until(alice.page, () => window.dsip.state() === null);
   await until(bob.page, () => window.dsip.state() === null);

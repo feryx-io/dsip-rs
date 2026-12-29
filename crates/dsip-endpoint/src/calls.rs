@@ -127,6 +127,25 @@ pub enum MediaRequest {
         /// Session id.
         session: String,
     },
+    /// Send nothing from the microphone, the camera or a shared screen: a side holds the call, or our user asked to
+    /// (§12.8 "Hold" rules 2 and 3). A camera or screen this stops stays off after [`MediaRequest::DevicesOn`], until
+    /// its user turns it on. What [`MediaRequest::HoldAudio`] says to play is not a device.
+    DevicesOff {
+        /// Session id.
+        session: String,
+    },
+    /// No side holds the call any more: the microphone sends again, as it was (muted, if it was).
+    DevicesOn {
+        /// Session id.
+        session: String,
+    },
+    /// Play to the held party what our user chose, in place of the microphone (§12.8 "Hold" rule 4), or stop.
+    HoldAudio {
+        /// Session id.
+        session: String,
+        /// Play, or stop playing.
+        play: bool,
+    },
     /// Close the session's media leg.
     Close {
         /// Session id.
@@ -270,6 +289,15 @@ pub enum CallEvent {
         /// The update id.
         id: String,
     },
+    /// Who holds the call has changed (§12.8 "Hold").
+    Hold {
+        /// Session id.
+        session: String,
+        /// We hold it, or are about to: the user asked for it.
+        ours: bool,
+        /// The other side holds it.
+        theirs: bool,
+    },
     /// A recording consent emission (C§4): `{render}`, `{accepted}`, `{send}` or `{blocked}`.
     Recording {
         /// Session id.
@@ -378,6 +406,22 @@ pub enum CallCommand {
         /// Session id.
         session: String,
     },
+    /// Hold the call (§12.8 "Hold"), with something played to the other side or in silence; again with another `audio`,
+    /// to change that. Nothing is sent from the devices from now on. While another update is outstanding the one that
+    /// says so waits for it.
+    Hold {
+        /// Session id.
+        session: String,
+        /// Something will be played ([`MediaRequest::HoldAudio`]).
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", tsify(optional))]
+        audio: bool,
+    },
+    /// End our hold. The call goes on once the other side answered.
+    Resume {
+        /// Session id.
+        session: String,
+    },
     /// Answer the peer's outstanding update.
     AnswerUpdate {
         /// Session id.
@@ -414,12 +458,25 @@ pub enum CallCommand {
 enum Awaiting {
     Place { to: String, invite: Box<Invite> },
     Accept { answered_by: String },
-    Update { answered_by: Option<&'static str> },
+    Update { answered_by: Option<&'static str>, hold: Hold },
     AnswerUpdate { in_reply_to: String },
+}
+
+/// What an `update` of ours says of a hold, or the user wants it to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Hold {
+    hold: bool,
+    audio: bool,
 }
 
 /// One call's glue state.
 struct Call {
+    /// A hold or resume the user asked for and no `update` has said yet.
+    wanted: Option<Hold>,
+    /// Our outstanding `update` ends a hold.
+    resuming: bool,
+    /// What the host was last told: who holds the call, and that something is played.
+    told: (bool, bool, bool),
     /// For a call we placed: whom, and what the invite carried (whether it asked for video).
     placed: Option<(String, Invite)>,
     remote_offer: Option<String>,
@@ -470,6 +527,9 @@ impl Call {
 
     fn new(callee: bool, policy: AcceptPolicy) -> Call {
         Call {
+            wanted: None,
+            resuming: false,
+            told: (false, false, false),
             placed: None,
             remote_offer: None,
             pending_update: None,
@@ -560,8 +620,73 @@ impl Calls {
             out.extend(reactions);
         }
         out.extend(self.lapsed(core));
+        out.extend(self.held(core));
         out.extend(self.ended(core));
+        out.extend(self.say_holds(core, now)?);
         Ok(out)
+    }
+
+    /// Tell the host what changed about who holds each call (§12.8 "Hold"): the user, its devices, and what is played.
+    ///
+    /// Impl: the devices stop when the user asks, before the `update` that says so is out (rule 2 asks for it from its
+    /// sending). While a recording is not accepted (C§4) nothing is sent, so nothing is started or played either.
+    fn held(&mut self, core: &Core) -> Vec<CallOut> {
+        let mut out = vec![];
+        let mut sessions: Vec<&String> = self.calls.keys().collect();
+        sessions.sort();
+        for sid in sessions.into_iter().cloned().collect::<Vec<_>>() {
+            let (Some(s), Some(call)) = (core.endpoint().session(&sid).filter(|s| s.state == SessionState::Active), self.calls.get_mut(&sid)) else { continue };
+            let ours = s.holds || call.wanted.is_some_and(|w| w.hold);
+            let quiet = call.consent.hold_media();
+            let now = (ours, s.held, s.playing && !quiet);
+            let before = std::mem::replace(&mut call.told, now);
+            if now == before {
+                continue;
+            }
+            let session = sid;
+            if self.cfg.media {
+                if before.2 && !now.2 {
+                    out.push(CallOut::Media(MediaRequest::HoldAudio { session: session.clone(), play: false }));
+                }
+                let (off, was_off) = (now.0 || now.1, before.0 || before.1);
+                if off && !was_off {
+                    out.push(CallOut::Media(MediaRequest::DevicesOff { session: session.clone() }));
+                } else if was_off && !off && !quiet {
+                    out.push(CallOut::Media(MediaRequest::DevicesOn { session: session.clone() }));
+                }
+                if now.2 && !before.2 {
+                    out.push(CallOut::Media(MediaRequest::HoldAudio { session: session.clone(), play: true }));
+                }
+            }
+            if (now.0, now.1) != (before.0, before.1) {
+                out.push(CallOut::Call(CallEvent::Hold { session, ours: now.0, theirs: now.1 }));
+            }
+        }
+        out
+    }
+
+    /// Send the holds and resumes that waited for another update (§12.8 rule 2).
+    fn say_holds(&mut self, core: &mut Core, now: i64) -> Result<Vec<CallOut>> {
+        let mut waiting: Vec<(String, Hold)> = self.calls.iter().filter_map(|(s, c)| c.wanted.map(|w| (s.clone(), w))).collect();
+        waiting.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = vec![];
+        for (session, want) in waiting {
+            if self.may_update(core, &session) {
+                if let Some(call) = self.calls.get_mut(&session) {
+                    call.wanted = None;
+                }
+                out.extend(self.update_with(core, session, false, false, Some(want), now)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// §12.8 rule 2: whether an `update` may go out now: the call is ACTIVE and none is outstanding, either direction.
+    fn may_update(&self, core: &Core, session: &str) -> bool {
+        let busy = self.calls.get(session).is_none_or(|c| {
+            c.updating || c.pending_update.is_some() || matches!(c.awaiting, Some(Awaiting::Update { .. } | Awaiting::AnswerUpdate { .. }))
+        });
+        !busy && core.endpoint().session(session).is_some_and(|s| s.state == SessionState::Active && s.outstanding.is_none())
     }
 
     /// Let go of the calls that are over, in whatever way: declined, cancelled, never answered, hung up, refused, or
@@ -722,6 +847,10 @@ impl Calls {
                 if call.updating {
                     call.video = call.video_before;
                     call.update_out = None;
+                    // "Hold" rule 5: our answer to theirs says that we hold; that we resume is said again after it
+                    if call.resuming && call.wanted.is_none() {
+                        call.wanted = Some(Hold::default());
+                    }
                 }
                 if std::mem::take(&mut call.updating) && media {
                     // ours lost: its offer is discarded before theirs is answered (B§5.2)
@@ -741,6 +870,10 @@ impl Calls {
                 call.updating = false;
                 call.update_out = None;
                 call.video = call.video_before;
+                // §12.8 rule 3: a glare refuses the moment, not the resume
+                if call.resuming && call.wanted.is_none() && payload["reason"] == "session.glare" {
+                    call.wanted = Some(Hold::default());
+                }
                 if media {
                     out.push(CallOut::Media(MediaRequest::Rollback { session: sid.to_string() }));
                 }
@@ -805,6 +938,8 @@ impl Calls {
             let state = core.endpoint().session(&sid).map(|s| s.state);
             let Some(call) = self.calls.get_mut(&sid) else { continue };
             let hold = call.consent.hold_media();
+            // [`Calls::held`] says what a hold does to the media
+            let on_hold = call.wanted.is_some_and(|w| w.hold) || core.endpoint().session(&sid).is_some_and(|s| s.holds || s.held);
             match m {
                 MediaCommand::Start if state == Some(SessionState::Active) && !call.started => {
                     call.started = true;
@@ -813,7 +948,7 @@ impl Calls {
                     }
                     out.extend(self.flush(core, &sid, now)?);
                 }
-                MediaCommand::ApplyUpdate if state == Some(SessionState::Active) && call.started && !hold => {
+                MediaCommand::ApplyUpdate if state == Some(SessionState::Active) && call.started && !hold && !on_hold => {
                     out.push(CallOut::Media(MediaRequest::StartSending { session: sid.clone() }));
                 }
                 // `stop` is about a call that ended: [`Calls::ended`] closes its leg
@@ -891,12 +1026,13 @@ impl Calls {
                         Command::PlaceCall { session, to, invite }
                     }
                     Awaiting::Accept { answered_by } => return self.accept(core, session, answered_by, sdp, now),
-                    Awaiting::Update { answered_by } => {
+                    Awaiting::Update { answered_by, hold } => {
+                        call.resuming = !hold.hold && core.endpoint().session(&session).is_some_and(|s| s.holds);
                         let id = core.new_id(now);
                         call.update_out = Some(id.clone());
                         let adds_video = call.video && !call.agreed.contains(&OfferedMedia::plain("video"));
                         let validity = adds_video.then_some(ADDED_MEDIA_VALIDITY_S);
-                        Command::Update { session, id, answered_by: answered_by.map(String::from), validity, sdp }
+                        Command::Update { session, id, answered_by: answered_by.map(String::from), validity, hold: hold.hold, hold_audio: hold.audio, sdp }
                     }
                     Awaiting::AnswerUpdate { in_reply_to } => {
                         call.agreed = taken(&call.offered, &call.offered_at, sdp.as_deref(), false);
@@ -911,20 +1047,41 @@ impl Calls {
     /// Re-offer: with media, ask the host for the SDP offer first; escalating adds the local source (§14.4), and
     /// `add_video` a video section (B§5.3). A call that has video keeps it.
     fn update(&mut self, core: &mut Core, session: String, escalate: bool, add_video: bool, now: i64) -> Result<Vec<CallOut>> {
+        self.update_with(core, session, escalate, add_video, None, now)
+    }
+
+    /// [`Calls::update`] that holds or resumes as `change` says; without it, a hold of ours goes on (§12.8 "Hold").
+    fn update_with(&mut self, core: &mut Core, session: String, escalate: bool, add_video: bool, change: Option<Hold>, now: i64) -> Result<Vec<CallOut>> {
         let answered_by = escalate.then_some("user");
-        if let (true, Some(call)) = (self.cfg.media, self.calls.get_mut(&session)) {
+        let as_it_is = core.endpoint().session(&session).map(|s| Hold { hold: s.holds, audio: s.holds && s.hold_audio });
+        let hold = change.or(as_it_is).unwrap_or_default();
+        if self.cfg.media && self.calls.contains_key(&session) {
             // §12.8 rule 2: one update outstanding per session, either direction; a second is not sent
-            let busy = call.updating || call.pending_update.is_some() || matches!(call.awaiting, Some(Awaiting::Update { .. } | Awaiting::AnswerUpdate { .. }));
-            if busy || core.endpoint().session(&session).is_none_or(|s| s.state != SessionState::Active || s.outstanding.is_some()) {
+            if !self.may_update(core, &session) {
                 return Ok(vec![]);
             }
-            call.awaiting = Some(Awaiting::Update { answered_by });
+            let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
+            call.awaiting = Some(Awaiting::Update { answered_by, hold });
             call.leg = true;
-            let video = add_video || call.video || core.video();
+            // a hold or a resume is about the media the call has
+            let video = add_video || call.video || (change.is_none() && core.video());
             return Ok(vec![CallOut::Media(MediaRequest::Offer { session, add_source: escalate, video })]);
         }
         let id = core.new_id(now);
-        self.run(core, Command::Update { session, id, answered_by: answered_by.map(String::from), validity: None, sdp: None }, now)
+        self.run(core, Command::Update { session, id, answered_by: answered_by.map(String::from), validity: None, hold: hold.hold, hold_audio: hold.audio, sdp: None }, now)
+    }
+
+    /// What the user wants of a hold: said at once, or once the outstanding update is over.
+    fn want_hold(&mut self, core: &mut Core, session: String, want: Hold, now: i64) -> Result<Vec<CallOut>> {
+        let Some(s) = core.endpoint().session(&session).filter(|s| s.state == SessionState::Active) else { return Ok(vec![]) };
+        let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
+        let said = Hold { hold: s.holds, audio: s.holds && s.hold_audio };
+        // an update on its way may change what is said: what is wanted then goes out after it
+        let settled = !call.updating && !s.renegotiating() && !matches!(call.awaiting, Some(Awaiting::Update { .. }));
+        call.wanted = (!settled || said != want).then_some(want);
+        let mut out = self.held(core);
+        out.extend(self.say_holds(core, now)?);
+        Ok(out)
     }
 
     /// Do what the application asks of a call.
@@ -951,6 +1108,8 @@ impl Calls {
             CallCommand::Update { session } => self.update(core, session, false, false, now),
             CallCommand::Escalate { session } => self.update(core, session, true, false, now),
             CallCommand::AddVideo { session } => self.update(core, session, false, true, now),
+            CallCommand::Hold { session, audio } => self.want_hold(core, session, Hold { hold: true, audio }, now),
+            CallCommand::Resume { session } => self.want_hold(core, session, Hold::default(), now),
             CallCommand::AnswerUpdate { session } => {
                 let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
                 let Some(in_reply_to) = call.pending_update.take() else { return Ok(vec![]) };
@@ -980,6 +1139,8 @@ impl Calls {
                     emitted.into_iter().map(|e| CallOut::Call(CallEvent::Recording { session: session.clone(), emission: e })).collect();
                 if let Some(answered_by) = deferred {
                     out.extend(self.answer(core, &session, &answered_by, now)?);
+                } else if self.calls.get(&session).is_some_and(|c| c.told.0 || c.told.1) {
+                    out.extend(self.held(core)); // on hold: what we play may start now, the devices when it ends
                 } else if media && core.endpoint().session(&session).map(|s| s.state) == Some(SessionState::Active) {
                     out.push(CallOut::Media(MediaRequest::StartSending { session: session.clone() }));
                     out.push(CallOut::Call(CallEvent::SendingResumed { session }));

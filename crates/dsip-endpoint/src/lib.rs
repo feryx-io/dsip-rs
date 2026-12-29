@@ -21,6 +21,7 @@ pub mod calls;
 pub mod core;
 pub mod error;
 pub mod hello;
+mod hold;
 pub mod sealing;
 pub mod verify;
 

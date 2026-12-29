@@ -78,6 +78,13 @@ pub enum LocalEvent {
         /// Seconds until the update expires, and lapses if unanswered (§12.8 rule 7); 30 when absent (§12.9).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         validity: Option<i64>,
+        /// Hold the call: every descriptor of the update has the mark (§12.8 "Hold", spec-gap 270). Without it, the
+        /// update ends a hold of ours when it is answered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold: bool,
+        /// With `hold`: we want to play something while we hold (§12.8 "Hold" rule 4).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold_audio: bool,
     },
     /// Answer the inbound outstanding update.
     AnswerUpdate {
@@ -362,15 +369,27 @@ pub enum MediaCommand {
     Stop,
     /// Apply the media of an accepted update.
     ApplyUpdate,
+    /// Send nothing from this side's devices: one of the two holds (§12.8 "Hold" rules 2 and 3).
+    DevicesOff,
+    /// Neither holds any more: the audio goes on as it was; a camera or screen only by the user's choice.
+    DevicesOn,
+    /// Play what the holding party chose (§12.8 "Hold" rule 4).
+    HoldAudioStart,
+    /// Stop playing it: we resumed, or the peer holds too (rule 5).
+    HoldAudioStop,
 }
 
 impl MediaCommand {
-    /// `start` | `stop` | `apply_update`, as the vectors write it.
+    /// `start` | `stop` | `apply_update` | `devices_off` | …, as the vectors write it.
     pub fn as_str(self) -> &'static str {
         match self {
             MediaCommand::Start => "start",
             MediaCommand::Stop => "stop",
             MediaCommand::ApplyUpdate => "apply_update",
+            MediaCommand::DevicesOff => "devices_off",
+            MediaCommand::DevicesOn => "devices_on",
+            MediaCommand::HoldAudioStart => "hold_audio_start",
+            MediaCommand::HoldAudioStop => "hold_audio_stop",
         }
     }
 }
@@ -407,6 +426,10 @@ pub enum UiEvent {
     },
     /// The peer's update was not answered by its `expires_at`: it may no longer be (§12.8 rule 7).
     UpdateLapsed,
+    /// The peer holds the call (§12.8 "Hold" rule 3).
+    Held,
+    /// The peer's hold ended.
+    HeldEnd,
     /// The caller gave up before the user answered (§12.11).
     MissedCall,
     /// The session ended (§12.4).
@@ -450,6 +473,8 @@ impl UiEvent {
             UiEvent::UpdateOffered => "update_offered",
             UiEvent::UpdateRejected { .. } => "update_rejected",
             UiEvent::UpdateLapsed => "update_lapsed",
+            UiEvent::Held => "held",
+            UiEvent::HeldEnd => "held_end",
             UiEvent::MissedCall => "missed_call",
             UiEvent::Ended { .. } => "ended",
             UiEvent::GlareRetry => "glare_retry",
@@ -472,7 +497,7 @@ impl UiEvent {
             UiEvent::IntroductionReceived { from, token: true } => vec![("from", from.as_str().into()), ("token", true.into())],
             UiEvent::IntroductionReceived { from, token: false } => vec![("from", from.as_str().into())],
             UiEvent::Granted { by } => vec![("by", by.as_str().into())],
-            UiEvent::Offered | UiEvent::UpdateOffered | UiEvent::UpdateLapsed | UiEvent::MissedCall | UiEvent::GlareRetry => vec![],
+            UiEvent::Offered | UiEvent::UpdateOffered | UiEvent::UpdateLapsed | UiEvent::Held | UiEvent::HeldEnd | UiEvent::MissedCall | UiEvent::GlareRetry => vec![],
         }
     }
 }

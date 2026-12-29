@@ -214,6 +214,9 @@ enum Cmd {
     /// Take the media the far end's update adds, with our own video or without.
     TakeMedia { session: String, video: bool },
     DeclineMedia(String),
+    Hold(String),
+    #[cfg(feature = "media")]
+    HoldAudio(dsip_media::Source),
     HangUp(String),
     SetPresence(Option<String>),
     Watch { target: String, via: Option<String> },
@@ -742,6 +745,15 @@ impl Phone {
         self.line.hurry.now();
     }
 
+    /// What the other side hears while this phone holds a call ([`Call::hold`]): an Ogg/Opus file, say, which each held
+    /// call plays from its start, over and over. [`dsip_media::Source::None`], as at first, is silence. For the calls held from now on.
+    ///
+    /// Spec: §12.8 "Hold" rule 4.
+    #[cfg(feature = "media")]
+    pub fn set_hold_audio(&self, source: dsip_media::Source) {
+        self.line.send(Cmd::HoldAudio(source));
+    }
+
     /// Unbind and stop. Calls still up end `transport.closed` on this side. A phone whose relay is away stops
     /// redialling it (§13.2) and closes as promptly.
     pub async fn close(&self) -> Result<()> {
@@ -996,6 +1008,7 @@ pub struct Call {
     video: Arc<std::sync::atomic::AtomicBool>,
     camera: Arc<std::sync::atomic::AtomicBool>,
     added: watch::Receiver<Vec<OfferedMedia>>,
+    held: watch::Receiver<HoldState>,
     bodies: watch::Receiver<Option<bool>>,
     asked: Arc<std::sync::atomic::AtomicU8>,
     pq: Arc<std::sync::atomic::AtomicBool>,
@@ -1019,6 +1032,15 @@ pub struct MediaSecurity {
     /// B§7.1: the SRTP keys were derived from the DTLS export and both sides' sealed contributions
     /// ([`Call::post_quantum_media`] says the same once the answer is in).
     pub post_quantum: bool,
+}
+
+/// Who holds a call ([`Call::hold_state`]). Spec: §12.8 "Hold": each side's hold is its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HoldState {
+    /// This side holds it ([`Call::hold`]).
+    pub ours: bool,
+    /// The other side holds it.
+    pub theirs: bool,
 }
 
 /// Where this side's asking for video in a call under way is ([`Call::add_video`]).
@@ -1132,6 +1154,24 @@ impl Call {
     /// [`Call::added_media`]).
     pub fn add_video(&self) {
         self.line.send(Cmd::Call(dsip_endpoint::CallCommand::AddVideo { session: self.session.clone() }));
+    }
+
+    /// Hold the call (§12.8 "Hold"): the microphone and the camera send nothing from now on, and the other side hears
+    /// what [`Phone::set_hold_audio`] gave, once it has answered, or silence. Nothing happens before the answer.
+    pub fn hold(&self) {
+        self.line.send(Cmd::Hold(self.session.clone()));
+    }
+
+    /// End this side's hold: the microphone sends again once the other side has answered, unless that side holds the call
+    /// too. The camera stays off until [`Call::add_video`].
+    pub fn resume(&self) {
+        self.line.send(Cmd::Call(dsip_endpoint::CallCommand::Resume { session: self.session.clone() }));
+    }
+
+    /// Who holds the call, now and as that changes. While either side does, this side's microphone and camera are off;
+    /// a camera that was on stays off when the hold ends ([`Call::sends_video`]).
+    pub fn hold_state(&self) -> watch::Receiver<HoldState> {
+        self.held.clone()
     }
 
     /// Where this side's [`Call::add_video`] is: asked and waiting, refused, or neither.

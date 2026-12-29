@@ -224,6 +224,8 @@ pub fn run_vector(v: &Value) -> Value {
             let keys = pq::keys(&ekm, &inp["pq_offer"], &inp["pq_answer"], inp["offer_id"].as_str().unwrap_or(""), inp["answer_id"].as_str().unwrap_or(""));
             json!({"keys": hex::encode(&keys)})
         }
+        // Core §12.8 "Hold" (spec-gap 270)
+        "hold" => json!({"holds": dsip_core::media::holds(inp)}),
         "role" => dtls_roles(inp["offer_setup"].as_str().unwrap_or(""), inp["answer_setup"].as_str().unwrap_or("")),
         "one-answer" => {
             let sealed: Vec<Vec<&str>> = inp["sealed"].as_array().into_iter().flatten().map(|l| l.as_array().into_iter().flatten().filter_map(Value::as_str).collect()).collect();

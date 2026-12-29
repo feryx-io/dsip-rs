@@ -137,9 +137,14 @@ export class Media {
     for (const track of v.getTracks()) {
       // Firefox's addTrack takes up a transceiver that is stopped (one `dropAdded` left), whose section stays off: a new
       // one is made, unless the call has a video section to send on
-      const usable = this.pc.getTransceivers().some((t) => t.receiver.track.kind === 'video' && t.mid !== null && t.direction !== 'stopped' && !t.sender.track);
-      const sender = usable ? this.pc.addTrack(track, local) : this.pc.addTransceiver(track, { direction: 'sendrecv', streams: [local] }).sender;
-      this.added = { track, sender };
+      const usable = this.pc.getTransceivers().find((t) => t.receiver.track.kind === 'video' && t.mid !== null && t.direction !== 'stopped' && !t.sender.track);
+      if (usable) {
+        // not addTrack: it leaves a sender that has sent before (a camera turned off by a hold) and makes a new section
+        usable.sender.setStreams(local);
+        usable.direction = 'sendrecv';
+        await usable.sender.replaceTrack(track);
+      }
+      this.added = { track, sender: usable?.sender ?? this.pc.addTransceiver(track, { direction: 'sendrecv', streams: [local] }).sender };
     }
   }
 
@@ -161,6 +166,21 @@ export class Media {
   async hold() {
     this.held ??= new Map();
     for (const s of this.pc.getSenders()) if (s.track) { this.held.set(s, s.track); await s.replaceTrack(null); }
+  }
+
+  /** The call is on hold (§12.8 "Hold"): send nothing until `resume`, and turn the camera off for good: it comes back by
+   *  `addVideo`, the person's choice (rule 3). */
+  async devicesOff() {
+    await this.hold();
+    for (const [sender, track] of [...(this.held ?? [])]) {
+      if (track.kind !== 'video') continue;
+      this.held?.delete(sender);
+      track.stop();
+      this.localStream?.removeTrack(track);
+      if (this.added?.sender === sender) this.added = null;
+      const t = this.pc.getTransceivers().find((x) => x.sender === sender);
+      if (t && t.direction !== 'stopped') t.direction = t.direction === 'sendonly' || t.direction === 'inactive' ? 'inactive' : 'recvonly';
+    }
   }
 
   /** Send again what `hold` took off (§14.1: called once the signed answer made the call active). */
