@@ -632,8 +632,12 @@ impl<S: Store> Messenger<S> {
         Ok((did, uri))
     }
 
-    /// `identity`'s DID document: from the files, else, a `did:web`'s, fetched (§7.2) and held by the engine.
-    async fn document_of(&mut self, identity: &str) -> Option<dsip_core::did::DidDocument> {
+    /// `identity`'s DID document: from the files, else, a `did:web`'s, fetched (§7.2) and held by the engine. `None` for an
+    /// identity without one, whose hint says what a document would (§8.1 rule 6). A host reads in it what a hint's
+    /// mailbox entry says of others: whether it takes voicemail (M§13.1).
+    ///
+    /// Spec: §7.2, §8.1.
+    pub async fn document_of(&mut self, identity: &str) -> Option<dsip_core::did::DidDocument> {
         let files = resolver(&self.cfg.resolver_files);
         let mut doc = dsip_core::did::Resolver::resolve(&files, identity);
         if doc.is_none() && identity.starts_with("did:web:") {

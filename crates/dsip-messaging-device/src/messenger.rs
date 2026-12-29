@@ -180,6 +180,22 @@ struct DocumentWait {
     items: Vec<Value>,
 }
 
+/// An introduction or a grant that waits for DID documents this device does not hold.
+///
+/// Spec: M§14.1 (its signature and binding are verified), §8.1.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct FirstContactWait {
+    /// The identities whose documents it waits for.
+    identities: BTreeSet<String>,
+    /// When it was kept.
+    since: i64,
+    /// The item, as it came.
+    item: Value,
+}
+
+/// The introductions and grants kept for documents at once: past it the oldest gives way (as at the inbox, §19.4).
+const FIRST_CONTACT_WAITS_MAX: usize = 64;
+
 /// The documents held, and for an identity in `given_up` that has none, an empty one: its leaves are then judged by the
 /// keys this device kept.
 ///
@@ -524,6 +540,8 @@ pub struct Messenger<S: Store = MemoryStore> {
     document_wait: BTreeMap<String, DocumentWait>,
     /// External joins that wait for DID documents, by group.
     join_documents: BTreeMap<String, DocumentWait>,
+    /// Introductions and grants kept until DID documents are held, oldest first (M§14.1, spec-gap 274).
+    first_contact_wait: Vec<FirstContactWait>,
     /// Identities whose documents were waited for in vain: judged without until one is held.
     given_up: BTreeSet<String>,
     /// Groups this device joins by external commit once the tree of their GroupInfo is fetched (M§6.4, M§6.8).
@@ -713,6 +731,7 @@ impl<S: Store> Messenger<S> {
             tree_wait: serde_json::from_value(st["tree_wait"].clone()).unwrap_or_default(),
             document_wait: serde_json::from_value(st["member_documents"]["items"].clone()).unwrap_or_default(),
             join_documents: serde_json::from_value(st["member_documents"]["joins"].clone()).unwrap_or_default(),
+            first_contact_wait: serde_json::from_value(st["member_documents"]["first_contact"].clone()).unwrap_or_default(),
             given_up: serde_json::from_value(st["member_documents"]["given_up"].clone()).unwrap_or_default(),
             rejoin_wait: serde_json::from_value(st["rejoin_wait"].clone()).unwrap_or_default(),
             trees: BTreeMap::new(),
@@ -815,7 +834,8 @@ impl<S: Store> Messenger<S> {
         let tree_uploads: serde_json::Map<String, Value> =
             self.tree_uploads.iter().map(|(sha, u)| (sha.clone(), json!({"tree": b64(&u.tree), "uri": u.uri, "deposits": u.deposits}))).collect();
         let adds_waiting: serde_json::Map<String, Value> = self.adds_waiting.iter().map(|(g, op)| (g.clone(), op.to_json())).collect();
-        let member_documents = json!({"items": self.document_wait, "joins": self.join_documents, "given_up": self.given_up});
+        let member_documents = json!({"items": self.document_wait, "joins": self.join_documents, "given_up": self.given_up,
+                                      "first_contact": self.first_contact_wait});
         let mut st = json!({
             "adds_waiting": adds_waiting,
             "tree_uploads": tree_uploads, "trees_uploaded": self.trees_uploaded,
@@ -2067,10 +2087,12 @@ impl<S: Store> Messenger<S> {
     /// [`Messenger::tick`], which also ends a wait that lasted too long. Kept with the state, so a host asks again
     /// after a restart.
     ///
-    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269).
+    /// Spec: M§6.2 "A leaf whose document is not held" (2.0, spec-gap 269); M§14.1 (spec-gap 274): those an introduction
+    /// or a grant is verified with.
     pub fn documents_wanted(&self) -> Vec<String> {
         let waits = self.document_wait.values().chain(self.join_documents.values()).flat_map(|w| &w.identities);
-        let all: BTreeSet<&String> = waits.chain(&self.given_up).collect();
+        let first_contact = self.first_contact_wait.iter().flat_map(|w| &w.identities);
+        let all: BTreeSet<&String> = waits.chain(first_contact).chain(&self.given_up).collect();
         all.into_iter().filter(|did| dsip_core::did::Resolver::resolve(&self.resolver, did).is_none()).cloned().collect()
     }
 
@@ -2110,6 +2132,7 @@ impl<S: Store> Messenger<S> {
                 }
             }
         }
+        out.extend(self.first_contact_due(now));
         if !self.given_up.is_empty() {
             // somebody who is in no group here is waited for as anybody, the next time
             let mut there = self.group_identities();
@@ -2122,6 +2145,48 @@ impl<S: Store> Messenger<S> {
             out.extend(self.recording_changes(now));
         }
         out
+    }
+
+    /// Judge the introductions and grants whose DID documents are held now, and those that waited for long enough.
+    ///
+    /// Spec: M§14.1 (spec-gap 274), the pinned `document-wait` (M§6.2).
+    fn first_contact_due(&mut self, now: i64) -> Vec<Event> {
+        let (mut due, mut later) = (vec![], vec![]);
+        for w in std::mem::take(&mut self.first_contact_wait) {
+            let resolved = w.identities.iter().all(|d| dsip_core::did::Resolver::resolve(&self.resolver, d).is_some());
+            let v = dsip_messaging::checks::document_wait(&json!({"since": w.since, "now": now, "resolved": resolved}));
+            if v["then"] == "wait" { later.push(w) } else { due.push(w) }
+        }
+        self.first_contact_wait = later;
+        due.into_iter().flat_map(|w| self.first_contact_judged(&w.item, now)).collect()
+    }
+
+    /// Keep `item`, an introduction or a grant, when what is missing to verify it is a DID document: whether it was kept.
+    ///
+    /// Spec: M§14.1 (a device verifies what is delivered), §8.1, §10.2.
+    /// Impl (spec-gap 274): it waits as a leaf does (M§6.2, spec-gap 269), and its document is asked for with the leaves'.
+    /// One whose signature is wrong already, or that is over the cap, is not kept, and at most
+    /// [`FIRST_CONTACT_WAITS_MAX`] are.
+    fn first_contact_waits(&mut self, item: &Value, now: i64) -> bool {
+        let compact = item["envelope"].as_str().unwrap_or("");
+        if compact.len() > dsip_core::profile_card::introduction_cap_compact(compact) {
+            return false;
+        }
+        let parts: Vec<&str> = compact.split('.').collect();
+        let [protected, payload, signature] = parts[..] else { return false };
+        let env = Envelope { protected: protected.into(), payload: payload.into(), signature: signature.into() };
+        let identities: BTreeSet<String> = dsip_core::did::missing_web_dids(&env.frame(), &self.resolver).into_iter().collect();
+        if identities.is_empty() {
+            return false;
+        }
+        // delivered again while it waits: once is enough
+        if !self.first_contact_wait.iter().any(|w| w.item["envelope"] == item["envelope"]) {
+            if self.first_contact_wait.len() >= FIRST_CONTACT_WAITS_MAX {
+                self.first_contact_wait.remove(0);
+            }
+            self.first_contact_wait.push(FirstContactWait { identities, since: now, item: item.clone() });
+        }
+        true
     }
 
     /// Start the external join that waited for DID documents: again for a group this device holds, else as asked.
@@ -5221,7 +5286,13 @@ impl<S: Store> Messenger<S> {
     }
 
     /// A signed introduction or grant delivered through the mailbox (M§14.1, spec-gap 54), verified as a credential.
+    /// It waits when the DID document it is verified with is not held (spec-gap 274).
     fn first_contact_in(&mut self, item: &Value, now: i64) -> Vec<Event> {
+        if self.first_contact_waits(item, now) { vec![] } else { self.first_contact_judged(item, now) }
+    }
+
+    /// [`Messenger::first_contact_in`], with the documents held.
+    fn first_contact_judged(&mut self, item: &Value, now: i64) -> Vec<Event> {
         let ctx = self.ctx(now);
         // sealed purposes (M§6.9) open with the identity's key agreement key, derived from the identity key (spec-gap 55)
         // M§14.1 (2.0, spec-gap 240): to the identity, this device, or another it can verify as the identity's
