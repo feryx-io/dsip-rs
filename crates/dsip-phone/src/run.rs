@@ -580,6 +580,9 @@ impl Runner {
                     }
                 }
                 AgentEvent::Call(dsip_endpoint::CallEvent::Hold { session, ours, theirs }) => {
+                    // a peer that does not know of holds may go on sending: a call we hold is not heard
+                    #[cfg(feature = "media")]
+                    self.legs.listen(&session, !ours);
                     if let Some(t) = self.calls.get(&session) {
                         t.held.send_replace(crate::HoldState { ours, theirs });
                     }
@@ -901,6 +904,13 @@ mod legs {
         /// Whether the phone's media has a video section, for the legs it makes.
         pub(super) fn has_video(&self) -> bool {
             self.cfg.as_ref().is_some_and(|c| c.video.is_some())
+        }
+
+        /// Whether what arrives on `session`'s leg is heard and seen.
+        pub(super) fn listen(&self, session: &str, on: bool) {
+            if let Some(l) = self.legs.get(session) {
+                l.leg.listen(on);
+            }
         }
 
         /// Whether the legs are ours: the phone has native media.

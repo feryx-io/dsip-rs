@@ -43,6 +43,8 @@ pub struct WebRtcRsLeg {
     sending: Arc<AtomicBool>,
     /// Set while what [`WebRtcRsLeg::play`] last started goes on.
     playing: std::sync::Mutex<Arc<AtomicBool>>,
+    /// What arrives is handed on ([`crate::MediaLeg::listen`]).
+    pub(crate) listening: Arc<AtomicBool>,
     tap_out: Option<mpsc::UnboundedSender<bytes::Bytes>>,
 }
 
@@ -133,9 +135,11 @@ impl WebRtcRsLeg {
         // Inbound: count packets and optionally record to Ogg.
         let packets_in = Arc::new(AtomicU64::new(0));
         let bytes_in = Arc::new(AtomicU64::new(0));
+        let listening = Arc::new(AtomicBool::new(true));
+        let on = listening.clone();
         let (pi, bi, record, ftx, tin) = (packets_in.clone(), bytes_in.clone(), cfg.record.clone(), tx.clone(), cfg.tap_in.clone());
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
-            let (pi, bi, record, ftx, tin) = (pi.clone(), bi.clone(), record.clone(), ftx.clone(), tin.clone());
+            let (pi, bi, record, ftx, tin, on) = (pi.clone(), bi.clone(), record.clone(), ftx.clone(), tin.clone(), on.clone());
             Box::pin(async move {
                 let mime = track.codec().capability.mime_type.to_lowercase();
                 tracing::info!("inbound track {mime}");
@@ -151,7 +155,7 @@ impl WebRtcRsLeg {
                     }
                     pi.fetch_add(1, Ordering::Relaxed);
                     bi.fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-                    if let Some(t) = &tin {
+                    if let Some(t) = tin.as_ref().filter(|_| on.load(Ordering::SeqCst)) {
                         let _ = t.send(pkt.payload.clone());
                     }
                     if let Some(r) = rec.as_mut() {
@@ -174,6 +178,7 @@ impl WebRtcRsLeg {
             frames_out: Arc::new(AtomicU64::new(0)),
             sending: Arc::new(AtomicBool::new(false)),
             playing: Default::default(),
+            listening,
             tap_out: cfg.tap_out,
         })
     }

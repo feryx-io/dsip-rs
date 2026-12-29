@@ -18,6 +18,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - `dsip-gateway` carries a hold between SIP and DSIP, either way (G§6).
 - The browser client has a Hold button, and says when the other side holds.
 
+### Fixed
+
+- `dsip-media`: a camera turned on again in a call goes on with the packet numbers of the one before. It began at a new number, and the far end took every
+  packet for an old one when that was the lower: about one time in four its picture did not come.
+- `dsip-media`: a leg that sends again after it was held does not send first what its feed kept meanwhile.
+
 ### Changed
 
 - **Breaking for a host that matches or builds these:** `LocalEvent::Update` and `dsip_endpoint::Command::Update` have two more members, and a host with

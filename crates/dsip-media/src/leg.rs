@@ -368,6 +368,12 @@ impl MediaLeg {
         dispatch!(self, l => l.play(source))
     }
 
+    /// Whether what arrives is handed on, to [`MediaConfig::tap_in`] and the video sink; it is, at first. A host that
+    /// holds the call hands on nothing: a peer that does not know of holds may go on sending (§12.8 "Hold").
+    pub fn listen(&self, on: bool) {
+        dispatch!(self, l => l.listening.store(on, std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Stop what [`MediaLeg::play`] started.
     pub fn stop_playing(&self) {
         dispatch!(self, l => l.stop_playing())
