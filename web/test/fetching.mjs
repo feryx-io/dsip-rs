@@ -63,8 +63,30 @@ try {
   await sleep(6000);   // the retries for our own mailbox's copy go on meanwhile
   check('an attachment elsewhere is not fetched by itself', count(`/b/${one.sha256}`) === 0);
   check('its host and size are shown, with a button', (await button().textContent()) === `Load from ${HOST}` && (await bob.page.textContent('#thread')).includes(`voice message at ${HOST}, 4 kB`), await bob.page.textContent('#thread'));
-  await button().click();
+  // a render that changes nothing leaves the thread as it is, and where it was scrolled to; a press goes on across one
+  await bob.page.evaluate(() => {
+    const th = document.getElementById('thread'), w = /** @type {any} */ (window);
+    th.style.cssText = 'height: 60px; min-height: 0; overflow-y: scroll'; th.scrollTop = 0;
+    w.gone = 0; w.watch = new MutationObserver((l) => { for (const c of l) w.gone += c.removedNodes.length; });
+    w.watch.observe(th, { childList: true, subtree: true });
+  });
+  await sleep(6000);   // the messaging timer renders every 5 s
+  const still = await bob.page.evaluate(() => { const th = document.getElementById('thread'), w = /** @type {any} */ (window); w.watch.disconnect(); const at = [w.gone, th.scrollTop, th.scrollHeight > th.clientHeight]; th.style.cssText = ''; return at; });
+  check('nothing in the thread is replaced or scrolled while nothing changes', still[0] === 0 && still[1] === 0 && still[2], JSON.stringify(still));
+  // left and come back to, a conversation opens at its end
+  const end = await bob.page.evaluate(async () => {
+    const th = document.getElementById('thread'), nav = (v) => /** @type {HTMLElement} */ (document.querySelector(`nav button[data-view=${v}]`)).click();
+    th.style.cssText = 'height: 60px; min-height: 0; overflow-y: scroll'; th.scrollTop = 0;
+    nav('contacts'); nav('messages');
+    const at = [th.scrollTop, th.scrollHeight - th.clientHeight]; th.style.cssText = ''; return at;
+  });
+  check('come back to, the conversation opens at its end', end[1] > 0 && end[1] - end[0] < 2, JSON.stringify(end));
+  await button().hover();
+  await bob.page.mouse.down();
+  await sleep(6000);
+  await bob.page.mouse.up();
   const got = await reaches(bob, one.sha256, 'ready');
+  check('a press on the button counts though the page rendered before its release', got?.state === 'ready', JSON.stringify(got));
   const keys = await bob.page.evaluate(() => window.dsip.mediaKeys());
   check('a blob is known by its conversation, its sender and its id', keys.length === 1 && keys[0][0] === group && keys[0][1] === alice.did && keys[0][2] === got.id, JSON.stringify(keys));
   check('asked for, it is fetched from there, verified and opened', got?.state === 'ready' && got.from === `${BASE}/${one.sha256}` && count(`/b/${one.sha256}`) === 1, JSON.stringify(got));
