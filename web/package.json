@@ -2,7 +2,7 @@
   "name": "dsip-web",
   "private": true,
   "license": "MIT OR Apache-2.0",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "DSIP reference client (browser): a host of the dsip-wasm engine",
   "type": "module",
   "scripts": {
