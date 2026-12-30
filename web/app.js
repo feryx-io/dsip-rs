@@ -143,6 +143,7 @@ function log(line, sec = '') {
 
 function show(view) {
   for (const v of document.querySelectorAll('.view:not(.overlay)')) v.classList.toggle('hidden', v.id !== `view-${view}`);
+  if (view === 'messages') $('thread').dataset.group = '';   // the conversation opens again, at its end (renderMessages)
 }
 
 function nameOf(did) { return contacts.find((c) => c.did === did)?.name || ''; }
@@ -3105,7 +3106,7 @@ async function fetchBlob(gid, m, attempt = 1) {
     if (!waits) log(`blob for ${short(id)} (${bytesText(size)}) lies at ${elsewhere}: not fetched before you ask for it`, 'M§8.4');
     renderMessages(); return;
   }
-  media[at] = { state: 'fetching', attempt, ask: elsewhere };
+  const fetching = media[at] = { state: 'fetching', attempt, ask: elsewhere };
   const tried = [];
   for (const uri of from) {
     try {
@@ -3115,6 +3116,7 @@ async function fetchBlob(gid, m, attempt = 1) {
       if (r.status !== 200) { tried.push(messenger.blob_tried(uri, r.status, '')); log(`blob source ${uri}: ${r.status}`, 'M§8.4'); continue; }
       const stored = r.bytes;
       try {
+        if (media[at]?.state === 'ready') return;   // another fetch of it was done first: its player stays
         const plain = messenger.open_blob(m.object, b64u.encode(stored));
         const url = URL.createObjectURL(new Blob([b64u.decode(plain)], { type: m.object.blob?.content_type || 'audio/webm' }));
         media[at] = { state: 'ready', url, from: uri, size: stored.byteLength };
@@ -3124,7 +3126,7 @@ async function fetchBlob(gid, m, attempt = 1) {
       } catch (why) { tried.push(messenger.blob_tried(uri, 200, b64u.encode(stored))); log(`blob source ${uri}: ${why}`, 'M§8.4 rule 7'); }
     } catch (e) { tried.push(messenger.blob_tried(uri, answeredOther(e) ? 200 : 0, '')); log(`blob source ${uri}: ${e.message}`, 'M§8.4'); }
   }
-  if (media[at]?.attempt !== attempt || media[at].state !== 'fetching') return;   // asked for meanwhile: that fetch goes on
+  if (media[at] !== fetching) return;   // asked for meanwhile: that fetch goes on
   const d = messenger.blob_fetch_decision(m.object, tried, attempt);
   if (d.action === 'retry') {
     const delay = messenger.blob_retry_delay_s(attempt) * 1000;
@@ -3167,6 +3169,73 @@ function groupName(c) {
 function rebuildIf(el, key, build) {
   if (el.dataset.shown === key) return;
   el.dataset.shown = key; el.innerHTML = ''; build();
+}
+
+/** Make the children of `el` one per entry of `rows`, in their order, each filled by its `fill`. A row that was there
+ *  stays the same element and is not taken out of the page, for the reason `rebuildIf` gives, and because a player taken
+ *  out of the page stops.
+ *  @param {HTMLElement} el @param {{ id: string, fill: (d: HTMLElement) => void }[]} rows */
+function syncRows(el, rows) {
+  const had = new Map(/** @type {HTMLElement[]} */ ([...el.children]).map((d) => [d.dataset.row, d]));
+  const ids = new Set();
+  const want = rows.map(({ id, fill }) => {
+    while (ids.has(id)) id += '+';
+    ids.add(id);
+    let d = had.get(id);
+    if (d) had.delete(id); else { d = document.createElement('div'); d.dataset.row = id; }
+    fill(d);
+    return d;
+  });
+  for (const d of had.values()) d.remove();
+  let at = el.firstElementChild;
+  for (const d of want) { if (d === at) at = at.nextElementSibling; else el.insertBefore(d, at); }
+}
+
+/** Set an element's text, unless it says that already. */
+function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+/** One message of the thread, in its row `d`: what is as it was is left alone. `read`: they have read it (M§10.3).
+ *  @param {HTMLElement} d @param {TimelineEntry} m @param {boolean} read */
+function fillMessage(d, m, read) {
+  d.className = `msg${m.mine ? ' mine' : ''}${m.from_archive ? ' archive' : ''}`;
+  if (!d.firstChild) d.innerHTML = '<span class="who"></span><span class="text"></span><span class="seq"></span><span class="read"></span>';
+  const part = (name) => /** @type {HTMLElement} */ (d.querySelector(`.${name}`));
+  setText(part('who'), m.mine ? 'you' : nameOf(m.sender) || short(m.sender));
+  if (m.object.kind === 'audio' && m.object.blob) fillVoice(part('text'), m);
+  else setText(part('text'), m.object.text || `(${m.object.kind})`);
+  setText(part('seq'), m.seq == null ? 'pending' : `#${m.seq}${m.mine && m.delivered && Object.keys(m.delivered).length ? ' ✓✓' : ''}`);
+  setText(part('read'), (read ? 'read' : '') + (m.mine && m.played && Object.keys(m.played).length ? ' · played' : ''));
+}
+
+/** A voice message: its player, the button that fetches it from elsewhere, or what became of it.
+ *  @param {HTMLElement} text @param {TimelineEntry} m */
+function fillVoice(text, m) {
+  const id = m.object.id, at = mediaKey(m.group, m), st = media[at];
+  // a try of our own mailbox again, after the first, leaves the button there: it took a press with it
+  const elsewhere = st?.ask && st.state !== 'ready' && st.state !== 'failed' && (st.state !== 'fetching' || st.attempt > 1) ? st.ask : null;
+  const waiting = elsewhere && st.state !== 'ask';
+  const length = ` ${Math.round((m.object.duration_ms || 0) / 1000)} s${m.object.purpose === 'voicemail' ? ` voicemail${m.object.session ? ` for call ${short(m.object.session)}` : ''}` : ''}`;
+  rebuildIf(text, JSON.stringify([st?.state === 'ready' ? st.url : null, elsewhere, waiting, st?.state === 'failed' ? st.why : null, length]), () => {
+    if (st?.state === 'ready') {
+      // one player per message, kept when its row is built again (replacing it mid-play aborts the playback)
+      if (!st.el) {
+        const a = document.createElement('audio'); a.controls = true; a.src = st.url; a.dataset.id = id; a.dataset.sender = m.mine ? '' : m.sender;
+        a.onplay = () => { if (!m.mine) driveMailbox(messenger.played(m.group, id, now())).catch(() => {}); };   // M§10.4
+        st.el = a;
+      }
+      text.append(st.el);
+    } else if (elsewhere) {
+      // it lies at a host that is none of our mailboxes: shown with its size, fetched when the person asks
+      text.textContent = `(voice message at ${elsewhere}, ${bytesText(m.object.blob.size)}${waiting ? '; waiting for your mailbox\'s copy' : ''}) `;
+      const go = document.createElement('button'); go.type = 'button'; go.className = 'fetch'; go.textContent = `Load from ${elsewhere}`;
+      go.onclick = () => askedForBlob(m.group, m);
+      text.append(go);
+    } else text.textContent = st?.state === 'failed' ? `(voice message: ${st.why})` : '(voice message, fetching…)';
+    text.append(length);
+  });
+  // what waited only for our mailbox to bind, or for somebody here to become a contact, is taken up again
+  if (st?.state === 'ask' && ((!st.bound && mailboxInfo) || (!st.known && conversationKnown(m.group)))) { delete media[at]; setTimeout(() => fetchBlob(m.group, m), 0); }
+  if (!st) setTimeout(() => fetchBlob(m.group, m), 0);
 }
 
 function renderMessages() {
@@ -3259,7 +3328,6 @@ function renderMessages() {
     $('btn-accept-recording').onclick = () => acceptRecording(conv.group);
   }
   const th = $('thread');
-  th.innerHTML = '';
   const timeline = conv ? /** @type {TimelineEntry[]} */ (messenger.timeline(conv.group)) : [];
   const thread = timeline.filter((m) => !m.call);
   // M§10.3: each identity's watermark is a content id; the seq it names is the thread's
@@ -3268,62 +3336,41 @@ function renderMessages() {
   const theirRead = Math.max(-1, ...Object.entries(marks).filter(([who]) => who !== identity.identity).map(([, id]) => seqOf(id)));
   // M§7.3: roster changes, each before the first message the hub ordered after it
   const roster = conv ? /** @type {RosterEntry[]} */ (messenger.roster_log(conv.group)) : [];
-  const rosterDiv = (r) => { const d = document.createElement('div'); d.className = 'msg roster muted small'; d.textContent = rosterLine(r); d.dataset.epoch = r.epoch; return d; };
+  /** @type {{ id: string, fill: (d: HTMLElement) => void }[]} */
+  const lines = [];
+  const rosterRow = (r) => ({ id: `roster ${r.group} ${r.epoch}`, fill: (d) => { d.className = 'msg roster muted small'; setText(d, rosterLine(r)); d.dataset.epoch = r.epoch; } });
   let ri = 0;
   for (const m of timeline) {
-    while (ri < roster.length && m.seq != null && m.group === roster[ri].group && roster[ri].seq != null && roster[ri].seq < m.seq) th.append(rosterDiv(roster[ri++]));
-    const d = document.createElement('div');
+    while (ri < roster.length && m.seq != null && m.group === roster[ri].group && roster[ri].seq != null && roster[ri].seq < m.seq) lines.push(rosterRow(roster[ri++]));
     if (m.call) {
       // M§13.3: this identity's call events for the peer, interleaved by the pinned rule
-      d.className = 'msg call';
-      d.textContent = `${m.call.outcome === 'declined' ? 'Declined call' : 'Missed call'} · ${new Date(m.call.at * 1000).toLocaleTimeString()}`;
-      d.dataset.session = m.call.session;
-      th.append(d);
+      lines.push({ id: `call ${m.call.session}`, fill: (d) => {
+        d.className = 'msg call';
+        setText(d, `${m.call.outcome === 'declined' ? 'Declined call' : 'Missed call'} · ${new Date(m.call.at * 1000).toLocaleTimeString()}`);
+        d.dataset.session = m.call.session;
+      } });
       continue;
     }
-    d.className = `msg${m.mine ? ' mine' : ''}${m.from_archive ? ' archive' : ''}`;
-    d.innerHTML = '<span class="who"></span><span class="text"></span><span class="seq"></span><span class="read"></span>';
-    d.querySelector('.who').textContent = m.mine ? 'you' : nameOf(m.sender) || short(m.sender);
-    if (m.object.kind === 'audio' && m.object.blob) {
-      const id = m.object.id, at = mediaKey(m.group, m), st = media[at];
-      const text = d.querySelector('.text');
-      if (st?.state === 'ready') {
-        // one player per message, kept across re-renders (replacing it mid-play aborts the playback)
-        if (!st.el) {
-          const a = document.createElement('audio'); a.controls = true; a.src = st.url; a.dataset.id = id; a.dataset.sender = m.mine ? '' : m.sender;
-          a.onplay = () => { if (!m.mine) driveMailbox(messenger.played(m.group, id, now())).catch(() => {}); };   // M§10.4
-          st.el = a;
-        }
-        text.append(st.el);
-      } else if (st?.ask && st.state !== 'fetching') {
-        // it lies at a host that is none of our mailboxes: shown with its size, fetched when the person asks
-        text.textContent = `(voice message at ${st.ask}, ${bytesText(m.object.blob.size)}${st.state === 'retry' ? '; waiting for your mailbox\'s copy' : ''}) `;
-        const go = document.createElement('button'); go.type = 'button'; go.className = 'fetch'; go.textContent = `Load from ${st.ask}`;
-        go.onclick = () => askedForBlob(m.group, m);
-        text.append(go);
-      } else text.textContent = st?.state === 'failed' ? `(voice message: ${st.why})` : '(voice message, fetching…)';
-      text.append(` ${Math.round((m.object.duration_ms || 0) / 1000)} s${m.object.purpose === 'voicemail' ? ` voicemail${m.object.session ? ` for call ${short(m.object.session)}` : ''}` : ''}`);
-      // what waited only for our mailbox to bind, or for somebody here to become a contact, is taken up again
-      if (st?.state === 'ask' && ((!st.bound && mailboxInfo) || (!st.known && conversationKnown(m.group)))) { delete media[at]; setTimeout(() => fetchBlob(m.group, m), 0); }
-      if (!st) setTimeout(() => fetchBlob(m.group, m), 0);
-    } else d.querySelector('.text').textContent = m.object.text || `(${m.object.kind})`;
-    d.querySelector('.seq').textContent = m.seq == null ? 'pending' : `#${m.seq}${m.mine && m.delivered && Object.keys(m.delivered).length ? ' ✓✓' : ''}`;
-    const played = m.mine && m.played && Object.keys(m.played).length ? ' · played' : '';
-    d.querySelector('.read').textContent = (m.mine && m.seq != null && m.seq <= theirRead ? 'read' : '') + played;
-    th.append(d);
+    lines.push({ id: `message ${mediaKey(m.group, m)}`, fill: (d) => fillMessage(d, m, m.mine && m.seq != null && m.seq <= theirRead) });
   }
-  while (ri < roster.length) th.append(rosterDiv(roster[ri++]));
+  while (ri < roster.length) lines.push(rosterRow(roster[ri++]));
+  // a conversation opens at its end, and follows it while it is in view: who has scrolled back stays there
+  const atEnd = () => th.scrollHeight - th.scrollTop - th.clientHeight < 40, followed = atEnd(), shown = th.clientHeight ? conv?.group || '' : '', opened = th.dataset.group !== shown;
+  th.dataset.group = shown;   // none while the page shows something else: coming back opens it again
+  const last = thread[thread.length - 1], wrote = !!last?.mine && th.dataset.last !== last.object.id;
+  th.dataset.last = last?.object.id || '';
+  syncRows(th, lines);
+  if (opened || followed || wrote) th.scrollTop = th.scrollHeight;
   $('thread-marks').textContent = conv ? Object.entries(marks).map(([who, id]) => `${who === identity.identity ? 'you' : nameOf(who) || short(who)} read through #${seqOf(id)}`).join(' · ') : '';
-  th.scrollTop = th.scrollHeight;
   const canWrite = conv && conv.may_send !== false && !messenger.is_recorder();   // C§5: a recorder never speaks; nor does content reach one not accepted
   $('compose-text').disabled = !canWrite; $('compose-send').disabled = !canWrite;
   $('compose-voice').disabled = !canWrite || !blobEndpoint();
   renderRecords();
-  // M§10.3: the thread is on screen, so its last content is read; the machine decides whether a watermark goes out
-  const last = [...thread].reverse().find((m) => m.seq != null && m.object.object === 'content');
-  if (conv && last && !$('view-messages').classList.contains('hidden') && lastRead[conv.group] !== last.object.id) {
-    lastRead[conv.group] = last.object.id;
-    setTimeout(() => { if (messenger) driveMailbox(messenger.read_through(conv.group, last.object.id, now())).catch(() => {}); }, 0);
+  // M§10.3: the end of the thread is on screen, so its last content is read; the machine decides whether a watermark goes out
+  const read = [...thread].reverse().find((m) => m.seq != null && m.object.object === 'content');
+  if (conv && read && atEnd() && !$('view-messages').classList.contains('hidden') && lastRead[conv.group] !== read.object.id) {
+    lastRead[conv.group] = read.object.id;
+    setTimeout(() => { if (messenger) driveMailbox(messenger.read_through(conv.group, read.object.id, now())).catch(() => {}); }, 0);
   }
 }
 

@@ -7,6 +7,12 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Fixed
+
+- `dsip-web`: the messages of a conversation stay in place when the page draws them again, every few seconds, with nothing new. A press on
+  "Load from …" under a voice message was lost when the page did so before the button was let go; the thread went back to its end
+  while an older message was being read; and a voice message being played could stop.
+
 ## [2026-12-29.1] — workspace release
 
 A call can be put on hold, with something of one's own to hear meanwhile, by a phone, by the browser client and through the gateway. A phone
