@@ -616,10 +616,25 @@ fn candidates_gathered_together_ride_in_one_info() {
     let sid = place(&mut a, &b);
     pump(&mut a, &mut b);
     let c = |n: u8| json!({"candidate": format!("candidate:{n} 1 udp 1 127.0.0.1 500{n} typ host"), "sdp_mid": "0", "sdp_m_line_index": 0});
-    a.result(MediaResult::Candidates { session: sid.clone(), candidates: vec![c(1), c(2), c(3)] });
+    a.result(MediaResult::Candidates { session: sid.clone(), candidates: vec![c(1), c(2), c(3)], end: false });
     let infos = a.sent_of("info");
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0]["data"]["candidates"].as_array().map(Vec::len), Some(3));
+    assert_eq!(infos[0]["data"]["end_of_candidates"], false);
+}
+
+/// B§4.2: the end of candidates rides with the last of them.
+#[test]
+fn the_last_candidates_and_their_end_ride_in_one_info() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    let c = json!({"candidate": "candidate:1 1 udp 1 127.0.0.1 5001 typ host", "sdp_mid": "0", "sdp_m_line_index": 0});
+    a.result(MediaResult::Candidates { session: sid, candidates: vec![c], end: true });
+    let infos = a.sent_of("info");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0]["data"]["candidates"].as_array().map(Vec::len), Some(1));
+    assert_eq!(infos[0]["data"]["end_of_candidates"], true);
 }
 
 fn deliver(a: &mut Side, frame: &str) {
@@ -753,7 +768,7 @@ fn our_own_candidates_wait_up_to_a_number() {
     let (mut a, mut b) = pair(AnswerPolicy::Ring);
     let sid = place(&mut a, &b);
     let c = |i: usize| json!({"candidate": format!("candidate:{i} 1 udp 1 192.0.2.1 9 typ host"), "sdp_mid": "0"});
-    a.result(MediaResult::Candidates { session: sid.clone(), candidates: (0..500).map(c).collect() });
+    a.result(MediaResult::Candidates { session: sid.clone(), candidates: (0..500).map(c).collect(), end: false });
     a.result(MediaResult::Candidate { session: sid.clone(), candidate: Some(c(501)) });
     a.result(MediaResult::Candidate { session: sid.clone(), candidate: None });
     pump(&mut a, &mut b);

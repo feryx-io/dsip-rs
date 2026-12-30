@@ -320,6 +320,20 @@ impl MediaLeg {
         }
     }
 
+    /// Get ready to answer an offer before the user has: bind the sockets, gather the candidates and allocate on the TURN
+    /// servers, so that [`MediaLeg::accept_offer`] has them at hand. Nothing is sent to the offer's side, which is not
+    /// given. On a backend that cannot, nothing happens and answering takes what it takes.
+    ///
+    /// Spec: §14.1, §18 — no media, and none of our addresses, before the user answers.
+    pub async fn prepare(&self) -> Result<()> {
+        match self {
+            #[cfg(feature = "webrtc-rs")]
+            MediaLeg::WebRtcRs(_) => Ok(()),
+            #[cfg(feature = "forge")]
+            MediaLeg::Forge(l) => l.prepare().await,
+        }
+    }
+
     /// Create an SDP offer (also used for re-offers, §12.8).
     pub async fn create_offer(&self) -> Result<String> {
         dispatch!(self, l => l.create_offer().await)

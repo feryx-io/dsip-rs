@@ -145,6 +145,9 @@ async fn two_phones_with_native_audio_hear_each_other() {
     let mut call = alice.call(bob.identity()).await.unwrap();
     let theirs = within("incoming call", bob.incoming()).await.unwrap().call;
     assert!(matches!(within("answer", call.outcome()).await, Outcome::Answered { .. }));
+    for c in [&call, &theirs] {
+        within("the media path", c.connected().wait_for(|c| *c)).await.unwrap();
+    }
     // §14.1: both sides send once the answer is signed; each hears the other
     within("media both ways", async {
         while !(call.media_received() && theirs.media_received()) {
