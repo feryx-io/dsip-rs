@@ -128,6 +128,8 @@ pub async fn pump(source: Source, sending: Arc<AtomicBool>, frames: Arc<AtomicU6
         Source::None => {}
         Source::Feed(feed) => {
             let mut rx = feed.0.lock().await;
+            // what came while nothing was sent (a hold) is old: a call goes on with what is said now
+            while rx.try_recv().is_ok() {}
             while sending.load(Ordering::SeqCst) {
                 let Some(data) = rx.recv().await else { break };
                 if !sending.load(Ordering::SeqCst) || !sink(data).await {
@@ -172,5 +174,29 @@ pub async fn pump(source: Source, sending: Arc<AtomicBool>, frames: Arc<AtomicU6
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_feed_goes_on_with_what_comes_now_not_with_what_was_kept() {
+        let (tx, feed) = Feed::channel();
+        for n in 0..50u8 {
+            tx.send(Bytes::from(vec![n])).unwrap();
+        }
+        let (sending, sent) = (Arc::new(AtomicBool::new(true)), Arc::new(std::sync::Mutex::new(vec![])));
+        let (out, on) = (sent.clone(), sending.clone());
+        let task = tokio::spawn(pump(Source::Feed(feed), sending, Arc::default(), None, move |b| {
+            out.lock().unwrap().push(b[0]);
+            on.store(false, Ordering::SeqCst);
+            Box::pin(async { true })
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(Bytes::from(vec![200])).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![200]);
     }
 }

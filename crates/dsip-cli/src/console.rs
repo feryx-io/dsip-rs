@@ -302,12 +302,12 @@ async fn handle_media(agent: &mut Agent, media: &mut Option<Media>, opts: &Conso
                 println!("  media   {} remote ICE candidate(s) applied from signed info   §12.12", cands.len());
             }
         }
-        MediaRequest::StartSending { .. } => {
+        MediaRequest::StartSending { .. } | MediaRequest::DevicesOn { .. } => {
             if let Some(m) = media.as_ref() {
                 m.leg.start_sending(); // §14.1: only now, after the signed answer (C§4: and accepted)
             }
         }
-        MediaRequest::HoldSending { .. } => {
+        MediaRequest::HoldSending { .. } | MediaRequest::DevicesOff { .. } => {
             if let Some(m) = media.as_ref() {
                 m.leg.hold_sending();
             }

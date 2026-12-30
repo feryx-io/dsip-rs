@@ -34,6 +34,8 @@ struct Track {
     camera: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// What the far end asks to add, waiting for the person ([`crate::Call::added_media`]).
     added: watch::Sender<Vec<OfferedMedia>>,
+    /// Who holds the call ([`crate::Call::hold_state`]).
+    held: watch::Sender<crate::HoldState>,
     /// Whether what is sent for the call is sealed ([`crate::Call::bodies_sealed`]).
     bodies: watch::Sender<Option<bool>>,
     /// Where this side's asking for video is ([`crate::VideoAsk`], as its number).
@@ -278,6 +280,17 @@ impl Runner {
                     tracing::warn!("call command: {e}");
                 }
             }
+            Cmd::Hold(session) => {
+                #[cfg(feature = "media")]
+                let audio = self.legs.hold_audio != dsip_media::Source::None;
+                #[cfg(not(feature = "media"))]
+                let audio = false;
+                if let Err(e) = self.agent.call(CallCommand::Hold { session, audio }).await {
+                    tracing::warn!("holding: {e}");
+                }
+            }
+            #[cfg(feature = "media")]
+            Cmd::HoldAudio(source) => self.legs.hold_audio = source,
             Cmd::Answer { session, video } => {
                 self.wants_camera(&session, video);
                 if let Err(e) = self.agent.call(CallCommand::Accept { session }).await {
@@ -459,13 +472,14 @@ impl Runner {
         let security = std::sync::Arc::<std::sync::Mutex<Option<crate::MediaSecurity>>>::default();
         let camera = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let (added_tx, added) = watch::channel(vec![]);
+        let (held_tx, held) = watch::channel(crate::HoldState::default());
         // §10.4: what the call's first message was is known by now for an incoming call, and for one placed without media
         let (bodies_tx, bodies) = watch::channel(self.agent.bodies_sealed(&session));
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
                                                    video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked), again: false,
-                                                   camera: std::sync::Arc::clone(&camera), added: added_tx, bodies: bodies_tx,
+                                                   camera: std::sync::Arc::clone(&camera), added: added_tx, held: held_tx, bodies: bodies_tx,
                                                    pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
-        Call { session, via: None, state: rx, error, heard, video, camera, added, bodies, asked, pq, security, line: self.line.clone() }
+        Call { session, via: None, state: rx, error, heard, video, camera, added, held, bodies, asked, pq, security, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -563,6 +577,14 @@ impl Runner {
                         AddedMedia::Refuse => self.added(session, None).await,
                         AddedMedia::Receive => self.added(session, Some(false)).await,
                         AddedMedia::Exchange => self.added(session, Some(true)).await,
+                    }
+                }
+                AgentEvent::Call(dsip_endpoint::CallEvent::Hold { session, ours, theirs }) => {
+                    // a peer that does not know of holds may go on sending: a call we hold is not heard
+                    #[cfg(feature = "media")]
+                    self.legs.listen(&session, !ours);
+                    if let Some(t) = self.calls.get(&session) {
+                        t.held.send_replace(crate::HoldState { ours, theirs });
                     }
                 }
                 AgentEvent::Call(dsip_endpoint::CallEvent::UpdateLapsed { session, .. }) => {
@@ -824,6 +846,8 @@ mod legs {
         legs: HashMap<String, Leg>,
         /// Every answer to an offer of video sends ours too ([`crate::AddedMedia::Exchange`]).
         exchange: bool,
+        /// What a call we hold plays to the other side ([`crate::Phone::set_hold_audio`]).
+        pub(super) hold_audio: Source,
         /// The sessions whose next offer or answer sends our own video.
         wanted: HashSet<String>,
         tx: mpsc::UnboundedSender<(String, MediaEvent)>,
@@ -848,7 +872,7 @@ mod legs {
                 Media::None => None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
-            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), exchange, wanted: HashSet::new(), tx, rx, wake }
+            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), exchange, hold_audio: Source::None, wanted: HashSet::new(), tx, rx, wake }
         }
 
         /// B§7.1: tell `keys.session`'s leg how its SRTP keys are derived; a leg that waits for this
@@ -880,6 +904,13 @@ mod legs {
         /// Whether the phone's media has a video section, for the legs it makes.
         pub(super) fn has_video(&self) -> bool {
             self.cfg.as_ref().is_some_and(|c| c.video.is_some())
+        }
+
+        /// Whether what arrives on `session`'s leg is heard and seen.
+        pub(super) fn listen(&self, session: &str, on: bool) {
+            if let Some(l) = self.legs.get(session) {
+                l.leg.listen(on);
+            }
         }
 
         /// Whether the legs are ours: the phone has native media.
@@ -1073,6 +1104,29 @@ mod legs {
                         l.leg.hold_sending();
                     }
                 }
+                MediaRequest::DevicesOff { session } => {
+                    if let Some(l) = self.legs.get_mut(&session) {
+                        l.leg.hold_sending();
+                        // §12.8 "Hold" rule 3: a camera comes back by its user's choice, not with the end of the hold
+                        if std::mem::take(&mut l.camera) {
+                            l.leg.drop_camera().await;
+                        }
+                    }
+                }
+                MediaRequest::DevicesOn { session } => {
+                    if let Some(l) = self.legs.get(&session) {
+                        l.leg.start_sending();
+                    }
+                }
+                MediaRequest::HoldAudio { session, play } => {
+                    if let Some(l) = self.legs.get(&session) {
+                        if play && self.hold_audio != Source::None {
+                            l.leg.play(self.hold_audio.clone());
+                        } else {
+                            l.leg.stop_playing();
+                        }
+                    }
+                }
                 MediaRequest::Close { session } => self.close(&session).await,
                 other => tracing::warn!("unhandled media request {other:?}"),
             }
@@ -1135,6 +1189,9 @@ fn media_session(req: &MediaRequest) -> Option<String> {
         | MediaRequest::RemoteCandidates { session, .. }
         | MediaRequest::StartSending { session }
         | MediaRequest::HoldSending { session }
+        | MediaRequest::DevicesOff { session }
+        | MediaRequest::DevicesOn { session }
+        | MediaRequest::HoldAudio { session, .. }
         | MediaRequest::Rollback { session }
         | MediaRequest::Close { session } => Some(session.clone()),
         _ => None,

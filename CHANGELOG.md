@@ -7,8 +7,29 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **Holding a call** (DSIP 2.0 §12.8 "Hold", spec-gap 270). A party that holds says so with `hold: true` in every media descriptor; its devices send
+  nothing from that moment, whatever the other side answers, and it may play something of its choice. `dsip-session`: `hold` and `hold_audio` of
+  `LocalEvent::Update`, `Message::hold`, the media commands `devices_off`, `devices_on`, `hold_audio_start` and `hold_audio_stop`, the `held` and `held_end`
+  events. `dsip-endpoint`: `CallCommand::Hold` and `Resume`, `CallEvent::Hold`, `MediaRequest::DevicesOff`, `DevicesOn` and `HoldAudio`. `dsip-media`:
+  `MediaLeg::play` and `stop_playing`. `dsip-phone`: `Call::hold`, `resume` and `hold_state`, `Phone::set_hold_audio`. A camera that was on stays off when
+  the hold ends, until its user turns it on.
+- `dsip-gateway` carries a hold between SIP and DSIP, either way (G§6).
+- The browser client has a Hold button, and says when the other side holds.
+
+### Fixed
+
+- `dsip-media`: a camera turned on again in a call goes on with the packet numbers of the one before. It began at a new number, and the far end took every
+  packet for an old one when that was the lower: about one time in four its picture did not come.
+- `dsip-media`: a leg that sends again after it was held does not send first what its feed kept meanwhile.
+- The browser client in Chrome and other Chromium browsers: a camera offered in a call after an earlier offer of it was refused is seen. Its picture did not
+  come.
+
 ### Changed
 
+- **Breaking for a host that matches or builds these:** `LocalEvent::Update` and `dsip_endpoint::Command::Update` have two more members, and a host with
+  media of its own handles three more `MediaRequest`s: one that ignores `DevicesOff` goes on sending to somebody who holds the call.
 - `dsip-phone`: a watch of somebody's presence that is refused or not answered is asked again after 60 s, then after twice as long
   each time: up to 15 minutes where they have granted us nothing, up to 5 where they have. It is still asked at once when the
   phone's relay binds it again, and now also when a grant of theirs is taken while it waits.

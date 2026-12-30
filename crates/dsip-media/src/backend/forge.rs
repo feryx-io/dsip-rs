@@ -24,7 +24,7 @@
 //! forge creates its transport and event channel).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -111,11 +111,18 @@ pub struct ForgeLeg {
     bytes_in: Arc<AtomicU64>,
     frames_out: Arc<AtomicU64>,
     sending: Arc<AtomicBool>,
+    /// Set while what [`ForgeLeg::play`] last started goes on.
+    playing: std::sync::Mutex<Arc<AtomicBool>>,
+    /// What arrives is handed on ([`crate::MediaLeg::listen`]).
+    pub(crate) listening: Arc<AtomicBool>,
     tap_in: Option<mpsc::UnboundedSender<Bytes>>,
     tap_out: Option<mpsc::UnboundedSender<Bytes>>,
     /// The video section, from the leg's making or added to a call under way ([`ForgeLeg::add_video`]); shared with
     /// the pump, which reads it when the first video packet comes.
     video: Arc<std::sync::Mutex<Option<Arc<Video>>>>,
+    /// The sequence number of the next video packet: one row for the leg's life, whatever camera sends. SRTP takes a number
+    /// from before for an old packet, so a camera turned on again goes on where the last one stopped.
+    video_seq: Arc<AtomicU16>,
     /// Set when the leg closes; dropped with it. The video sender ends on either, letting go of the host's feed for
     /// the next leg (a host makes every leg from one [`VideoConfig`]).
     closed: tokio::sync::watch::Sender<bool>,
@@ -161,6 +168,10 @@ impl ForgeLeg {
             bytes_in: Arc::new(AtomicU64::new(0)),
             frames_out: Arc::new(AtomicU64::new(0)),
             sending: Arc::new(AtomicBool::new(false)),
+            playing: Default::default(),
+            // Impl: the first one is taken from the clock, as RFC 3550 §5.1 asks it not be predictable
+            video_seq: Arc::new(AtomicU16::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u16))),
+            listening: Arc::new(AtomicBool::new(true)),
             closed: tokio::sync::watch::channel(false).0,
             tap_in: cfg.tap_in,
             tap_out: cfg.tap_out,
@@ -183,7 +194,7 @@ impl ForgeLeg {
             return;
         };
         let (tx, pi, bi, record) = (self.events_tx.clone(), self.packets_in.clone(), self.bytes_in.clone(), self.record.clone());
-        let tap_in = self.tap_in.clone();
+        let (tap_in, listening) = (self.tap_in.clone(), self.listening.clone());
         let (pc, video) = (self.pc.clone(), self.video.clone());
         tokio::spawn(async move {
             let mut rec: Option<Recorder> = None;
@@ -214,14 +225,14 @@ impl ForgeLeg {
                     PeerEvent::Failed(why) => {
                         let _ = tx.send(MediaEvent::State(format!("failed: {why}")));
                     }
-                    PeerEvent::VideoRtp(pkt) => {
+                    PeerEvent::VideoRtp(pkt) if listening.load(Ordering::SeqCst) => {
                         if let Some(v) = Inbound::of(&mut inbound, &slot, &pc_for_video) {
                             v.packet(pkt).await;
                         }
                     }
                     // no shared-screen section is offered or accepted
                     // a second camera stream or a screen share: this leg asked for neither
-                    PeerEvent::ContentRtp(_) | PeerEvent::StreamRtp(..) => {}
+                    PeerEvent::VideoRtp(_) | PeerEvent::ContentRtp(_) | PeerEvent::StreamRtp(..) => {}
                     PeerEvent::Closed => {
                         let _ = tx.send(MediaEvent::State("closed".into()));
                         break;
@@ -234,7 +245,7 @@ impl ForgeLeg {
                         }
                         pi.fetch_add(1, Ordering::Relaxed);
                         bi.fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-                        if let Some(t) = &tap_in {
+                        if let Some(t) = tap_in.as_ref().filter(|_| listening.load(Ordering::SeqCst)) {
                             let _ = t.send(pkt.payload.clone());
                         }
                         if let Some(r) = rec.as_mut() {
@@ -280,7 +291,7 @@ impl ForgeLeg {
         let v = Video::new(cfg);
         *self.video.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
         if self.sending.load(Ordering::SeqCst) && v.cfg.source.is_some() {
-            tokio::spawn(send_video(v, self.pc.clone(), self.sending.clone(), self.closed.subscribe()));
+            tokio::spawn(send_video(v, self.pc.clone(), self.sending.clone(), self.video_seq.clone(), self.closed.subscribe()));
         }
         Ok(())
     }
@@ -369,13 +380,31 @@ impl ForgeLeg {
             return;
         }
         if let Some(v) = self.video().filter(|v| v.cfg.source.is_some()) {
-            tokio::spawn(send_video(v, self.pc.clone(), self.sending.clone(), self.closed.subscribe()));
+            tokio::spawn(send_video(v, self.pc.clone(), self.sending.clone(), self.video_seq.clone(), self.closed.subscribe()));
         }
         if self.source == Source::None {
             return;
         }
-        let (pc, src, sending, frames) = (self.pc.clone(), self.source.clone(), self.sending.clone(), self.frames_out.clone());
-        let tap_out = self.tap_out.clone();
+        self.transmit(self.source.clone(), self.sending.clone());
+    }
+
+    /// Send `source` in place of the configured one, which must be stopped ([`ForgeLeg::hold_sending`]): what the holding
+    /// party plays (§12.8 "Hold" rule 4). Ends with [`ForgeLeg::stop_playing`]. One already playing is replaced.
+    pub fn play(&self, source: Source) {
+        self.stop_playing();
+        let on = Arc::new(AtomicBool::new(true));
+        *self.playing.lock().unwrap_or_else(|e| e.into_inner()) = on.clone();
+        self.transmit(source, on);
+    }
+
+    /// Stop what [`ForgeLeg::play`] started.
+    pub fn stop_playing(&self) {
+        self.playing.lock().unwrap_or_else(|e| e.into_inner()).store(false, Ordering::SeqCst);
+    }
+
+    /// Drive `src` onto the audio track while `sending` stays set.
+    fn transmit(&self, src: Source, sending: Arc<AtomicBool>) {
+        let (pc, frames, tap_out) = (self.pc.clone(), self.frames_out.clone(), self.tap_out.clone());
         tokio::spawn(async move {
             let sender = match pc.lock().await.sender() {
                 Ok(s) => s,
@@ -414,6 +443,7 @@ impl ForgeLeg {
     /// Stop sending and close the peer connection.
     pub async fn close(&self) {
         self.sending.store(false, Ordering::SeqCst);
+        self.stop_playing();
         self.closed.send_replace(true);
         self.pc.lock().await.close();
     }
@@ -435,7 +465,7 @@ async fn video_sender(pc: &Mutex<PeerConnection>) -> Option<VideoSender> {
 /// Send the host's frames while the leg is sending (§14.1), keeping each packet for retransmission; frames that come
 /// while it is held are dropped, not queued. Ends when the leg closes or is dropped (`closed`), so the host's feed
 /// goes to its next leg: holding it on would leave every later call without video.
-async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<AtomicBool>,
+async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<AtomicBool>, next: Arc<AtomicU16>,
                     mut closed: tokio::sync::watch::Receiver<bool>) {
     let Some(feed) = v.cfg.source.clone() else { return };
     let mut gone = v.gone.subscribe();
@@ -445,8 +475,6 @@ async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<
         _ = gone.wait_for(|g| *g) => return,
     };
     let mut sender: Option<VideoSender> = None;
-    // Impl: the first sequence number is taken from the clock, as RFC 3550 §5.1 asks it not be predictable
-    let mut seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u16);
     loop {
         let frame = tokio::select! {
             f = feed.recv() => match f {
@@ -478,6 +506,7 @@ async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<
         };
         let last = payloads.len().saturating_sub(1);
         for (i, payload) in payloads.into_iter().enumerate() {
+            let seq = next.fetch_add(1, Ordering::Relaxed);
             let header = RtpHeader {
                 version_flags: 0x80,
                 marker_payload_type: ((i == last) as u8) << 7 | (s.payload_type() & 0x7f),
@@ -490,7 +519,6 @@ async fn send_video(v: Arc<Video>, pc: Arc<Mutex<PeerConnection>>, sending: Arc<
             if let Err(e) = s.send_packet(packet).await {
                 tracing::trace!("video packet dropped: {e}");
             }
-            seq = seq.wrapping_add(1);
         }
         v.frames_out.fetch_add(1, Ordering::Relaxed);
     }

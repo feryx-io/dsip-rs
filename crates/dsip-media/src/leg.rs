@@ -362,6 +362,23 @@ impl MediaLeg {
         dispatch!(self, l => l.hold_sending())
     }
 
+    /// Send `source` in place of the configured one, which must be stopped ([`MediaLeg::hold_sending`]): what the holding
+    /// party plays (§12.8 "Hold" rule 4). Ends with [`MediaLeg::stop_playing`]. One already playing is replaced.
+    pub fn play(&self, source: Source) {
+        dispatch!(self, l => l.play(source))
+    }
+
+    /// Whether what arrives is handed on, to [`MediaConfig::tap_in`] and the video sink; it is, at first. A host that
+    /// holds the call hands on nothing: a peer that does not know of holds may go on sending (§12.8 "Hold").
+    pub fn listen(&self, on: bool) {
+        dispatch!(self, l => l.listening.store(on, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Stop what [`MediaLeg::play`] started.
+    pub fn stop_playing(&self) {
+        dispatch!(self, l => l.stop_playing())
+    }
+
     /// Counters.
     pub fn stats(&self) -> Stats {
         dispatch!(self, l => l.stats())

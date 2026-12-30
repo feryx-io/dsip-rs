@@ -87,8 +87,15 @@ impl Side {
                     if self.auto_media {
                         let answer = match m {
                             MediaRequest::Offer { session, .. } => Some(MediaResult::Offer { session, sdp: sdp("actpass", "sendrecv") }),
-                            MediaRequest::Answer { session, screening, .. } => {
-                                Some(MediaResult::Answer { session, sdp: sdp("active", if screening { "recvonly" } else { "sendrecv" }) })
+                            MediaRequest::Answer { session, screening, offer } => {
+                                // §14.2: an answer's direction is one the offered direction admits
+                                let direction = match ["sendonly", "inactive"].into_iter().find(|d| offer.contains(&format!("a={d}"))) {
+                                    Some("inactive") => "inactive",
+                                    Some(_) => "recvonly",
+                                    None if screening => "recvonly",
+                                    None => "sendrecv",
+                                };
+                                Some(MediaResult::Answer { session, sdp: sdp("active", direction) })
                             }
                             _ => None,
                         };
@@ -958,4 +965,122 @@ fn what_an_offer_carries_is_read_from_its_descriptors() {
     let screen = json!({"media": [{"type": "audio", "direction": "sendrecv"}, {"type": "video", "purpose": "screen", "direction": "sendonly"}]});
     assert_eq!(of(screen), vec![OfferedMedia { media: "audio".into(), purpose: None }, OfferedMedia { media: "video".into(), purpose: Some("screen".into()) }]);
     assert!(of(json!({})).is_empty());
+}
+
+/// Answer the peer's update as a host does, and carry what follows.
+fn settle(from: &mut Side, to: &mut Side, sid: &str) {
+    pump(from, to);
+    to.command(CallCommand::AnswerUpdate { session: sid.into() });
+    pump(from, to);
+}
+
+fn on_hold(session: &str, ours: bool, theirs: bool) -> CallEvent {
+    CallEvent::Hold { session: session.into(), ours, theirs }
+}
+
+#[test]
+fn a_hold_marks_every_descriptor_and_its_sections_and_stops_the_devices_at_once() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.media.clear();
+    b.media.clear();
+    a.command(CallCommand::Hold { session: sid.clone(), audio: true });
+    // §12.8 "Hold" rule 2: before anything of it is answered
+    assert_eq!(a.media[0], MediaRequest::DevicesOff { session: sid.clone() });
+    assert_eq!(a.events.last(), Some(&on_hold(&sid, true, false)));
+    let update = a.sent_of("update")[0].clone();
+    assert_eq!((&update["media"][0]["direction"], &update["media"][0]["hold"]), (&json!("sendonly"), &json!(true)), "{update}");
+    // B§2.1: the section says what its descriptor does; and the mark is the descriptor's alone
+    assert!(update.pointer("/transports/0/sdp").unwrap().as_str().unwrap().contains("a=sendonly"));
+    assert!(update.get("hold").is_none());
+    // rule 4: nothing is played before the answer
+    assert!(!a.media.contains(&MediaRequest::HoldAudio { session: sid.clone(), play: true }));
+    settle(&mut a, &mut b, &sid);
+    assert_eq!(a.media.last(), Some(&MediaRequest::HoldAudio { session: sid.clone(), play: true }));
+    assert_eq!(b.events.last(), Some(&on_hold(&sid, false, true)));
+    assert_eq!(b.media.last(), Some(&MediaRequest::DevicesOff { session: sid.clone() }));
+    assert!(!starts(&a, &sid) && !starts(&b, &sid), "a hold starts nothing: {:?} {:?}", a.media, b.media);
+    // a re-offer for something else goes on holding
+    a.command(CallCommand::Update { session: sid.clone() });
+    assert_eq!(a.sent_of("update")[1]["media"][0]["hold"], true);
+    settle(&mut a, &mut b, &sid);
+    a.command(CallCommand::Resume { session: sid.clone() });
+    assert!(a.sent_of("update")[2]["media"][0].get("hold").is_none());
+    assert_eq!(a.sent_of("update")[2]["media"][0]["direction"], "sendrecv");
+    assert!(!a.media.contains(&MediaRequest::DevicesOn { session: sid.clone() }), "a resume waits for its answer");
+    settle(&mut a, &mut b, &sid);
+    let last: Vec<_> = a.media.iter().rev().take(2).rev().cloned().collect();
+    assert_eq!(last, vec![MediaRequest::HoldAudio { session: sid.clone(), play: false }, MediaRequest::DevicesOn { session: sid.clone() }]);
+    assert_eq!(b.media.last(), Some(&MediaRequest::DevicesOn { session: sid.clone() }));
+    assert_eq!((a.events.last(), b.events.last()), (Some(&on_hold(&sid, false, false)), Some(&on_hold(&sid, false, false))));
+}
+
+#[test]
+fn a_hold_waits_for_the_outstanding_update_but_not_the_devices() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.command(CallCommand::Update { session: sid.clone() });
+    a.command(CallCommand::Hold { session: sid.clone(), audio: false });
+    assert_eq!(a.sent_of("update").len(), 1, "§12.8 rule 2");
+    assert_eq!(a.media.last(), Some(&MediaRequest::DevicesOff { session: sid.clone() }));
+    settle(&mut a, &mut b, &sid);
+    assert!(a.sent_of("update")[1]["media"][0]["hold"] == true, "{:?}", a.sent_types());
+    assert!(!a.media.iter().skip_while(|m| !matches!(m, MediaRequest::DevicesOff { .. })).any(|m| matches!(m, MediaRequest::StartSending { .. })));
+    // refused, it holds all the same (rule 2), and nothing is asked again
+    b.command(CallCommand::RejectUpdate { session: sid.clone() });
+    pump(&mut a, &mut b);
+    assert_eq!(a.events.last(), Some(&on_hold(&sid, true, false)));
+    assert_eq!(a.sent_of("update").len(), 2);
+}
+
+#[test]
+fn a_hold_lasts_while_the_host_makes_its_offer() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    a.media.clear();
+    a.events.clear();
+    a.auto_media = false;
+    a.command(CallCommand::Hold { session: sid.clone(), audio: false });
+    assert!(a.sent_of("update").is_empty(), "the update waits for the host's offer");
+    // anything else that happens meanwhile, as another call coming in, leaves the call held and its devices off
+    let out = a.calls.observe(&mut a.core, vec![], NOW).unwrap();
+    a.take(out);
+    assert_eq!(a.events, vec![on_hold(&sid, true, false)]);
+    assert!(!a.media.contains(&MediaRequest::DevicesOn { session: sid.clone() }), "{:?}", a.media);
+    a.auto_media = true;
+    a.result(MediaResult::Offer { session: sid.clone(), sdp: sdp("actpass", "inactive") });
+    assert_eq!(a.sent_of("update")[0]["media"][0]["hold"], true);
+    settle(&mut a, &mut b, &sid);
+    assert_eq!(a.events, vec![on_hold(&sid, true, false)]);
+}
+
+#[test]
+fn holds_and_resumes_at_once_from_both_sides_come_to_the_same_end() {
+    let (mut a, mut b) = pair(AnswerPolicy::Accept);
+    let sid = place(&mut a, &b);
+    pump(&mut a, &mut b);
+    let agree = |a: &mut Side, b: &mut Side| {
+        for _ in 0..4 {
+            pump(a, b);
+            a.command(CallCommand::AnswerUpdate { session: sid.clone() });
+            b.command(CallCommand::AnswerUpdate { session: sid.clone() });
+        }
+        pump(a, b);
+    };
+    a.command(CallCommand::Hold { session: sid.clone(), audio: true });
+    b.command(CallCommand::Hold { session: sid.clone(), audio: true });
+    agree(&mut a, &mut b);
+    // the update that lost the glare is said by the answer to the one that won (rule 5); while both hold nothing plays
+    assert_eq!((a.events.last(), b.events.last()), (Some(&on_hold(&sid, true, true)), Some(&on_hold(&sid, true, true))));
+    for s in [&a, &b] {
+        let playing = s.media.iter().rev().find(|m| matches!(m, MediaRequest::HoldAudio { .. }));
+        assert!(playing.is_none_or(|m| matches!(m, MediaRequest::HoldAudio { play: false, .. })), "{:?}", s.media);
+    }
+    a.command(CallCommand::Resume { session: sid.clone() });
+    b.command(CallCommand::Resume { session: sid.clone() });
+    agree(&mut a, &mut b);
+    assert_eq!((a.events.last(), b.events.last()), (Some(&on_hold(&sid, false, false)), Some(&on_hold(&sid, false, false))));
 }

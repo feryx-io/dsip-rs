@@ -23,6 +23,7 @@ pub mod grant;
 pub mod hello_uri;
 pub mod hpke;
 pub mod keys;
+pub mod media;
 pub mod presence_seal;
 pub mod profile_card;
 pub mod registry;

@@ -27,7 +27,7 @@ export type Emission =
     | { send: SendEmission }
     | { timer: "start"; name: TimerName; seconds: number }
     | { timer: "stop" | "fire"; name: TimerName }
-    | { media: "start" | "stop" | "apply_update" }
+    | { media: "start" | "stop" | "apply_update" | "devices_off" | "devices_on" | "hold_audio_start" | "hold_audio_stop" }
     | UiEmission
     | { queue: { to: string; type: string } }
     | { info: { about: string } }
@@ -54,6 +54,8 @@ export interface SendEmission {
     ring_timeout?: number;
     answered_by?: string;
     in_reply_to?: string;
+    /** Every media descriptor of the message is marked (§12.8 "Hold"). */
+    hold?: true;
     grant?: string;
     scope?: string[];
     valid_until?: number;
@@ -67,7 +69,7 @@ export interface SendEmission {
 export type UiEmission =
     | { ui: "progress"; status: string }
     | { ui: "answered"; answered_by: string }
-    | { ui: "offered" | "update_offered" | "update_lapsed" | "missed_call" | "glare_retry" }
+    | { ui: "offered" | "update_offered" | "update_lapsed" | "held" | "held_end" | "missed_call" | "glare_retry" }
     | { ui: "update_rejected" | "ended" | "error" | "introduction_rejected"; reason: string }
     | { ui: "introduction_received"; from: string; token?: true }
     | { ui: "granted"; by: string };
@@ -78,6 +80,8 @@ export interface SessionSnapshot {
     state: string;
     renegotiating: boolean;
     outstanding_update: { id: string; direction: "outbound" | "inbound" } | null;
+    /** Who holds the call (§12.8 "Hold"); absent when nobody does. */
+    hold?: "self" | "peer" | "both";
 }
 
 /** The first-contact state's snapshot (README, kind `state`: `contacts`): ids and identities. */
@@ -228,7 +232,7 @@ impl LocalCommand {
                 Command::PlaceCall { session, to, invite: dsip_endpoint::Invite { sdp, claims, patch, clear_without_key: clear_without_key.unwrap_or(false) } }
             }
             LocalEvent::Accept { session, answered_by } => Command::Accept { session, answered_by, sdp },
-            LocalEvent::Update { session, id, answered_by, .. } => Command::Update { session, id, answered_by, validity: None, sdp },
+            LocalEvent::Update { session, id, answered_by, hold, hold_audio, .. } => Command::Update { session, id, answered_by, validity: None, hold, hold_audio, sdp },
             LocalEvent::AnswerUpdate { session, in_reply_to, answered_by } => Command::AnswerUpdate { session, in_reply_to, answered_by, sdp },
             LocalEvent::Info { session } => match data {
                 Some(data) => Command::Info { session, data },

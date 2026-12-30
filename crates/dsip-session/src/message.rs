@@ -41,6 +41,9 @@ pub struct Message {
     /// Update being answered/rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<String>,
+    /// An `update`, or the `answer` to one, whose media descriptors all have `hold: true` (§12.8 "Hold", spec-gap 270).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
     /// `info.about`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
@@ -91,6 +94,7 @@ impl Message {
             reason: s("reason"),
             answered_by: s("answered_by"),
             in_reply_to: s("in_reply_to"),
+            hold: dsip_core::media::holds(p),
             about: s("about"),
             expires_at: n("expires_at"),
             grant: s("grant"),

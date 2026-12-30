@@ -24,6 +24,7 @@ async fn run(a: Backend, b: Backend) {
     }
     let dir = std::env::temp_dir().join(format!("dsip-cross-{}-{}-{}", a.name(), b.name(), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let (tap, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let mut caller = MediaLeg::new(MediaConfig {
         source: Source::Tone { hz: 440.0 },
         record: Some(dir.join("caller-heard.ogg")),
@@ -31,7 +32,7 @@ async fn run(a: Backend, b: Backend) {
         turn: vec![],
         backend: a,
         send_only: false,
-        tap_in: None,
+        tap_in: Some(tap),
         tap_out: None,
         video: None,
         await_keys: false,
@@ -85,6 +86,28 @@ async fn run(a: Backend, b: Backend) {
     let (sa, sb) = (caller.stats(), callee.stats());
     assert!(sa.packets_in >= 5 && sb.packets_in >= 5, "caller {sa:?} callee {sb:?}");
     assert!(sa.frames_out >= 5 && sb.frames_out >= 5, "caller {sa:?} callee {sb:?}");
+
+    // §12.8 "Hold": what is played goes in place of the source; what is not listened to is counted, and not handed on
+    callee.hold_sending();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let quiet = caller.stats().packets_in;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(caller.stats().packets_in, quiet, "held, the callee sends nothing");
+    callee.play(Source::Tone { hz: 880.0 });
+    caller.listen(false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while heard.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(caller.stats().packets_in > quiet + 5, "what is played arrives");
+    assert!(heard.try_recv().is_err(), "and is not handed on");
+    caller.listen(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(heard.try_recv().is_ok(), "listened to again");
+    callee.stop_playing();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let quiet = caller.stats().packets_in;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(caller.stats().packets_in, quiet, "nothing is played any more");
     caller.close().await;
     callee.close().await;
     tokio::time::sleep(Duration::from_millis(100)).await;

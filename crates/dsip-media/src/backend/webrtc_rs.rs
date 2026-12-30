@@ -41,6 +41,10 @@ pub struct WebRtcRsLeg {
     bytes_in: Arc<AtomicU64>,
     frames_out: Arc<AtomicU64>,
     sending: Arc<AtomicBool>,
+    /// Set while what [`WebRtcRsLeg::play`] last started goes on.
+    playing: std::sync::Mutex<Arc<AtomicBool>>,
+    /// What arrives is handed on ([`crate::MediaLeg::listen`]).
+    pub(crate) listening: Arc<AtomicBool>,
     tap_out: Option<mpsc::UnboundedSender<bytes::Bytes>>,
 }
 
@@ -131,9 +135,11 @@ impl WebRtcRsLeg {
         // Inbound: count packets and optionally record to Ogg.
         let packets_in = Arc::new(AtomicU64::new(0));
         let bytes_in = Arc::new(AtomicU64::new(0));
+        let listening = Arc::new(AtomicBool::new(true));
+        let on = listening.clone();
         let (pi, bi, record, ftx, tin) = (packets_in.clone(), bytes_in.clone(), cfg.record.clone(), tx.clone(), cfg.tap_in.clone());
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
-            let (pi, bi, record, ftx, tin) = (pi.clone(), bi.clone(), record.clone(), ftx.clone(), tin.clone());
+            let (pi, bi, record, ftx, tin, on) = (pi.clone(), bi.clone(), record.clone(), ftx.clone(), tin.clone(), on.clone());
             Box::pin(async move {
                 let mime = track.codec().capability.mime_type.to_lowercase();
                 tracing::info!("inbound track {mime}");
@@ -149,7 +155,7 @@ impl WebRtcRsLeg {
                     }
                     pi.fetch_add(1, Ordering::Relaxed);
                     bi.fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-                    if let Some(t) = &tin {
+                    if let Some(t) = tin.as_ref().filter(|_| on.load(Ordering::SeqCst)) {
                         let _ = t.send(pkt.payload.clone());
                     }
                     if let Some(r) = rec.as_mut() {
@@ -171,6 +177,8 @@ impl WebRtcRsLeg {
             bytes_in,
             frames_out: Arc::new(AtomicU64::new(0)),
             sending: Arc::new(AtomicBool::new(false)),
+            playing: Default::default(),
+            listening,
             tap_out: cfg.tap_out,
         })
     }
@@ -247,8 +255,27 @@ impl WebRtcRsLeg {
         if self.sending.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.transmit(self.source.clone(), self.sending.clone());
+    }
+
+    /// Send `source` in place of the configured one, which must be stopped ([`WebRtcRsLeg::hold_sending`]): what the holding
+    /// party plays (§12.8 "Hold" rule 4). Ends with [`WebRtcRsLeg::stop_playing`]. One already playing is replaced.
+    pub fn play(&self, source: Source) {
+        self.stop_playing();
+        let on = Arc::new(AtomicBool::new(true));
+        *self.playing.lock().unwrap_or_else(|e| e.into_inner()) = on.clone();
+        self.transmit(source, on);
+    }
+
+    /// Stop what [`WebRtcRsLeg::play`] started.
+    pub fn stop_playing(&self) {
+        self.playing.lock().unwrap_or_else(|e| e.into_inner()).store(false, Ordering::SeqCst);
+    }
+
+    /// Drive `src` onto the audio track while `sending` stays set.
+    fn transmit(&self, src: Source, sending: Arc<AtomicBool>) {
         let Some(track) = self.track.clone() else { return };
-        let (frames, sending, src) = (self.frames_out.clone(), self.sending.clone(), self.source.clone());
+        let frames = self.frames_out.clone();
         tokio::spawn(source::pump(src, sending, frames, self.tap_out.clone(), move |data| {
             let track = track.clone();
             Box::pin(async move { track.write_sample(&Sample { data, duration: FRAME_DURATION, ..Default::default() }).await.is_ok() })
@@ -268,6 +295,7 @@ impl WebRtcRsLeg {
     /// Stop sending and close the peer connection.
     pub async fn close(&self) {
         self.sending.store(false, Ordering::SeqCst);
+        self.stop_playing();
         let _ = self.pc.close().await;
     }
 }

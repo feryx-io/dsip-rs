@@ -308,7 +308,12 @@ function renderCall() {
   $('call-state').textContent = st || '';
   $('call-title').textContent = { INVITING: 'Calling', PROCEEDING: 'Ringing', ACTIVE: 'In call', ENDED: 'Call ended' }[st] || (call.role === 'responder' ? 'Answering' : 'Calling');
   // §12.8: one outstanding update per session in either direction: while theirs waits, accepting it is the way to video
-  $('btn-add-video').classList.toggle('hidden', !(st === 'ACTIVE' && !call.screening && !call.pendingUpdate && !call.media?.localStream?.getVideoTracks().length));
+  $('btn-add-video').classList.toggle('hidden', !(st === 'ACTIVE' && !call.screening && !call.pendingUpdate && !call.hold?.ours && !call.hold?.theirs && !call.media?.localStream?.getVideoTracks().length));
+  const { ours = false, theirs = false } = call.hold ?? {};
+  $('btn-hold').classList.toggle('hidden', !(st === 'ACTIVE' && !call.screening));
+  $('btn-hold').textContent = ours ? 'Resume' : 'Hold';
+  $('call-hold').classList.toggle('hidden', st !== 'ACTIVE' || !(ours || theirs));
+  $('call-hold').textContent = ours ? `On hold${theirs ? ' by both of you' : ''}: they do not hear or see you.` : 'They have put you on hold: your microphone and camera are off.';
   $('btn-escalate').classList.toggle('hidden', !(st === 'ACTIVE' && call.screening));
   $('btn-answer-update').classList.toggle('hidden', !call.pendingUpdate);
   $('btn-reject-update').classList.toggle('hidden', !call.pendingUpdate);
@@ -712,6 +717,11 @@ async function onCall(e) {
     notify(`They offer to add ${what} to the call. Nothing is taken until you accept, and your camera stays off.`);
     renderCall();
   }
+  if (e.event === 'hold') {
+    call.hold = { ours: e.ours, theirs: e.theirs };
+    log(e.ours && e.theirs ? 'both hold the call' : e.ours ? 'we hold the call' : e.theirs ? 'they hold the call: your microphone and camera are off' : 'the call goes on', '§12.8');
+    renderCall();
+  }
   // §12.8 rule 7: not answered by its expires_at, their update can no longer be
   if (e.event === 'update_lapsed' && call.pendingUpdate === e.id) { call.pendingUpdate = null; notify('Their offer to add video has lapsed; the call goes on as it was.'); renderCall(); }
   if (e.event === 'no_offer') log('the caller offered no SDP: answered without media', '§16.3');
@@ -769,6 +779,8 @@ async function onMediaRequest(m) {
       }
       case 'apply_answer': await leg.media?.acceptAnswer(m.sdp); legAnswerSdp(m.session ?? leg.sid, m.sdp); break;
       case 'remote_candidates': for (const c of m.candidates) await leg.media?.addRemoteCandidate(c); break;
+      case 'devices_off': await leg.media?.devicesOff(); break;   // §12.8 "Hold": one side holds the call
+      case 'devices_on': await leg.media?.resume(); break;
       case 'start_sending': await leg.media?.resume(); break;   // §14.1: once the signed answer made the call active
       case 'hold_sending': await leg.media?.hold(); break;      // C§4: a recording waits on acceptance
       case 'rollback': await leg.media?.rollback(); break;   // B§5.2: our update was refused; the media is as it was
@@ -3416,6 +3428,7 @@ async function boot() {
   $('btn-screen').onclick = () => accept(true);
   $('btn-decline').onclick = decline;
   $('btn-hangup').onclick = hangup;
+  $('btn-hold').onclick = () => { if (call) engine.call(call.hold?.ours ? 'resume' : 'hold', call.sid); };
   $('btn-add-video').onclick = () => sendUpdate(false);
   $('btn-escalate').onclick = () => sendUpdate(true);
   $('btn-answer-update').onclick = answerUpdate;

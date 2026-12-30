@@ -22,6 +22,8 @@ pub struct GatewayCall {
     sip: &'static str,
     answered: bool,
     cancelled: bool,
+    /// The DSIP side holds with `inactive` (G§6 "Hold").
+    dsip_inactive: bool,
 }
 
 impl GatewayCall {
@@ -36,6 +38,7 @@ impl GatewayCall {
             sip: "idle",
             answered: false,
             cancelled: false,
+            dsip_inactive: false,
         }
     }
 
@@ -88,6 +91,7 @@ impl GatewayCall {
                 }
                 ("update", _) => {
                     let direction = m.get("direction").and_then(Value::as_str).unwrap_or("sendrecv");
+                    self.dsip_inactive = m.get("hold") == Some(&Value::Bool(true)) && direction == "inactive";
                     out.push(json!({"sip": {"request": "re-INVITE", "direction": direction}}));
                 }
                 ("info", _) => {
@@ -228,7 +232,13 @@ impl GatewayCall {
                     (Some("REFER"), _) => out.push(json!({"sip": {"response": 603}})),
                     (Some("re-INVITE"), _) => {
                         let direction = s.get("direction").and_then(Value::as_str).unwrap_or("sendrecv");
-                        out.push(json!({"dsip": {"local": "update", "direction": direction}}));
+                        // G§6 "Hold" (spec-gap 270): SIP cannot say whose hold an `inactive` is, so while the DSIP side
+                        // holds with one the trunk's tells nothing
+                        let mut update = json!({"local": "update", "direction": direction});
+                        if direction == "sendonly" || (direction == "inactive" && !self.dsip_inactive) {
+                            update["hold"] = true.into();
+                        }
+                        out.push(json!({"dsip": update}));
                     }
                     _ => out.push(json!({"ignore": format!("sip {s}")})),
                 }

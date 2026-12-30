@@ -521,6 +521,11 @@ pub enum Command {
         /// Seconds the update may be answered in (§12.8 rule 7); §12.9's 30 when `None`. Longer for one a person at the
         /// far end has to say yes to.
         validity: Option<i64>,
+        /// Hold the call (§12.8 "Hold"): every descriptor is marked, the directions in it and in the SDP are set to the
+        /// hold's, whatever `sdp` says. Without it the update ends a hold of ours, once it is answered.
+        hold: bool,
+        /// With `hold`: something will be played, so the audio is offered `sendonly`.
+        hold_audio: bool,
         /// The SDP re-offer (§16.3).
         sdp: Option<String>,
     },
@@ -1766,9 +1771,9 @@ impl Core {
                 self.pending_sdp = sdp;
                 LocalEvent::Accept { session, answered_by }
             }
-            Command::Update { session, id, answered_by, validity, sdp } => {
+            Command::Update { session, id, answered_by, validity, hold, hold_audio, sdp } => {
                 self.pending_sdp = sdp;
-                LocalEvent::Update { session, id, answered_by, validity }
+                LocalEvent::Update { session, id, answered_by, validity, hold, hold_audio }
             }
             Command::AnswerUpdate { session, in_reply_to, answered_by, sdp } => {
                 self.pending_sdp = sdp;
@@ -2624,9 +2629,12 @@ impl Core {
                 p["session"] = s.clone().into();
             }
         }
-        for (k, v) in &m.extra {
+        // §12.8 "Hold": the mark is each descriptor's, not the message's
+        let hold = m.extra.iter().any(|(k, _)| *k == "hold");
+        for (k, v) in m.extra.iter().filter(|(k, _)| *k != "hold") {
             p[*k] = v.clone();
         }
+        let plays = self.ep.session(&session).is_some_and(|s| s.hold_audio && !s.held);
         let mut ttl = 30;
         match m.msg_type.as_str() {
             "introduction" => {
@@ -2702,7 +2710,10 @@ impl Core {
                 let key = m.in_reply_to.clone().unwrap_or_else(|| session.clone());
                 let offer = self.offers.get(&key).cloned().unwrap_or_else(|| self.media_offer(false));
                 let screening = m.answered_by.as_deref() == Some("screening");
-                let sel = Self::selection(&offer, screening, self.pending_sdp.take());
+                let mut sel = Self::selection(&offer, screening, self.pending_sdp.take());
+                if hold {
+                    crate::hold::mark(&mut sel, plays);
+                }
                 p["answered_by"] = m.answered_by.clone().unwrap_or_else(|| "user".into()).into();
                 p["media"] = sel["media"].clone();
                 p["transports"] = sel["transports"].clone();
@@ -2721,7 +2732,10 @@ impl Core {
                 // leg re-offers has a video section, so the descriptors match it (B§2.1); without SDP, when this
                 // endpoint offers video.
                 let video = self.pending_sdp.as_deref().map_or(self.cfg.video, carries_video);
-                let offer = self.media_offer(video);
+                let mut offer = self.media_offer(video);
+                if hold {
+                    crate::hold::mark(&mut offer, plays);
+                }
                 self.keep_offer(&session, &id, offer.clone());
                 p["media"] = offer["media"].clone();
                 p["transports"] = offer["transports"].clone();

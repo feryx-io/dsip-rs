@@ -145,6 +145,19 @@ pub struct Session {
     pub outstanding: Option<Outstanding>,
     /// The outstanding update's `expires_at`: unanswered then, it lapses (§12.8 rule 7).
     pub update_expires_at: i64,
+    /// We hold the call: from the sending of the update that says so, until one of ours without the mark is answered
+    /// (§12.8 "Hold" rule 2).
+    pub holds: bool,
+    /// The peer holds it: as the last answered exchange said (rule 3).
+    pub held: bool,
+    /// The mark on the outstanding update, whoever sent it.
+    update_hold: bool,
+    /// We want to play something while we hold (rule 4).
+    pub hold_audio: bool,
+    /// An exchange was answered since we wanted to.
+    hold_audio_agreed: bool,
+    /// We play it now: we hold, the peer does not, and it was agreed (rules 4 and 5).
+    pub playing: bool,
     cancelled: bool,
     was_active: bool,
     post_answer_seen: bool,
@@ -168,6 +181,12 @@ impl Session {
             relay: None,
             outstanding: None,
             update_expires_at: 0,
+            holds: false,
+            held: false,
+            update_hold: false,
+            hold_audio: false,
+            hold_audio_agreed: false,
+            playing: false,
             cancelled: false,
             was_active: false,
             post_answer_seen: false,
@@ -181,6 +200,8 @@ impl Session {
     fn close(&mut self, now: i64) {
         self.state = SessionState::Ended;
         self.ended_at.get_or_insert(now);
+        // the media stops as a whole, whatever was held or played
+        (self.holds, self.held, self.playing) = (false, false, false);
     }
 
     /// RENEGOTIATING sub-state: our update is outstanding (§12.8 rule 2).
@@ -190,13 +211,27 @@ impl Session {
 
     /// The README snapshot shape.
     pub fn snapshot(&self) -> Value {
-        json!({
+        let mut snap = json!({
             "role": self.role,
             "state": self.state,
             "renegotiating": self.renegotiating(),
             "outstanding_update": self.outstanding,
-        })
+        });
+        if let Some(hold) = match (self.holds, self.held) {
+            (true, true) => Some("both"),
+            (true, false) => Some("self"),
+            (false, true) => Some("peer"),
+            (false, false) => None,
+        } {
+            snap["hold"] = hold.into();
+        }
+        snap
     }
+}
+
+/// The mark of a hold on what we send, as the vectors write it (§12.8 "Hold").
+fn hold_mark(hold: bool) -> Vec<(&'static str, Value)> {
+    if hold { vec![("hold", true.into())] } else { vec![] }
 }
 
 #[derive(Debug, Clone)]
@@ -738,6 +773,28 @@ impl Endpoint {
         }
     }
 
+    /// Either side's hold is now this: what changes for the devices, for what we play, and for the user.
+    /// Spec: §12.8 "Hold" rules 2–5 (2.0, spec-gap 270).
+    fn set_hold(&mut self, sid: &str, holds: bool, held: bool) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let (sent, was_held, played) = (!(s.holds || s.held), s.held, s.playing);
+        let sends = !(holds || held);
+        let plays = holds && !held && s.hold_audio_agreed;
+        (s.holds, s.held, s.playing) = (holds, held, plays);
+        if played && !plays {
+            self.emit(Emission::Media(MediaCommand::HoldAudioStop));
+        }
+        if sends != sent {
+            self.emit(Emission::Media(if sends { MediaCommand::DevicesOn } else { MediaCommand::DevicesOff }));
+        }
+        if plays && !played {
+            self.emit(Emission::Media(MediaCommand::HoldAudioStart));
+        }
+        if held != was_held {
+            self.ui(if held { UiEvent::Held } else { UiEvent::HeldEnd });
+        }
+    }
+
     // ------------------------------------------------------------ clock
 
     /// Advance the clock. Instants are taken in order: at each, the due timers fire in deadline order (ties by start
@@ -1271,7 +1328,7 @@ impl Endpoint {
                     self.emit(Emission::Refused(Refusal::InvalidState));
                 }
             }
-            LocalEvent::Update { id, answered_by, validity, .. } => {
+            LocalEvent::Update { id, answered_by, validity, hold, hold_audio, .. } => {
                 if s.state != SessionState::Active {
                     self.emit(Emission::Refused(Refusal::InvalidState));
                 } else if s.outstanding.is_some() {
@@ -1283,12 +1340,21 @@ impl Endpoint {
                         session: Some(sid.clone()),
                         id: Some(id.clone()),
                         answered_by: answered_by.clone(),
+                        extra: hold_mark(*hold),
                         ..Default::default()
                     });
                     let s = self.sessions.get_mut(&sid).expect("exists");
                     s.outstanding = Some(Outstanding { id: id.clone(), direction: Direction::Outbound });
                     // §12.9: the update's validity, 30 s unless the host names one
                     s.update_expires_at = self.now + validity.unwrap_or(UPDATE_VALIDITY_S);
+                    s.update_hold = *hold;
+                    if *hold {
+                        // "Hold" rule 2: from now on, whatever becomes of the update; a resume waits for its answer
+                        s.hold_audio = *hold_audio;
+                        s.hold_audio_agreed &= *hold_audio; // rule 4: `inactive` offered stops it now
+                        let held = s.held;
+                        self.set_hold(&sid, true, held);
+                    }
                 }
             }
             LocalEvent::AnswerUpdate { in_reply_to, .. } | LocalEvent::RejectUpdate { in_reply_to, .. } => {
@@ -1306,9 +1372,12 @@ impl Endpoint {
                             session: Some(sid.clone()),
                             answered_by: Some(answered_by.clone().unwrap_or_else(|| "user".into())),
                             in_reply_to: Some(in_reply_to.clone()),
+                            extra: hold_mark(s.holds), // "Hold" rule 5
                             ..Default::default()
                         });
                         self.emit(Emission::Media(MediaCommand::ApplyUpdate));
+                        self.sessions.get_mut(&sid).expect("exists").hold_audio_agreed = s.holds && s.hold_audio;
+                        self.set_hold(&sid, s.holds, s.update_hold);
                     }
                     LocalEvent::RejectUpdate { reason, .. } => {
                         self.send(SendMsg {
@@ -1729,8 +1798,11 @@ impl Endpoint {
             SessionState::Active => {
                 if let Some(irt) = &m.in_reply_to {
                     if matches!(&s.outstanding, Some(o) if o.direction == Direction::Outbound && &o.id == irt) {
-                        self.sessions.get_mut(&sid).expect("exists").outstanding = None;
+                        let sm = self.sessions.get_mut(&sid).expect("exists");
+                        sm.outstanding = None;
+                        sm.hold_audio_agreed = s.update_hold && s.hold_audio;
                         self.emit(Emission::Media(MediaCommand::ApplyUpdate));
+                        self.set_hold(&sid, s.update_hold, m.hold);
                     } else {
                         self.emit(Emission::Drop(DropReason::StaleUpdateReply));
                     }
@@ -1836,6 +1908,7 @@ impl Endpoint {
         s.outstanding = Some(Outstanding { id: m.id.clone(), direction: Direction::Inbound });
         // Impl: a trace's `update` may leave `expires_at` out; it is then 30 s after its receipt (vectors README).
         s.update_expires_at = m.expires_at.unwrap_or(now + UPDATE_VALIDITY_S);
+        s.update_hold = m.hold;
         self.ui(UiEvent::UpdateOffered);
         if let Some(ab) = &m.answered_by {
             // §14.4 step 3: escalation signal
