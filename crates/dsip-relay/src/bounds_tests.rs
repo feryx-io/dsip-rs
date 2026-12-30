@@ -434,7 +434,7 @@ async fn a_presence_record_is_kept_only_when_it_was_taken_and_while_it_is_curren
     st.authority.restore([Kept::Record {
         subject: alice.identity.clone(),
         record: dsip_broadcast::authority::PresenceRecord {
-            id: "newer".into(), device: alice.device.did(), state: None, kid: None, sealed_state: None, seq: 9, expires_at: now_s() + 60, audience: None,
+            id: "newer".into(), device: alice.device.did(), state: None, kid: None, sealed_state: None, seq: 9, expires_at: now_s() + 60, audience: None, resting: false,
         },
         grace_until: None,
     }]);
@@ -448,7 +448,7 @@ async fn what_the_authority_keeps_for_one_device_or_publisher_is_bounded() {
     let mut st = relay.state.lock().await;
     let subscription = |i: usize| dsip_broadcast::authority::Subscription {
         subscriber: "alice".into(), device: "phone".into(), target: format!("t{i}"), events: vec!["presence".into()], expires_at: i64::MAX,
-        seq: 0, own: false, grant: None, audience: None, sealed: false, body: Value::Null,
+        seq: 0, own: false, grant: None, audience: None, sealed: false, resting: false, body: Value::Null,
     };
     for i in 0..SUBSCRIPTIONS_PER_DEVICE {
         st.authority.subscriptions.insert(format!("s{i}"), subscription(i));

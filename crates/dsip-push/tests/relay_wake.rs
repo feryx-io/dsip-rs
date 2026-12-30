@@ -499,3 +499,61 @@ async fn a_phone_that_revoked_its_relay_at_the_gateway_is_not_woken_until_it_enr
     assert_eq!(called(&w.recorder, 1).await, vec![sid]);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
+
+/// `k`'s device signs `p` and sends it to the relay; the message's id.
+async fn say(conn: &mut Connection, k: &IdentityKeys, profiles: &[&str], mut p: Value, lifetime: i64) -> String {
+    let (id, now) = (Ulid::generate().as_str().to_string(), now_s());
+    p["dsip"] = version_block(&Supported::all_known(), profiles);
+    (p["id"], p["from"], p["issued_at"], p["expires_at"]) = (json!(id), json!(k.device.did()), json!(now), json!(now + lifetime));
+    conn.send(&sign_bytes(&encode_payload(&p), &k.device, &k.device.kid(), vec![k.delegation.clone()])).await.unwrap();
+    id
+}
+
+/// A phone leaves a resting record while it is awake: refused until it has registered to be woken, then what its watchers
+/// are told of it while it sleeps, also by the relay started again; and gone with its registration, when the gateway says
+/// that its token is dead.
+///
+/// Spec: P§13.2, W§4.3 (2.0, spec-gap 275).
+#[tokio::test]
+async fn a_sleeping_phone_is_reachable_until_it_can_no_longer_be_woken() {
+    let mut w = world("resting").await;
+    let (alice, bob) = (keys(21, "Alice"), keys(22, "Bob"));
+    let relay_did = w.relay.did().to_string();
+    let resting = |state: &str, seq: i64| json!({"type": "presence", "to": relay_did, "subject": bob.identity, "device": bob.device.did(), "state": state, "resting": true, "seq": seq});
+    let grant = grant(&bob.device, &bob.device.did(), vec![bob.delegation.clone()], &alice.identity, "dsip.subscribe", now_s() + 86_400);
+    let watch = json!({"type": "subscribe", "to": relay_did, "target": bob.identity, "events": ["presence"], "expires_in": 600,
+                       "claims": [{"type": "dsip-grant", "grant": grant}]});
+    let shown = |n: &Value| (n["body"]["state"].clone(), n["body"]["records"].as_array().map_or(0, Vec::len), n["body"]["records"][0]["resting"].clone());
+
+    let mut phone = bind(&w.relay, &bob).await;
+    assert_eq!(phone.relay.capabilities["presence"]["resting"], true);
+    let early = say(&mut phone, &bob, &["presence/0.3"], resting("reachable", 1), 86_400).await;
+    let e = next(&mut phone, |p| p["in_reply_to"] == early.as_str()).await;
+    assert_eq!(e["reason"], "presence.not-wakeable");
+    enrol_and_register(&w, &bob, &mut phone, "unregistered-bob").await;
+    let left = say(&mut phone, &bob, &["presence/0.3"], resting("reachable", 1), 86_400).await;
+    sleep_phone(phone).await;
+
+    let mut conn = bind(&w.relay, &alice).await;
+    say(&mut conn, &alice, &["presence/0.1", "presence/0.3"], watch.clone(), 30).await;
+    let n = next(&mut conn, |p| p["type"] == "notify").await;
+    assert_eq!(shown(&n), (json!("offline"), 1, json!(true)), "{n}");
+    // the record is the phone's own, signed
+    assert_eq!(payload(n["body"]["records"][0]["frame"].as_str().unwrap())["id"], left.as_str());
+
+    // the relay killed, and started again with what it had written
+    assert!(w.relay.written().await);
+    drop(conn);
+    std::fs::copy(w.dir.join("queue.redb"), w.dir.join("queue-after.redb")).unwrap();
+    w.relay = relay_at(&w.dir, "queue-after.redb", &w.client, &w.gateway);
+    let mut conn = bind(&w.relay, &alice).await;
+    say(&mut conn, &alice, &["presence/0.1", "presence/0.3"], watch, 30).await;
+    let n = next(&mut conn, |p| p["type"] == "notify").await;
+    assert_eq!(shown(&n), (json!("offline"), 1, json!(true)), "{n}");
+
+    // a call finds the token dead: the registration ends, and the record with it
+    call(&mut conn, &alice, &bob.identity, &[]).await;
+    let n = next(&mut conn, |p| p["type"] == "notify").await;
+    assert_eq!(shown(&n), (json!("offline"), 0, Value::Null), "{n}");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}

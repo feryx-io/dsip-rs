@@ -432,6 +432,13 @@ impl Wakes {
         self.act(emits, key, now);
     }
 
+    /// The devices that can be woken for a call, when that may have changed since this was last asked.
+    ///
+    /// Spec: P§13.2 (2.0, spec-gap 275).
+    pub fn take_callable(&mut self) -> Option<Vec<String>> {
+        self.waker.take_callable()
+    }
+
     /// The devices with a registration, in code-point order.
     pub fn registrations(&self) -> Vec<String> {
         self.waker.registrations()

@@ -23,7 +23,7 @@ use crate::verdict::{RejectCode, Verdict};
 use crate::version::Supported;
 use crate::wire::parse_payload;
 use crate::{
-    GRANT_MAX_VALIDITY_S, HINT_MAX_VALIDITY_S, INTRODUCTION_MAX_VALIDITY_S, PRESENCE_MAX_VALIDITY_S, REPLAY_WINDOW_S, ULID_TOLERANCE_S,
+    GRANT_MAX_VALIDITY_S, HINT_MAX_VALIDITY_S, INTRODUCTION_MAX_VALIDITY_S, PRESENCE_MAX_VALIDITY_S, REPLAY_WINDOW_S, RESTING_MAX_VALIDITY_S, ULID_TOLERANCE_S,
     WS_MAX_ENVELOPE_BYTES,
 };
 
@@ -575,9 +575,10 @@ pub fn verify_presented(env: &Envelope, ctx: &Context, frame: Option<&str>, besi
         }
     } else if msg_type == "presence" {
         // Spec: §12.9 (v0.17, spec-gap 134) — the authority keeps a record and forwards it in notify bodies for its
-        // whole lifetime (P§3), so as for a hint the age bound is `expires_at` under the 3,600 s cap; the future
-        // bound stays.
-        if ea - ia > PRESENCE_MAX_VALIDITY_S {
+        // whole lifetime (P§3), so as for a hint the age bound is `expires_at` under a cap, 3,600 s or a
+        // resting record's 86,400 s (P§13; 2.0, spec-gap 275); the future bound stays.
+        let cap = if p.get("resting") == Some(&Value::Bool(true)) { RESTING_MAX_VALIDITY_S } else { PRESENCE_MAX_VALIDITY_S };
+        if ea - ia > cap {
             return Err(Verdict::reject(RejectCode::PresenceValidity));
         }
         if ia > ctx.now + REPLAY_WINDOW_S {

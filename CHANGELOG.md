@@ -7,6 +7,16 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- **A phone that sleeps is shown as reachable** (DSIP Presence Profile P§13, `presence/0.3`; spec-gap 275), where it went `offline` a minute after its
+  screen locked. A phone registered to be woken for calls leaves a *resting* record with its relay (`Phone::set_resting`,
+  `Phone::relay_keeps_resting`), up to a day long, which the relay shows its watchers while it holds no ordinary record of the phone. The relay drops it
+  with the registration. `dsip-relay` keeps them wherever it wakes devices, and says so in its `hello` (`presence.resting`). Phones, the
+  browser client and `dsip subscribe` ask for them; a watcher that does not goes on seeing `offline`.
+- `dsip-broadcast`: `Publisher::resting`; `Authority::only_wakeable` and the `wake` events. `KeptKey` has a `Resting` variant, and `Accepted` says
+  whether the record was a resting one; `PresenceRecord`, `Subscription` and `Kept::Accepted` have a `resting` field.
+
 ### Fixed
 
 - `dsip-web`: the messages of a conversation stay in place when the page draws them again, every few seconds, with nothing new. A press on

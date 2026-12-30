@@ -210,6 +210,12 @@ pub fn check_semantic(payload: &Value, ctx: &SemanticContext) -> Verdict {
             return Verdict::reject_with(RejectCode::PresenceSealedInvalid, "presence.sealed-invalid");
         }
     }
+    if t == "presence" && payload.get("resting").is_some() {
+        // P§13.1 (2.0, spec-gap 275): a resting record names presence/0.3
+        if !payload["dsip"]["profiles"].as_array().is_some_and(|p| p.iter().any(|p| p == dsip_core::PRESENCE_RESTING_PROFILE)) {
+            return Verdict::reject_with(RejectCode::PresenceRestingInvalid, "presence.resting-invalid");
+        }
+    }
     if t == "key-rotation" {
         // §7.5 (v0.7, spec-gap 22): only the identity rotates its own keys, by its retiring key
         // unless a recovery key signs with `recovery: true`.

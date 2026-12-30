@@ -127,8 +127,10 @@ pub struct Batch<'a> {
 fn row(key: &KeptKey) -> Result<String, StoreError> {
     serde_json::to_string(&match key {
         KeptKey::Revocation(identity, grant) => vec!["revocation", identity, grant],
-        KeptKey::Accepted(device, audience) => vec!["accepted", device, audience],
+        KeptKey::Accepted(device, audience, false) => vec!["accepted", device, audience],
+        KeptKey::Accepted(device, audience, true) => vec!["accepted-resting", device, audience],
         KeptKey::Record(subject, device, audience) => vec!["record", subject, device, audience],
+        KeptKey::Resting(subject, device, audience) => vec!["resting", subject, device, audience],
         KeptKey::Publication(stream) => vec!["publication", stream],
     })
     .map_err(err)

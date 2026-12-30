@@ -876,6 +876,8 @@ pub struct Waker {
     bound: BTreeSet<String>,
     held: BTreeMap<String, Held>,
     last_message: BTreeMap<String, i64>,
+    /// A registration was taken or ended since [`Waker::take_callable`].
+    regs_changed: bool,
 }
 
 impl Waker {
@@ -906,10 +908,13 @@ impl Waker {
 
     fn end(&mut self, d: &str, cause: &'static str) -> Vec<Emit> {
         match self.regs.remove(d) {
-            Some(_) => vec![Emit::Ended {
-                device: d.to_string(),
-                cause,
-            }],
+            Some(_) => {
+                self.regs_changed = true;
+                vec![Emit::Ended {
+                    device: d.to_string(),
+                    cause,
+                }]
+            }
             None => vec![],
         }
     }
@@ -961,6 +966,14 @@ impl Waker {
         self.regs.keys().cloned().collect()
     }
 
+    /// The devices with a registration for calls (`kinds` absent, or naming `call`), when a registration was taken or ended
+    /// since this was last asked; `None` when none was.
+    ///
+    /// Spec: P§13.2 (2.0, spec-gap 275: a resting record is held for these alone); W§4.2, W§4.3.
+    pub fn take_callable(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.regs_changed).then(|| self.regs.keys().filter(|d| self.wants(d, "call")).cloned().collect())
+    }
+
     /// Keep `device`'s registration, replacing any (W§4.2). `callers` is whom it is woken for, as registered: `None`
     /// is `any`, and a token that is not `any` is read as `granted`.
     pub fn register(
@@ -971,6 +984,7 @@ impl Waker {
         kinds: Option<Vec<String>>,
         callers: Option<String>,
     ) {
+        self.regs_changed = true;
         self.regs.insert(
             device.to_string(),
             Reg {

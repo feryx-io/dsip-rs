@@ -6,7 +6,8 @@
 //! refusal), §9.3 (subscribe, notify, a `reject` that looks the same for unknown and not allowed, renewal before
 //! `expires_in`), §8.1 (a target's relay from its hint), P§12.2 (a sealed scope's records sealed at its epoch), P§12.4
 //! (watches list `presence/0.2`; sealed records open with the keys our grants carried), P§12.5 (a sealing device
-//! watches its own identity for its siblings' epochs, and sends its record again under a new key).
+//! watches its own identity for its siblings' epochs, and sends its record again under a new key), P§13 (what is left with the
+//! relay to be shown while this device sleeps; 2.0, spec-gap 275).
 //!
 //! Impl: a watch whose subscription is refused, or whose relay drops us, is tried again after [`RETRY_S`], then
 //! after twice as long each time ([`Watched::wait`]), or as soon as our own relay binds us again (that is when the
@@ -104,10 +105,14 @@ fn last_valid_until(claims: &[Value]) -> Option<i64> {
 
 pub(crate) struct Presence {
     publisher: Option<Publisher>,
+    /// What is shown of this device while it sleeps (P§13), and what its relay keeps of it.
+    resting: Option<Publisher>,
+    rest: Option<String>,
     /// The state the user picked (`None`: automatic, no record).
     state: Option<String>,
     watched: HashMap<String, Watched>,
-    sent: VecDeque<String>,
+    /// Their ids, and whether each is a resting one.
+    sent: VecDeque<(String, bool)>,
     /// Our siblings' records from the own watch, verified, for the engine to read their epochs (P§12.5).
     siblings: Vec<Value>,
     shown: watch::Sender<BTreeMap<String, crate::Presence>>,
@@ -117,12 +122,12 @@ pub(crate) struct Presence {
 
 impl Presence {
     pub(crate) fn new(shown: watch::Sender<BTreeMap<String, crate::Presence>>, ended: mpsc::UnboundedSender<crate::ShareEnded>) -> Presence {
-        Presence { publisher: None, state: None, watched: HashMap::new(), sent: VecDeque::new(), siblings: vec![], shown, ended }
+        Presence { publisher: None, resting: None, rest: None, state: None, watched: HashMap::new(), sent: VecDeque::new(), siblings: vec![], shown, ended }
     }
 
     /// Whether anything needs the clock: a record to refresh, or a watch.
     pub(crate) fn active(&self) -> bool {
-        self.state.is_some() || !self.watched.is_empty()
+        self.state.is_some() || self.rest.is_some() || !self.watched.is_empty()
     }
 
     /// Bound (again) to our relay, the authority (P§3): our record goes to it, and the watches there are asked again
@@ -142,6 +147,7 @@ impl Presence {
             None => None,
         };
         self.send(agent, out).await;
+        self.rest_at(agent, false).await;
         if agent.presence_sealed(None) {
             // P§12.5: our own identity, admitted by P§6 rule 1, shows the epochs our siblings seal at
             let me = agent.identity_did().to_string();
@@ -161,6 +167,27 @@ impl Presence {
             return self.bound(agent).await;
         }
         let out = self.publisher.as_mut().and_then(|p| p.set(self.state.as_deref(), now_s()));
+        self.send(agent, out).await;
+    }
+
+    /// Leave `state` to be shown while this device sleeps (`None`: no more). Spec: P§13.3 (2.0, spec-gap 275).
+    pub(crate) async fn rest(&mut self, agent: &mut Agent, state: Option<String>) {
+        self.rest = state;
+        self.rest_at(agent, true).await;
+    }
+
+    /// The resting record goes to the relay we are bound to, if it keeps them (P§13.2): `chosen`, at once; otherwise if
+    /// the relay is another one, or has had the last one for an hour.
+    async fn rest_at(&mut self, agent: &mut Agent, chosen: bool) {
+        let Some(state) = self.rest.clone().filter(|_| keeps_resting(&agent.relay().capabilities)) else {
+            self.resting = None;
+            return;
+        };
+        let (now, authority) = (now_s(), agent.relay().did.clone());
+        let new = self.resting.is_none();
+        let p = self.resting.get_or_insert_with(|| Publisher::resting(agent.identity_did(), agent.device_did(), &authority));
+        let moved = p.rebind(&authority, now);
+        let out = if chosen || new { p.set(Some(&state), now).or(moved) } else { moved };
         self.send(agent, out).await;
     }
 
@@ -210,6 +237,8 @@ impl Presence {
             }
             self.send(agent, out).await;
         }
+        let out = self.resting.as_mut().and_then(|p| p.tick(now));
+        self.send(agent, out).await;
         let peers = agent.peer_relays();
         let due: Vec<String> = self
             .watched
@@ -247,8 +276,8 @@ impl Presence {
             None => agent.relay().did.clone(),
         };
         let supported = dsip_core::version::Supported::all_known();
-        // P§12.4: sealed records come too, opened with the keys our grants carried
-        let profiles = [dsip_broadcast::PROFILE, dsip_core::presence_seal::PROFILE];
+        // P§12.4: sealed records come too, opened with the keys our grants carried; P§13.2: and resting ones
+        let profiles = [dsip_broadcast::PROFILE, dsip_core::presence_seal::PROFILE, dsip_core::PRESENCE_RESTING_PROFILE];
         let mut p = json!({"dsip": dsip_core::version::version_block(&supported, &profiles), "type": "subscribe",
                            "to": authority, "target": target, "events": ["presence"], "expires_in": SUBSCRIBE_S});
         let grants = claims.len();
@@ -342,11 +371,11 @@ impl Presence {
                         return true;
                     }
                 }
-                let refused = payload["in_reply_to"].as_str().is_some_and(|r| self.sent.iter().any(|s| s == r));
-                if t == "error" && refused {
+                let refused = payload["in_reply_to"].as_str().and_then(|r| self.sent.iter().find(|(s, _)| s == r)).map(|(_, resting)| *resting);
+                if let ("error", Some(resting)) = (t, refused) {
                     let reason = payload["reason"].as_str().unwrap_or("");
                     tracing::info!("our presence record was refused: {reason}");
-                    if let Some(p) = self.publisher.as_mut() {
+                    if let Some(p) = if resting { self.resting.as_mut() } else { self.publisher.as_mut() } {
                         p.refused(reason, payload["retry_after"].as_i64(), now);
                     }
                     return true;
@@ -391,13 +420,18 @@ impl Presence {
             p.set_for(audience, Some(&state), now)
         });
         self.send(agent, out).await;
+        // P§13.3: and what we left for our sleep, which nobody could read under a key two epochs old
+        if audience.is_none() {
+            self.rest_at(agent, true).await;
+        }
     }
 
     async fn send(&mut self, agent: &mut Agent, out: Option<Value>) {
         let Some(p) = out else { return };
-        match agent.send_presence(p, LIFETIME_S).await {
+        let resting = p["resting"] == true;
+        match agent.send_presence(p, if resting { dsip_core::RESTING_MAX_VALIDITY_S } else { LIFETIME_S }).await {
             Ok(frame) => {
-                self.sent.push_back(payload_of(&frame)["id"].as_str().unwrap_or_default().to_string());
+                self.sent.push_back((payload_of(&frame)["id"].as_str().unwrap_or_default().to_string(), resting));
                 if self.sent.len() > SENT_KEPT {
                     self.sent.pop_front();
                 }
@@ -405,6 +439,11 @@ impl Presence {
             Err(e) => tracing::warn!("sending our presence record: {e}"),
         }
     }
+}
+
+/// Whether a relay with these `hello` capabilities keeps resting records (P§13.2).
+pub(crate) fn keeps_resting(capabilities: &Value) -> bool {
+    capabilities["presence"]["resting"] == true
 }
 
 fn payload_of(frame: &str) -> Value {

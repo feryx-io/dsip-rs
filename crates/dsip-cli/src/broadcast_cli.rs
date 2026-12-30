@@ -158,8 +158,8 @@ pub async fn subscribe(c: &Conn, target: &str, events: Vec<String>, expires_in: 
     let mut p = json!({"dsip": bcast_version(), "type": "subscribe", "to": authority, "target": target, "events": events, "expires_in": expires_in});
     let presence = p["events"].as_array().is_some_and(|e| e.iter().any(|x| x == "presence"));
     if presence {
-        // P§12.4: we open sealed records, so we ask for them
-        p["dsip"]["profiles"] = json!([PROFILE, dsip_core::presence_seal::PROFILE]);
+        // P§12.4: we open sealed records, so we ask for them; P§13.2: and read resting ones
+        p["dsip"]["profiles"] = json!([PROFILE, dsip_core::presence_seal::PROFILE, dsip_core::PRESENCE_RESTING_PROFILE]);
     }
     // P§6: presence is private by default; the grants we hold from the target admit us
     let claims = if presence { agent.presence_claims(target) } else { vec![] };

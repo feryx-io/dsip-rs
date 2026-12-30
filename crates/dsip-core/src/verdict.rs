@@ -98,6 +98,8 @@ pub enum RejectCode {
     /// A sealed `presence` record without `presence/0.2`, or whose `kid` is not for its audience (P§12.2, v0.17;
     /// spec-gaps 152, 157).
     PresenceSealedInvalid,
+    /// A `presence` record with `resting` that does not name `presence/0.3` (P§13.1; 2.0, spec-gap 275).
+    PresenceRestingInvalid,
     BindingIceMode,
     BindingSdpMissing,
     BindingSdpInvalid,

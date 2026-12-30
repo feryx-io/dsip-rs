@@ -2187,12 +2187,12 @@ function presenceRefresh(list) {
  *  rendered as its claim (§9.3). */
 function renderPresence(el, v) {
   if (!v) { el.textContent = ''; return; }
-  const label = { available: 'available', busy: 'busy', away: 'away', dnd: 'do not disturb', offline: 'offline' }[v.state] || v.state;
+  const label = { available: 'available', busy: 'busy', away: 'away', dnd: 'do not disturb', offline: 'offline', reachable: 'reachable' }[v.state] || v.state;
   const text = v.source === 'assertion' ? `${label} (relay says)` : v.token !== v.state ? `${label} (${v.token})` : label;
   // P§12.4: a sealed record we hold no key for is neither shown nor guessed; we say that we hold one
   el.textContent = v.unreadable && v.source !== 'record' ? `${v.source === 'none' ? '' : `${text} · `}presence not readable` : text;
   el.className = `presence ${v.state}${v.source === 'assertion' ? ' claim' : ''}${v.unreadable ? ' unreadable' : ''}`;
-  el.title = (v.source === 'record' ? 'from a record their device signed (P§4)' : v.source === 'assertion' ? 'their relay says they are bound; no device of theirs has said more (§9.3)' : 'no record and nothing bound')
+  el.title = (v.state === 'reachable' ? 'their app is closed or asleep, and a call can still ring (P§13)' : v.source === 'record' ? 'from a record their device signed (P§4)' : v.source === 'assertion' ? 'their relay says they are bound; no device of theirs has said more (§9.3)' : 'no record and nothing bound')
     + (v.unreadable ? `; ${v.unreadable} sealed record(s) we hold no key for: a grant of theirs carrying keys opens them (P§12.3, P§12.4)` : '');
 }
 
