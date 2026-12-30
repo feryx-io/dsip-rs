@@ -320,6 +320,17 @@ impl ForgeLeg {
         let _ = self.pc.lock().await.rollback_local_offer();
     }
 
+    /// Have the transport, its candidates and its TURN allocations before there is an offer to answer
+    /// ([`crate::MediaLeg::prepare`]).
+    ///
+    /// Impl: forge makes the transport with the first description asked of it: an offer that nobody is given, and that
+    /// is taken back at once. ICE checks need the other side's credentials, so none goes out.
+    pub async fn prepare(&self) -> Result<()> {
+        let mut pc = self.pc.lock().await;
+        pc.create_offer().await.at("prepare")?;
+        pc.rollback_local_offer().at("prepare")
+    }
+
     /// Create an SDP offer (also used for re-offers, §12.8).
     pub async fn create_offer(&self) -> Result<String> {
         let sdp = self.pc.lock().await.create_offer().await.at("create_offer")?;

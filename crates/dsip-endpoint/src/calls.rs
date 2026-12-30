@@ -195,6 +195,9 @@ pub enum MediaResult {
         /// The candidates (`{candidate, sdp_mid, sdp_m_line_index}`).
         #[cfg_attr(feature = "ts", tsify(type = "unknown[]"))]
         candidates: Vec<Value>,
+        /// Whether these are the last: the same `info` says so (B§4.2).
+        #[serde(default)]
+        end: bool,
     },
 }
 
@@ -1011,9 +1014,12 @@ impl Calls {
                 call.gathered(candidate);
                 self.flush(core, &session, now)
             }
-            MediaResult::Candidates { session, candidates } => {
+            MediaResult::Candidates { session, candidates, end } => {
                 let Some(call) = self.calls.get_mut(&session) else { return Ok(vec![]) };
                 candidates.into_iter().for_each(|c| call.gathered(Some(c)));
+                if end {
+                    call.gathered(None);
+                }
                 self.flush(core, &session, now)
             }
             MediaResult::Offer { session, sdp } | MediaResult::Answer { session, sdp } => {

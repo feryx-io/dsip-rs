@@ -7,6 +7,18 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- `dsip-phone`: `Call::connected`, whether what this side sends can reach the other yet: an application that wants to can keep what is said before.
+- `dsip-media`: `MediaLeg::prepare`, a leg's sockets, candidates and TURN allocation before there is an offer to answer.
+
+### Changed
+
+- **Sound starts sooner after a call is answered.** A phone makes its side of the media ready while the call rings (nothing of it reaches the
+  caller before the answer), and sends the candidates it gathered in as few messages as it can, leaving out those its answer already carries.
+  Each one went in a signed and sealed `info` of its own, some 30 KB, and the phone did nothing else until the last was sent.
+- `dsip-endpoint`: `MediaResult::Candidates` has `end`, whether they are the last (breaking for a host that makes one).
+
 ## [2026-12-30] — workspace release
 
 A phone that sleeps is shown as reachable, not as offline, for as long as a call can still wake it. It takes the phone, its relay and whoever

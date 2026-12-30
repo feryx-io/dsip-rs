@@ -1027,6 +1027,7 @@ pub struct Call {
     state: watch::Receiver<CallState>,
     error: Arc<std::sync::Mutex<Option<String>>>,
     heard: Arc<std::sync::atomic::AtomicBool>,
+    connected: watch::Receiver<bool>,
     video: Arc<std::sync::atomic::AtomicBool>,
     camera: Arc<std::sync::atomic::AtomicBool>,
     added: watch::Receiver<Vec<OfferedMedia>>,
@@ -1112,6 +1113,14 @@ impl Call {
     /// keys are installed, for a call whose media the host carries itself, and from a media stack that does not say.
     pub fn media_security(&self) -> Option<MediaSecurity> {
         self.security.lock().map(|s| s.clone()).unwrap_or(None)
+    }
+
+    /// Whether the media path is up: its keys are installed, so what this side sends reaches the other (native media
+    /// only). What is said before that is not sent, and is the host's to keep or to let go.
+    ///
+    /// Spec: §14.1, B§7 — nothing is sent before the answer, nor before it can be encrypted.
+    pub fn connected(&self) -> watch::Receiver<bool> {
+        self.connected.clone()
     }
 
     /// Whether media from the other side has arrived: the first RTP packet, decrypted (native media only).

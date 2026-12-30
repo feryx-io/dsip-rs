@@ -299,7 +299,7 @@ impl MediaTable {
             if fresh.is_empty() {
                 continue;
             }
-            if let Err(e) = agent.media(MediaResult::Candidates { session: sid.clone(), candidates: fresh }).await {
+            if let Err(e) = agent.media(MediaResult::Candidates { session: sid.clone(), candidates: fresh, end: false }).await {
                 tracing::warn!("candidates: {e}");
             }
         }

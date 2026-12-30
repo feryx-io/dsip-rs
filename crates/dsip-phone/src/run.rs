@@ -21,6 +21,9 @@ struct Track {
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     #[cfg_attr(not(feature = "media"), allow(dead_code))] // only a native leg hears anything
     heard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The leg's keys are installed ([`crate::Call::connected`]).
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    connected: watch::Sender<bool>,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     video: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// B§7.1: the leg's SRTP keys were derived with both sides' sealed contributions.
@@ -190,6 +193,7 @@ impl Runner {
             #[cfg(feature = "media")]
             for session in keyed.iter().chain(&heard) {
                 let Some(t) = self.calls.get(session) else { continue };
+                t.connected.send_if_modified(|c| !std::mem::replace(c, true));
                 if t.security.lock().map(|s| s.is_some()).unwrap_or(true) {
                     continue;
                 }
@@ -473,14 +477,15 @@ impl Runner {
         let security = std::sync::Arc::<std::sync::Mutex<Option<crate::MediaSecurity>>>::default();
         let camera = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let (added_tx, added) = watch::channel(vec![]);
+        let (connected_tx, connected) = watch::channel(false);
         let (held_tx, held) = watch::channel(crate::HoldState::default());
         // §10.4: what the call's first message was is known by now for an incoming call, and for one placed without media
         let (bodies_tx, bodies) = watch::channel(self.agent.bodies_sealed(&session));
         self.calls.insert(session.clone(), Track { state: tx, error: std::sync::Arc::clone(&error), heard: std::sync::Arc::clone(&heard),
                                                    video: std::sync::Arc::clone(&video), asked: std::sync::Arc::clone(&asked), again: false,
-                                                   camera: std::sync::Arc::clone(&camera), added: added_tx, held: held_tx, bodies: bodies_tx,
+                                                   camera: std::sync::Arc::clone(&camera), connected: connected_tx, added: added_tx, held: held_tx, bodies: bodies_tx,
                                                    pq: std::sync::Arc::clone(&pq), security: std::sync::Arc::clone(&security) });
-        Call { session, via: None, state: rx, error, heard, video, camera, added, held, bodies, asked, pq, security, line: self.line.clone() }
+        Call { session, via: None, state: rx, error, heard, connected, video, camera, added, held, bodies, asked, pq, security, line: self.line.clone() }
     }
 
     async fn observe(&mut self, events: Vec<AgentEvent>) -> Result<()> {
@@ -538,6 +543,11 @@ impl Runner {
                         "invite" if !self.calls.contains_key(&sid)
                             && self.agent.endpoint().session(&sid).is_some_and(|s| s.role == Role::Responder) =>
                         {
+                            // its side of the media is made ready while it rings: what the user says on answering is heard sooner
+                            #[cfg(feature = "media")]
+                            if self.agent.endpoint().session(&sid).is_some_and(|s| matches!(s.state, SessionState::Offered | SessionState::Alerting)) {
+                                self.legs.prepare(&sid);
+                            }
                             let call = self.track(sid, CallState::Ringing);
                             let _ = self.incoming.send(IncomingCall { call, from: identity, display_name, media: OfferedMedia::of(&payload) });
                         }
@@ -653,6 +663,8 @@ impl Runner {
             }
         }
         for sid in over {
+            #[cfg(feature = "media")]
+            self.legs.unprepare(&sid);
             if let Some(t) = self.calls.remove(&sid) {
                 t.added.send_replace(vec![]);
             }
@@ -808,6 +820,17 @@ mod legs {
         camera: bool,
         /// What the offer now out added to it: a refusal takes that away again (B§5.2).
         added: Option<Added>,
+        /// Its last offer or answer: the candidates in it need no `info` (B§4.1).
+        sdp: String,
+    }
+
+    /// A leg made while its call rings.
+    struct Prepared {
+        /// None when its TURN server did not answer in time: the call goes without.
+        leg: Option<MediaLeg>,
+        turn: bool,
+        /// The TURN credentials it was made with, when they were asked for anew.
+        turned: Option<TurnCredentials>,
     }
 
     /// What an offer of ours added to a leg.
@@ -822,6 +845,18 @@ mod legs {
     /// Whether an SDP offer or answer carries video: an `m=video` section with a port (B§2.1; port 0 is a refused one).
     pub(super) fn offers_video(sdp: &str) -> bool {
         sdp.lines().any(|l| l.strip_prefix("m=video ").is_some_and(|rest| !rest.starts_with("0 ")))
+    }
+
+    /// Whether offer or answer `sdp` carries `candidate` (its attribute, `candidate:…`).
+    fn in_description(sdp: &str, candidate: &str) -> bool {
+        sdp.lines().any(|l| l.strip_prefix("a=").is_some_and(|a| a.trim_end() == candidate.trim()))
+    }
+
+    /// The servers `turned` names, as the media stack takes them.
+    fn servers(turned: Option<&TurnCredentials>) -> Vec<TurnConfig> {
+        turned.into_iter().flat_map(|c| &c.servers)
+            .map(|s| TurnConfig { uri: s.uri.clone(), username: s.username.clone(), password: s.credential.clone() })
+            .collect()
     }
 
     /// The description a leg is asked for.
@@ -845,6 +880,8 @@ mod legs {
         /// Until when (unix seconds) calls go without TURN: its server did not answer in time.
         turn_down_until: i64,
         legs: HashMap<String, Leg>,
+        /// The legs being made, or made, for the calls that ring.
+        preparing: HashMap<String, tokio::task::JoinHandle<Option<Prepared>>>,
         /// Every answer to an offer of video sends ours too ([`crate::AddedMedia::Exchange`]).
         exchange: bool,
         /// What a call we hold plays to the other side ([`crate::Phone::set_hold_audio`]).
@@ -866,6 +903,9 @@ mod legs {
         const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
         /// Seconds calls go without TURN after its server did not answer.
         const TURN_DOWN_S: i64 = 300;
+        /// The most calls ringing at once that a leg is made ready for: each holds a socket and a TURN allocation, and
+        /// who calls is not the user's choice. One more is answered as it always was.
+        const PREPARED: usize = 2;
 
         pub(super) fn new(media: Media, turn: Option<TurnClient>, wake: Arc<Notify>, exchange: bool) -> Legs {
             let cfg = match media {
@@ -873,7 +913,7 @@ mod legs {
                 Media::None => None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
-            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), exchange, hold_audio: Source::None, wanted: HashSet::new(), tx, rx, wake }
+            Legs { cfg, turn, turned: None, turn_down_until: 0, legs: HashMap::new(), preparing: HashMap::new(), exchange, hold_audio: Source::None, wanted: HashSet::new(), tx, rx, wake }
         }
 
         /// B§7.1: tell `keys.session`'s leg how its SRTP keys are derived; a leg that waits for this
@@ -965,8 +1005,14 @@ mod legs {
             let camera = cfg.video.as_ref().is_some_and(|v| v.source.is_some());
             cfg.turn.extend(self.turn_servers().await);
             let turn = !cfg.turn.is_empty();
-            let mut leg = MediaLeg::new(cfg).await?;
-            let mut events = leg.take_events();
+            let leg = MediaLeg::new(cfg).await?;
+            self.keep(session, Leg { leg, screening, turn, video, camera, added: None, sdp: String::new() }).await;
+            Ok(())
+        }
+
+        /// Keep `session`'s leg, its events forwarded to the phone's task, in place of one it had.
+        async fn keep(&mut self, session: &str, mut l: Leg) {
+            let mut events = l.leg.take_events();
             let (tx, wake, sid) = (self.tx.clone(), self.wake.clone(), session.to_string());
             tokio::spawn(async move {
                 while let Some(e) = events.recv().await {
@@ -976,10 +1022,72 @@ mod legs {
                     wake.notify_one();
                 }
             });
-            if let Some(old) = self.legs.insert(session.into(), Leg { leg, screening, turn, video, camera, added: None }) {
+            if let Some(old) = self.legs.insert(session.into(), l) {
                 old.leg.close().await;
             }
-            Ok(())
+        }
+
+        /// Make a leg for `session` while it rings: its sockets, its candidates and its TURN allocation take their time
+        /// now and not once the user has answered. The caller is sent nothing of it, and learns nothing.
+        ///
+        /// Impl: on a task of its own, so that a slow TURN server delays neither the ringing nor the caller's cancelling.
+        /// It has the sound alone: what video it carries is settled by how the user answers.
+        pub(super) fn prepare(&mut self, session: &str) {
+            let Some(cfg) = self.cfg.as_ref().filter(|_| self.preparing.len() < Self::PREPARED) else { return };
+            let mut cfg = MediaConfig { video: None, ..cfg.clone() };
+            let now = dsip_transport::now_s();
+            let client = self.turn.clone().filter(|_| now >= self.turn_down_until);
+            let held = self.turned.clone().filter(|c| c.fresh(now, Self::TURN_MARGIN_S));
+            let task = tokio::spawn(async move {
+                let mut turned = None;
+                if let Some(client) = client {
+                    let fresh = match held {
+                        Some(c) => Some(c),
+                        None => {
+                            turned = client.fetch(now).await.map_err(|e| tracing::warn!("no TURN made ready for this call: {e}")).ok();
+                            turned.clone()
+                        }
+                    };
+                    cfg.turn.extend(servers(fresh.as_ref()));
+                }
+                let turn = !cfg.turn.is_empty();
+                let leg = MediaLeg::new(cfg).await.map_err(|e| tracing::debug!("no leg made ready: {e}")).ok()?;
+                if let Ok(Ok(())) = tokio::time::timeout(Self::TURN_WAIT, leg.prepare()).await {
+                    return Some(Prepared { leg: Some(leg), turn, turned });
+                }
+                tracing::debug!("no leg made ready in time");
+                leg.close().await;
+                Some(Prepared { leg: None, turn, turned })
+            });
+            self.preparing.insert(session.into(), task);
+        }
+
+        /// Take the leg [`Legs::prepare`] made for `session`, now that it is answered. Without one it is made as ever.
+        async fn take_prepared(&mut self, session: &str) {
+            let Some(task) = self.preparing.remove(session) else { return };
+            let Ok(Some(p)) = task.await else { return };
+            if p.turned.is_some() {
+                self.turned = p.turned;
+            }
+            let Some(leg) = p.leg else {
+                if p.turn {
+                    tracing::warn!("TURN: not ready while the call rang; calls go without it for {} s", Self::TURN_DOWN_S);
+                    self.turn_down_until = dsip_transport::now_s() + Self::TURN_DOWN_S;
+                }
+                return;
+            };
+            self.keep(session, Leg { leg, screening: false, turn: p.turn, video: false, camera: false, added: None, sdp: String::new() }).await;
+        }
+
+        /// Let go of the leg made ready for `session`, which ended unanswered.
+        pub(super) fn unprepare(&mut self, session: &str) {
+            if let Some(task) = self.preparing.remove(session) {
+                tokio::spawn(async move {
+                    if let Ok(Some(Prepared { leg: Some(leg), .. })) = task.await {
+                        leg.close().await;
+                    }
+                });
+            }
         }
 
         /// The TURN servers for a new leg: the credentials kept, or new ones once they are near expiry; none when there
@@ -996,15 +1104,20 @@ mod legs {
                     Err(e) => tracing::warn!("no TURN for this call, direct paths only: {e}"),
                 }
             }
-            let fresh = self.turned.as_ref().filter(|c| c.fresh(now, 0));
-            fresh.into_iter().flat_map(|c| &c.servers)
-                .map(|s| TurnConfig { uri: s.uri.clone(), username: s.username.clone(), password: s.credential.clone() })
-                .collect()
+            servers(self.turned.as_ref().filter(|c| c.fresh(now, 0)))
         }
 
         /// The offer or answer of `session`'s leg. A leg with TURN that is not ready within [`Self::TURN_WAIT`], or
         /// fails, is made again without it, and calls go without TURN for [`Self::TURN_DOWN_S`].
         async fn describe(&mut self, session: &str, what: Describe<'_>) -> Result<String> {
+            let sdp = self.description(session, what).await?;
+            if let Some(l) = self.legs.get_mut(session) {
+                l.sdp.clone_from(&sdp);
+            }
+            Ok(sdp)
+        }
+
+        async fn description(&mut self, session: &str, what: Describe<'_>) -> Result<String> {
             let Some(l) = self.legs.get(session) else { return Err(crate::Error::Missing("media leg")) };
             let (turn, screening, video, camera, added) = (l.turn, l.screening, l.video, l.camera, l.added);
             if !turn {
@@ -1051,6 +1164,11 @@ mod legs {
                 }
                 MediaRequest::Answer { session, offer, screening } => {
                     let camera = self.wanted.remove(&session) || self.exchange;
+                    if screening {
+                        self.unprepare(&session);
+                    } else {
+                        self.take_prepared(&session).await;
+                    }
                     if self.legs.get(&session).is_none_or(|l| screening && !l.screening) {
                         self.open(&session, screening, offers_video(&offer), camera).await?;
                     }
@@ -1137,6 +1255,7 @@ mod legs {
         /// Close `session`'s leg, if it has one.
         pub(super) async fn close(&mut self, session: &str) {
             self.wanted.remove(session);
+            self.unprepare(session);
             if let Some(l) = self.legs.remove(session) {
                 l.leg.close().await;
             }
@@ -1144,6 +1263,11 @@ mod legs {
 
         /// Close every leg.
         pub(super) async fn close_all(&mut self) {
+            for (_, task) in self.preparing.drain() {
+                if let Ok(Some(Prepared { leg: Some(leg), .. })) = task.await {
+                    leg.close().await;
+                }
+            }
             for (_, l) in self.legs.drain() {
                 l.leg.close().await;
             }
@@ -1163,20 +1287,102 @@ mod legs {
 
         /// Hand the call glue the local candidates the legs gathered; the sessions whose first packet arrived, and
         /// those whose leg connected.
+        ///
+        /// Impl: what was gathered by now goes together, so that it rides in as few `info`s as can be (B§4.3), and a
+        /// candidate the leg's offer or answer already carries does not go again (B§4.1: those gathered afterwards
+        /// do). Each `info` is a signed and sealed message of some 30 KB, and the phone waits for its sending.
         pub(super) async fn events(&mut self, agent: &mut Agent) -> Result<(Vec<String>, Vec<String>)> {
             let (mut heard, mut keyed) = (vec![], vec![]);
+            let mut gathered: Vec<(String, Vec<serde_json::Value>, bool)> = vec![];
             while let Ok((session, e)) = self.rx.try_recv() {
                 match e {
-                    MediaEvent::Candidate(c) if self.legs.contains_key(&session) => {
-                        let candidate = c.map(|c| serde_json::to_value(c).unwrap_or_default());
-                        agent.media(MediaResult::Candidate { session, candidate }).await?;
+                    MediaEvent::Candidate(c) => {
+                        let Some(l) = self.legs.get(&session) else { continue };
+                        if c.as_ref().is_some_and(|c| in_description(&l.sdp, &c.candidate)) {
+                            continue;
+                        }
+                        let i = gathered.iter().position(|(s, ..)| *s == session).unwrap_or_else(|| {
+                            gathered.push((session, vec![], false));
+                            gathered.len() - 1
+                        });
+                        match c {
+                            Some(c) => gathered[i].1.push(serde_json::to_value(c).unwrap_or_default()),
+                            None => gathered[i].2 = true,
+                        }
                     }
                     MediaEvent::FirstPacket => heard.push(session),
                     MediaEvent::State(s) if s == "connected" => keyed.push(session),
                     _ => {}
                 }
             }
+            for (session, candidates, end) in gathered {
+                agent.media(MediaResult::Candidates { session, candidates, end }).await?;
+            }
             Ok((heard, keyed))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn legs() -> Legs {
+            Legs::new(Media::Native(MediaConfig { source: Source::Tone { hz: 440.0 }, ..Default::default() }), None, Arc::default(), false)
+        }
+
+        #[tokio::test]
+        async fn a_leg_made_ready_while_it_rings_is_the_one_that_answers() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let mut l = legs();
+            l.prepare("a");
+            assert!(l.legs.is_empty(), "nothing is said of it before the answer");
+            l.take_prepared("a").await;
+            assert!(l.legs.contains_key("a") && l.preparing.is_empty());
+            // it answers an offer as a leg made for it does
+            let caller = MediaLeg::new(MediaConfig::default()).await.unwrap();
+            let offer = caller.create_offer().await.unwrap();
+            let answer = l.describe("a", Describe::Answer(&offer)).await.unwrap();
+            assert!(answer.contains("a=candidate:"));
+            // §12.12, B§4.1: its candidates are in the answer already
+            let mut told = 0;
+            while let Ok((_, e)) = l.rx.try_recv() {
+                if let MediaEvent::Candidate(Some(c)) = e {
+                    told += 1;
+                    assert!(in_description(&answer, &c.candidate), "{}", c.candidate);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            while let Ok((_, e)) = l.rx.try_recv() {
+                if let MediaEvent::Candidate(Some(c)) = e {
+                    told += 1;
+                    assert!(in_description(&answer, &c.candidate), "{}", c.candidate);
+                }
+            }
+            assert!(told > 0);
+            l.close_all().await;
+        }
+
+        #[tokio::test]
+        async fn a_call_that_ends_unanswered_leaves_no_leg() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let mut l = legs();
+            for s in ["a", "b", "c"] {
+                l.prepare(s);
+            }
+            assert_eq!(l.preparing.len(), Legs::PREPARED, "who calls is not the user's choice");
+            l.unprepare("a");
+            l.close("b").await;
+            assert!(l.preparing.is_empty() && l.legs.is_empty());
+            l.take_prepared("c").await; // rang as one too many: its leg is made on answering
+            assert!(l.legs.is_empty());
+        }
+
+        #[test]
+        fn a_candidate_is_in_the_description_as_a_whole_line() {
+            let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 1 192.0.2.1 5000 typ host\r\n";
+            assert!(in_description(sdp, "candidate:1 1 udp 1 192.0.2.1 5000 typ host"));
+            assert!(!in_description(sdp, "candidate:1 1 udp 1 192.0.2.1 500 typ host"));
+            assert!(!in_description("", "candidate:1 1 udp 1 192.0.2.1 5000 typ host"));
         }
     }
 }
