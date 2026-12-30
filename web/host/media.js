@@ -32,6 +32,9 @@ export class Media {
     /** The camera of an offer not answered yet: turned off again when the far side does not take it.
      *  @type {{ track: MediaStreamTrack, sender: RTCRtpSender } | null} */
     this.added = null;
+    /** The section of a camera that was offered and not taken, kept for the next one (`dropAdded`).
+     *  @type {RTCRtpTransceiver | null} */
+    this.spare = null;
     /** Set by `close`: what a device request still waiting then gives is let go at once. */
     this.closed = false;
     this.pc.onicecandidate = ({ candidate }) => {
@@ -68,11 +71,13 @@ export class Media {
     return s;
   }
 
-  /** An offer to send (§16.3). */
+  /** An offer to send (§16.3). The section of a camera that was not taken (`dropAdded`) goes out refused (port 0, no
+   *  descriptor: B§2.1), so that the far side is not asked for it again; its answer then ends it here too. */
   async offer() {
     const o = await this.pc.createOffer();
     await this.pc.setLocalDescription(o);
-    return o.sdp;
+    const spare = this.spare?.mid;
+    return spare ? without(o.sdp ?? '', (_, mid) => mid === spare) : o.sdp;
   }
 
   /** Answer a remote offer; with `screening`, receive audio only (§14.4). What we send is what we captured: video
@@ -80,7 +85,7 @@ export class Media {
   /** @param {string} offerSdp @param {boolean} screening */
   async answer(offerSdp, screening) {
     // B§2.1: any other section is refused with port 0, since the screening answer has no descriptor for it
-    await this.pc.setRemoteDescription({ type: 'offer', sdp: screening ? audioOnly(offerSdp) : offerSdp });
+    await this.pc.setRemoteDescription({ type: 'offer', sdp: screening ? without(offerSdp, (kind) => kind !== 'audio') : offerSdp });
     if (screening) this.pc.getTransceivers().forEach((t) => { if (t.receiver.track.kind === 'audio') t.direction = 'recvonly'; });
     const a = await this.pc.createAnswer();
     await this.pc.setLocalDescription(a);
@@ -111,7 +116,10 @@ export class Media {
     this.localStream?.removeTrack(a.track);
     const t = this.pc.getTransceivers().find((x) => x.sender === a.sender);
     try { this.pc.removeTrack(a.sender); } catch { /* its section is gone with the answer */ }
-    if (t && t.mid === null) t.stop();   // never negotiated: no later offer has it
+    // never negotiated: kept for the next camera, and not stopped. Chromium gives the next one the section this one had
+    // in the offer, and if this one is stopped that section stays dark. The direction is the one it was offered with: an
+    // older Chromium (129) crashes on another in the next offer. Without a track it sends nothing
+    if (t && t.mid === null && t.direction !== 'stopped') { t.direction = 'sendrecv'; this.spare = t; }
   }
 
   /** @param {{ candidate: string, sdp_mid?: string, sdp_m_line_index?: number }} c */
@@ -135,9 +143,10 @@ export class Media {
     // the camera joins the stream the audio is in, so the far side sees one stream with both
     if (local !== v) v.getTracks().forEach((t) => local.addTrack(t));
     for (const track of v.getTracks()) {
-      // Firefox's addTrack takes up a transceiver that is stopped (one `dropAdded` left), whose section stays off: a new
-      // one is made, unless the call has a video section to send on
-      const usable = this.pc.getTransceivers().find((t) => t.receiver.track.kind === 'video' && t.mid !== null && t.direction !== 'stopped' && !t.sender.track);
+      // the call's video section, else the one of a camera that was not taken, else a new one
+      const free = this.pc.getTransceivers().filter((t) => t.receiver.track.kind === 'video' && t.direction !== 'stopped' && !t.sender.track);
+      const usable = free.find((t) => t.mid !== null) ?? free[0];
+      if (usable === this.spare) this.spare = null;
       if (usable) {
         // not addTrack: it leaves a sender that has sent before (a camera turned off by a hold) and makes a new section
         usable.sender.setStreams(local);
@@ -224,19 +233,19 @@ export class Media {
   }
 }
 
-/** The offer with every section but audio off (port 0, out of the bundle): the browser then answers those with port 0.
- *  A transceiver stopped after the offer is applied does not do it: the browser still answers its section as live.
- *  @param {string} sdp */
-function audioOnly(sdp) {
+/** The offer with the sections `off` picks refused (port 0, out of the bundle): the browser then answers those with
+ *  port 0. A transceiver stopped after the offer is applied does not do it: the browser still answers its section as live.
+ *  @param {string} sdp @param {(kind: string, mid: string | undefined) => boolean} off */
+function without(sdp, off) {
   const [head, ...sections] = sdp.split(/^(?=m=)/m);
   /** @type {string[]} */
-  const off = [];
+  const gone = [];
   const kept = sections.map((s) => {
-    if (s.startsWith('m=audio ')) return s;
-    const mid = /^a=mid:(\S+)/m.exec(s);
-    if (mid) off.push(mid[1]);
+    const mid = /^a=mid:(\S+)/m.exec(s)?.[1];
+    if (!off(s.slice(2, s.indexOf(' ')), mid)) return s;
+    if (mid) gone.push(mid);
     return s.replace(/^(m=\S+) \d+/, '$1 0').replace(/^a=bundle-only\r?\n/m, '');
   });
-  const bundled = head.replace(/^a=group:BUNDLE(.*)$/m, (_, mids) => `a=group:BUNDLE ${mids.trim().split(/\s+/).filter((/** @type {string} */ m) => !off.includes(m)).join(' ')}`);
+  const bundled = head.replace(/^a=group:BUNDLE(.*)$/m, (_, mids) => `a=group:BUNDLE ${mids.trim().split(/\s+/).filter((/** @type {string} */ m) => !gone.includes(m)).join(' ')}`);
   return bundled + kept.join('');
 }
