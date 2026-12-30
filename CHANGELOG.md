@@ -64,6 +64,8 @@ gateway and a node have no reason to upgrade. DSIP spec: `poc-v2.0.8` (was `poc-
 - `dsip-media`: a camera turned on again in a call goes on with the packet numbers of the one before. It began at a new number, and the far end took every
   packet for an old one when that was the lower: about one time in four its picture did not come.
 - `dsip-media`: a leg that sends again after it was held does not send first what its feed kept meanwhile.
+- The browser client in Chrome and other Chromium browsers: a camera offered in a call after an earlier offer of it was refused is seen. Its picture did not
+  come.
 
 ### Changed
 
