@@ -7,13 +7,54 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-29.1] — workspace release
+
+A call can be put on hold, with something of one's own to hear meanwhile, by a phone, by the browser client and through the gateway. A phone
+that is refused somebody's presence asks for it less and less often. On a server only the browser client changed: a relay, a mailbox, a push
+gateway and a node have no reason to upgrade. DSIP spec: `poc-v2.0.8` (was `poc-v2.0.7`). The browser client is `dsip-web` 0.5.0 (was 0.4.1).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.3.0 |
+| `dsip-cli` | 0.5.2 (was 0.5.1) |
+| `dsip-core` | 0.10.0 (was 0.9.0) |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.14.0 (was 0.13.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.4.0 (was 0.3.0) |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.0 |
+| `dsip-media` | 0.7.0 (was 0.6.0) |
+| `dsip-messaging-device` | 0.12.1 |
+| `dsip-messaging` | 0.13.0 |
+| `dsip-messenger` | 0.14.0 |
+| `dsip-mls` | 0.5.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.19.0 (was 0.18.2) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.7.0 |
+| `dsip-schema` | 0.7.0 (was 0.6.0) |
+| `dsip-session` | 0.9.0 (was 0.8.0) |
+| `dsip-testkit` | 0.7.0 |
+| `dsip-transport` | 0.24.0 |
+| `dsip-wake` | 0.6.0 |
+| `dsip-wasm` | 0.9.0 (was 0.8.0) |
+| `dsip-webrtc-binding` | 0.4.0 (was 0.3.0) |
+
+**Breaking changes** (#195):
+- `dsip-session`, `dsip-endpoint`: `LocalEvent::Update` and `Command::Update` have `hold` and `hold_audio`; `CallCommand`, `CallEvent` and
+  `MediaRequest` have new variants. A host with media of its own has to stop sending on `MediaRequest::DevicesOff`: one that ignores it goes on
+  sending to somebody who holds the call.
+
 ### Added
 
 - **Holding a call** (DSIP 2.0 §12.8 "Hold", spec-gap 270). A party that holds says so with `hold: true` in every media descriptor; its devices send
   nothing from that moment, whatever the other side answers, and it may play something of its choice. `dsip-session`: `hold` and `hold_audio` of
   `LocalEvent::Update`, `Message::hold`, the media commands `devices_off`, `devices_on`, `hold_audio_start` and `hold_audio_stop`, the `held` and `held_end`
   events. `dsip-endpoint`: `CallCommand::Hold` and `Resume`, `CallEvent::Hold`, `MediaRequest::DevicesOff`, `DevicesOn` and `HoldAudio`. `dsip-media`:
-  `MediaLeg::play` and `stop_playing`. `dsip-phone`: `Call::hold`, `resume` and `hold_state`, `Phone::set_hold_audio`. A camera that was on stays off when
+  `MediaLeg::play`, `stop_playing` and `listen`. `dsip-schema`: `hold` in the media descriptor. `dsip-phone`: `Call::hold`, `resume` and `hold_state`, `Phone::set_hold_audio`. A camera that was on stays off when
   the hold ends, until its user turns it on.
 - `dsip-gateway` carries a hold between SIP and DSIP, either way (G§6).
 - The browser client has a Hold button, and says when the other side holds.
@@ -26,8 +67,6 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ### Changed
 
-- **Breaking for a host that matches or builds these:** `LocalEvent::Update` and `dsip_endpoint::Command::Update` have two more members, and a host with
-  media of its own handles three more `MediaRequest`s: one that ignores `DevicesOff` goes on sending to somebody who holds the call.
 - `dsip-phone`: a watch of somebody's presence that is refused or not answered is asked again after 60 s, then after twice as long
   each time: up to 15 minutes where they have granted us nothing, up to 5 where they have. It is still asked at once when the
   phone's relay binds it again, and now also when a grant of theirs is taken while it waits.
