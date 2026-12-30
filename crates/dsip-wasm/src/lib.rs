@@ -795,7 +795,8 @@ impl Endpoint {
     /// is our own watch (P§6 rule 1), from which a sibling's higher epoch is adopted ([`Endpoint::presence_notify`]).
     /// Spec: §9.3, P§3, P§12.4, P§12.5.
     pub fn presence_subscribe(&mut self, target: &str, authority: &str, expires_in: f64, now: f64) -> Result<Ts<PresenceSubscription>, JsError> {
-        let profiles = [dsip_broadcast::PROFILE, dsip_core::presence_seal::PROFILE];
+        // P§13.2 (2.0, spec-gap 275): resting records too: a phone that sleeps is reachable
+        let profiles = [dsip_broadcast::PROFILE, dsip_core::presence_seal::PROFILE, dsip_core::PRESENCE_RESTING_PROFILE];
         let mut p = json!({"dsip": dsip_core::version::version_block(&self.supported, &profiles),
                            "type": "subscribe", "to": authority, "target": target, "events": ["presence"], "expires_in": expires_in as i64});
         // P§6: presence is private by default; the grants we hold from the target admit us

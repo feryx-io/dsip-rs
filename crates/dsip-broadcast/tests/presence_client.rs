@@ -151,3 +151,18 @@ fn watch_opens_sealed_records_with_the_keys_held_and_lists_the_unreadable() {
     assert_eq!((c.state.as_str(), c.source), ("dnd", "record"), "P§12.4: opened with the key held");
     assert_eq!(unreadable, vec!["did:key:zLaptop".to_string()], "no key for main.2");
 }
+
+/// P§13.3 (2.0, spec-gap 275): a resting record goes again once it is more than an hour old, and not at each binding.
+#[test]
+fn a_resting_record_is_left_again_once_an_hour_old_or_with_another_relay() {
+    let mut p = Publisher::resting("did:web:bob.example", "did:key:zPhone", "did:key:zRelay");
+    let r = p.set(Some("reachable"), T).expect("left at once");
+    assert_eq!((r["state"].as_str(), r["resting"].as_bool(), &r["dsip"]["profiles"]), (Some("reachable"), Some(true), &json!(["presence/0.3"])));
+    assert_eq!(p.lifetime(), 86_400);
+    assert!(p.rebind("did:key:zRelay", T + 3_600).is_none(), "the relay has it");
+    assert!(p.rebind("did:key:zRelay", T + 3_601).is_some());
+    let there = p.rebind("did:key:zOther", T + 3_610).expect("another relay has none");
+    assert_eq!(there["to"], "did:key:zOther");
+    p.refused("presence.not-wakeable", None, T + 3_611);
+    assert!(p.tick(T + 90_000).is_none(), "not until it is set again");
+}

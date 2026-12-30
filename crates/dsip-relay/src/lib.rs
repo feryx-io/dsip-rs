@@ -329,6 +329,9 @@ impl RelayServer {
             }
             None => (None, None),
         };
+        // P§13.2 (2.0, spec-gap 275): a resting record kept over the restart stays while its device can still be woken
+        let mut wakes = wakes;
+        authority.only_wakeable(wakes.as_mut().and_then(wake::Wakes::take_callable).unwrap_or_default());
         let (dirty, dirty_rx) = mpsc::channel(1);
         let connections = Connections::new(cfg.connections);
         let sender_bytes = cfg.queue_sender_bytes.unwrap_or_else(|| (cfg.queue_budget_bytes / 8).max(1 << 20));
@@ -435,6 +438,7 @@ impl RelayServer {
                             if let Some(w) = wakes.as_mut() {
                                 w.answered(&out.device, &reason, key, now_s());
                             }
+                            st.wakeable_changed();
                         }
                     });
                 }
@@ -1006,6 +1010,8 @@ impl State {
                 // W§4.4: this relay keeps hint schedules
                 hello["capabilities"]["wake"]["hint_schedule"] = json!(true);
             }
+            // P§13.2 (2.0, spec-gap 275): it keeps what a device leaves for its sleep, as it can wake it
+            hello["capabilities"]["presence"] = json!({"resting": true});
         }
         let env: Envelope = sign(&hello, &self.key, &self.key.kid());
         env.frame()
@@ -1165,6 +1171,7 @@ impl State {
         if let Some(w) = wakes.as_mut().filter(|w| w.identity_of(&revoked) == Some(subject.as_str())) {
             w.revoked(&revoked, key, now_s()); // W§4.3
         }
+        self.wakeable_changed();
     }
 
     /// Bytes of the envelopes held for offline recipients, those on their way to a device that bound included: from
@@ -1521,6 +1528,7 @@ impl State {
                 tokio::spawn(dsip_transport::waker::publish_scheduled(client.clone(), due));
             }
         }
+        self.wakeable_changed();
         self.persist();
     }
 
@@ -1933,7 +1941,9 @@ impl State {
             }
             "presence" => {
                 let audience = field("audience");
-                (!a.audiences_of(sender).any(|x| x == audience) && a.audiences_of(sender).count() >= AUDIENCES_PER_DEVICE).then_some("too many presence records of this device")
+                // P§13.2: resting records are kept beside the ordinary ones, and bounded beside them
+                let held: Vec<&str> = if p["resting"] == true { a.resting_audiences_of(sender).collect() } else { a.audiences_of(sender).collect() };
+                (!held.contains(&audience) && held.len() >= AUDIENCES_PER_DEVICE).then_some("too many presence records of this device")
             }
             "subscribe" => {
                 let own = || a.subscriptions.values().filter(|s| s.device == sender);
@@ -2013,11 +2023,25 @@ impl State {
                 let a = dsip_wake::accepted_message(&relay, device, &id, None, now);
                 let f = sign(&a, &self.key, &self.key.kid()).frame();
                 self.deliver(device, &f);
+                self.wakeable_changed();
             }
             Err(reason) => {
                 let f = self.error_frame(device, reason, Some(&id), None, None);
                 self.deliver(device, &f);
             }
+        }
+    }
+
+    /// Tell the authority which devices can be woken for a call, if a registration was taken or ended: it holds resting
+    /// records for these alone.
+    ///
+    /// Spec: P§13.2 (2.0, spec-gap 275); W§4.3.
+    fn wakeable_changed(&mut self) {
+        if let Some(devices) = self.wakes.as_mut().and_then(wake::Wakes::take_callable) {
+            let em = self.authority.advance_to(now_s());
+            self.apply_authority(em);
+            let em = self.authority.only_wakeable(devices);
+            self.apply_authority(em);
         }
     }
 }

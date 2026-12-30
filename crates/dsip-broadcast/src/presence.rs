@@ -38,10 +38,11 @@ pub struct Combined {
 /// P§4 rank of an effective state, highest first.
 fn rank(state: &str) -> u8 {
     match state {
-        "dnd" => 4,
-        "busy" => 3,
-        "available" => 2,
-        "away" => 1,
+        "dnd" => 5,
+        "busy" => 4,
+        "available" => 3,
+        "away" => 2,
+        "reachable" => 1, // 2.0 (spec-gap 275)
         _ => 0,
     }
 }
@@ -180,6 +181,8 @@ pub struct Publisher {
     device: String,
     authority: String,
     lifetime: i64,
+    /// Whether its records are resting ones (P§13).
+    resting: bool,
     /// By audience (`None`: the record with no audience); ordered, so ties go no-audience first.
     records: std::collections::BTreeMap<Option<String>, Published>,
 }
@@ -188,6 +191,9 @@ pub struct Publisher {
 ///
 /// Impl: spec-gap 160.
 pub const HOLD_BACK_S: i64 = crate::authority::PUBLISH_INTERVAL_S + 1;
+
+/// How old a resting record is when a [`Publisher`] leaves the next one. Spec: P§13.3 (more than an hour).
+pub const REST_RENEW_S: i64 = 3_601;
 
 /// One record a [`Publisher`] keeps fresh.
 #[derive(Debug, Clone)]
@@ -219,8 +225,18 @@ impl Publisher {
             device: device.into(),
             authority: authority.into(),
             lifetime: lifetime.clamp(crate::authority::RECORD_MIN_LIFETIME_S, dsip_core::PRESENCE_MAX_VALIDITY_S),
+            resting: false,
             records: Default::default(),
         }
+    }
+
+    /// A publisher of `device`'s resting records: what is shown of it while it sleeps and can be woken for calls. They live
+    /// a day, and each is left again once it is an hour old: at the next [`Publisher::tick`], so by a device that a push
+    /// woke too. Only for an authority whose `hello` says that it keeps them (`presence.resting`).
+    ///
+    /// Spec: P§13.1, P§13.2, P§13.3 (2.0, spec-gap 275).
+    pub fn resting(identity: &str, device: &str, authority: &str) -> Publisher {
+        Publisher { lifetime: dsip_core::RESTING_MAX_VALIDITY_S, resting: true, ..Publisher::new(identity, device, authority, 0) }
     }
 
     /// The record lifetime the host signs with.
@@ -245,7 +261,12 @@ impl Publisher {
 
     /// A new authority (the device bound to another relay): every record goes there at once. Returns the first due;
     /// [`Publisher::tick`] returns the rest.
+    ///
+    /// A resting record outlasts the binding (P§13.2): bound again to the authority that has it, it stays as it is.
     pub fn rebind(&mut self, authority: &str, now: i64) -> Option<Value> {
+        if self.resting && self.authority == authority {
+            return self.tick(now);
+        }
         self.authority = authority.into();
         for r in self.records.values_mut() {
             r.last_sent = None;
@@ -301,7 +322,7 @@ impl Publisher {
     }
 
     fn send(&mut self, key: &Option<String>, now: i64) -> Option<Value> {
-        let lifetime = self.lifetime;
+        let (lifetime, resting) = (self.lifetime, self.resting);
         let r = self.records.get_mut(key)?;
         let ready = r.ready_at()?;
         if now < ready {
@@ -311,7 +332,7 @@ impl Publisher {
         }
         r.seq = (r.seq + 1).max(now);
         r.last_sent = Some(now);
-        r.due = Some(now + lifetime * 2 / 3);
+        r.due = Some(now + if resting { REST_RENEW_S } else { lifetime * 2 / 3 });
         let mut p = json!({
             "dsip": {"core": "2.0", "min_core": "2.0", "profiles": [PROFILE], "extensions": [], "critical": []},
             "type": "presence", "to": self.authority, "subject": self.identity, "device": self.device,
@@ -319,6 +340,10 @@ impl Publisher {
         });
         if let Some(a) = key {
             p["audience"] = a.as_str().into();
+        }
+        if resting {
+            p["dsip"]["profiles"] = json!([dsip_core::PRESENCE_RESTING_PROFILE]);
+            p["resting"] = true.into();
         }
         Some(p)
     }

@@ -219,6 +219,7 @@ enum Cmd {
     HoldAudio(dsip_media::Source),
     HangUp(String),
     SetPresence(Option<String>),
+    SetResting(Option<String>),
     Watch { target: String, via: Option<String> },
     Unwatch(String),
     Grant { request: GrantRequest, reply: oneshot::Sender<Result<Option<String>>> },
@@ -295,6 +296,7 @@ pub struct Phone {
     relay_did: String,
     key_records: Vec<String>,
     relay_wake: Option<serde_json::Value>,
+    relay_resting: bool,
     /// Whether the phone's media has a video section, for [`Phone::video_call`].
     video: bool,
     task: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
@@ -397,6 +399,25 @@ impl Phone {
     /// relay now and kept fresh. Spec: P§3, P§5, P§8.
     pub fn set_presence(&self, state: Option<&str>) {
         self.line.send(Cmd::SetPresence(state.map(String::from)));
+    }
+
+    /// Leave `state` with our relay to be shown of this device while it sleeps: `reachable`, or what its user chose
+    /// (`dnd`, `offline` when invisible). For a device registered to be woken for calls ([`Phone::wake_register`]): until
+    /// it is, the relay refuses the record, so set it again once it is. It is kept fresh while bound, and the relay drops it with
+    /// the registration ([`Phone::wake_remove`]). With `None` no more are left; the last one stands for up to a day. A
+    /// relay that keeps none ([`Phone::relay_keeps_resting`]) is sent none.
+    ///
+    /// While its application is in use, such a device also publishes an ordinary state with [`Phone::set_presence`]:
+    /// its binding alone no longer says that it is available.
+    ///
+    /// Spec: P§13 (2.0, spec-gap 275).
+    pub fn set_resting(&self, state: Option<&str>) {
+        self.line.send(Cmd::SetResting(state.map(String::from)));
+    }
+
+    /// Whether our relay keeps resting records (`presence.resting` in its `hello`, P§13.2).
+    pub fn relay_keeps_resting(&self) -> bool {
+        self.relay_resting
     }
 
     /// Follow `identity`'s presence, shown in [`Phone::presence`] once its relay admits us: it subscribes at the relay
@@ -979,6 +1000,7 @@ impl PhoneBuilder {
         }
         let (identity, device) = (agent.identity_did().to_string(), agent.device_did().to_string());
         let relay_wake = agent.relay().capabilities.get("wake").cloned();
+        let relay_resting = crate::presence::keeps_resting(&agent.relay().capabilities);
         let relay_did = agent.relay().did.clone();
         let key_records = agent.key_records();
         let documents = agent.did_resolver();
@@ -994,7 +1016,7 @@ impl PhoneBuilder {
         let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn, self.added)).run());
         Ok(Phone { line, relay_url: home, hints: self.hints.map(|h| h.with_delegation_lifetime(lifetime)), documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
-                   relay_did, key_records, relay_wake, video, task: Mutex::new(Some(task)) })
+                   relay_did, key_records, relay_wake, relay_resting, video, task: Mutex::new(Some(task)) })
     }
 }
 

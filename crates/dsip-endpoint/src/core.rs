@@ -2225,7 +2225,8 @@ impl Core {
             let key = presence_seal::key(&secret, fields.subject, &kid);
             let sealed = presence_seal::seal_record(&fields, &state, &key, &rand::random());
             p["sealed_state"] = sealed.into();
-            p["dsip"]["profiles"] = json!([presence_seal::PROFILE]);
+            // P§13.1 (2.0, spec-gap 275): a sealed resting record names both
+            p["dsip"]["profiles"] = if p["resting"] == true { json!([presence_seal::PROFILE, dsip_core::PRESENCE_RESTING_PROFILE]) } else { json!([presence_seal::PROFILE]) };
         }
         self.sign_payload(p, now, ttl)
     }

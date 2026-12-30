@@ -260,6 +260,7 @@ impl Component {
             (Component::Relay(rl), "inbox") => rl.inbox_snapshot(),
             (Component::Authority(a), "publications") => a.snapshot_publications(),
             (Component::Authority(a), "presence") => a.snapshot_presence(),
+            (Component::Authority(a), "resting") => a.snapshot_resting(),
             (Component::Authority(a), "subscriptions") => a.snapshot_subscriptions(),
             (Component::Subscriber(s), "subscriptions") => s.snapshot(),
             _ => Value::Null,

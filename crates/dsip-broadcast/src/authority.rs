@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use dsip_core::registry::SUBSCRIPTION_EVENTS;
-use dsip_core::PRESENCE_MAX_VALIDITY_S;
+use dsip_core::{PRESENCE_MAX_VALIDITY_S, PRESENCE_RESTING_PROFILE, RESTING_MAX_VALIDITY_S};
 
 /// A presence record's shortest lifetime, `expires_at − issued_at` (P§8).
 pub const RECORD_MIN_LIFETIME_S: i64 = 60;
@@ -73,6 +73,9 @@ pub struct PresenceRecord {
     /// Its audience, if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
+    /// A resting record: shown of its device only while no ordinary one is held (P§13; 2.0, spec-gap 275).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resting: bool,
 }
 
 /// Names one thing an authority keeps across a restart ([`Kept`]).
@@ -80,10 +83,12 @@ pub struct PresenceRecord {
 pub enum KeptKey {
     /// A grant revocation, by the granting identity and the grant's id.
     Revocation(String, String),
-    /// When a device's last record was accepted, by device and audience (`""`: none).
-    Accepted(String, String),
+    /// When a device's last record was accepted, by device and audience (`""`: none), its resting records apart (P§13.2).
+    Accepted(String, String, bool),
     /// A presence record, by subject, device and audience (`""`: none).
     Record(String, String, String),
+    /// A resting record, by the same (P§13).
+    Resting(String, String, String),
     /// A publication, by stream.
     Publication(String),
 }
@@ -111,6 +116,9 @@ pub enum Kept {
         device: String,
         /// The audience (`""`: none).
         audience: String,
+        /// Whether it was a resting record (P§13.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resting: bool,
         /// When.
         at: i64,
     },
@@ -138,7 +146,10 @@ impl Kept {
     pub fn key(&self) -> KeptKey {
         match self {
             Kept::Revocation { identity, grant, .. } => KeptKey::Revocation(identity.clone(), grant.clone()),
-            Kept::Accepted { device, audience, .. } => KeptKey::Accepted(device.clone(), audience.clone()),
+            Kept::Accepted { device, audience, resting, .. } => KeptKey::Accepted(device.clone(), audience.clone(), *resting),
+            Kept::Record { subject, record, .. } if record.resting => {
+                KeptKey::Resting(subject.clone(), record.device.clone(), record.audience.clone().unwrap_or_default())
+            }
             Kept::Record { subject, record, .. } => KeptKey::Record(subject.clone(), record.device.clone(), record.audience.clone().unwrap_or_default()),
             Kept::Publication { stream, .. } => KeptKey::Publication(stream.clone()),
         }
@@ -212,6 +223,9 @@ pub struct Subscription {
     /// Its `subscribe` listed `presence/0.2`: it is given sealed records (P§12.6).
     #[serde(default)]
     pub sealed: bool,
+    /// Its `subscribe` listed `presence/0.3`: it is given resting records (P§13.2).
+    #[serde(default)]
+    pub resting: bool,
     /// The body of its last notify; a presence event notifies it only when this changes (P§6).
     #[serde(default)]
     pub body: Value,
@@ -247,6 +261,8 @@ pub enum AuthorityEvent {
     Local(LocalPolicy),
     /// Device binding (presence).
     Relay(Binding),
+    /// A device's wake registration (P§13.2).
+    Wake(Registration),
     /// The authority stopped and started again; nothing is emitted.
     ///
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235).
@@ -279,6 +295,27 @@ pub enum LocalPolicy {
         token: String,
         /// Target.
         target: String,
+    },
+}
+
+/// The wake registrations the authority is told of: a resting record is held only for a device that can be woken.
+///
+/// Spec: P§13.2 (2.0, spec-gap 275); W§4.2, W§4.3.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "wake", rename_all = "snake_case")]
+pub enum Registration {
+    /// Taken, in place of any earlier one.
+    Registered {
+        /// Device.
+        device: String,
+        /// The kinds it is woken for; `None`: every kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinds: Option<Vec<String>>,
+    },
+    /// Ended.
+    Ended {
+        /// Device.
+        device: String,
     },
 }
 
@@ -322,13 +359,17 @@ pub struct Authority {
     last_bound: BTreeMap<String, i64>,
     /// (subject, device, audience) → the device's current record for that audience (P§3, P§6).
     records: BTreeMap<RecordKey, PresenceRecord>,
+    /// The same of its resting records, kept beside those (P§13.2).
+    resting: BTreeMap<RecordKey, PresenceRecord>,
+    /// The devices with a wake registration for calls (P§13.2).
+    wakeable: BTreeSet<String>,
     /// bound device → the identity it is bound for: one (§13.2; 2.0, spec-gap 250).
     bound_for: BTreeMap<String, String>,
     /// (subject, device) → when the device's records for that subject are dropped, after an unbind (P§3; per identity
     /// and device: 2.0, spec-gap 250).
     grace_until: BTreeMap<(String, String), i64>,
-    /// (device, audience) → when its last record was accepted (P§8, per audience P§6).
-    last_accepted: HashMap<(String, String), i64>,
+    /// (device, audience, resting) → when its last record was accepted (P§8, per audience P§6, resting ones apart P§13.2).
+    last_accepted: HashMap<(String, String, bool), i64>,
     /// (granting identity, grant id) → the grant's `valid_until`, until which the revocation is kept (P§7).
     revoked: HashMap<(String, String), i64>,
     /// What changed since [`Authority::take_changes`]; `None` while nobody asked for it.
@@ -357,6 +398,8 @@ impl Authority {
             bound: BTreeMap::new(),
             last_bound: BTreeMap::new(),
             records: BTreeMap::new(),
+            resting: BTreeMap::new(),
+            wakeable: BTreeSet::new(),
             bound_for: BTreeMap::new(),
             grace_until: BTreeMap::new(),
             last_accepted: HashMap::new(),
@@ -425,7 +468,7 @@ impl Authority {
     ///
     /// Spec: none (infrastructure).
     pub fn record_ids(&self) -> impl Iterator<Item = &str> {
-        self.records.values().map(|r| r.id.as_str())
+        self.records.values().chain(self.resting.values()).map(|r| r.id.as_str())
     }
 
     /// The audiences `device` has a presence record held for (`""`: the record with none).
@@ -433,6 +476,13 @@ impl Authority {
     /// Spec: P§6.
     pub fn audiences_of<'a>(&'a self, device: &'a str) -> impl Iterator<Item = &'a str> {
         self.records.keys().filter(move |(_, d, _)| d == device).map(|(_, _, a)| a.as_str())
+    }
+
+    /// The audiences `device` has a resting record held for (`""`: the record with none).
+    ///
+    /// Spec: P§6, P§13.2.
+    pub fn resting_audiences_of<'a>(&'a self, device: &'a str) -> impl Iterator<Item = &'a str> {
+        self.resting.keys().filter(move |(_, d, _)| d == device).map(|(_, _, a)| a.as_str())
     }
 
     /// Whether this authority holds `identity`'s revocation of `grant`: it admits nothing more, neither a subscription
@@ -488,9 +538,13 @@ impl Authority {
                 let valid_until = *self.revoked.get(&(identity.clone(), grant.clone()))?;
                 Kept::Revocation { identity: identity.clone(), grant: grant.clone(), valid_until }
             }
-            KeptKey::Accepted(device, audience) => {
-                let at = *self.last_accepted.get(&(device.clone(), audience.clone()))?;
-                Kept::Accepted { device: device.clone(), audience: audience.clone(), at }
+            KeptKey::Accepted(device, audience, resting) => {
+                let at = *self.last_accepted.get(&(device.clone(), audience.clone(), *resting))?;
+                Kept::Accepted { device: device.clone(), audience: audience.clone(), resting: *resting, at }
+            }
+            KeptKey::Resting(subject, device, audience) => {
+                let record = self.resting.get(&(subject.clone(), device.clone(), audience.clone()))?.clone();
+                Kept::Record { subject: subject.clone(), record, grace_until: None }
             }
             KeptKey::Record(subject, device, audience) => {
                 let record = self.records.get(&(subject.clone(), device.clone(), audience.clone()))?.clone();
@@ -506,14 +560,20 @@ impl Authority {
     /// Spec: §12.9 "What survives a restart" (2.0, spec-gap 235); P§3.
     /// Impl (DSIP spec-gap 235): that unbind is counted from the start, not from the stop, which a process that was
     /// killed did not record; no record outlives its own `expires_at` by it.
+    ///
+    /// The host then says which devices it can still wake ([`Authority::only_wakeable`]): resting records go with their
+    /// registrations (P§13.2).
     pub fn restore(&mut self, kept: impl IntoIterator<Item = Kept>) {
         for k in kept {
             match k {
                 Kept::Revocation { identity, grant, valid_until } => {
                     self.revoked.insert((identity, grant), valid_until);
                 }
-                Kept::Accepted { device, audience, at } => {
-                    self.last_accepted.insert((device, audience), at);
+                Kept::Accepted { device, audience, resting, at } => {
+                    self.last_accepted.insert((device, audience, resting), at);
+                }
+                Kept::Record { subject, record, .. } if record.resting => {
+                    self.resting.insert((subject, record.device.clone(), record.audience.clone().unwrap_or_default()), record);
                 }
                 Kept::Record { subject, record, grace_until } => {
                     if let Some(g) = grace_until {
@@ -529,6 +589,34 @@ impl Authority {
         let held: BTreeSet<(String, String)> = self.records.keys().map(|(s, d, _)| (s.clone(), d.clone())).collect();
         for (subject, device) in held {
             self.start_grace(&subject, &device);
+        }
+    }
+
+    /// The devices with a wake registration for calls, for a host that keeps them itself: it says so when they change, and
+    /// after [`Authority::restore`]. A resting record of any other device is dropped. Returns README-shaped emissions.
+    ///
+    /// Spec: P§13.2 (2.0, spec-gap 275).
+    pub fn only_wakeable(&mut self, devices: impl IntoIterator<Item = String>) -> Vec<Value> {
+        self.out.clear();
+        self.events.clear();
+        self.wakeable = devices.into_iter().collect();
+        let gone: BTreeSet<String> = self.resting.keys().map(|(_, d, _)| d.clone()).filter(|d| !self.wakeable.contains(d)).collect();
+        for device in gone {
+            self.drop_resting(&device);
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    /// P§13.2, W§4.3: `device` can no longer be woken for a call; its resting records go, and whose body that changes
+    /// is notified.
+    fn drop_resting(&mut self, device: &str) {
+        let gone: Vec<RecordKey> = self.resting.keys().filter(|(_, d, _)| d == device).cloned().collect();
+        for key in &gone {
+            self.resting.remove(key);
+            self.touch(|| KeptKey::Resting(key.0.clone(), key.1.clone(), key.2.clone()));
+        }
+        for subject in gone.into_iter().map(|(s, _, _)| s).collect::<BTreeSet<_>>() {
+            self.presence_changed(&subject);
         }
     }
 
@@ -627,6 +715,19 @@ impl Authority {
             }
             AuthorityEvent::Relay(Binding::Unbind { device, identity }) => {
                 self.end_binding(device, identity);
+            }
+            AuthorityEvent::Wake(r) => {
+                // a registration without `call` rings nothing (P§13.2)
+                let (device, calls) = match r {
+                    Registration::Registered { device, kinds } => (device, kinds.as_ref().is_none_or(|k| k.iter().any(|k| k == "call"))),
+                    Registration::Ended { device } => (device, false),
+                };
+                if calls {
+                    self.wakeable.insert(device.clone());
+                } else {
+                    self.wakeable.remove(device);
+                    self.drop_resting(device);
+                }
             }
             AuthorityEvent::Restart { .. } => {
                 // §12.9 (2.0, spec-gap 235): subscriptions and bindings end with the process, silently; what the
@@ -746,17 +847,22 @@ impl Authority {
             return refuse(self, "presence.signer-mismatch", vec![]);
         };
         let lifetime = m["expires_at"].as_i64().unwrap_or(0) - m["issued_at"].as_i64().unwrap_or(0);
-        if !(RECORD_MIN_LIFETIME_S..=PRESENCE_MAX_VALIDITY_S).contains(&lifetime) {
+        let resting = m["resting"] == true;
+        if !(RECORD_MIN_LIFETIME_S..=if resting { RESTING_MAX_VALIDITY_S } else { PRESENCE_MAX_VALIDITY_S }).contains(&lifetime) {
             return refuse(self, "presence.lifetime", vec![]); // P§8
+        }
+        if resting && !self.wakeable.contains(&device) {
+            return refuse(self, "presence.not-wakeable", vec![]); // P§13.2
         }
         let seq = m["seq"].as_i64().unwrap_or(0);
         let audience = m["audience"].as_str().map(String::from);
         let aud = audience.clone().unwrap_or_default();
         let key = (identity.to_string(), device.clone(), aud.clone());
-        if self.records.get(&key).is_some_and(|held| seq <= held.seq) {
+        // P§13.2: resting records are kept beside the ordinary ones, each with its own seq and publish interval
+        if (if resting { &self.resting } else { &self.records }).get(&key).is_some_and(|held| seq <= held.seq) {
             return refuse(self, "presence.stale", vec![]); // P§4, P§6: seq is ordered per (subject, device, audience)
         }
-        let last_key = (device.clone(), aud);
+        let last_key = (device.clone(), aud, resting);
         if let Some(last) = self.last_accepted.get(&last_key).copied().filter(|last| self.now - last < PUBLISH_INTERVAL_S) {
             // P§8, per audience (P§6)
             return refuse(self, "policy.rate-limited", vec![("retry_after", json!(PUBLISH_INTERVAL_S - (self.now - last)))]);
@@ -765,9 +871,10 @@ impl Authority {
         let field = |k: &str| m[k].as_str().map(String::from);
         let (state, kid, sealed_state) = (field("state"), field("kid"), field("sealed_state"));
         let expires_at = m["expires_at"].as_i64().unwrap_or(0);
-        self.touch(|| KeptKey::Record(key.0.clone(), key.1.clone(), key.2.clone()));
-        self.touch(|| KeptKey::Accepted(last_key.0.clone(), last_key.1.clone()));
-        self.records.insert(key, PresenceRecord { id, device, state, kid, sealed_state, seq, expires_at, audience });
+        self.touch(|| if resting { KeptKey::Resting(key.0.clone(), key.1.clone(), key.2.clone()) } else { KeptKey::Record(key.0.clone(), key.1.clone(), key.2.clone()) });
+        self.touch(|| KeptKey::Accepted(last_key.0.clone(), last_key.1.clone(), resting));
+        let kept = if resting { &mut self.resting } else { &mut self.records };
+        kept.insert(key, PresenceRecord { id, device, state, kid, sealed_state, seq, expires_at, audience, resting });
         self.last_accepted.insert(last_key, self.now);
         self.presence_changed(identity);
     }
@@ -849,10 +956,15 @@ impl Authority {
         let sees = |r: &PresenceRecord| match (sub, &r.audience) {
             // P§12.6 (spec-gap 156): a subscription that did not list presence/0.2 is given no sealed record
             (Some(s), _) if r.sealed_state.is_some() && !s.sealed => false,
+            // P§13.2: nor a resting one to a subscription that did not list presence/0.3
+            (Some(s), _) if r.resting && !s.resting => false,
             (None, _) | (_, None) => true,
             (Some(s), Some(a)) => s.own || s.audience.as_deref() == Some(a.as_str()),
         };
-        let seen: Vec<&PresenceRecord> = self.records.iter().filter(|((s, _, _), r)| s == subject && sees(r)).map(|(_, r)| r).collect();
+        // P§13.2: a resting record stands in place of the ordinary one that is not held
+        let mut shown: BTreeMap<&RecordKey, &PresenceRecord> = self.resting.iter().filter(|((s, _, _), _)| s == subject).collect();
+        shown.extend(self.records.iter().filter(|((s, _, _), _)| s == subject));
+        let seen: Vec<&PresenceRecord> = shown.into_values().filter(|r| sees(r)).collect();
         let unrecorded_bound = self
             .bound
             .get(subject)
@@ -866,6 +978,9 @@ impl Authority {
                     if let Some(f) = f {
                         v[k] = json!(f);
                     }
+                }
+                if r.resting {
+                    v["resting"] = json!(true);
                 }
                 v
             })
@@ -947,6 +1062,7 @@ impl Authority {
         }
         self.known.contains(target)
             || self.is_bound(target)
+            || self.resting.keys().any(|(subject, _, _)| subject == target) // P§13.2 (2.0, spec-gap 275)
             || self.last_bound.get(target).is_some_and(|t| self.now - t <= self.offline_retention)
             || self.policy.contains_key(target)
             || self.capabilities.values().any(|t| t == target)
@@ -1015,6 +1131,7 @@ impl Authority {
                 grant,
                 audience,
                 sealed: m["profiles"].as_array().is_some_and(|p| p.iter().any(|p| p == dsip_core::presence_seal::PROFILE)),
+                resting: m["profiles"].as_array().is_some_and(|p| p.iter().any(|p| p == PRESENCE_RESTING_PROFILE)),
                 body: Value::Null,
             },
         );
@@ -1102,10 +1219,10 @@ impl Authority {
         let window = self.offline_retention;
         self.last_bound.retain(|_, t| now - *t <= window);
         // P§8: past the publish interval a last accepted time refuses nothing
-        self.last_accepted.retain(|(device, audience), at| {
+        self.last_accepted.retain(|(device, audience, resting), at| {
             let keep = now - *at < PUBLISH_INTERVAL_S;
             if let (false, Some(t)) = (keep, touched.as_mut()) {
-                t.insert(KeptKey::Accepted(device.clone(), audience.clone()));
+                t.insert(KeptKey::Accepted(device.clone(), audience.clone(), *resting));
             }
             keep
         });
@@ -1137,6 +1254,16 @@ impl Authority {
             }
             keep
         });
+        self.resting.retain(|(subject, device, audience), r| {
+            let keep = r.expires_at > now; // P§13.2: no grace ends it
+            if !keep {
+                if let Some(t) = touched.as_mut() {
+                    t.insert(KeptKey::Resting(subject.clone(), device.clone(), audience.clone()));
+                }
+                changed.insert(subject.clone());
+            }
+            keep
+        });
         for d in graced {
             self.grace_until.remove(&d);
         }
@@ -1158,6 +1285,22 @@ impl Authority {
             }
             if let Some(g) = self.grace_until.get(&(subject.clone(), device.clone())) {
                 snap["grace_until"] = json!(g);
+            }
+            let key = if audience.is_empty() { device.clone() } else { format!("{device}/{audience}") };
+            out.entry(subject.clone()).or_insert_with(|| json!({}))[key] = snap;
+        }
+        Value::Object(out)
+    }
+
+    /// README `resting` snapshot: the resting records held, keyed as [`Authority::snapshot_presence`] keys them (P§13.2).
+    pub fn snapshot_resting(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for ((subject, device, audience), r) in &self.resting {
+            let mut snap = json!({"seq": r.seq, "expires_at": r.expires_at});
+            match (&r.state, &r.kid) {
+                (Some(st), _) => snap["state"] = json!(st),
+                (None, Some(kid)) => snap["kid"] = json!(kid),
+                (None, None) => {}
             }
             let key = if audience.is_empty() { device.clone() } else { format!("{device}/{audience}") };
             out.entry(subject.clone()).or_insert_with(|| json!({}))[key] = snap;
@@ -1194,6 +1337,9 @@ impl Authority {
                 }
                 if s.sealed {
                     v["sealed"] = json!(true);
+                }
+                if s.resting {
+                    v["resting"] = json!(true);
                 }
                 (k.clone(), v)
             })

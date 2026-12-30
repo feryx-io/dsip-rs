@@ -67,6 +67,7 @@ video { width:100%; background:#000; border-radius:8px; aspect-ratio: 4/3; }
 .list li .presence.available::before { background:var(--ok); }
 .list li .presence.busy::before, .list li .presence.dnd::before { background:var(--bad); }
 .list li .presence.away::before { background:var(--warn); }
+.list li .presence.reachable::before { background:var(--ok); opacity:.45; }
 .list li .presence.claim::before { background:transparent; border:1px solid var(--ok); }
 
 #notices { position:fixed; left:16px; bottom:16px; max-width:min(480px, calc(100vw - 32px)); display:flex; flex-direction:column; gap:8px; z-index:20; pointer-events:none; }

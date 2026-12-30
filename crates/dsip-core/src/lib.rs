@@ -75,6 +75,16 @@ pub const HINT_MAX_VALIDITY_S: i64 = 3_600;
 /// `notify` bodies for its whole lifetime, so its age is bounded by its own `expires_at` under this cap.
 pub const PRESENCE_MAX_VALIDITY_S: i64 = 3_600;
 
+/// Maximum validity of a resting `presence` record, in seconds: what is shown of a device while it sleeps.
+///
+/// Spec: §12.9, P§13.2, T-Presence-Rest (P§8; 2.0, spec-gap 275).
+pub const RESTING_MAX_VALIDITY_S: i64 = 86_400;
+
+/// The presence profile of resting records.
+///
+/// Spec: P§13.1 (2.0, spec-gap 275).
+pub const PRESENCE_RESTING_PROFILE: &str = "presence/0.3";
+
 /// Whether `a` is a presence audience token: `[a-z][a-z0-9-]*`, at most 64 characters (the schemas check the same
 /// pattern on a record's `audience` and a grant's `presence_audience`).
 ///

@@ -93,6 +93,8 @@ pub const REASONS: &[(&str, &[&str])] = &[
     ("presence.signer-mismatch", &["error"]), // v0.17 (spec-gap 134): the record's device/subject is not its signer's (P§3)
     ("presence.sealed-invalid", &["error"]), // v0.17 (spec-gaps 152, 157): a sealed record without presence/0.2 or a kid for its audience (P§12.2)
     ("presence.lifetime", &["error"]), // v0.17 (spec-gap 134): a record's lifetime outside 60–3,600 s (P§8)
+    ("presence.not-wakeable", &["error"]), // 2.0 (spec-gap 275): a resting record of a device the authority cannot wake (P§13.2)
+    ("presence.resting-invalid", &["error"]), // 2.0 (spec-gap 275): a resting record that does not name presence/0.3 (P§13.1)
     ("presence.stale", &["error"]), // v0.17 (spec-gap 134): a record not newer than the one held for its device (P§3)
 ];
 
@@ -140,7 +142,7 @@ pub const MESSAGE_TYPES: &[&str] = &[
 
 /// `dsip-presence-state` registered values (P§5, v0.17, spec-gap 136). The registry is open: any other well-formed
 /// token is accepted and resolves to [`PRESENCE_STATE_FALLBACK`].
-pub const PRESENCE_STATES: &[&str] = &["available", "busy", "away", "dnd", "offline"];
+pub const PRESENCE_STATES: &[&str] = &["available", "busy", "away", "dnd", "offline", "reachable"];
 
 /// What an unknown presence state is shown and ranked as (P§5): never one that makes a reachable person look
 /// unreachable.

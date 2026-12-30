@@ -300,3 +300,72 @@ async fn a_call_waits_as_long_as_it_is_told_for_a_phone_to_wake() {
         }
     }
 }
+
+/// P§13 (2.0, spec-gap 275): a phone that can be woken leaves with its relay what is shown of it while it sleeps, sealed when it
+/// seals its presence; whoever watches it goes on seeing that once it is gone, and no longer once it says it is invisible.
+#[tokio::test]
+async fn a_phone_that_sleeps_is_seen_as_reachable() {
+    let gw = PushGateway::start().await;
+    let net = Network::waking(&gw);
+    for (seals, name) in [(false, "Bob"), (true, "Dave")] {
+        let builder = |id| {
+            let b = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer());
+            if seals { b.seal_presence() } else { b }
+        };
+        let bob = builder(net.identity(name)).build().await.expect("phone");
+        let alice = phone(&net, "Alice").await;
+        bob.hold_key_records(alice.key_records());
+        let request = dsip_phone::GrantRequest {
+            introduction: dsip_core::ulid::Ulid::generate().to_string(),
+            requester: alice.identity().into(),
+            scope: vec!["dsip.subscribe".into()],
+            valid_until: dsip_transport::now_s() + 86_400,
+            profile: None,
+        };
+        let grant = bob.grant_request(request).await.unwrap().expect("a grant");
+        assert!(alice.hold_grant(&grant).await.unwrap());
+        let target = bob.identity().to_string();
+        let mut rx = alice.presence();
+        let mut seen = async |what: &str, state: &str, source: &str| {
+            let shown = tokio::time::timeout(dsip_testkit::TIMEOUT, async {
+                while !rx.borrow_and_update().get(&target).is_some_and(|p| (p.state.as_str(), p.source.as_str(), p.unreadable) == (state, source, 0)) {
+                    rx.changed().await.expect("the phone runs");
+                }
+            });
+            assert!(shown.await.is_ok(), "{name}: {what}: {:?}", alice.presence().borrow().clone());
+        };
+
+        assert!(bob.relay_keeps_resting());
+        assert_eq!(register(&gw, &net, &bob, "fcm-token").await.0, Answer::Accepted { handle: None });
+        alice.watch(bob.identity()).await;
+        seen("bound, and nothing said", "available", "assertion").await;
+        bob.set_resting(Some("reachable"));
+        seen("bound, and not in use", "reachable", "record").await;
+        bob.set_presence(Some("available"));
+        seen("in use", "available", "record").await;
+        bob.set_presence(Some("busy"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bob.set_resting(Some("offline"));
+        seen("on a call", "busy", "record").await;
+        bob.close().await.unwrap();
+    }
+    // asleep, with nothing said but what it left
+    let (bob, alice) = (phone(&net, "Erin").await, phone(&net, "Frank").await);
+    assert_eq!(register(&gw, &net, &bob, "fcm-token").await.0, Answer::Accepted { handle: None });
+    bob.hold_key_records(alice.key_records());
+    let request = dsip_phone::GrantRequest {
+        introduction: dsip_core::ulid::Ulid::generate().to_string(), requester: alice.identity().into(), scope: vec!["dsip.subscribe".into()],
+        valid_until: dsip_transport::now_s() + 86_400, profile: None,
+    };
+    let grant = bob.grant_request(request).await.unwrap().expect("a grant");
+    assert!(alice.hold_grant(&grant).await.unwrap());
+    bob.set_resting(Some("reachable"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let target = bob.identity().to_string();
+    bob.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    alice.watch(&target).await;
+    let mut rx = alice.presence();
+    let shown = tokio::time::timeout(dsip_testkit::TIMEOUT, rx.wait_for(|m| m.get(&target).is_some_and(|p| p.state == "reachable" && p.source == "record"))).await;
+    assert!(shown.is_ok(), "{:?}", alice.presence().borrow().clone());
+}

@@ -301,6 +301,7 @@ impl Runner {
             Cmd::DeclineMedia(session) => self.settle_added(session, None).await,
             Cmd::HangUp(session) => self.hang_up(session).await,
             Cmd::SetPresence(state) => self.presence.set(&mut self.agent, state).await,
+            Cmd::SetResting(state) => self.presence.rest(&mut self.agent, state).await,
             Cmd::Watch { target, via } => self.presence.watch(&mut self.agent, target, via),
             Cmd::Unwatch(target) => self.presence.unwatch(&mut self.agent, &target),
             Cmd::Grant { request, reply } => {
