@@ -7,6 +7,46 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-30] — workspace release
+
+A phone that sleeps is shown as reachable, not as offline, for as long as a call can still wake it. It takes the phone, its relay and whoever
+watches it: **a relay has to be upgraded for it**, and the browser client with it to show it. A mailbox, a push gateway and a node have no
+reason to upgrade. DSIP spec: `poc-v2.0.9` (was `poc-v2.0.8`). The browser client is `dsip-web` 0.6.0 (was 0.5.0).
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.4.0 (was 0.3.0) |
+| `dsip-cli` | 0.6.0 (was 0.5.2) |
+| `dsip-core` | 0.11.0 (was 0.10.0) |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.15.0 (was 0.14.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.4.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.0 |
+| `dsip-media` | 0.7.0 |
+| `dsip-messaging-device` | 0.12.1 |
+| `dsip-messaging` | 0.13.0 |
+| `dsip-messenger` | 0.14.0 |
+| `dsip-mls` | 0.5.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.20.0 (was 0.19.0) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.8.0 (was 0.7.0) |
+| `dsip-schema` | 0.8.0 (was 0.7.0) |
+| `dsip-session` | 0.9.0 |
+| `dsip-testkit` | 0.7.0 |
+| `dsip-transport` | 0.25.0 (was 0.24.0) |
+| `dsip-wake` | 0.7.0 (was 0.6.0) |
+| `dsip-wasm` | 0.10.0 (was 0.9.0) |
+| `dsip-webrtc-binding` | 0.4.0 |
+
+**Breaking changes** (#198):
+- `dsip-broadcast`: `KeptKey` has a `Resting` variant; `PresenceRecord`, `Subscription`, `Accepted` and `Kept::Accepted` have a `resting` field.
+- `dsip-core`: `RejectCode` has a `PresenceRestingInvalid` variant.
+
 ### Added
 
 - **A phone that sleeps is shown as reachable** (DSIP Presence Profile P§13, `presence/0.3`; spec-gap 275), where it went `offline` a minute after its
