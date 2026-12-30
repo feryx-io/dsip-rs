@@ -7,6 +7,45 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-30.1] — workspace release
+
+The sound of a call starts sooner after it is answered, most of all for the one who answers. It is the phone's side that changed: no server and
+no browser client has a reason to upgrade, and a phone gains from it whatever the other side runs. DSIP spec: `poc-v2.0.9`. The browser client
+is `dsip-web` 0.6.0.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.4.0 |
+| `dsip-cli` | 0.6.0 |
+| `dsip-core` | 0.11.0 |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.16.0 (was 0.15.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.4.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.0 |
+| `dsip-media` | 0.8.0 (was 0.7.0) |
+| `dsip-messaging-device` | 0.12.1 |
+| `dsip-messaging` | 0.13.0 |
+| `dsip-messenger` | 0.14.0 |
+| `dsip-mls` | 0.5.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.21.0 (was 0.20.0) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.8.0 |
+| `dsip-schema` | 0.8.0 |
+| `dsip-session` | 0.9.0 |
+| `dsip-testkit` | 0.7.0 |
+| `dsip-transport` | 0.25.0 |
+| `dsip-wake` | 0.7.0 |
+| `dsip-wasm` | 0.11.0 (was 0.10.0) |
+| `dsip-webrtc-binding` | 0.4.0 |
+
+**Breaking changes** (#200):
+- `dsip-endpoint`: `MediaResult::Candidates` has an `end` field, whether these candidates are the last. In JSON it may be left out.
+
 ### Added
 
 - `dsip-phone`: `Call::connected`, whether what this side sends can reach the other yet: an application that wants to can keep what is said before.
@@ -17,7 +56,6 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - **Sound starts sooner after a call is answered.** A phone makes its side of the media ready while the call rings (nothing of it reaches the
   caller before the answer), and sends the candidates it gathered in as few messages as it can, leaving out those its answer already carries.
   Each one went in a signed and sealed `info` of its own, some 30 KB, and the phone did nothing else until the last was sent.
-- `dsip-endpoint`: `MediaResult::Candidates` has `end`, whether they are the last (breaking for a host that makes one).
 
 ## [2026-12-30] — workspace release
 

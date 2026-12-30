@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-endpoint"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "dsip-core",
  "dsip-recording",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-media"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "audiopus",
  "bytes",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-phone"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dsip-broadcast",
  "dsip-core",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "dsip-wasm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "console_error_panic_hook",
  "dsip-broadcast",
