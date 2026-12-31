@@ -7,6 +7,44 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2026-12-31] — workspace release
+
+A grant that is withdrawn is withdrawn at the mailbox too. A host that runs a phone and a messenger has to pass the one's list to the other; the
+browser client does. No relay and no mailbox has a reason to upgrade. DSIP spec: `poc-v2.0.9`. The browser client is `dsip-web` 0.6.1.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.4.0 |
+| `dsip-cli` | 0.6.0 |
+| `dsip-core` | 0.11.0 |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.17.0 (was 0.16.0) |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.4.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.0 |
+| `dsip-media` | 0.8.0 |
+| `dsip-messaging-device` | 0.13.0 (was 0.12.1) |
+| `dsip-messaging` | 0.13.0 |
+| `dsip-messenger` | 0.14.0 |
+| `dsip-mls` | 0.5.0 |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.22.0 (was 0.21.0) |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.8.0 |
+| `dsip-schema` | 0.8.0 |
+| `dsip-session` | 0.9.0 |
+| `dsip-testkit` | 0.7.0 |
+| `dsip-transport` | 0.26.0 (was 0.25.0) |
+| `dsip-wake` | 0.7.0 |
+| `dsip-wasm` | 0.12.0 (was 0.11.0) |
+| `dsip-webrtc-binding` | 0.4.0 |
+
+**Breaking changes** (#202):
+- `dsip-messaging-device`: `held_grants::Told` has a variant `Revoked`.
+
 ### Added
 
 - A grant that is withdrawn is withdrawn at the mailbox too (M§5.7 `revoked_grants`, M§14.2). The relay was told, the mailbox was not, and
