@@ -20,7 +20,7 @@ use dsip_messaging_device::messenger::{Error, Messenger as Inner};
 use dsip_messaging_device::{ArchiveKey, Available, BlobRef, CallLeg, CallRecorded, Conversation, FetchDecision, Hub,
                             Introduction, RecordingAccepted, SealedBlob, SuccessorGrants, TreeFetch, TreeUpload};
 
-use crate::types::{ByIdentity, Events, Grants, HeldGrantFrames, Json, Outages, RelayHello};
+use crate::types::{ByIdentity, Events, Grants, HeldGrantFrames, Json, Outages, RelayHello, RevokedGrants};
 use crate::js;
 
 // Errors stay the strings this binding has always thrown; only values became objects (dsip-rs B3c).
@@ -172,6 +172,14 @@ impl Messenger {
     /// they change; one said before costs nothing.
     pub fn note_grants(&mut self, grants: Ts<HeldGrantFrames>) {
         self.0.note_grants(&lenient(&grants).0)
+    }
+
+    /// The grants this identity withdrew and whose `valid_until` has not passed, `[id, valid_until]` each
+    /// (`grant_revocations` of the calling engine's contact file). The device names them at its mailbox, on its next
+    /// `tick`, each once, and the mailbox refuses them from then on (M§5.7 `revoked_grants`, M§14.2). Say them at start and
+    /// whenever one is withdrawn; one said before costs nothing.
+    pub fn note_revoked_grants(&mut self, grants: Ts<RevokedGrants>) {
+        self.0.note_revoked_grants(&lenient(&grants).0)
     }
 
     /// The identities the user has dealt with on the calling side: those the engine issued a grant or sent an introduction

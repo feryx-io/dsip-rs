@@ -1015,6 +1015,18 @@ impl<S: Store> Messenger<S> {
         }
     }
 
+    /// The grants this identity withdrew and whose `valid_until` has not passed, `(id, valid_until)` each, every grant of a
+    /// chain by itself: `Core::revoked_grants`, or the `grant_revocations` of its contact file. The mailbox is told of them
+    /// (`mailbox-config` `revoked_grants`), before anything else this device lists there, on the next [`Messenger::tick`]
+    /// once the device has caught up, and again after it lost them or is another one. From then on it refuses them: their
+    /// holder takes no KeyPackage by them and adds this identity to no group (M§14.2). The host calls this at start and
+    /// whenever a grant is withdrawn; one said before costs nothing.
+    ///
+    /// Spec: M§5.7 `revoked_grants` (the propagation of a revocation to the mailbox), core §19.4.
+    pub fn note_revoked_grants(&mut self, grants: &[(String, i64)]) {
+        self.held.revoked(grants);
+    }
+
     /// The user has dealt with these identities on the calling side: a grant or an introduction was sent to each. Grants of
     /// theirs that came through the mailbox unasked are listed there from now on ([`Messenger::note_grants`]); until then
     /// a stranger's is held and not listed. What the user does through this device it knows itself: an introduction or a
@@ -1038,7 +1050,7 @@ impl<S: Store> Messenger<S> {
         self.held.has_dealt_with(identity)
     }
 
-    /// The `mailbox-config` that drops the blocked contacts this mailbox has not dropped, or lists the held grants it does
+    /// The `mailbox-config` that names the withdrawn grants this mailbox was not told of, drops the blocked contacts this mailbox has not dropped, or lists the held grants it does
     /// not know, if there are any, the device has caught up, and no such message is waiting for its answer.
     ///
     /// Spec: M§5.7 (2.0, spec-gap 241). Impl: after a sync was answered through to its end, not at the binding: by then
@@ -1054,15 +1066,19 @@ impl<S: Store> Messenger<S> {
         Some(Event::send(env.frame()))
     }
 
-    /// The mailbox refused the list of held grants, or of dropped contacts, it was sent: the next goes in a day
-    /// ([`crate::held_grants::GRANTS_RETRY_S`]). Impl: said as a drop, not a refusal: nothing the user did was refused.
+    /// The mailbox refused the list of held grants, of dropped contacts or of withdrawn grants it was sent: the next goes in a
+    /// day ([`crate::held_grants::GRANTS_RETRY_S`]), one of withdrawn grants in an hour ([`crate::held_grants::REVOKED_RETRY_S`]). Impl: said as a drop, not a refusal: nothing the user did was refused.
     fn held_grants_refused(&mut self, told: &Told, reason: &str, now: i64) -> Event {
-        self.held.refused(now);
-        let what = match told {
-            Told::Listed(_) => "held grants",
-            Told::Dropped(_) => "dropped contacts",
+        let (what, retry) = match told {
+            Told::Listed(_) => ("held grants", crate::held_grants::GRANTS_RETRY_S),
+            Told::Dropped(_) => ("dropped contacts", crate::held_grants::GRANTS_RETRY_S),
+            Told::Revoked(_) => ("withdrawn grants", crate::held_grants::REVOKED_RETRY_S),
         };
-        Event::Drop { drop: format!("the list of {what} (M§5.7): {reason}; the next in {} h", crate::held_grants::GRANTS_RETRY_S / 3600) }
+        match told {
+            Told::Revoked(_) => self.held.revoked_refused(now),
+            _ => self.held.refused(now),
+        }
+        Event::Drop { drop: format!("the list of {what} (M§5.7): {reason}; the next in {} h", retry / 3600) }
     }
 
     /// The signed grant held from `identity` (compact), as received through the mailbox or set with
