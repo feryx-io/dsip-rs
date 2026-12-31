@@ -769,6 +769,65 @@ async fn a_grant_kept_is_not_sent_once_it_is_withdrawn_or_its_grantee_blocked() 
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// Alice withdraws the grants she gave Bob. Her device tells her mailbox, which serves him nothing more by them: neither the
+/// KeyPackages he would add her to a group with, nor after it lost its state and started anew. Carol's grant still counts.
+///
+/// Spec: M§5.7 `revoked_grants`, M§14.2 (an id listed there authorizes nothing), core §19.4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_withdrawn_admits_no_longer_at_the_mailbox() {
+    let w = world("revoked");
+    let (server, uri) = served(&w, "one", 9).await;
+    let hub = server.did().to_string();
+    let me = w.id.meta.identity.clone();
+    let hers = Keys { identity: w.id.identity_key().unwrap().clone(), device: w.id.device.clone(), delegation: w.id.delegation.clone() };
+    let (bob, carol) = (keys(), keys());
+    // his grant was renewed: he may present either
+    let ((first, first_env), (next, next_env)) = (grant(&hers, &bob.identity.did(), "x"), grant(&hers, &bob.identity.did(), "y"));
+    let (_, carols) = grant(&hers, &carol.identity.did(), "z");
+    let mut host = Said::default();
+    let mut mx = messenger(&w, (hub.clone(), uri), &Value::Null);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    let up = mx.engine_mut().key_packages_frame(4, now_s() as f64).unwrap();
+    mx.send_frame(&mut host, &up).await.unwrap();
+    run(&mut mx, &mut host, 800).await;
+
+    async fn fetch(server: &MailboxServer, by: &Keys, target: &str, grant: &str) -> String {
+        let mut c = bind(server, by).await;
+        let ask = wire::message(&by.device, "key-package-fetch", server.did(), now_s(), wire::TTL_S, json!({"target": target, "grant": grant}));
+        let a = answer(&mut c, &ask).await;
+        a["reason"].as_str().or(a["type"].as_str()).unwrap_or_default().to_string()
+    }
+    for g in [&first_env, &next_env] {
+        assert_eq!(fetch(&server, &bob, &me, g).await, "key-packages");
+    }
+    assert_eq!(fetch(&server, &carol, &me, &carols).await, "key-packages");
+
+    let until = now_s() + 30 * 86_400;
+    let withdrawn = [(first, until), (next, until)];
+    mx.engine_mut().note_revoked_grants(&withdrawn);
+    run(&mut mx, &mut host, 800).await;
+    for g in [&first_env, &next_env] {
+        assert_eq!(fetch(&server, &bob, &me, g).await, "policy.first-contact-required");
+    }
+    assert_eq!(fetch(&server, &carol, &me, &carols).await, "key-packages");
+    assert!(host.refused.is_empty() && mx.engine().settled(), "{:?}", host.refused);
+
+    // another mailbox, or one that lost everything, is told as well, from what the device kept
+    let state = mx.engine().state();
+    drop(mx);
+    let (server, uri) = served(&w, "two", 9).await;
+    let mut mx = messenger(&w, (server.did().to_string(), uri), &state);
+    mx.connect(&mut host).await.unwrap();
+    mx.sync(&mut host, true).await.unwrap();
+    let up = mx.engine_mut().key_packages_frame(4, now_s() as f64).unwrap();
+    mx.send_frame(&mut host, &up).await.unwrap();
+    run(&mut mx, &mut host, 1500).await;
+    assert_eq!(fetch(&server, &bob, &me, &next_env).await, "policy.first-contact-required");
+    assert_eq!(fetch(&server, &carol, &me, &carols).await, "key-packages");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// A front of `server` that answers a `mailbox-config` with `grants_held` as one from before spec-gap 241 does:
 /// `schema-invalid`, naming no request. Everything else passes. Returns its URI, and every `mailbox-config` seen.
 async fn from_before(w: &World, server: MailboxServer, key: KeyPair) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {

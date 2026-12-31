@@ -48,3 +48,43 @@ async fn the_grants_held_are_said_as_they_change_and_after_a_restart() {
     let alice = Phone::builder().identity(dsip_phone::Identity::load(&dir).unwrap()).relay(net.url()).dialer(net.dialer()).build().await.unwrap();
     assert_eq!(*alice.held_grants().borrow(), now);
 }
+
+/// Spec: §19.4, P§7 (a grant is withdrawn with the ones it followed); M§5.7 `revoked_grants`.
+#[tokio::test]
+async fn the_grants_withdrawn_are_said_with_those_they_followed_and_after_a_restart() {
+    let net = Network::new();
+    let id = net.identity("Alice");
+    let dir = id.dir.clone();
+    let alice = Phone::builder().identity(id).relay(net.url()).dialer(net.dialer()).build().await.unwrap();
+    let bob = Phone::builder().identity(net.identity("Bob")).relay(net.url()).dialer(net.dialer()).build().await.unwrap();
+    let carol = Phone::builder().identity(net.identity("Carol")).relay(net.url()).dialer(net.dialer()).build().await.unwrap();
+    let mut withdrawn = alice.revoked_grants();
+    let id_of = |grant: &str| {
+        let p: serde_json::Value = serde_json::from_slice(&dsip_core::b64::decode(grant.split('.').nth(1).unwrap()).unwrap()).unwrap();
+        p["id"].as_str().unwrap().to_string()
+    };
+    let mut given = vec![];
+    for to in [&bob, &carol] {
+        let request = GrantRequest {
+            introduction: dsip_core::ulid::Ulid::generate().to_string(), requester: to.identity().into(),
+            scope: vec!["dsip.message".into()], valid_until: dsip_transport::now_s() + 86_400, profile: None,
+        };
+        given.push(id_of(&alice.grant_request(request).await.unwrap().expect("a grant")));
+    }
+    // a renewal withdraws nothing: the one it follows still admits
+    let renewed = alice.renew_grants_to(bob.identity(), dsip_transport::now_s() + 2 * 86_400, None).await.unwrap();
+    assert!(withdrawn.borrow_and_update().is_empty());
+
+    assert_eq!(alice.revoke_grants_to(bob.identity()).await.unwrap(), 1);
+    tokio::time::timeout(dsip_testkit::TIMEOUT, withdrawn.wait_for(|w| !w.is_empty())).await.expect("said").unwrap();
+    let said = withdrawn.borrow().clone();
+    let mut ids: Vec<String> = said.iter().map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    let mut want = vec![given[0].clone(), id_of(&renewed[0])];
+    want.sort();
+    assert_eq!(ids, want, "both of Bob's, not Carol's");
+
+    alice.close().await.unwrap();
+    let alice = Phone::builder().identity(dsip_phone::Identity::load(&dir).unwrap()).relay(net.url()).dialer(net.dialer()).build().await.unwrap();
+    assert_eq!(*alice.revoked_grants().borrow(), said);
+}

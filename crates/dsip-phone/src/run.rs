@@ -61,6 +61,8 @@ pub(crate) struct Runner {
     /// The grants held, for [`crate::Phone::held_grants`], and the ids of those last said.
     held: watch::Sender<Vec<(String, String)>>,
     held_ids: Vec<String>,
+    /// The grants withdrawn, for [`crate::Phone::revoked_grants`].
+    withdrawn: watch::Sender<Vec<(String, i64)>>,
     calls: HashMap<String, Track>,
     /// What to do with media the far end adds ([`crate::PhoneBuilder::added_media`]).
     on_added: AddedMedia,
@@ -102,12 +104,13 @@ pub(crate) struct Followed {
     pub(crate) delegation: watch::Sender<dsip_core::envelope::Envelope>,
     pub(crate) key_agreement: watch::Sender<Option<dsip_transport::identity::KeyAgreement>>,
     pub(crate) held: watch::Sender<Vec<(String, String)>>,
+    pub(crate) withdrawn: watch::Sender<Vec<(String, i64)>>,
 }
 
 impl Runner {
     pub(crate) fn new(agent: Agent, cmds: mpsc::UnboundedReceiver<Cmd>, line: Line, incoming: mpsc::UnboundedSender<IncomingCall>,
                       issued: mpsc::UnboundedSender<IssuedGrant>,
-                      Followed { presence, ended, delegation, key_agreement, held }: Followed,
+                      Followed { presence, ended, delegation, key_agreement, held, withdrawn }: Followed,
                       (media, turn, on_added): (Media, Option<dsip_transport::turn::TurnClient>, AddedMedia)) -> Runner {
         #[cfg(not(feature = "media"))]
         let _ = (media, turn);
@@ -123,6 +126,7 @@ impl Runner {
             key_agreement,
             held,
             held_ids: vec![],
+            withdrawn,
             calls: HashMap::new(),
             on_added,
             presence: Presence::new(presence, ended),
@@ -164,6 +168,7 @@ impl Runner {
             }
             self.ask_again().await?;
             self.say_held_grants();
+            self.say_revoked_grants();
             if self.presence.active() {
                 self.presence.tick(&mut self.agent).await;
                 if self.ticker.is_none() {
@@ -235,6 +240,16 @@ impl Runner {
             self.held_ids = held.keys().cloned().collect();
             self.held.send_replace(self.agent.held_grants());
         }
+    }
+
+    /// Say which grants are withdrawn now, when that changed.
+    fn say_revoked_grants(&mut self) {
+        let now = self.agent.revoked_grants();
+        self.withdrawn.send_if_modified(|said| {
+            let changed = *said != now;
+            *said = now;
+            changed
+        });
     }
 
     async fn command(&mut self, cmd: Cmd) -> Result<()> {
