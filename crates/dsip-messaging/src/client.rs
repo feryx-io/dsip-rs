@@ -398,9 +398,11 @@ fn s(v: &Value) -> String {
 }
 
 /// Whether the caller's client may offer to record a voicemail after an attempt outcome, and its `kind`: `video` only
-/// when the attempt offered video (`call_video`) and the callee's entry `accepts` `video`, else `audio`.
+/// when the attempt offered video (`call_video`) and the callee's entry `accepts` `video`, else `audio`. `outcome.rang` says that
+/// a `progress` `ringing` had come: a caller who then gives up may leave a message. `greeting`, that of the callee's card
+/// as taken, comes back with an offer and only then: it is shown nowhere else.
 ///
-/// Spec: M§13.2 (spec-gap 184).
+/// Spec: M§13.2 (spec-gaps 184, 276), M§13.4.
 pub fn voicemail_offer(inp: &Value) -> Value {
     let vm = &inp["voicemail"];
     if !vm.is_object() || !inp["can_send"].as_bool().unwrap_or(false) {
@@ -413,7 +415,8 @@ pub fn voicemail_offer(inp: &Value) -> Value {
             VOICEMAIL_REJECT_REASONS.contains(&reason)
                 || (!registered && reason.split('.').next() == Some("endpoint"))
         }
-        Some("cancel") => reason == "session.timeout",
+        // M§13.2 (2.0, spec-gap 276): before it rang the callee may have been about to refuse
+        Some("cancel") => reason == "session.timeout" || (reason == "user.cancelled" && inp["outcome"]["rang"] == true),
         _ => false,
     };
     if !ok {
@@ -425,6 +428,9 @@ pub fn voicemail_offer(inp: &Value) -> Value {
     let mut out = json!({"offer": true, "kind": if video { "video" } else { "audio" }});
     if let Some(d) = vm.get("max_duration_s") {
         out["max_duration_s"] = d.clone();
+    }
+    if let Some(g) = inp.get("greeting").filter(|g| !g.is_null()) {
+        out["greeting"] = g.clone(); // M§13.4: beside the offer
     }
     out
 }

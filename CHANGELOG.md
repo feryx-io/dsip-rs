@@ -7,6 +7,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- A line of text for when nobody answers (DSIP spec-gap 276; core §19.4, M§13.4): a profile card may carry `greeting`, `{"text": …}` of 1 to 280
+  characters. `dsip-core`: `take_card` takes it, ignoring one that breaks its rule by itself, and `take_introduction_card` leaves it out: it is
+  for contacts, so no introduction carries or gives one. `dsip-messaging`: `voicemail_offer` hands the `greeting` it is given back with an
+  offer, and offers a voicemail to a caller who ends a call that was ringing (`outcome.rang`; M§13.2).
+
 ## [2026-12-30.1] — workspace release
 
 The sound of a call starts sooner after it is answered, most of all for the one who answers. It is the phone's side that changed: no server and

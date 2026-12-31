@@ -35,6 +35,11 @@ pub const CARD_PICTURE_MAX_BYTES: usize = 4_096;
 /// Spec: §19.4.
 pub const CARD_PICTURE_TYPES: [&str; 2] = ["image/jpeg", "image/png"];
 
+/// The bound of a greeting's `text`, in Unicode code points.
+///
+/// Spec: §19.4 (2.0, spec-gap 276).
+pub const GREETING_MAX_CHARS: usize = 280;
+
 /// Whether a payload lists the extension in `dsip.extensions`.
 ///
 /// Spec: §19.4.
@@ -73,8 +78,10 @@ pub fn introduction_cap_compact(envelope: &str) -> usize {
 }
 
 /// A card as taken: its known members, any other dropped. `None` when the card is ignored, which is whole or not at
-/// all: not an object, a `display_name` that is not 1 to 256 characters, or a `picture` that is not exactly a listed
-/// `content_type` and unpadded base64url `data` of 1 to 4,096 bytes.
+/// all, but for its `greeting`: not an object, a `display_name` that is not 1 to 256 characters, or a `picture` that is not exactly a listed
+/// `content_type` and unpadded base64url `data` of 1 to 4,096 bytes. A `greeting` that is not an object with a `text` of 1
+/// to 280 characters is dropped by itself, as are members of it that are not known. An introduction's card is
+/// [`take_introduction_card`].
 ///
 /// Spec: §19.4.
 /// Impl: the picture's bytes are counted from the length of `data`, ⌊3n/4⌋; the string is not decoded, so its unused
@@ -104,7 +111,25 @@ pub fn take_card(card: &Value) -> Option<Value> {
         }
         out.insert("picture".into(), json!({"content_type": content_type, "data": data}));
     }
+    // §19.4 (2.0, spec-gap 276): ignored by itself, so a receiver that does not know it takes the same card
+    if let Some(text) = card.get("greeting").and_then(|g| g.get("text")).and_then(Value::as_str) {
+        if (1..=GREETING_MAX_CHARS).contains(&text.chars().count()) {
+            out.insert("greeting".into(), json!({"text": text}));
+        }
+    }
     Some(Value::Object(out))
+}
+
+/// The card of an introduction as taken, or as it may be sent: [`take_card`] without a greeting, which is for those who
+/// were accepted.
+///
+/// Spec: §19.4 (2.0, spec-gap 276) — a sender MUST NOT put one on an introduction, and a receiver ignores it there.
+pub fn take_introduction_card(card: &Value) -> Option<Value> {
+    let mut card = take_card(card)?;
+    if let Some(members) = card.as_object_mut() {
+        members.remove("greeting");
+    }
+    Some(card)
 }
 
 /// The sealing algorithm of a card, the sealed purpose's.
