@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 pub use dsip_core::hpke::{fresh_eseed, hpke_open, hpke_seal, xwing_public};
 
-use dsip_core::profile_card::{lists_profile_card, take_card, PROFILE_CARD_EXT};
+use dsip_core::profile_card::{lists_profile_card, take_introduction_card, PROFILE_CARD_EXT};
 
 use crate::checks::{accept_effective, reject};
 
@@ -125,7 +125,7 @@ pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
     }
     if let Some(card) = body.get("profile") {
         // A card that fails, or one on an introduction that does not list the extension, leaves the purpose as it is.
-        match lists_profile_card(p).then(|| take_card(card)).flatten() {
+        match lists_profile_card(p).then(|| take_introduction_card(card)).flatten() {
             Some(card) => out["profile"] = card,
             None => out["profile_ignored"] = json!(true),
         }
@@ -136,13 +136,17 @@ pub fn open_sealed_introduction(p: &Value, sk: &[u8; 32]) -> Value {
 pub use dsip_core::profile_card::{seal_grant_profile, PROFILE_INFO};
 
 /// Seal `purpose` and the introducer's `card` into an introduction payload for the recipient's X-Wing key, and list
-/// `profile-card/1.0`. Only for a recipient known to support the extension ([`profile_card_send`]). `false`, and the
+/// `profile-card/1.0`; the card's `greeting`, if it has one, stays behind (spec-gap 276). Only for a recipient known to support the extension ([`profile_card_send`]). `false`, and the
 /// payload unchanged, when `pk_r` is not an X-Wing key.
 ///
 /// Spec: §19.4, M§14.1.
 pub fn seal_introduction_with_card(p: &mut Value, purpose: &str, card: &Value, pk_r: &[u8], eseed: &[u8; 64]) -> bool {
     let mut q = p.clone();
     dsip_core::profile_card::list_profile_card(&mut q);
+    let mut card = card.clone();
+    if let Some(members) = card.as_object_mut() {
+        members.remove("greeting"); // §19.4: for those who were accepted
+    }
     let pt = serde_json::to_vec(&json!({"purpose": purpose, "profile": card})).expect("json");
     let Some((enc, ct)) = hpke_seal(pk_r, SEALED_INFO, &sealed_aad(&q), &pt, eseed) else { return false };
     if let Some(m) = q.as_object_mut() {
@@ -217,6 +221,21 @@ pub fn run_check(check: &str, inp: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use dsip_core::keys::KeyPair;
+
+    /// Spec: §19.4 (2.0, spec-gap 276): a sender MUST NOT put a greeting on an introduction.
+    #[test]
+    fn a_greeting_stays_off_an_introduction() {
+        let bob = KeyPair::from_fixture_name("bob");
+        let mut p = json!({"dsip": {"core": "2.0", "min_core": "2.0", "profiles": [], "extensions": [], "critical": []},
+            "type": "introduction", "id": "01M6CNVZ51GZPHFE0WD2FGDNNC", "from": KeyPair::from_fixture_name("alice").did(), "to": bob.did(),
+            "identity": {"display_name": "Alice"}, "issued_at": 1_790_000_000, "expires_at": 1_790_000_600});
+        let card = json!({"display_name": "Alice", "greeting": {"text": "Text me."}});
+        assert!(seal_introduction_with_card(&mut p, "lunch?", &card, bob.ka_public(), &[7; 64]));
+        let sealed = &p["sealed"];
+        let d = |k: &str| dsip_core::b64::decode(sealed[k].as_str().unwrap()).unwrap();
+        let plaintext: Value = serde_json::from_slice(&hpke_open(&d("enc"), &bob.ka_seed(), SEALED_INFO, &sealed_aad(&p), &d("ct")).unwrap()).unwrap();
+        assert_eq!(plaintext, json!({"purpose": "lunch?", "profile": {"display_name": "Alice"}}));
+    }
 
     /// Spec: M§14.1, M§7.5 (2.0, spec-gap 226).
     #[test]
