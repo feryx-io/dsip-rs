@@ -7,6 +7,15 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+### Added
+
+- A grant that is withdrawn is withdrawn at the mailbox too (M§5.7 `revoked_grants`, M§14.2). The relay was told, the mailbox was not, and
+  went on serving KeyPackages by it until its `valid_until`. `dsip-messaging-device`: `Messenger::note_revoked_grants`, said to the mailbox
+  before its other lists and again to one that lost them; `held_grants::Told::Revoked`. `dsip-endpoint` and `dsip-transport`:
+  `revoked_grants`. `dsip-phone`: `Phone::revoked_grants`, those withdrawn now and as they change, the ones a grant had followed among them.
+  `dsip-wasm`: `note_revoked_grants`; the browser client calls it. A host that runs a phone and a messenger passes the one to the other, as
+  it does for the grants held. What was withdrawn before the upgrade and has not ended is said too.
+
 ## [2026-12-30.1] — workspace release
 
 The sound of a call starts sooner after it is answered, most of all for the one who answers. It is the phone's side that changed: no server and

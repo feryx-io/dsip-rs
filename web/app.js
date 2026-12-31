@@ -1763,6 +1763,7 @@ async function revokeGrants(did) {
   const issued = Object.entries(JSON.parse(engine.contactsFile()).grants_issued || {}).filter(([, g]) => g.identity === did);
   for (const [grant] of issued) await engine.local({ local: 'revoke', grant });
   persist(); renderContacts();
+  giveHeldGrants();   // our mailbox is told too (M§5.7 `revoked_grants`)
 }
 
 /** Removing a contact withdraws the grants we issued them first. */
@@ -2257,13 +2258,16 @@ function heldGrantFrames() {
 }
 
 /** Hand the messaging device the grants the calling engine holds: one from each identity to present (M§14.2), and all of
- *  them, for it to list at our mailbox (M§5.7 `grants_held`, spec-gap 241). */
+ *  them, for it to list at our mailbox (M§5.7 `grants_held`, spec-gap 241); and those we withdrew, which our mailbox is
+ *  to refuse (`revoked_grants`). */
 function giveHeldGrants() {
   if (!messenger) return;
   messenger.set_grants(heldGrantFrames());
   const file = JSON.parse(engine.contactsFile());
   messenger.note_grants(Object.entries(file.grants_held || {}).filter(([id]) => file.grant_frames?.[id])
     .map(([id, g]) => /** @type {[string, string]} */ ([g.identity, file.grant_frames[id]])));
+  messenger.note_revoked_grants(Object.entries(file.grant_revocations || {})
+    .map(([id, g]) => /** @type {[string, number]} */ ([id, g.valid_until])));
   // whom our user has dealt with: those we granted, those we introduced ourselves to, and those who answered (what this
   // engine holds came over the relay, which passes on only an answer). A grant of theirs that came unasked is listed too
   // (M§5.7, spec-gap 240)

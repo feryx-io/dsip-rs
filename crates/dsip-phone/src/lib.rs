@@ -291,6 +291,8 @@ pub struct Phone {
     key_agreement: watch::Receiver<Option<KeyAgreement>>,
     /// The grants held ([`Phone::held_grants`]).
     held: watch::Receiver<Vec<(String, String)>>,
+    /// The grants withdrawn ([`Phone::revoked_grants`]).
+    withdrawn: watch::Receiver<Vec<(String, i64)>>,
     identity: String,
     device: String,
     relay_did: String,
@@ -560,6 +562,14 @@ impl Phone {
     /// card) is not counted there as first contact. Spec: §19.4, M§5.7 (2.0, spec-gap 241), M§14.1.
     pub fn held_grants(&self) -> watch::Receiver<Vec<(String, String)>> {
         self.held.clone()
+    }
+
+    /// The grants this device withdrew that would still admit their holder, `(id, valid_until)` each, as they are now and as
+    /// they change. [`Phone::revoke_grants_to`] tells our relay; the mailbox is told by a messenger only. An app that runs
+    /// one hands them to it (its engine's `Messenger::note_revoked_grants`) at start and at every change: until then their
+    /// holder can still add this identity to a conversation. Spec: §19.4, M§5.7 `revoked_grants`, M§14.2.
+    pub fn revoked_grants(&self) -> watch::Receiver<Vec<(String, i64)>> {
+        self.withdrawn.clone()
     }
 
     /// Withdraw every live grant issued to `identity`: each, with its rotation chain, is revoked at our relay, which
@@ -1012,10 +1022,11 @@ impl PhoneBuilder {
         let (delegation_tx, delegation) = watch::channel(agent.delegation().clone());
         let (key_agreement_tx, key_agreement) = watch::channel(agent.key_agreement().cloned());
         let (held_tx, held) = watch::channel(agent.held_grants());
+        let (withdrawn_tx, withdrawn) = watch::channel(agent.revoked_grants());
         let line = Line { cmds, wake: agent.waker(), closer: agent.closer(), hurry: agent.hurry() };
-        let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx };
+        let followed = run::Followed { presence: presence_tx, ended: ended_tx, delegation: delegation_tx, key_agreement: key_agreement_tx, held: held_tx, withdrawn: withdrawn_tx };
         let task = tokio::spawn(run::Runner::new(agent, cmds_rx, line.clone(), incoming_tx, issued_tx, followed, (self.media, self.turn, self.added)).run());
-        Ok(Phone { line, relay_url: home, hints: self.hints.map(|h| h.with_delegation_lifetime(lifetime)), documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, identity, device,
+        Ok(Phone { line, relay_url: home, hints: self.hints.map(|h| h.with_delegation_lifetime(lifetime)), documents, incoming: Mutex::new(incoming), issued: Mutex::new(issued), ended: Mutex::new(ended), presence, delegation, key_agreement, held, withdrawn, identity, device,
                    relay_did, key_records, relay_wake, relay_resting, video, task: Mutex::new(Some(task)) })
     }
 }

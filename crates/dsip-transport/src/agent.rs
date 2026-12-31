@@ -793,6 +793,12 @@ impl Agent {
         self.core.held_grants(now_s())
     }
 
+    /// The grants withdrawn that would still admit their holder, `(id, valid_until)` each, for the messaging device to name
+    /// at its mailbox ([`Core::revoked_grants`]). Spec: §19.4, M§5.7 `revoked_grants`.
+    pub fn revoked_grants(&self) -> Vec<(String, i64)> {
+        self.core.revoked_grants(now_s())
+    }
+
     /// What is known of the key agreement key of `did`: held, none, or not found ([`Core::recipient_key`]). A host that
     /// finds it [`dsip_endpoint::RecipientKey::NotFound`] looks it up before it places a call.
     ///

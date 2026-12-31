@@ -485,6 +485,11 @@ pub struct Grants(pub BTreeMap<String, String>);
 #[serde(transparent)]
 pub struct HeldGrantFrames(pub Vec<(String, String)>);
 
+/// Grants this identity withdrew, `[id, valid_until]` each (§19.4).
+#[derive(Deserialize, Tsify, Default)]
+#[serde(transparent)]
+pub struct RevokedGrants(pub Vec<(String, i64)>);
+
 /// JSON values by identity or id: `key-packages` answers, introductions.
 #[derive(Serialize, Deserialize, Tsify, Default)]
 #[serde(transparent)]

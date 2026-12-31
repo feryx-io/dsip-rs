@@ -1,5 +1,5 @@
-//! The grants this identity holds, as its mailbox is told of them: which ones the mailbox does not know, and when to
-//! list them.
+//! The grants this identity holds, and those it gave and withdrew, as its mailbox is told of them: which ones the mailbox
+//! does not know, and when to list them.
 //!
 //! Spec: M§5.7 (2.0, spec-gap 241) — the mailbox enters the answer to an entry of `introductions` itself, and "a device
 //! lists every other grant it comes to hold"; M§14.1 (a grant that follows a listed one is not counted as first
@@ -22,6 +22,10 @@
 //! `dropped_contacts` (M§5.7) goes the same way: when the user blocks an identity the mailbox is told to drop its entries,
 //! and nothing of a blocked identity is listed.
 //!
+//! Spec: M§5.7 `revoked_grants` — "the mailbox MUST refuse authorization by them from then on": a grant withdrawn at the
+//! relay alone still admits its holder here, to the KeyPackages and into a group (M§14.2), until its `valid_until`. It is
+//! said first, and a refusal of the other lists does not hold it up.
+//!
 //! Impl: a list goes in a `mailbox-config` of its own, one at a time. A mailbox from before `grants_held` refuses the
 //! whole message (`schema-invalid`), and then nothing else the device configures is refused with it.
 
@@ -40,6 +44,11 @@ pub const GRANTS_LISTED_MAX: usize = 256;
 /// Impl: a day. A mailbox that does not take `grants_held` is sent one list a day until it is updated, and the grants
 /// that follow one held are first contact there meanwhile, as they were.
 pub const GRANTS_RETRY_S: i64 = 86_400;
+
+/// How long after a mailbox refused a list of withdrawn grants it is sent again, in seconds.
+///
+/// Impl: an hour, not a day: `revoked_grants` is as old as the message, so a refusal is of the moment.
+pub const REVOKED_RETRY_S: i64 = 3_600;
 
 /// How many identities the user has dealt with are remembered: past it the one dealt with longest ago is forgotten. The
 /// grants held from it by then stay solicited. Impl.
@@ -66,13 +75,24 @@ struct Entry {
     solicited: bool,
 }
 
-/// What one `mailbox-config` says of the grants held.
+/// One grant withdrawn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Revoked {
+    /// Until when the grant would have admitted: past it the entry goes.
+    until: i64,
+    /// Whether the mailbox accepted the list naming it.
+    known: bool,
+}
+
+/// What one `mailbox-config` says of the grants held or withdrawn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Told {
     /// `grants_held`, with these ids.
     Listed(Vec<String>),
     /// `dropped_contacts`: these identities.
     Dropped(Vec<String>),
+    /// `revoked_grants`, with these ids.
+    Revoked(Vec<String>),
 }
 
 /// The grants held, by id, and what the mailbox knows of them. Kept with the device's state.
@@ -89,6 +109,12 @@ pub struct HeldGrants {
     /// The identities the user has dealt with, the latest last; `None` in a state from before they were kept.
     #[serde(default)]
     dealt: Option<Vec<String>>,
+    /// The grants this identity withdrew, by id.
+    #[serde(default)]
+    revoked: BTreeMap<String, Revoked>,
+    /// When the mailbox last refused a list of those.
+    #[serde(default)]
+    revoked_refused_at: Option<i64>,
 }
 
 /// The first of `items` that go in one message: at most [`GRANTS_LISTED_MAX`], their identities (`of`) in [`LIST_BYTES`].
@@ -145,6 +171,20 @@ impl HeldGrants {
         self.dealt.iter().flatten().any(|d| d == identity)
     }
 
+    /// These grants, `(id, valid_until)` each, were withdrawn by this identity: the mailbox is told of each once. One said
+    /// before changes nothing; a new one goes with the next message, also when the mailbox refused the last list. What is
+    /// not a grant's id is passed over, as it would have the whole list refused.
+    ///
+    /// Spec: M§5.7 `revoked_grants`, core §19.4.
+    pub fn revoked(&mut self, grants: &[(String, i64)]) {
+        for (id, until) in grants {
+            if dsip_core::ulid::Ulid::parse(id).is_some() && !self.revoked.contains_key(id) {
+                self.revoked.insert(id.clone(), Revoked { until: *until, known: false });
+                self.revoked_refused_at = None;
+            }
+        }
+    }
+
     /// The identities these grants are from, and those the user has dealt with.
     pub fn identities(&self) -> impl Iterator<Item = &String> {
         self.grants.values().map(|g| &g.from).chain(self.dealt.iter().flatten())
@@ -167,20 +207,32 @@ impl HeldGrants {
         }
     }
 
-    /// The mailbox knows none of the grants held: it lost what it held, released this identity, or is another one.
+    /// The mailbox knows none of the grants held or withdrawn: it lost what it held, released this identity, or is another one.
     pub fn forgotten(&mut self) {
         self.grants.values_mut().for_each(|g| g.known = false);
         self.dropped.clear();
         self.refused_at = None;
+        self.revoked.values_mut().for_each(|g| g.known = false);
+        self.revoked_refused_at = None;
     }
 
-    /// What to tell the mailbox next at `now`, and the `mailbox-config` member that says it: first the `blocked`
-    /// identities it has not dropped, then the solicited grants it does not know, the oldest first, none of a blocked identity.
-    /// `None` when it was told of all of them, or refused one less than [`GRANTS_RETRY_S`] ago.
+    /// What to tell the mailbox next at `now`, and the `mailbox-config` member that says it: first the
+    /// withdrawn grants it was not told of, then the `blocked` identities it has not dropped, then the solicited grants it does not know, the oldest first, none of a blocked identity.
+    /// `None` when it was told of all of them, or refused one less than [`GRANTS_RETRY_S`]
+    /// ([`REVOKED_RETRY_S`] for the withdrawn) ago.
     pub fn next(&mut self, blocked: &BTreeSet<String>, now: i64) -> Option<(Told, Value)> {
         self.grants.retain(|_, g| g.until > now);
+        self.revoked.retain(|_, g| g.until > now);
         // a clock set back does not hold a list off for longer
-        if self.refused_at.is_some_and(|at| (at..at + GRANTS_RETRY_S).contains(&now)) {
+        let waits = |refused: Option<i64>, retry: i64| refused.is_some_and(|at| (at..at + retry).contains(&now));
+        if !waits(self.revoked_refused_at, REVOKED_RETRY_S) {
+            let ids: Vec<String> = self.revoked.iter().filter(|(_, g)| !g.known).map(|(id, _)| id.clone()).take(GRANTS_LISTED_MAX).collect();
+            if !ids.is_empty() {
+                let member = json!({"revoked_grants": ids});
+                return Some((Told::Revoked(ids), member));
+            }
+        }
+        if waits(self.refused_at, GRANTS_RETRY_S) {
             return None;
         }
         let drop = part(blocked.difference(&self.dropped).cloned(), String::len);
@@ -208,6 +260,15 @@ impl HeldGrants {
                 }
             }
             Told::Dropped(identities) => self.dropped.extend(identities.into_iter().filter(|i| blocked.contains(i))),
+            Told::Revoked(ids) => {
+                for id in ids {
+                    if let Some(g) = self.revoked.get_mut(&id) {
+                        g.known = true;
+                    }
+                }
+                self.revoked_refused_at = None;
+                return; // it says nothing of whether the mailbox takes the other lists
+            }
         }
         self.refused_at = None;
     }
@@ -215,6 +276,11 @@ impl HeldGrants {
     /// The mailbox refused a list, or a drop, at `now`.
     pub fn refused(&mut self, now: i64) {
         self.refused_at = Some(now);
+    }
+
+    /// The mailbox refused a list of withdrawn grants at `now`.
+    pub fn revoked_refused(&mut self, now: i64) {
+        self.revoked_refused_at = Some(now);
     }
 }
 
@@ -281,6 +347,34 @@ mod tests {
         listed(&mut h, &[id(3)]);
         h.blocked(&nobody, &a);
         assert_eq!(h.next(&a, NOW).unwrap().0, told);
+    }
+
+    #[test]
+    fn a_withdrawn_grant_is_said_first_and_once_whatever_else_was_refused() {
+        let nobody = BTreeSet::new();
+        let mut h = HeldGrants::default();
+        h.hold("did:dsip:a", &grant(&id(1), "x", NOW + 9 * GRANTS_RETRY_S), true);
+        h.refused(NOW);
+        let withdrawn = [(id(5), NOW + 7_200), (id(6), NOW + 9 * GRANTS_RETRY_S), ("01HZINVITEABC".to_string(), NOW + 7_200)];
+        h.revoked(&withdrawn);
+        let (told, member) = h.next(&nobody, NOW).unwrap();
+        assert_eq!(member, json!({"revoked_grants": [id(5), id(6)]}));
+        // refused: again in an hour, or with the next one withdrawn; the same ones said again wait
+        h.revoked_refused(NOW);
+        h.revoked(&withdrawn);
+        let mut h: HeldGrants = serde_json::from_value(serde_json::to_value(&h).unwrap()).unwrap();
+        assert!(h.next(&nobody, NOW + REVOKED_RETRY_S - 1).is_none());
+        assert_eq!(h.next(&nobody, NOW + REVOKED_RETRY_S).unwrap().0, told);
+        h.revoked(&[(id(7), NOW + 7_200)]);
+        let (told, _) = h.next(&nobody, NOW).unwrap();
+        assert_eq!(told, Told::Revoked(vec![id(5), id(6), id(7)]));
+        h.accepted(told, &nobody);
+        h.revoked(&withdrawn);
+        assert!(h.next(&nobody, NOW).is_none(), "said once; the other list still waits for its day");
+        assert_eq!(next_list(&mut h, NOW + GRANTS_RETRY_S).unwrap().0, [id(1)]);
+        // a mailbox that lost its state is told again, of those that would still admit
+        h.forgotten();
+        assert_eq!(h.next(&nobody, NOW + 7_200).unwrap().0, Told::Revoked(vec![id(6)]));
     }
 
     #[test]

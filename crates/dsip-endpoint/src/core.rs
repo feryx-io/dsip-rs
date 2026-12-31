@@ -1853,6 +1853,15 @@ impl Core {
         held.filter_map(|(id, g)| Some((g.identity.clone(), self.grant_frames.get(id)?.clone()))).collect()
     }
 
+    /// The grants this endpoint withdrew whose `valid_until` is after `now`, `(id, valid_until)` each, every grant of a chain
+    /// by itself: what the host's messaging device tells its mailbox (M§5.7 `revoked_grants`;
+    /// `Messenger::note_revoked_grants`), which would go on admitting their holder.
+    ///
+    /// Spec: §19.4 (a revocation is the granting side's), P§7 (a grant goes with its rotation chain).
+    pub fn revoked_grants(&self, now: i64) -> Vec<(String, i64)> {
+        self.withdrawn.iter().filter(|(_, w)| w.valid_until > now).map(|(id, w)| (id.clone(), w.valid_until)).collect()
+    }
+
     /// What an invite sent under the held grant `named` presents: that grant, then the others held from the same
     /// identity that permit an invite (`dsip.invite` in scope, `valid_until` after `now`), the latest first.
     ///
