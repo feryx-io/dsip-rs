@@ -34,6 +34,11 @@ async fn hints_node_holding() -> (String, Arc<Mutex<HashMap<String, String>>>) {
 /// A mailbox serving any identity that enrols, on 127.0.0.1 under the shared test certificate, finding other
 /// identities' mailboxes through `hints`.
 async fn mailbox(dir: &std::path::Path, name: &str, tls: &tokio_rustls::TlsAcceptor, hints: &str) -> (String, String) {
+    mailbox_and_server(dir, name, tls, hints).await.0
+}
+
+/// [`mailbox`], and the server, for what its operator does.
+async fn mailbox_and_server(dir: &std::path::Path, name: &str, tls: &tokio_rustls::TlsAcceptor, hints: &str) -> ((String, String), MailboxServer) {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("wss://127.0.0.1:{}/dsip", tcp.local_addr().unwrap().port());
     let mut cfg = MailboxConfig::new(dir.join(name), format!("{}/blobs", uri.replace("wss://", "https://").trim_end_matches("/dsip")));
@@ -47,8 +52,9 @@ async fn mailbox(dir: &std::path::Path, name: &str, tls: &tokio_rustls::TlsAccep
     server.spawn_tasks();
     let did = server.did().to_string();
     let acceptor = tls.clone();
-    tokio::spawn(async move { server.serve_tls(tcp, acceptor).await });
-    (did, uri)
+    let serving = server.clone();
+    tokio::spawn(async move { serving.serve_tls(tcp, acceptor).await });
+    ((did, uri), server)
 }
 
 /// What a test device hears.
@@ -341,4 +347,81 @@ async fn a_welcome_follows_a_member_that_moved_while_its_mailbox_was_still_remem
     alice.settle(&mut a_ears).await;
     pump(&mut bob, &mut b_ears, "Bob joins the group through mailbox B, where he moved", |e| e.joined.contains(&group)).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes `text` in `group`.
+async fn say(mx: &mut Messenger<MemoryStore>, ears: &mut Ears, group: &str, text: &str) {
+    let now = now_s() as f64;
+    let conversation = mx.engine().conversations(now).into_iter().find(|c| c.group == group).unwrap().conversation;
+    let obj = json!({"object": "content", "id": mx.engine_mut().new_id(now), "conversation": conversation, "sender": mx.config().identity,
+                     "sent_at": now as i64, "purpose": "message", "kind": "text", "content_type": "text/plain", "text": text});
+    let sent = mx.engine_mut().send(group, &obj, now).unwrap();
+    mx.send_frame(ears, &sent.send).await.unwrap();
+    mx.settle(ears).await;
+}
+
+/// A mailbox that ended an enrolment (idle expiry, or its operator) kept nothing of it, and the identity enrols afresh by
+/// connecting. Its conversations go on: the device learns it from the refusal of its cursor, and registers its groups again.
+///
+/// Spec: M§4.1 "When an enrolment ends" (a later owner operation enrols afresh, with nothing kept), M§5.4, M§5.7
+/// (`joined` with a `hub` registers), M§6.6 (fan-out for a group not registered is refused).
+async fn conversation_after_the_place_was_lost(tag: &str, hubs: bool) {
+    let dir = std::env::temp_dir().join(format!("dsip-discovery-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = dsip_transport::tls::ensure_self_signed(&dir, &["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let tls = dsip_transport::tls::acceptor(&cert, &key).unwrap();
+    let hints = hints_node().await;
+    let (a_box, a_server) = mailbox_and_server(&dir, "mailbox-a", &tls, &hints).await;
+    let (b_box, b_server) = mailbox_and_server(&dir, "mailbox-b", &tls, &hints).await;
+    let (mut alice, mut a_ears, alice_did) = device(&dir, "alice", a_box, &hints).await;
+    let (mut bob, mut b_ears, bob_did) = device(&dir, "bob", b_box, &hints).await;
+    let now = now_s() as f64;
+    let grant = bob.engine_mut().grant(&alice_did, None, now);
+    alice.engine_mut().set_grants(&BTreeMap::from([(bob_did.clone(), grant)]));
+    let answer = alice.fetch_key_packages(&mut a_ears, &bob_did, None).await.unwrap();
+    alice.engine_mut().key_package_devices(&bob_did, &answer, now).unwrap();
+    let frames = alice.engine_mut().create_direct(&bob_did, &answer, None, now).unwrap();
+    alice.send_frames(&mut a_ears, &frames).await.unwrap();
+    alice.settle(&mut a_ears).await;
+    pump(&mut bob, &mut b_ears, "Bob joins", |e| !e.joined.is_empty()).await;
+    let group = b_ears.joined[0].clone();
+    // each has read something at its mailbox, so each has a cursor there
+    say(&mut alice, &mut a_ears, &group, "before").await;
+    pump(&mut bob, &mut b_ears, "Bob reads it", |e| e.texts.len() == 1).await;
+    say(&mut bob, &mut b_ears, &group, "yes").await;
+    pump(&mut alice, &mut a_ears, "Alice reads the answer", |e| e.texts.len() == 1).await;
+    bob.settle(&mut b_ears).await;
+
+    // the one's place ends: the hub's own member, or the other; who stays writes meanwhile
+    let (server, gone, mx, ears, other, other_ears) = if hubs {
+        (&a_server, &alice_did, &mut alice, &mut a_ears, &mut bob, &mut b_ears)
+    } else {
+        (&b_server, &bob_did, &mut bob, &mut b_ears, &mut alice, &mut a_ears)
+    };
+    let ended = server.admin("release", &[("identity", gone)], true).await;
+    assert_eq!(ended["released"], json!(gone), "{ended}");
+    pump(mx, ears, "its binding is closed", |e| e.other.iter().any(|o| o.starts_with("Disconnected"))).await;
+    say(other, other_ears, &group, "meanwhile").await;
+    mx.connect(ears).await.unwrap();
+    mx.sync(ears, true).await.unwrap();
+    mx.settle(ears).await;
+    pump(mx, ears, "what the hub still held comes", |e| e.texts.iter().any(|(_, t)| t == "meanwhile")).await;
+
+    say(&mut alice, &mut a_ears, &group, "from Alice").await;
+    pump(&mut bob, &mut b_ears, "Bob reads what came after", |e| e.texts.iter().any(|(_, t)| t == "from Alice")).await;
+    say(&mut bob, &mut b_ears, &group, "from Bob").await;
+    pump(&mut alice, &mut a_ears, "Alice reads what came after", |e| e.texts.iter().any(|(_, t)| t == "from Bob")).await;
+    assert_eq!((a_ears.texts.len(), b_ears.texts.len()), if hubs { (3, 2) } else { (2, 3) }, "nothing twice: {:?} {:?}", a_ears.texts, b_ears.texts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_place_ended_goes_on_with_its_conversations() {
+    conversation_after_the_place_was_lost("member-again", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_creator_of_a_conversation_whose_place_ended_goes_on_with_it() {
+    conversation_after_the_place_was_lost("creator-again", true).await;
 }

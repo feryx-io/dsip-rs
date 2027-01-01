@@ -2575,6 +2575,12 @@ fn dispatch(
                 out.extend(st.mailbox_out(&recipient, emissions, now));
                 return out;
             }
+            if here && !recipient.is_empty() {
+                // M§4.1, M§6.5 rule 5: a delivery for an identity not served here (its enrolment ended) is refused, and the
+                // hub keeps it for a later try. Not a deposit for a group: when this service is the group's hub too, its own
+                // item would be answered as one it has already ordered, and so as delivered.
+                return vec![Out::Device(device.clone(), wire::error(&st.key, &device, now, Some(&id), "transport.unknown-recipient", None))];
+            }
             if !here {
                 // Addressed to another service: forward to the group's hub, or refuse (M§5.2, spec-gap 45).
                 let owner = identity.clone();

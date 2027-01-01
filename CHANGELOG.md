@@ -20,6 +20,11 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 - A device whose one-time KeyPackages were used up joined one group with its `last_resort` one and none after it, though the mailbox serves it
   to everyone (M§5.5): the further conversations did not appear. `dsip-messaging-device` uploads one that the device keeps, which says so with
   the MLS `last_resort` extension (0x000A). Whoever adds the device needs no upgrade.
+- A device whose place at its mailbox had ended (idle for the retention time, or by the operator; M§4.1) had a new one as soon as it connected, but
+  the mailbox took nothing for the conversations it was already in, in either direction, and nobody was told. `dsip-messaging-device` now
+  registers its groups again when the mailbox no longer knows its cursor, as it does at a mailbox it moves to.
+- `dsip-mailbox`: a mailbox that is also the hub of a conversation took what it had to deliver to a member whose place there had ended as delivered,
+  and the member did not get it after coming back. It refuses the delivery now (`transport.unknown-recipient`), so the hub keeps it and tries again.
 
 ## [2026-12-31] — workspace release
 

@@ -2498,11 +2498,7 @@ impl<S: Store> Messenger<S> {
         let moved = self.moved_from.is_some();
         if let Some(old) = self.moved_from.take() {
             // spec-gap 122: a mailbox this identity moved to learns its groups, so hubs' fan-out is admitted (M§6.6)
-            let groups: Vec<Value> = self.convs.iter().map(|(g, c)| json!({"group": g, "state": "joined", "hub": c.hub.0, "hub_uri": c.hub.1})).collect();
-            if !groups.is_empty() {
-                let env = self.config_env(json!({"subject": self.keys.identity, "groups": groups}), now as i64);
-                frames.push(env.frame());
-            }
+            frames.extend(self.register_groups(now as i64));
             let _ = old;
         }
         frames.extend(self.redeposit_pending(moved, now as i64));
@@ -2554,6 +2550,13 @@ impl<S: Store> Messenger<S> {
             }
         }
         frames
+    }
+
+    /// The `mailbox-config` that registers every group this device is in, for a mailbox that knows none of them (M§4.1
+    /// step 1, M§6.6); `None` when it is in none.
+    fn register_groups(&mut self, now: i64) -> Option<String> {
+        let groups: Vec<Value> = self.convs.iter().map(|(g, c)| json!({"group": g, "state": "joined", "hub": c.hub.0, "hub_uri": c.hub.1})).collect();
+        (!groups.is_empty()).then(|| self.config_env(json!({"subject": self.keys.identity, "groups": groups}), now).frame())
     }
 
     /// A `mailbox-config` to this device's mailbox (M§6.6), pending until answered.
@@ -3072,6 +3075,11 @@ impl<S: Store> Messenger<S> {
                 self.resume.cursor_invalid();
                 self.held.forgotten(); // the mailbox lost what it held: M§5.7, the grants held are listed again
                 self.caught_up = false;
+                // Impl (DSIP spec-gap 278, proposed): a mailbox that does not know a cursor it issued has nothing of this identity: the enrolment ended
+                // and began afresh (M§4.1), or it lost its state. M§4.1 says for a move alone that the groups are
+                // registered; without it here every delivery to them is refused (M§6.6). Before the sync, so what the hubs
+                // still hold is admitted. A registration the mailbox does have stays as it is (M§5.7).
+                out.extend(self.register_groups(now_i).map(Event::send));
                 out.push(Ui::Resync.into());
                 out.push(Event::send(self.sync_frame(false, now)));
             }
