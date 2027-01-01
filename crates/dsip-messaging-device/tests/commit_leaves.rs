@@ -414,6 +414,7 @@ fn a_renewed_delegation_goes_into_the_devices_key_packages_and_leaves() {
         let (kp, who) = dsip_mls::authenticate_key_package(&bytes, w.bob.device.provider(), &ctx).expect("it authenticates");
         assert_eq!(who.device, phone.did());
         assert_eq!(carried(kp.leaf_node()), compact(&renewed), "a KeyPackage's leaf carries the renewed delegation");
+        assert_eq!(kp.last_resort(), json!(dsip_core::b64::encode(&bytes)) == uploads[0]["last_resort"], "only the last-resort one is used again");
     }
     assert_eq!(deposits(&out).len(), 1, "one Update: {out:?}");
     let told = w.net.run(&mut [&mut w.phone], 0, out);

@@ -2476,7 +2476,7 @@ impl<S: Store> Messenger<S> {
         for _ in 0..n {
             packages.push(json!(b64(&self.mls.key_package().map_err(|e| err(e.0))?)));
         }
-        let last = b64(&self.mls.key_package().map_err(|e| err(e.0))?);
+        let last = b64(&self.mls.last_resort_key_package().map_err(|e| err(e.0))?);
         let env = wire::message(&self.keys.device, "key-packages", &self.mailbox.0, now as i64, wire::TTL_S,
             json!({"subject": self.keys.identity, "key_packages": packages, "last_resort": last}));
         self.pending.insert(wire::payload_of(&env).map(|p| s_of(&p["id"])).unwrap_or_default(), Pending::KeyPackages { count: n + 1 });

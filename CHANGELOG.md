@@ -13,6 +13,13 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   characters. `dsip-core`: `take_card` takes it, ignoring one that breaks its rule by itself, and `take_introduction_card` leaves it out: it is
   for contacts, so no introduction carries or gives one. `dsip-messaging`: `voicemail_offer` hands the `greeting` it is given back with an
   offer, and offers a voicemail to a caller who ends a call that was ringing (`outcome.rang`; M§13.2).
+- `dsip-mls`: `Device::last_resort_key_package`, a KeyPackage to upload as `last_resort`.
+
+### Fixed
+
+- A device whose one-time KeyPackages were used up joined one group with its `last_resort` one and none after it, though the mailbox serves it
+  to everyone (M§5.5): the further conversations did not appear. `dsip-messaging-device` uploads one that the device keeps, which says so with
+  the MLS `last_resort` extension (0x000A). Whoever adds the device needs no upgrade.
 
 ## [2026-12-31] — workspace release
 

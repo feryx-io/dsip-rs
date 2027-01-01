@@ -648,6 +648,48 @@ fn roster_rules_enforced_by_members_on_real_mls() {
     assert_eq!(check_roster_change(&described)["verdict"], "accept", "removing all of Bob is any member's to do");
 }
 
+/// M§5.5: the mailbox serves a device's `last_resort` again and again: the device joins every group it is added to by it. A
+/// one-time KeyPackage is served once, and joins once.
+#[test]
+fn a_last_resort_key_package_joins_every_group_it_is_used_for() {
+    let resolver = StaticResolver::default();
+    let ctx = Context::new(now(), &resolver);
+    let caps = ["dsip.signaling", "dsip.messaging"];
+    let (_, bob_dev) = device("bob", "bob-phone", &caps);
+    let bob = bob_dev.did();
+    let mut n = 70;
+    // someone else each time, as when several write to him at once
+    let mut added_by = |name: &str, kp: &[u8]| {
+        let (_, dev) = device(name, &format!("{name}-phone"), &caps);
+        n += 2;
+        let conv = json!({"conversation": ulid(n), "kind": "direct", "hub": {"did": HUB, "uri": "wss://mbx.alice.example/dsip"}, "successor_of": null});
+        let mut group = dev.create_group(&ulid(n + 1).into_bytes(), &serde_json::to_vec(&conv).unwrap()).unwrap();
+        let (kp, who) = authenticate_key_package(kp, dev.provider(), &ctx).expect("whoever adds him accepts it");
+        assert_eq!(who.device, bob);
+        let (_, welcome, _) = group.add_members(dev.provider(), &dev.signer(), &[kp]).unwrap();
+        group.merge_pending_commit(dev.provider()).unwrap();
+        (dev, group, bytes(&welcome))
+    };
+
+    let last = bob_dev.last_resort_key_package().unwrap();
+    assert!(dsip_mls::verify_uploaded_key_package(&last, &bob, &device("bob", "bob-phone", &caps).0, &ctx).is_ok(), "his mailbox takes it");
+    for name in ["alice", "carol", "dave"] {
+        let (dev, mut group, welcome) = added_by(name, &last);
+        let mut his = bob_dev.join(&welcome).unwrap_or_else(|e| panic!("added by {name}: {e:?}"));
+        let msg = group.create_message(dev.provider(), &dev.signer(), name.as_bytes()).unwrap();
+        let pm = MlsMessageIn::tls_deserialize(&mut &bytes(&msg)[..]).unwrap().try_into_protocol_message().unwrap();
+        let ProcessedMessageContent::ApplicationMessage(app) = his.process_message(bob_dev.provider(), pm).unwrap().into_content() else {
+            panic!("not an application message")
+        };
+        assert_eq!(app.into_bytes(), name.as_bytes());
+    }
+
+    let once = bob_dev.key_package().unwrap();
+    bob_dev.join(&added_by("alice", &once).2).unwrap();
+    let again = bob_dev.join(&added_by("carol", &once).2).unwrap_err();
+    assert!(again.0.contains("NoMatchingKeyPackage"), "{again:?}");
+}
+
 #[test]
 fn readd_after_removal_on_real_mls() {
     // spec-gap 127: Alice removes Carol, then adds her back into the same group. Carol's device deletes the group's MLS

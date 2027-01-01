@@ -101,13 +101,13 @@ impl Signer for DeviceSigner<'_> {
 ///
 /// Spec: M§6.1, M§6.2, M§6.3.
 pub fn capabilities() -> Capabilities {
-    Capabilities::new(
-        None,
-        Some(&[CIPHERSUITE]),
-        Some(&[ExtensionType::Unknown(EXT_DSIP_DELEGATION), ExtensionType::Unknown(EXT_DSIP_CONVERSATION)]),
-        None,
-        Some(&[CredentialType::Basic]),
-    )
+    capabilities_with(&[])
+}
+
+/// [`capabilities`], with the extension types `more`.
+fn capabilities_with(more: &[ExtensionType]) -> Capabilities {
+    let extensions = [&[ExtensionType::Unknown(EXT_DSIP_DELEGATION), ExtensionType::Unknown(EXT_DSIP_CONVERSATION)], more].concat();
+    Capabilities::new(None, Some(&[CIPHERSUITE]), Some(&extensions), None, Some(&[CredentialType::Basic]))
 }
 
 /// One messaging device: its DSIP key, its compact `dsip.messaging` delegation, and its MLS provider.
@@ -184,17 +184,33 @@ impl<P: OpenMlsProvider> Device<P> {
         Ok(LeafNodeParameters::builder().with_capabilities(capabilities()).with_extensions(self.leaf_extensions()?).build())
     }
 
-    /// A fresh KeyPackage for upload to the mailbox (M§5.5), TLS-serialized. It lasts as long as the MLS library has one
-    /// last, and no longer than the delegation in it.
+    /// A fresh KeyPackage for upload to the mailbox (M§5.5), TLS-serialized: this device joins one group with it. It lasts
+    /// as long as the MLS library has one last, and no longer than the delegation in it.
     ///
     /// Spec: M§6.7 — the lifetime extension is set no later than the delegation's `expires_at`.
     pub fn key_package(&self) -> Result<Vec<u8>, MlsError> {
+        self.new_key_package(false)
+    }
+
+    /// A fresh KeyPackage to upload as `last_resort`: this device joins with it every group it is added to by it.
+    ///
+    /// Spec: M§5.5 — the mailbox serves a device's `last_resort` to everyone once its one-time KeyPackages are gone, and
+    /// does not remove it. Impl: so its private keys are kept when it is used, which MLS has it say with the
+    /// `last_resort` extension (0x000A); without, the second group it was used for could not be joined. The spec does
+    /// not name the extension.
+    pub fn last_resort_key_package(&self) -> Result<Vec<u8>, MlsError> {
+        self.new_key_package(true)
+    }
+
+    fn new_key_package(&self, last_resort: bool) -> Result<Vec<u8>, MlsError> {
         let most = Lifetime::default();
         let ends = self.delegation.split('.').nth(1).and_then(payload_end).map_or(most.not_after(), |t| most.not_after().min(t.max(0) as u64));
-        let bundle = KeyPackage::builder()
+        let builder = KeyPackage::builder()
             .key_package_lifetime(Lifetime::init(most.not_before(), ends))
-            .leaf_node_capabilities(capabilities())
-            .leaf_node_extensions(self.leaf_extensions()?)
+            // RFC 9420 §10.1: a KeyPackage's extensions are among its leaf's capabilities
+            .leaf_node_capabilities(capabilities_with(if last_resort { &[ExtensionType::LastResort] } else { &[] }))
+            .leaf_node_extensions(self.leaf_extensions()?);
+        let bundle = if last_resort { builder.mark_as_last_resort() } else { builder }
             .build(CIPHERSUITE, &self.provider, &self.signer(), self.credential_with_key())
             .map_err(err("key package"))?;
         bundle.key_package().tls_serialize_detached().map_err(err("serialize key package"))
