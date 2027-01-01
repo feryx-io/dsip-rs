@@ -3075,10 +3075,8 @@ impl<S: Store> Messenger<S> {
                 self.resume.cursor_invalid();
                 self.held.forgotten(); // the mailbox lost what it held: M§5.7, the grants held are listed again
                 self.caught_up = false;
-                // Impl (DSIP spec-gap 278, proposed): a mailbox that does not know a cursor it issued has nothing of this identity: the enrolment ended
-                // and began afresh (M§4.1), or it lost its state. M§4.1 says for a move alone that the groups are
-                // registered; without it here every delivery to them is refused (M§6.6). Before the sync, so what the hubs
-                // still hold is admitted. A registration the mailbox does have stays as it is (M§5.7).
+                // M§5.4, M§4.1 (2.0, spec-gap 278): a mailbox that does not know a cursor it issued may hold nothing of this
+                // identity. Before the sync, so what the hubs still hold is admitted.
                 out.extend(self.register_groups(now_i).map(Event::send));
                 out.push(Ui::Resync.into());
                 out.push(Event::send(self.sync_frame(false, now)));

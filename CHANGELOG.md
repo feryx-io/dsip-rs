@@ -22,7 +22,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
   the MLS `last_resort` extension (0x000A). Whoever adds the device needs no upgrade.
 - A device whose place at its mailbox had ended (idle for the retention time, or by the operator; M§4.1) had a new one as soon as it connected, but
   the mailbox took nothing for the conversations it was already in, in either direction, and nobody was told. `dsip-messaging-device` now
-  registers its groups again when the mailbox no longer knows its cursor, as it does at a mailbox it moves to.
+  registers its groups again when the mailbox no longer knows its cursor, as it does at a mailbox it moves to (DSIP spec-gap 278).
+  `dsip-messaging`: `Resume` emits `register` for it.
 - `dsip-mailbox`: a mailbox that is also the hub of a conversation took what it had to deliver to a member whose place there had ended as delivered,
   and the member did not get it after coming back. It refuses the delivery now (`transport.unknown-recipient`), so the hub keeps it and tries again.
 
