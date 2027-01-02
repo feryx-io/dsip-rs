@@ -7,6 +7,45 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 
 ## [Unreleased]
 
+## [2027-01-01] — workspace release
+
+A device that was away so long that its mailbox gave up its place goes on with its conversations when it is back, one that has run out of
+one-time KeyPackages no longer misses those it is added to, and a profile card may carry a line of text for when nobody answers. A host needs no
+change for the first two. **Upgrade a mailbox** that gives up idle places (`release_idle`): a conversation whose hub it is needs its part of the first. No
+relay has a reason to upgrade. DSIP spec: `poc-v2.0.10`. The browser client is `dsip-web` 0.6.2.
+
+| Crate | Version |
+|---|---|
+| `dsip-broadcast` | 0.4.0 |
+| `dsip-cli` | 0.6.0 |
+| `dsip-core` | 0.12.0 (was 0.11.0) |
+| `dsip-dht` | 0.5.0 |
+| `dsip-endpoint` | 0.17.0 |
+| `dsip-events` | 0.2.0 |
+| `dsip-gateway` | 0.4.0 |
+| `dsip-kt` | 0.1.0 (the workspace's) |
+| `dsip-mailbox` | 0.12.1 (was 0.12.0) |
+| `dsip-media` | 0.8.0 |
+| `dsip-messaging-device` | 0.14.0 (was 0.13.0) |
+| `dsip-messaging` | 0.14.0 (was 0.13.0) |
+| `dsip-messenger` | 0.14.0 |
+| `dsip-mls` | 0.6.0 (was 0.5.0) |
+| `dsip-node` | 0.3.0 |
+| `dsip-number` | 0.2.0 |
+| `dsip-phone` | 0.22.0 |
+| `dsip-push` | 0.3.0 |
+| `dsip-recording` | 0.1.0 (the workspace's) |
+| `dsip-relay` | 0.8.0 |
+| `dsip-schema` | 0.8.0 |
+| `dsip-session` | 0.9.0 |
+| `dsip-testkit` | 0.7.0 |
+| `dsip-transport` | 0.26.0 |
+| `dsip-wake` | 0.7.0 |
+| `dsip-wasm` | 0.12.1 (was 0.12.0) |
+| `dsip-webrtc-binding` | 0.4.0 |
+
+No breaking changes.
+
 ### Added
 
 - A line of text for when nobody answers (DSIP spec-gap 276; core §19.4, M§13.4): a profile card may carry `greeting`, `{"text": …}` of 1 to 280
@@ -18,8 +57,8 @@ CalVer workspace tags over per-crate [Semantic Versioning](https://semver.org/sp
 ### Fixed
 
 - A device whose one-time KeyPackages were used up joined one group with its `last_resort` one and none after it, though the mailbox serves it
-  to everyone (M§5.5): the further conversations did not appear. `dsip-messaging-device` uploads one that the device keeps, which says so with
-  the MLS `last_resort` extension (0x000A). Whoever adds the device needs no upgrade.
+  to everyone (M§5.5, M§6.7; DSIP spec-gap 277): the further conversations did not appear. `dsip-messaging-device` uploads one that the device
+  keeps, which says so with the MLS `last_resort` extension (0x000A). Whoever adds the device needs no upgrade.
 - A device whose place at its mailbox had ended (idle for the retention time, or by the operator; M§4.1) had a new one as soon as it connected, but
   the mailbox took nothing for the conversations it was already in, in either direction, and nobody was told. `dsip-messaging-device` now
   registers its groups again when the mailbox no longer knows its cursor, as it does at a mailbox it moves to (DSIP spec-gap 278).
