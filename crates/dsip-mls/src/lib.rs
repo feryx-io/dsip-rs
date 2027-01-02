@@ -195,9 +195,9 @@ impl<P: OpenMlsProvider> Device<P> {
     /// A fresh KeyPackage to upload as `last_resort`: this device joins with it every group it is added to by it.
     ///
     /// Spec: M§5.5 — the mailbox serves a device's `last_resort` to everyone once its one-time KeyPackages are gone, and
-    /// does not remove it. Impl: so its private keys are kept when it is used, which MLS has it say with the
-    /// `last_resort` extension (0x000A); without, the second group it was used for could not be joined. The spec does
-    /// not name the extension.
+    /// does not remove it. M§6.7 (2.0, spec-gap 277) — the device keeps its private keys when it joins by it, and the
+    /// KeyPackage carries the MLS `last_resort` extension (0x000A), by which the MLS library keeps them. Impl: those of
+    /// one that was replaced are not deleted yet, which M§6.7 asks for (SHOULD) after `mls_retention_s`.
     pub fn last_resort_key_package(&self) -> Result<Vec<u8>, MlsError> {
         self.new_key_package(true)
     }
