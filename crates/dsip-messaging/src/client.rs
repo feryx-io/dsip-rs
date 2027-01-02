@@ -1078,7 +1078,8 @@ pub const SEQUENCED_CLASSES: [&str; 2] = ["handshake", "application"];
 /// A device's durable delivery state: the ack cursor, per-group seq positions and joined groups.
 ///
 /// Spec: M§5.4 — `ack_through` covers only items the device has durably processed; M§8.5 — duplicates
-/// collapse silently; M§5.4 — on `mailbox.cursor-invalid` the device re-syncs from `null`.
+/// collapse silently; M§5.4 — on `mailbox.cursor-invalid` the device registers its groups again (2.0, spec-gap 278) and
+/// re-syncs from `null`.
 ///
 /// Impl (spec-gap 44): each item is processed and committed together with this state, or not at all,
 /// so a crash rolls an item back with its MLS state and it is redelivered. A redelivered sequenced
@@ -1193,7 +1194,10 @@ impl Resume {
         self.joined.remove(group);
     }
 
-    /// Forget the cursor after `mailbox.cursor-invalid`; seq positions and joined groups are kept.
+    /// Forget the cursor after `mailbox.cursor-invalid`; seq positions and joined groups are kept. Before the sync from
+    /// `null` the device registers every group it is in, since the mailbox may hold nothing of its identity any more.
+    ///
+    /// Spec: M§5.4, M§4.1 (2.0, spec-gap 278).
     pub fn cursor_invalid(&mut self) {
         self.cursor = None;
     }
@@ -1272,6 +1276,9 @@ impl Resume {
             (self.base_limit, self.limit) = (base, base);
         } else if ev.get("cursor_invalid").is_some() {
             self.cursor_invalid();
+            if !self.joined.is_empty() {
+                out.push(json!({"register": self.joined})); // M§5.4 (spec-gap 278): one `mailbox-config`, before the sync
+            }
         } else if ev.get("too_large").is_some() && self.too_large() {
             out.push(json!({"backoff": {}}));
         }
